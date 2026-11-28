@@ -3846,14 +3846,32 @@ impl Lowering {
                             });
                         }
                     }
-                    self.emit(
-                        Type::Unknown,
-                        Op::CallSpread {
-                            callee,
-                            this_value,
-                            arguments: array,
-                        },
-                    )
+                    // `super(...xs)` forwards this frame's `new.target`, exactly as the
+                    // non-spread `super(args)` below does.
+                    if matches!(call.callee, Expression::Super(_)) {
+                        let new_target = match self.new_target_slot() {
+                            Some(slot) => self.read(slot),
+                            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                        };
+                        self.emit(
+                            Type::Unknown,
+                            Op::SuperCallSpread {
+                                callee,
+                                this_value,
+                                new_target,
+                                arguments: array,
+                            },
+                        )
+                    } else {
+                        self.emit(
+                            Type::Unknown,
+                            Op::CallSpread {
+                                callee,
+                                this_value,
+                                arguments: array,
+                            },
+                        )
+                    }
                 } else {
                     let mut args = Vec::with_capacity(call.arguments.len());
                     for argument in &call.arguments {
@@ -6627,10 +6645,14 @@ impl Lowering {
         }
     }
 
-    /// The constructor a *derived* class without an explicit one still gets: `constructor(...) {
-    /// super(...); }`. It forwards no arguments — this engine has no rest/spread to forward them
-    /// with — so `new B()` runs the parent's constructor but `new B(x)` does not pass `x` on
-    /// (D-243). It captures ` super` the same way any method that writes `super` does.
+    /// The constructor a *derived* class without an explicit one still gets: `constructor(...args) {
+    /// super(...args); }`. **It forwards every argument** through its own `arguments` array and a
+    /// [`Op::SuperCallSpread`] — `new B(x)` used to drop `x` (D-243, from before spread existed),
+    /// which made `class R extends RegExp {}; new R("a")` an empty pattern and
+    /// `class B extends A {}; new B(5)` run `A` with nothing. The forwarding reads the array's
+    /// elements directly, not through `%Array.prototype%[@@iterator]`, as the specification's
+    /// default constructor does. It captures ` super` the same way any method that writes `super`
+    /// does.
     fn implicit_derived_constructor(
         &mut self,
         name: &str,
@@ -6669,19 +6691,24 @@ impl Lowering {
         // derived class that was `new`ed (D-284).
         let new_target_slot = self.declare(" newtarget");
         self.functions[index].new_target_slot = Some(new_target_slot);
-        // `super()`: call the captured parent constructor with the `this` being built, passing on
-        // this frame's `new.target`.
+        // The incoming arguments, as the array the prologue builds for any function that names
+        // `arguments` — this one does, implicitly.
+        let arguments_slot = self.declare(" arguments");
+        self.functions[index].arguments_slot = Some(arguments_slot);
+        // `super(...arguments)`: call the captured parent constructor with the `this` being built,
+        // passing on this frame's `new.target` and every argument.
         let super_slot = self.slot(" super");
         let super_ctor = self.read(super_slot);
         let this_value = self.read(this_slot);
         let new_target = self.read(new_target_slot);
+        let arguments = self.read(arguments_slot);
         let call = self.emit(
             Type::Unknown,
-            Op::SuperCall {
+            Op::SuperCallSpread {
                 callee: super_ctor,
                 this_value,
                 new_target,
-                args: Vec::new(),
+                arguments,
             },
         );
         self.propagate(call);

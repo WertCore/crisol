@@ -117,6 +117,15 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             this_value,
             arguments,
         } => write!(f, "call {callee}(this={this_value}, ...{arguments})"),
+        Op::SuperCallSpread {
+            callee,
+            this_value,
+            new_target,
+            arguments,
+        } => write!(
+            f,
+            "super-call {callee}(this={this_value}, new.target={new_target}, ...{arguments})"
+        ),
         // Quoted, because a property name is an arbitrary string: `obj[""]` and
         // `obj["a b"]` are both legal, and an unquoted dump of either is ambiguous exactly
         // where someone is squinting at it to work out what went wrong.

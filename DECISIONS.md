@@ -9532,3 +9532,28 @@ Two linkage/link-mode changes landed alongside and are part of the same platform
 entry instead of a preemptible PLT address in a PIE (this is what fixed Windows and `Linux (x86_64)`); and Linux links
 `-no-pie` so that relocation binds at static-link time. The CI "Build the runtime archive" step runs under `bash` so
 Windows stops dying on PowerShell's `rm -f`.
+
+## D-372
+
+**A native constructor reached through `new`/`super()` initializes the receiver; the implicit derived constructor forwards its arguments.**
+
+Status: Accepted
+
+`new C(...)` and `super(...)` hand the callee a receiver already allocated from `new.target.prototype`
+(`OrdinaryCreateFromConstructor`, in `construct_this`/`allocate_receiver`), shared down the class chain. `RegExp` ignored it
+and returned an object of its own, so `class R extends RegExp {}` instances were the bare receiver — subclass prototype, no
+matcher slots — and every accessor threw "requires a RegExp". `make_regexp` now passes that receiver to `initialize_regexp`
+(`RegExpInitialize`), which installs `[[OriginalSource]]`/`[[OriginalFlags]]`/`lastIndex` on it and keeps its prototype,
+falling back to `%RegExp.prototype%` only for a fresh object or a receiver allocated with none. `Reflect.construct(RegExp,
+[p], F)` takes the same path through `construct_with`.
+
+Two lowering gaps surfaced with it. The implicit derived constructor forwarded **no** arguments (D-243 predates spread), so
+`class B extends A {}; new B(5)` ran `A` with nothing; it now binds its own `arguments` array and emits a new
+`Op::SuperCallSpread`, the `super(...args)` the specification describes (elements read directly, not through
+`%Array.prototype%[@@iterator]`). And an explicit `super(...a)` lowered to `Op::CallSpread`, which passes `new.target =
+undefined`, so a native parent saw a plain call; it now emits `Op::SuperCallSpread` too, which codegen routes to the new
+`crisol_apply_new_target(callee, this, new_target, arguments)`. The RegExp slots joined `INTERNAL_PROPERTIES`, so
+`Object.getOwnPropertyNames(/a/)` is `["lastIndex"]`.
+
+Not covered: a parent constructor that *returns* an object still does not replace the derived `this` (the shared-receiver
+model), and `Map`/`Set` still build their own object rather than initializing the receiver.

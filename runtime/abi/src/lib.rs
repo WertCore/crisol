@@ -5905,7 +5905,7 @@ fn push_regexp_hex(ch: char, out: &mut String) {
 /// `RegExp(source, flags)` and `new RegExp(source, flags)`.
 extern "C" fn make_regexp(
     closure: u64,
-    _this_value: u64,
+    this_value: u64,
     new_target: u64,
     argc: u64,
     argv: *const u64,
@@ -5914,15 +5914,21 @@ extern "C" fn make_regexp(
     let first = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
     let given = unsafe { argument(argc, argv, 1) };
-    with_rooted(&[first, given], || {
-        make_regexp_inner(closure, new_target, first, given)
+    with_rooted(&[first, given, this_value], || {
+        make_regexp_inner(closure, this_value, new_target, first, given)
     })
 }
 
 /// `RegExp ( pattern, flags )` (§21.2.3.1), separated so its arguments can be rooted first — the
 /// property reads below run user getters that allocate, and a bare argument would otherwise be
 /// freed mid-construction under GC stress.
-fn make_regexp_inner(closure: u64, new_target: u64, first: u64, given: u64) -> u64 {
+fn make_regexp_inner(
+    closure: u64,
+    this_value: u64,
+    new_target: u64,
+    first: u64,
+    given: u64,
+) -> u64 {
     let flags_undefined = Value::from_bits(given).kind() == crisol_value::Kind::Undefined;
     // **`IsRegExp(pattern)`** — a throwing `@@match` getter propagates, and the answer decides both
     // the short-circuit below and whether the pattern is re-read through `source`/`flags` or
@@ -6007,15 +6013,15 @@ fn make_regexp_inner(closure: u64, new_target: u64, first: u64, given: u64) -> u
         (source, flags_text)
     };
 
-    // SAFETY: both strings are live for the call.
-    unsafe {
-        crisol_create_regexp(
-            source.as_ptr(),
-            source.len() as u64,
-            flags_text.as_ptr(),
-            flags_text.len() as u64,
-        )
-    }
+    // **Under `new`/`super()`, the receiver is the RegExp** — it was allocated from
+    // `new.target.prototype` before this ran, so initializing it in place is what makes subclass
+    // instances real RegExps. A receiver already carrying a matcher (a second `super()`) is not
+    // re-used; it gets a fresh object as before.
+    let receiver = (!Value::from_bits(new_target).is_undefined()
+        && Value::from_bits(this_value).kind() == crisol_value::Kind::Object
+        && own_property(this_value, REGEXP_ORIGINAL_SOURCE).is_none())
+    .then_some(this_value);
+    initialize_regexp(receiver, source, flags_text)
 }
 
 /// `new Error(message)` and every error subclass.
@@ -13689,6 +13695,40 @@ pub extern "C" fn crisol_apply(callee: u64, this_value: u64, arguments: u64) -> 
     })
 }
 
+/// `super(...xs)` — [`crisol_apply`] that forwards the derived frame's `new.target`, so a parent
+/// reached through a spread `super` (or the implicit derived constructor's `super(...arguments)`)
+/// sees a construction rather than a plain call: a native parent then initializes the derived
+/// `this` instead of building an object of its own.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_apply_new_target(
+    callee: u64,
+    this_value: u64,
+    new_target: u64,
+    arguments: u64,
+) -> u64 {
+    with_rooted(&[callee, this_value, new_target, arguments], || {
+        let mut args: Vec<u64> = match elements_of(arguments) {
+            Some((array, length)) => (0..length).map(|index| element_at(array, index)).collect(),
+            None => Vec::new(),
+        };
+        if !is_callable(callee) {
+            return raise("super constructor is not a constructor", "TypeError");
+        }
+        let count = args.len() as u64;
+        // The convention requires at least one readable slot even for no arguments.
+        if args.is_empty() {
+            args.push(Value::UNDEFINED.to_bits());
+        }
+        // The elements are held by `arguments`, rooted above, for the whole call.
+        let code = crisol_closure_code(callee);
+        // SAFETY: `crisol_closure_code` answers either a compiled function or
+        // `crisol_not_a_function`, and both have exactly this signature.
+        let function: Native = unsafe { std::mem::transmute::<*const u8, Native>(code) };
+        function(callee, this_value, new_target, count, args.as_ptr())
+    })
+}
+
 /// `{ ...source }` (D-250): copies `source`'s own enumerable properties onto `object`, the fresh
 /// literal under construction. A nullish source contributes nothing and is not an error; a getter
 /// that throws stops the copy and propagates. `object` is a literal, so this defines rather than
@@ -15086,6 +15126,9 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     ITERATOR_TARGET,
     ITERATOR_POSITION,
     ITERATOR_KIND,
+    // A RegExp's matcher slots: `Object.getOwnPropertyNames(/a/)` is `["lastIndex"]`.
+    REGEXP_ORIGINAL_SOURCE,
+    REGEXP_ORIGINAL_FLAGS,
 ];
 
 /// Whether `name` is one of this engine's stand-ins for an internal slot.
@@ -26484,7 +26527,18 @@ pub unsafe extern "C" fn crisol_create_regexp(
     let Some(flags_text) = (unsafe { key_text(flags, flags_len) }) else {
         return raise("a regular expression needs its flags", "SyntaxError");
     };
+    initialize_regexp(None, source, flags_text)
+}
 
+/// `RegExpInitialize` — compiles `source`/`flags_text` and installs the matcher slots on `target`,
+/// or on a fresh `%RegExp.prototype%` object when there is none.
+///
+/// **A `target` is the receiver `new`/`super()` already allocated from `new.target.prototype`**
+/// (`OrdinaryCreateFromConstructor`), so `class R extends RegExp {}` instances and
+/// `Reflect.construct(RegExp, [p], F)` keep the subclass prototype *and* carry the slots — building
+/// a separate object instead left the subclass `this` slot-less, and every accessor threw
+/// "requires a RegExp" (`named-groups/groups-object-subclass`). The caller roots `target`.
+fn initialize_regexp(target: Option<u64>, source: String, flags_text: String) -> u64 {
     let Ok(parsed) = crisol_builtins::Flags::parse(&flags_text) else {
         return raise("invalid regular expression flags", "SyntaxError");
     };
@@ -26505,7 +26559,8 @@ pub unsafe extern "C" fn crisol_create_regexp(
             .insert((source.clone(), flags_text.clone()), compiled);
     });
 
-    let object = crisol_create_object();
+    let object = target.unwrap_or_else(|| crisol_create_object());
+    let fresh = target.is_none();
     with_rooted(&[object], || {
         let Some(handle) = handle_of(object) else {
             return;
@@ -26543,7 +26598,12 @@ pub unsafe extern "C" fn crisol_create_regexp(
             // compiled pattern is set from it rather than owning it. It is **writable but not
             // enumerable or configurable** (`RegExpAlloc`), which `define_hidden` gives.
             runtime.define_hidden(handle, "lastIndex", Value::number(0.0));
-            if let Some(prototype) = REGEXP_PROTOTYPE.with(std::cell::Cell::get) {
+            // A receiver keeps the prototype `new.target` gave it; only a fresh object, or a
+            // receiver whose `new.target.prototype` was not an object (allocated with none), falls
+            // back to `%RegExp.prototype%` (`GetPrototypeFromConstructor`).
+            if (fresh || runtime.heap.prototype_of(handle).is_none())
+                && let Some(prototype) = REGEXP_PROTOTYPE.with(std::cell::Cell::get)
+            {
                 runtime.heap.set_prototype(handle, Some(prototype));
             }
         });

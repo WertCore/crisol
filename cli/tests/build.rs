@@ -1256,6 +1256,69 @@ fn regexp_symbol_methods_propagate_flags_tostring_throw() {
     );
 }
 
+/// `class R extends RegExp {}` instances are real RegExps: the receiver `new`/`super()` allocated
+/// from `new.target.prototype` is initialized in place (so it keeps the subclass prototype and
+/// carries the matcher slots), the implicit derived constructor forwards its arguments, and a
+/// spread `super(...a)` forwards `new.target`. The slots stay out of `getOwnPropertyNames`.
+#[test]
+fn regexp_subclass_instances_are_regexps() {
+    check(
+        "regexp-subclass-implicit-ctor",
+        "class R extends RegExp {} \
+         var r = new R('a(b)', 'g'); \
+         return (Object.getPrototypeOf(r) === R.prototype) + ',' + (r instanceof RegExp) + ',' \
+              + r.source + ',' + r.flags + ',' + r.exec('xab')[1] + ',' + r.lastIndex;",
+        "true,true,a(b),g,b,3",
+    );
+    check(
+        "regexp-subclass-spread-super",
+        "class R extends RegExp { constructor(...a) { super(...a); } } \
+         return new R('q', 'i').test('Q') + ',' + new R('q', 'i').flags;",
+        "true,i",
+    );
+    check(
+        "regexp-subclass-exec-override",
+        "class F extends RegExp { exec(s) { var m = ['ab', 'a']; m.index = 0; \
+           m.groups = { a: 'b' }; return m; } } \
+         var re = new F(); \
+         return 'ab'.replace(re, '$<a>') + ',' + re.exec('ab').groups.a;",
+        "b,b",
+    );
+    check(
+        "regexp-reflect-construct-new-target",
+        "function F() {} F.prototype = Object.create(RegExp.prototype); \
+         var x = Reflect.construct(RegExp, ['q'], F); \
+         return (Object.getPrototypeOf(x) === F.prototype) + ',' + x.source + ',' + x.test('q');",
+        "true,q,true",
+    );
+    check(
+        "regexp-own-names-hide-slots",
+        "return Object.getOwnPropertyNames(/a/g).join('|');",
+        "lastIndex",
+    );
+}
+
+/// The implicit derived constructor is `constructor(...args) { super(...args); }`: every argument
+/// reaches the parent, through any depth of implicit constructors, with fields after `super`.
+#[test]
+fn implicit_derived_constructor_forwards_arguments() {
+    check(
+        "implicit-derived-ctor-args",
+        "class A { constructor(x, y) { this.x = x + y; this.n = arguments.length; } } \
+         class B extends A {} \
+         class C extends B { z = 1; } \
+         var c = new C(5, 6, 7); \
+         return c.x + ',' + c.n + ',' + c.z + ',' + (c instanceof A);",
+        "11,3,1,true",
+    );
+    check(
+        "implicit-derived-ctor-error",
+        "class E extends Error {} var e = new E('msg'); \
+         return e.message + ',' + (e instanceof E);",
+        "msg,true",
+    );
+}
+
 /// **`source`/`flags`/the flag names are `RegExp.prototype` accessors, not own properties** — so an
 /// instance has no own copy, the reads are non-writable, the `flags` getter runs a program's
 /// overridden `global` getter, and `re.flags` reflects a reassigned `re.global`. The matcher itself

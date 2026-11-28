@@ -206,6 +206,7 @@ const CREATE_REGEXP_SYMBOL: &str = "crisol_create_regexp";
 const ARRAY_EXTEND_SYMBOL: &str = "crisol_array_extend";
 const OBJECT_SPREAD_SYMBOL: &str = "crisol_object_spread";
 const APPLY_SYMBOL: &str = "crisol_apply";
+const APPLY_NEW_TARGET_SYMBOL: &str = "crisol_apply_new_target";
 const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
 const GLOBAL_LOAD_OPTIONAL_SYMBOL: &str = "crisol_global_load_optional";
 const RELATIONAL_SYMBOL: &str = "crisol_relational";
@@ -297,6 +298,8 @@ struct ObjectHelpers<T> {
     object_spread: T,
     /// `crisol_apply(callee, this, arguments) -> value` — a spread call `f(...xs)`
     apply: T,
+    /// `crisol_apply_new_target(callee, this, new_target, arguments) -> value` — `super(...xs)`
+    apply_new_target: T,
     /// `crisol_create_arguments(argc, argv) -> array`
     create_arguments: T,
     /// `crisol_global_load_optional(name, length) -> value or undefined`
@@ -507,6 +510,13 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     apply.params.push(AbiParam::new(types::I64));
     apply.returns.push(AbiParam::new(types::I64));
 
+    // `crisol_apply_new_target` adds the `new.target` a `super(...xs)` forwards.
+    let mut apply_new_target = module.make_signature();
+    for _ in 0..4 {
+        apply_new_target.params.push(AbiParam::new(types::I64));
+    }
+    apply_new_target.returns.push(AbiParam::new(types::I64));
+
     let mut create_regexp = module.make_signature();
     create_regexp.params.push(AbiParam::new(pointer));
     create_regexp.params.push(AbiParam::new(types::I64));
@@ -573,6 +583,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         array_extend: declare(ARRAY_EXTEND_SYMBOL, &array_extend)?,
         object_spread: declare(OBJECT_SPREAD_SYMBOL, &object_spread)?,
         apply: declare(APPLY_SYMBOL, &apply)?,
+        apply_new_target: declare(APPLY_NEW_TARGET_SYMBOL, &apply_new_target)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
         global_load_optional: declare(GLOBAL_LOAD_OPTIONAL_SYMBOL, &global_load_optional)?,
         relational: declare(RELATIONAL_SYMBOL, &relational)?,
@@ -1166,6 +1177,9 @@ impl Backend for Cranelift {
             apply: self
                 .module
                 .declare_func_in_func(self.objects.apply, &mut context.func),
+            apply_new_target: self
+                .module
+                .declare_func_in_func(self.objects.apply_new_target, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
@@ -1954,6 +1968,22 @@ impl Lowering<'_> {
                     .call(self.objects.apply, &[callee, this_value, arguments]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::SuperCallSpread {
+                callee,
+                this_value,
+                new_target,
+                arguments,
+            } => {
+                let callee = self.value(*callee);
+                let this_value = self.value(*this_value);
+                let new_target = self.value(*new_target);
+                let arguments = self.value(*arguments);
+                let call = self.builder.ins().call(
+                    self.objects.apply_new_target,
+                    &[callee, this_value, new_target, arguments],
+                );
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::Iterate { object } => {
                 let object = self.value(*object);
                 let call = self.builder.ins().call(self.objects.iterate, &[object]);
@@ -2526,6 +2556,9 @@ impl Jit {
             apply: self
                 .module
                 .declare_func_in_func(self.objects.apply, &mut context.func),
+            apply_new_target: self
+                .module
+                .declare_func_in_func(self.objects.apply_new_target, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),

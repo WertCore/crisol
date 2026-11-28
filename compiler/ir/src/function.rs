@@ -382,6 +382,20 @@ pub enum Op {
         /// An array whose elements are the arguments.
         arguments: ValueId,
     },
+    /// [`Op::CallSpread`] that carries an explicit `new.target` — `super(...args)`, and the implicit
+    /// derived constructor's `super(...arguments)`. A spread call otherwise passes `undefined`, so a
+    /// native parent (`RegExp`, `Map`, `Error`) reached that way saw a plain call and built a
+    /// separate object instead of initializing the derived `this`.
+    SuperCallSpread {
+        /// The parent constructor.
+        callee: ValueId,
+        /// The receiver — the instance being constructed.
+        this_value: ValueId,
+        /// The `new.target` to pass on: the current frame's own.
+        new_target: ValueId,
+        /// An array whose elements are the arguments.
+        arguments: ValueId,
+    },
     /// Reads a property.
     PropertyLoad {
         /// The receiver.
@@ -662,6 +676,7 @@ impl Op {
             Self::Call { .. }
                 | Self::SuperCall { .. }
                 | Self::CallSpread { .. }
+                | Self::SuperCallSpread { .. }
                 // `+` reaches `ToPrimitive`, which calls `valueOf` or `toString` — user code,
                 // which can allocate. The other operators coerce primitives that already exist.
                 | Self::Binary { op: BinaryOp::Add, .. }
@@ -724,6 +739,12 @@ impl Op {
                 this_value,
                 arguments,
             } => vec![*callee, *this_value, *arguments],
+            Self::SuperCallSpread {
+                callee,
+                this_value,
+                new_target,
+                arguments,
+            } => vec![*callee, *this_value, *new_target, *arguments],
             Self::PropertyLoad { object, .. }
             | Self::Enumerate { object }
             | Self::Iterate { object } => vec![*object],
