@@ -3818,6 +3818,149 @@ fn sets_have_their_es2024_combinators() {
     );
 }
 
+/// The set methods take any *set-like* argument (`GetSetRecord`: `size`, `has`, `keys`), and pick
+/// `has` or `keys` by comparing sizes, as the specification orders it.
+#[test]
+fn set_methods_take_set_likes() {
+    let like = "var o = { size: 2, has: function (v) { return v === 1 || v === 9; }, \
+                keys: function () { var a = [1, 9], i = 0; return { next: function () { \
+                return i < a.length ? { value: a[i++], done: false } : { done: true }; } }; } }; ";
+    check(
+        "set-methods-accept-set-like",
+        &format!(
+            "{like} var s = new Set([1, 2, 3]); \
+             return [...s.union(o)].join() + \"|\" + [...s.intersection(o)].join() + \"|\" + \
+             [...s.difference(o)].join() + \"|\" + [...s.symmetricDifference(o)].join() + \"|\" + \
+             s.isSubsetOf(o) + s.isSupersetOf(o) + s.isDisjointFrom(o);"
+        ),
+        "1,2,3,9|1|2,3|2,3,9|falsefalsefalse",
+    );
+    check(
+        "set-methods-accept-a-map",
+        "return [...new Set([1, 2]).union(new Map([[3, \"x\"]]))].join();",
+        "1,2,3",
+    );
+    check(
+        "set-like-record-errors",
+        "var f = function () {}; var r = []; \
+         [{ has: f, keys: f }, { size: -1, has: f, keys: f }, { size: 1, has: 1, keys: f }] \
+         .forEach(function (o) { try { new Set().union(o); r.push(\"none\"); } \
+         catch (e) { r.push(e.name); } }); return r.join();",
+        "TypeError,RangeError,TypeError",
+    );
+    check(
+        "set-methods-read-keys-next-once",
+        "var reads = 0; var o = { size: 0, has: function () { return false; }, \
+         keys: function () { var i = 0; return { get next() { reads++; return function () { \
+         return i < 3 ? { value: i++, done: false } : { done: true }; }; } }; } }; \
+         return new Set().union(o).size + \":\" + reads;",
+        "3:1",
+    );
+}
+
+/// `forEach` follows the collection live — a deleted-then-re-added entry is visited again — and
+/// passes its `thisArg`; `clear` checks which collection it was called on.
+#[test]
+fn collection_for_each_and_clear_follow_the_specification() {
+    check(
+        "set-foreach-revisits-deleted-readded",
+        "var s = new Set([1, 2, 3]); var seen = []; \
+         s.forEach(function (v) { seen.push(v); if (v === 2) s.delete(1); if (v === 3) s.add(1); }); \
+         return seen.join();",
+        "1,2,3,1",
+    );
+    check(
+        "set-foreach-this-arg",
+        "var r; new Set([1]).forEach(function () { r = this.tag; }, { tag: \"ok\" }); return r;",
+        "ok",
+    );
+    check(
+        "map-foreach-this-arg",
+        "var r; new Map([[1, 2]]).forEach(function () { r = this.tag; }, { tag: \"ok\" }); return r;",
+        "ok",
+    );
+    check(
+        "set-clear-rejects-map",
+        "try { Set.prototype.clear.call(new Map()); return 1; } catch (e) { return e.name; }",
+        "TypeError",
+    );
+}
+
+/// The constructors add through the collection's own `add`/`set`, one value at a time, and close
+/// the iterator when that throws.
+#[test]
+fn collection_constructors_call_their_adder() {
+    check(
+        "set-constructor-calls-add",
+        "var log = []; var orig = Set.prototype.add; \
+         Set.prototype.add = function (v) { log.push(v); return orig.call(this, v); }; \
+         var s = new Set([1, 2]); Set.prototype.add = orig; return log.join() + \":\" + s.size;",
+        "1,2:2",
+    );
+    check(
+        "map-constructor-calls-set",
+        "var log = []; var orig = Map.prototype.set; \
+         Map.prototype.set = function (k, v) { log.push(k + v); return orig.call(this, k, v); }; \
+         var m = new Map([[\"a\", 1]]); Map.prototype.set = orig; return log.join() + \":\" + m.size;",
+        "a1:1",
+    );
+    check(
+        "collection-constructors-require-new",
+        "var r = []; try { Set(); r.push(1); } catch (e) { r.push(e.name); } \
+         try { Map(); r.push(1); } catch (e) { r.push(e.name); } return r.join();",
+        "TypeError,TypeError",
+    );
+    check(
+        "set-constructor-closes-on-add-throw",
+        "var closed = 0; var it = { [Symbol.iterator]: function () { return { \
+         next: function () { return { value: 1, done: false }; }, \
+         return: function () { closed++; return {}; } }; } }; \
+         var orig = Set.prototype.add; Set.prototype.add = function () { throw new Error(\"x\"); }; \
+         var r; try { new Set(it); } catch (e) { r = e.message; } Set.prototype.add = orig; \
+         return r + closed;",
+        "x1",
+    );
+}
+
+/// `Map`/`Set` carry `@@species` getters and `@@toStringTag`, store `-0` as `+0`, and their
+/// methods have their declared lengths.
+#[test]
+fn collections_have_species_tags_and_lengths() {
+    check(
+        "collection-species-and-tag",
+        "return [Set[Symbol.species] === Set, Map[Symbol.species] === Map, \
+         Set.prototype[Symbol.toStringTag], Map.prototype[Symbol.toStringTag]].join();",
+        "true,true,Set,Map",
+    );
+    check(
+        "collection-normalizes-negative-zero",
+        "return 1 / [...new Set([-0])][0] + \",\" + 1 / [...new Map([[-0, 1]]).keys()][0];",
+        "Infinity,Infinity",
+    );
+    check(
+        "map-get-or-insert",
+        "var m = new Map([[\"a\", 1]]); \
+         var r = [m.getOrInsert(\"a\", 2), m.getOrInsert(\"b\", 3), \
+         m.getOrInsertComputed(\"c\", function (k) { m.set(k, 0); return k + \"!\"; }), \
+         m.getOrInsertComputed(\"a\", function () { return 9; })]; \
+         return r.join() + \":\" + [...m].join(\";\");",
+        "1,3,c!,1:a,1;b,3;c,c!",
+    );
+    check(
+        "map-group-by-iterates-code-points",
+        "var m = Map.groupBy(\"\u{1F970}\u{1F4A9}\u{1F64F}\u{1F608}\", function (c) { \
+         return c < \"\u{1F64F}\" ? \"before\" : \"after\"; }); \
+         return Array.from(m.keys()).join() + \":\" + m.get(\"before\").length;",
+        "after,before:2",
+    );
+    check(
+        "set-method-lengths",
+        "return [Set.prototype.union.length, Set.prototype.isDisjointFrom.length, \
+         Set.prototype.keys.length, Map.prototype.entries.length].join();",
+        "1,1,0,0",
+    );
+}
+
 /// **A string method on `null`/`undefined` or a symbol is a `TypeError`.**
 ///
 /// `ToString(RequireObjectCoercible(this))`: nullish fails the first step, a symbol the second.

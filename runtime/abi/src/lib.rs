@@ -2330,6 +2330,12 @@ fn regexp_getter_natives_base() -> usize {
     async_iterator_internal_natives_base() + ASYNC_ITERATOR_INTERNAL_NATIVES.len()
 }
 
+/// The global index at which [`COLLECTION_GETTER_NATIVES`] begins — right after
+/// [`REGEXP_GETTER_NATIVES`], so no earlier index moves.
+fn collection_getter_natives_base() -> usize {
+    regexp_getter_natives_base() + REGEXP_GETTER_NATIVES.len()
+}
+
 /// The global index at which [`TYPED_NATIVES`] begins — the sum of every table before it, in the
 /// order [`crisol_closure_code`] chains them. Shared by the two places that address the table so
 /// they cannot drift.
@@ -2983,11 +2989,13 @@ const SYMBOL_NATIVES: &[(&str, Native)] =
 /// and leaking, and the day it matters the fix is a real hash table in the heap rather than a
 /// Rust one beside it.
 const COLLECTION_ENTRIES: &str = "__entries";
-/// How many entries a `Map` or `Set` holds.
+/// How many entries a `Map` or `Set` holds, maintained on every mutation rather than counted on
+/// every read.
 ///
-/// A plain property because `size` is an accessor in the specification and there are no
-/// accessors here. It is maintained on every mutation rather than counted on every read.
-const COLLECTION_SIZE: &str = "size";
+/// **An internal slot, not `size` itself.** `size` is an accessor on `Map.prototype` and
+/// `Set.prototype` ([`COLLECTION_GETTER_NATIVES`]) that reads this after checking the brand, so
+/// `getOwnPropertyDescriptor(Set.prototype, "size").get` exists and an own `size` is not shadowing it.
+const COLLECTION_SIZE: &str = "[[Size]]";
 
 /// SameValueZero — the comparison `Map` and `Set` key on.
 ///
@@ -3033,19 +3041,6 @@ fn require_set(this_value: u64) -> Option<u64> {
         None
     } else {
         Some(raise("this is not a Set", "TypeError"))
-    }
-}
-
-/// A `TypeError` unless `this` is a Map or a Set.
-///
-/// `clear` is one function on both prototypes and cannot tell which it was reached through, so
-/// it can require only "a collection" — which still rejects every non-collection receiver, the
-/// case a program actually hits.
-fn require_collection(this_value: u64) -> Option<u64> {
-    if own_flag(this_value, MAP_BRAND) || own_flag(this_value, SET_BRAND) {
-        None
-    } else {
-        Some(raise("this is not a Map or Set", "TypeError"))
     }
 }
 
@@ -3102,72 +3097,145 @@ fn new_collection_into(target: Option<u64>, prototype: Option<GcRef>, is_set: bo
     object
 }
 
-/// Fills a freshly-built `Map` or `Set` from its constructor's iterable argument (D-300).
+/// Fills a freshly-built `Map`, `Set`, `WeakMap` or `WeakSet` from its constructor's iterable
+/// argument (D-300, D-302), per *AddEntriesFromIterable*.
 ///
-/// **The argument is drained, not ignored.** `new Map([[k, v], …])` and `new Set([v, …])` are
-/// the common way these are built, so the previous behaviour — making an empty collection and
-/// dropping the argument — was wrong for most real uses. A nullish argument is the empty
-/// collection (`new Map()` and `new Map(undefined)` agree); anything else must be iterable, and
-/// a map additionally requires every entry to be an object it can read `"0"` and `"1"` off, per
-/// *AddEntriesFromIterable*. Draining once up front reuses [`map_set`] and [`set_add`] so the
-/// insertion-order and SameValueZero-dedup rules are the single implementation both paths share.
-///
-/// Returns the collection, or a propagated exception if the input is not iterable, a map entry
-/// is not an object, or reading an entry's key or value throws. `weak` routes the insert through
-/// [`weakmap_set`]/[`weakset_add`], which additionally reject a key that cannot be held weakly —
-/// so the one drain serves `Map`, `Set`, `WeakMap`, and `WeakSet` alike (D-302).
-fn fill_collection(collection: u64, iterable: u64, is_map: bool, weak: bool) -> u64 {
+/// **Step by step through the iterator protocol, calling the collection's own `add`/`set`.**
+/// The adder is read once off the new collection (so a subclass's override, or a replaced
+/// `Set.prototype.add`, is what runs), each value is added as it is produced, and an abrupt add
+/// or a map entry that is not an object closes the iterator. A nullish argument is the empty
+/// collection. Returns the collection or the propagated exception.
+fn fill_collection(collection: u64, iterable: u64, is_map: bool) -> u64 {
     if Value::from_bits(iterable).is_undefined() || iterable == Value::NULL.to_bits() {
         return collection;
     }
     with_rooted(&[collection, iterable], || {
-        let items = crisol_iterate(iterable);
-        if Value::from_bits(items).is_exception() {
-            return items;
+        // The adder is read off the new collection, and must be callable, before the iterable is
+        // touched (`set-get-add-method-failure`, `set-iterable-throws-when-add-is-not-callable`).
+        let adder = property_of(collection, if is_map { "set" } else { "add" });
+        if Value::from_bits(adder).is_exception() {
+            return adder;
         }
-        with_rooted(&[collection, items], || {
-            let length = match indexed_length(items) {
-                Ok(length) => length,
+        if !is_callable(adder) {
+            return raise(
+                if is_map {
+                    "a map's `set` must be a function"
+                } else {
+                    "a set's `add` must be a function"
+                },
+                "TypeError",
+            );
+        }
+        with_rooted(&[adder], || {
+            let (iterator, next) = match open_iterator(iterable) {
+                Ok(parts) => parts,
                 Err(thrown) => return thrown,
             };
-            for index in 0..length {
-                let item = indexed_get(items, index);
-                if Value::from_bits(item).is_exception() {
-                    return item;
-                }
-                let outcome = with_rooted(&[collection, items, item], || {
-                    if is_map {
+            with_rooted(&[iterator, next], || {
+                loop {
+                    let item = match step_cached_iterator(iterator, next) {
+                        Ok(Some(item)) => item,
+                        Ok(None) => return collection,
+                        Err(thrown) => return thrown,
+                    };
+                    let outcome = with_rooted(&[item], || {
+                        if !is_map {
+                            return call_value(adder, collection, &[item]);
+                        }
                         if Value::from_bits(item).kind() != crisol_value::Kind::Object {
                             return raise("a map entry must be an object", "TypeError");
                         }
-                        let key = indexed_get(item, 0);
+                        // `Get(item, "0")`/`Get(item, "1")`, through the full property path so an
+                        // accessor defined on an array element runs.
+                        let key = property_of(item, "0");
                         if Value::from_bits(key).is_exception() {
                             return key;
                         }
-                        let value = with_rooted(&[collection, item, key], || indexed_get(item, 1));
-                        if Value::from_bits(value).is_exception() {
-                            return value;
-                        }
-                        let args = [key, value];
-                        let add: extern "C" fn(u64, u64, u64, u64, *const u64) -> u64 =
-                            if weak { weakmap_set } else { map_set };
-                        with_rooted(&[collection, key, value], || {
-                            add(0, collection, 0, 2, args.as_ptr())
+                        with_rooted(&[key], || {
+                            let value = property_of(item, "1");
+                            if Value::from_bits(value).is_exception() {
+                                return value;
+                            }
+                            with_rooted(&[value], || call_value(adder, collection, &[key, value]))
                         })
-                    } else {
-                        let args = [item];
-                        let add: extern "C" fn(u64, u64, u64, u64, *const u64) -> u64 =
-                            if weak { weakset_add } else { set_add };
-                        with_rooted(&[collection, item], || {
-                            add(0, collection, 0, 1, args.as_ptr())
-                        })
+                    });
+                    if Value::from_bits(outcome).is_exception() {
+                        // An abrupt add closes the iterator; the add's own error wins over any
+                        // `return` throws.
+                        close_after_throw(iterator);
+                        return outcome;
                     }
-                });
-                if Value::from_bits(outcome).is_exception() {
-                    return outcome;
                 }
+            })
+        })
+    })
+}
+
+/// `IteratorClose(iterator, throwCompletion)` — runs `return` while a throw is in flight, keeping
+/// that throw: whatever `return` does, including throwing itself, the original error is the one
+/// that propagates.
+fn close_after_throw(iterator: u64) {
+    let pending = PENDING.with(std::cell::Cell::get);
+    with_rooted(&[iterator, pending], || {
+        let _ = iterator_close(iterator);
+    });
+    PENDING.with(|slot| slot.set(pending));
+}
+
+/// `GetIterator(value, sync)` — the iterator `value[Symbol.iterator]()` and its `next`, read once.
+fn open_iterator(iterable: u64) -> Result<(u64, u64), u64> {
+    let Some(key) = iterator_key() else {
+        return Err(raise("the value is not iterable", "TypeError"));
+    };
+    with_rooted(&[iterable], || {
+        let method = symbol_property_load(iterable, &key);
+        if Value::from_bits(method).is_exception() {
+            return Err(method);
+        }
+        if !is_callable(method) {
+            return Err(raise("the value is not iterable", "TypeError"));
+        }
+        let iterator = with_rooted(&[method], || call_value(method, iterable, &[]));
+        if Value::from_bits(iterator).is_exception() {
+            return Err(iterator);
+        }
+        if handle_of(iterator).is_none() {
+            return Err(raise("an iterator must be an object", "TypeError"));
+        }
+        let next = with_rooted(&[iterator], || property_of(iterator, "next"));
+        if Value::from_bits(next).is_exception() {
+            return Err(next);
+        }
+        Ok((iterator, next))
+    })
+}
+
+/// `IteratorStepValue` with a `next` read once up front: `None` once done.
+fn step_cached_iterator(iterator: u64, next: u64) -> Result<Option<u64>, u64> {
+    if !is_callable(next) {
+        return Err(raise("an iterator needs a `next` method", "TypeError"));
+    }
+    with_rooted(&[iterator, next], || {
+        let outcome = call_value(next, iterator, &[]);
+        if Value::from_bits(outcome).is_exception() {
+            return Err(outcome);
+        }
+        if handle_of(outcome).is_none() {
+            return Err(raise("an iterator step must be an object", "TypeError"));
+        }
+        with_rooted(&[outcome], || {
+            let done = property_of(outcome, "done");
+            if Value::from_bits(done).is_exception() {
+                return Err(done);
             }
-            collection
+            if is_truthy(Value::from_bits(done)) {
+                return Ok(None);
+            }
+            let value = property_of(outcome, "value");
+            if Value::from_bits(value).is_exception() {
+                return Err(value);
+            }
+            Ok(Some(value))
         })
     })
 }
@@ -3180,6 +3248,10 @@ extern "C" fn make_map(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // **Only under `new`.** A plain `Map()` call is a `TypeError`, as for every class constructor.
+    if Value::from_bits(new_target).is_undefined() {
+        return raise("Constructor Map requires 'new'", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let iterable = unsafe { argument(argc, argv, 0) };
     // **Rooted before the first allocation, not after.** `new_collection` allocates, so under
@@ -3191,7 +3263,7 @@ extern "C" fn make_map(
             MAP_PROTOTYPE.with(std::cell::Cell::get),
             false,
         );
-        fill_collection(collection, iterable, true, false)
+        fill_collection(collection, iterable, true)
     })
 }
 
@@ -3203,6 +3275,10 @@ extern "C" fn make_set(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // **Only under `new`.** A plain `Set()` call is a `TypeError`, as for every class constructor.
+    if Value::from_bits(new_target).is_undefined() {
+        return raise("Constructor Set requires 'new'", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let iterable = unsafe { argument(argc, argv, 0) };
     // Rooted before `new_collection` allocates, as in `make_map`.
@@ -3212,7 +3288,7 @@ extern "C" fn make_set(
             SET_PROTOTYPE.with(std::cell::Cell::get),
             true,
         );
-        fill_collection(collection, iterable, false, false)
+        fill_collection(collection, iterable, false)
     })
 }
 
@@ -3334,7 +3410,7 @@ extern "C" fn make_weakmap(
             WEAKMAP_PROTOTYPE.with(std::cell::Cell::get),
             WEAKMAP_BRAND,
         );
-        fill_collection(collection, iterable, true, true)
+        fill_collection(collection, iterable, true)
     })
 }
 
@@ -3355,7 +3431,7 @@ extern "C" fn make_weakset(
             WEAKSET_PROTOTYPE.with(std::cell::Cell::get),
             WEAKSET_BRAND,
         );
-        fill_collection(collection, iterable, false, true)
+        fill_collection(collection, iterable, false)
     })
 }
 
@@ -7029,6 +7105,11 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Map.prototype", "get", 1),
     ("Map.prototype", "has", 1),
     ("Map.prototype", "set", 2),
+    ("Map.prototype", "entries", 0),
+    ("Map.prototype", "getOrInsert", 2),
+    ("Map.prototype", "getOrInsertComputed", 2),
+    ("Map.prototype", "keys", 0),
+    ("Map.prototype", "values", 0),
     ("Math", "abs", 1),
     ("Math", "acos", 1),
     ("Math", "asin", 1),
@@ -7149,6 +7230,16 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Set.prototype", "delete", 1),
     ("Set.prototype", "forEach", 1),
     ("Set.prototype", "has", 1),
+    ("Set.prototype", "entries", 0),
+    ("Set.prototype", "keys", 0),
+    ("Set.prototype", "values", 0),
+    ("Set.prototype", "union", 1),
+    ("Set.prototype", "intersection", 1),
+    ("Set.prototype", "difference", 1),
+    ("Set.prototype", "symmetricDifference", 1),
+    ("Set.prototype", "isSubsetOf", 1),
+    ("Set.prototype", "isSupersetOf", 1),
+    ("Set.prototype", "isDisjointFrom", 1),
     ("String", "fromCharCode", 1),
     ("String", "fromCodePoint", 1),
     ("String", "raw", 1),
@@ -8554,7 +8645,7 @@ fn combine_promises(this_value: u64, argc: u64, argv: *const u64, how: Combine) 
             ));
         }
         // `GetIterator(iterable, sync)`.
-        let iterator = with_rooted(&[promise_resolve], || open_iterator(iterable));
+        let iterator = with_rooted(&[promise_resolve], || get_iterator_sync(iterable));
         let iterator = match iterator {
             Ok(iterator) => iterator,
             Err(_) => return reject_now(pending_reason()),
@@ -8661,7 +8752,7 @@ fn combine_promises(this_value: u64, argc: u64, argv: *const u64, how: Combine) 
 }
 
 /// `GetIterator(value, sync)`: `value[@@iterator]()`, which must be an object.
-fn open_iterator(value: u64) -> Result<u64, u64> {
+fn get_iterator_sync(value: u64) -> Result<u64, u64> {
     let Some(key) = iterator_key() else {
         return Err(raise("value is not iterable", "TypeError"));
     };
@@ -9190,11 +9281,13 @@ const MAP_NATIVES: &[(&str, Native)] = &[
     ("set", map_set),
     ("has", map_has),
     ("delete", map_delete),
-    ("clear", collection_clear),
+    ("clear", map_clear),
     ("forEach", map_for_each),
     ("keys", map_keys),
     ("values", map_values),
     ("entries", map_entries),
+    ("getOrInsert", map_get_or_insert),
+    ("getOrInsertComputed", map_get_or_insert_computed),
 ];
 
 /// Methods on `Set.prototype`.
@@ -9202,7 +9295,7 @@ const SET_NATIVES: &[(&str, Native)] = &[
     ("add", set_add),
     ("has", set_has),
     ("delete", set_delete),
-    ("clear", collection_clear),
+    ("clear", set_clear),
     ("forEach", set_for_each),
     ("keys", set_values),
     ("values", set_values),
@@ -9215,6 +9308,46 @@ const SET_NATIVES: &[(&str, Native)] = &[
     ("isSupersetOf", set_is_superset_of),
     ("isDisjointFrom", set_is_disjoint_from),
 ];
+
+/// The `size` getters of `Map.prototype` and `Set.prototype`, in that order.
+const COLLECTION_GETTER_NATIVES: &[(&str, Native)] =
+    &[("size", map_size_getter), ("size", set_size_getter)];
+
+/// A collection's recorded entry count.
+fn collection_size(collection: u64) -> u64 {
+    own_property(collection, COLLECTION_SIZE).map_or_else(
+        || Value::number(0.0).to_bits(),
+        |(_, value)| value.to_bits(),
+    )
+}
+
+/// `get Map.prototype.size`.
+extern "C" fn map_size_getter(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if let Some(thrown) = require_map(this_value) {
+        return thrown;
+    }
+    collection_size(this_value)
+}
+
+/// `get Set.prototype.size`.
+extern "C" fn set_size_getter(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if let Some(thrown) = require_set(this_value) {
+        return thrown;
+    }
+    collection_size(this_value)
+}
 
 /// Where `key` sits in the backing array, stepping by `stride`.
 fn find_entry(array: GcRef, length: usize, stride: usize, key: u64) -> Option<usize> {
@@ -9262,7 +9395,7 @@ extern "C" fn map_set(
         return this_value;
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let key = unsafe { argument(argc, argv, 0) };
+    let key = canonical_key(unsafe { argument(argc, argv, 0) });
     // SAFETY: as above.
     let value = unsafe { argument(argc, argv, 1) };
 
@@ -9310,8 +9443,159 @@ extern "C" fn map_has(
     boolean(find_entry(array, length, 2, key).is_some()).to_bits()
 }
 
+thread_local! {
+    /// The live index of every walk over a collection now on the Rust stack (`forEach`, the set
+    /// methods' `has`-driven loops), keyed by the collection's backing array.
+    static LIVE_CURSORS: RefCell<Vec<(GcRef, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A walk's position in a collection's backing array that deletions and `clear` keep pointing
+/// at the same next entry.
+///
+/// **Deletion compacts the backing array**, where the specification leaves an `empty` slot, so
+/// an index captured before a callback deleted an earlier entry would skip the entry that slid
+/// into its place. Every removal adjusts the open cursors on that array instead, which is what
+/// lets `forEach` visit an entry deleted and re-added during the walk, as the specification does.
+struct LiveCursor {
+    depth: usize,
+}
+
+impl LiveCursor {
+    fn open(array: GcRef) -> Self {
+        LIVE_CURSORS.with(|cursors| {
+            let mut cursors = cursors.borrow_mut();
+            cursors.push((array, 0));
+            Self {
+                depth: cursors.len() - 1,
+            }
+        })
+    }
+
+    fn get(&self) -> usize {
+        LIVE_CURSORS.with(|cursors| cursors.borrow().get(self.depth).map_or(0, |entry| entry.1))
+    }
+
+    fn advance(&self, by: usize) {
+        LIVE_CURSORS.with(|cursors| {
+            if let Some(entry) = cursors.borrow_mut().get_mut(self.depth) {
+                entry.1 += by;
+            }
+        });
+    }
+}
+
+impl Drop for LiveCursor {
+    fn drop(&mut self) {
+        LIVE_CURSORS.with(|cursors| cursors.borrow_mut().truncate(self.depth));
+    }
+}
+
+/// Moves the open cursors on `array` back over a removed entry at `at`, or to the start for a
+/// `clear` (`at` of `None`).
+fn adjust_live_cursors(array: GcRef, at: Option<usize>, stride: usize) {
+    LIVE_CURSORS.with(|cursors| {
+        for entry in cursors.borrow_mut().iter_mut() {
+            if entry.0 != array {
+                continue;
+            }
+            match at {
+                Some(at) if entry.1 > at => entry.1 -= stride,
+                Some(_) => {}
+                None => entry.1 = 0,
+            }
+        }
+    });
+}
+
+/// Writes `value` under `key` in a map: in place when the key is present, appended otherwise.
+fn map_store(map: u64, key: u64, value: u64) {
+    let Some((array, length)) = entries_of(map) else {
+        return;
+    };
+    let existing = find_entry(array, length, 2, key);
+    with_runtime(|runtime| match existing {
+        Some(at) => {
+            runtime
+                .heap
+                .set_element(array, at + 1, Value::from_bits(value));
+        }
+        None => {
+            runtime
+                .heap
+                .set_element(array, length, Value::from_bits(key));
+            runtime
+                .heap
+                .set_element(array, length + 1, Value::from_bits(value));
+        }
+    });
+    if existing.is_none() {
+        set_collection_size(map, length + 2, 2);
+    }
+}
+
+/// `Map.prototype.getOrInsert(key, value)` — the value under `key`, inserting `value` first when
+/// the key is absent.
+extern "C" fn map_get_or_insert(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if let Some(thrown) = require_map(this_value) {
+        return thrown;
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let key = canonical_key(unsafe { argument(argc, argv, 0) });
+    // SAFETY: as above.
+    let value = unsafe { argument(argc, argv, 1) };
+    if let Some((array, length)) = entries_of(this_value)
+        && let Some(at) = find_entry(array, length, 2, key)
+    {
+        return element_at(array, at + 1);
+    }
+    map_store(this_value, key, value);
+    value
+}
+
+/// `Map.prototype.getOrInsertComputed(key, callback)` — the value under `key`, or
+/// `callback(key)` stored and answered when the key is absent. The callback may itself insert
+/// `key`; its result overwrites that entry rather than adding a second one.
+extern "C" fn map_get_or_insert_computed(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if let Some(thrown) = require_map(this_value) {
+        return thrown;
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let callback = unsafe { argument(argc, argv, 1) };
+    if !is_callable(callback) {
+        return raise("a callback must be a function", "TypeError");
+    }
+    // SAFETY: as above.
+    let key = canonical_key(unsafe { argument(argc, argv, 0) });
+    if let Some((array, length)) = entries_of(this_value)
+        && let Some(at) = find_entry(array, length, 2, key)
+    {
+        return element_at(array, at + 1);
+    }
+    with_rooted(&[this_value, callback, key], || {
+        let value = call_value(callback, Value::UNDEFINED.to_bits(), &[key]);
+        if Value::from_bits(value).is_exception() {
+            return value;
+        }
+        with_rooted(&[value], || map_store(this_value, key, value));
+        value
+    })
+}
+
 /// Removes the entry at `at`, closing the gap so insertion order survives.
 fn remove_entry(collection: u64, array: GcRef, length: usize, at: usize, stride: usize) {
+    adjust_live_cursors(array, Some(at), stride);
     with_runtime(|runtime| {
         for index in at..length - stride {
             let moved = runtime
@@ -9350,18 +9634,38 @@ extern "C" fn map_delete(
     Value::TRUE.to_bits()
 }
 
-/// `Map.prototype.clear` and `Set.prototype.clear`.
-extern "C" fn collection_clear(
+/// `Map.prototype.clear`.
+extern "C" fn map_clear(
     _closure: u64,
     this_value: u64,
     _new_target: u64,
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_collection(this_value) {
+    if let Some(thrown) = require_map(this_value) {
         return thrown;
     }
+    clear_collection(this_value)
+}
+
+/// `Set.prototype.clear`.
+extern "C" fn set_clear(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if let Some(thrown) = require_set(this_value) {
+        return thrown;
+    }
+    clear_collection(this_value)
+}
+
+/// Empties a Map or Set already brand-checked by the caller.
+fn clear_collection(this_value: u64) -> u64 {
     if let Some((array, _)) = entries_of(this_value) {
+        adjust_live_cursors(array, None, 1);
         with_runtime(|runtime| runtime.heap.truncate_elements(array, 0));
         set_collection_size(this_value, 0, 1);
     }
@@ -9395,23 +9699,25 @@ extern "C" fn map_for_each(
         return raise("a callback must be a function", "TypeError");
     }
     // SAFETY: as above.
+    let this_arg = unsafe { argument(argc, argv, 1) };
+    // SAFETY: as above.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
-        let mut index = 0;
-        // `length` is re-read rather than captured, so a callback that deletes an entry does
-        // not walk off the end of a shortened array.
-        while index + 1 < entries_of(this_value).map_or(0, |(_, len)| len) {
+        let cursor = LiveCursor::open(array);
+        // `length` is re-read rather than captured, and the cursor follows deletions, so a
+        // callback that deletes or adds entries is observed as the specification orders it.
+        loop {
+            let index = cursor.get();
+            if index + 1 >= entries_of(this_value).map_or(0, |(_, len)| len) {
+                break;
+            }
             let key = element_at(array, index);
             let value = element_at(array, index + 1);
-            let outcome = call_value(
-                callback,
-                Value::UNDEFINED.to_bits(),
-                &[value, key, this_value],
-            );
+            cursor.advance(2);
+            let outcome = call_value(callback, this_arg, &[value, key, this_value]);
             if Value::from_bits(outcome).is_exception() {
                 return outcome;
             }
-            index += 2;
         }
         Value::UNDEFINED.to_bits()
     })
@@ -9432,7 +9738,7 @@ extern "C" fn set_add(
         return this_value;
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let value = unsafe { argument(argc, argv, 0) };
+    let value = canonical_key(unsafe { argument(argc, argv, 0) });
     if find_entry(array, length, 1, value).is_none() {
         with_runtime(|runtime| {
             runtime
@@ -9486,18 +9792,203 @@ extern "C" fn set_delete(
     Value::TRUE.to_bits()
 }
 
-/// The backing array and length of a `Set` argument to one of the ES2024 combinators, or the
-/// `TypeError` for anything else.
+/// A set-like argument to one of the ES2025 set methods, read once up front (`GetSetRecord`).
 ///
-/// **The specification accepts any *set-like* object** — one carrying `size`, `has` and `keys` —
-/// and reads membership through its `has`; this accepts a real `Set` and reads its entries directly
-/// (D-258). Every ordinary call passes a `Set`; a `Map` or a plain object is refused rather than
-/// adapted, the one part of these still owed.
-fn require_set_argument(value: u64) -> Result<(GcRef, usize), u64> {
-    if !own_flag(value, SET_BRAND) {
-        return Err(raise("the argument must be a Set", "TypeError"));
+/// **Any object with a numeric `size` and callable `has` and `keys` qualifies** — a `Map`, a class
+/// instance, a plain object — and membership is asked through its own `has`/`keys`, never its
+/// internals, so a set-like's overrides are observed exactly as the specification orders them.
+#[derive(Clone, Copy)]
+struct SetRecord {
+    set: u64,
+    size: f64,
+    has: u64,
+    keys: u64,
+}
+
+impl SetRecord {
+    /// The heap values the record holds, for rooting across calls.
+    const fn roots(&self) -> [u64; 3] {
+        [self.set, self.has, self.keys]
     }
-    entries_of(value).ok_or_else(|| raise("the argument must be a Set", "TypeError"))
+}
+
+/// `GetSetRecord(obj)` — `size` coerced and range-checked, then `has` and `keys` read and required
+/// callable, in that order.
+fn get_set_record(object: u64) -> Result<SetRecord, u64> {
+    if handle_of(object).is_none() {
+        return Err(raise("the argument must be a set-like object", "TypeError"));
+    }
+    with_rooted(&[object], || {
+        let raw_size = property_of(object, "size");
+        if Value::from_bits(raw_size).is_exception() {
+            return Err(raw_size);
+        }
+        if Value::from_bits(raw_size).is_bigint() {
+            return Err(raise("a set-like size must be a number", "TypeError"));
+        }
+        let number = with_rooted(&[raw_size], || coerce_number(raw_size))?;
+        if number.is_nan() {
+            return Err(raise("a set-like size must be a number", "TypeError"));
+        }
+        let size = number.trunc() + 0.0;
+        if size < 0.0 {
+            return Err(raise("a set-like size cannot be negative", "RangeError"));
+        }
+        let has = property_of(object, "has");
+        if Value::from_bits(has).is_exception() {
+            return Err(has);
+        }
+        if !is_callable(has) {
+            return Err(raise("a set-like `has` must be a function", "TypeError"));
+        }
+        with_rooted(&[has], || {
+            let keys = property_of(object, "keys");
+            if Value::from_bits(keys).is_exception() {
+                return Err(keys);
+            }
+            if !is_callable(keys) {
+                return Err(raise("a set-like `keys` must be a function", "TypeError"));
+            }
+            Ok(SetRecord {
+                set: object,
+                size,
+                has,
+                keys,
+            })
+        })
+    })
+}
+
+/// `ToBoolean(Call(record.has, record.set, « value »))`.
+fn set_record_has(record: &SetRecord, value: u64) -> Result<bool, u64> {
+    let outcome = with_rooted(&record.roots(), || {
+        with_rooted(&[value], || call_value(record.has, record.set, &[value]))
+    });
+    if Value::from_bits(outcome).is_exception() {
+        return Err(outcome);
+    }
+    Ok(is_truthy(Value::from_bits(outcome)))
+}
+
+/// `GetIteratorFromMethod(record.set, record.keys)` — the iterator and its `next`, read once.
+fn set_record_keys(record: &SetRecord) -> Result<(u64, u64), u64> {
+    let iterator = with_rooted(&record.roots(), || call_value(record.keys, record.set, &[]));
+    if Value::from_bits(iterator).is_exception() {
+        return Err(iterator);
+    }
+    if handle_of(iterator).is_none() {
+        return Err(raise(
+            "a set-like `keys` must return an object",
+            "TypeError",
+        ));
+    }
+    let next = with_rooted(&[iterator], || property_of(iterator, "next"));
+    if Value::from_bits(next).is_exception() {
+        return Err(next);
+    }
+    Ok((iterator, next))
+}
+
+/// `IteratorStepValue` with the cached `next`: `None` once done. A `-0` produced is `+0`, as every
+/// caller that stores or looks up the value wants.
+fn set_keys_step(iterator: u64, next: u64) -> Result<Option<u64>, u64> {
+    Ok(step_cached_iterator(iterator, next)?.map(canonical_key))
+}
+
+/// A collection key with `-0` normalized to `+0`, as `Map`/`Set` store every key.
+fn canonical_key(value: u64) -> u64 {
+    // `-0 == 0`, so this catches both zeros and answers the positive one.
+    if Value::from_bits(value).as_number() == Some(0.0) {
+        Value::number(0.0).to_bits()
+    } else {
+        value
+    }
+}
+
+/// The elements of a set right now, in order.
+fn set_elements(set: u64) -> Vec<u64> {
+    entries_of(set).map_or_else(Vec::new, |(array, length)| {
+        (0..length).map(|index| element_at(array, index)).collect()
+    })
+}
+
+/// Whether a set currently holds `value` (`SetDataHas`).
+fn set_data_has(set: u64, value: u64) -> bool {
+    entries_of(set).is_some_and(|(array, length)| find_entry(array, length, 1, value).is_some())
+}
+
+/// The current number of elements of a set.
+fn set_data_size(set: u64) -> usize {
+    entries_of(set).map_or(0, |(_, length)| length)
+}
+
+/// [`set_data_size`] as a number, to compare against a set-like's `size`.
+fn set_data_count(set: u64) -> f64 {
+    #[expect(clippy::cast_precision_loss, reason = "a count of heap entries")]
+    let count = set_data_size(set) as f64;
+    count
+}
+
+/// Visits a set's elements by live index, re-reading its length after every callback, as the
+/// set methods' `has`-driven loops do — so elements a callback adds are visited too. `visit`
+/// answers `Ok(true)` to stop early.
+fn walk_set_live(set: u64, mut visit: impl FnMut(u64) -> Result<bool, u64>) -> Result<bool, u64> {
+    let Some((array, _)) = entries_of(set) else {
+        return Ok(false);
+    };
+    let cursor = LiveCursor::open(array);
+    loop {
+        let index = cursor.get();
+        if index >= set_data_size(set) {
+            return Ok(false);
+        }
+        let element = element_at(array, index);
+        cursor.advance(1);
+        if visit(element)? {
+            return Ok(true);
+        }
+    }
+}
+
+/// Drains a set-like's `keys()` iterator. `visit` answers `true` to stop early, which closes the
+/// iterator (`IteratorClose`) before answering `Ok(true)`.
+fn walk_set_keys(record: &SetRecord, mut visit: impl FnMut(u64) -> bool) -> Result<bool, u64> {
+    let (iterator, next) = set_record_keys(record)?;
+    with_rooted(&[iterator, next], || {
+        while let Some(value) = set_keys_step(iterator, next)? {
+            if with_rooted(&[value], || visit(value)) {
+                if let Some(thrown) = iterator_close(iterator) {
+                    return Err(thrown);
+                }
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    })
+}
+
+/// The shared prologue of the set methods: `this` must be a Set and the argument set-like. The
+/// body runs with both rooted.
+fn with_set_record(
+    this_value: u64,
+    argc: u64,
+    argv: *const u64,
+    body: impl FnOnce(&SetRecord) -> Result<u64, u64>,
+) -> u64 {
+    if let Some(thrown) = require_set(this_value) {
+        return thrown;
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let other = unsafe { argument(argc, argv, 0) };
+    with_rooted(&[this_value, other], || {
+        let record = match get_set_record(other) {
+            Ok(record) => record,
+            Err(thrown) => return thrown,
+        };
+        with_rooted(&record.roots(), || {
+            body(&record).unwrap_or_else(|thrown| thrown)
+        })
+    })
 }
 
 /// Builds a `Set` from `values`, dropping any a `SameValueZero` match already admitted.
@@ -9526,6 +10017,11 @@ fn build_set(values: &[u64]) -> u64 {
     })
 }
 
+/// Whether `values` holds `value` by `SameValueZero`.
+fn list_has(values: &[u64], value: u64) -> bool {
+    values.iter().any(|&held| same_value_zero(held, value))
+}
+
 /// `Set.prototype.union` — a new set with every element of either.
 extern "C" fn set_union(
     _closure: u64,
@@ -9534,21 +10030,21 @@ extern "C" fn set_union(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_set(this_value) {
-        return thrown;
-    }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let (other_array, other_length) = match require_set_argument(unsafe { argument(argc, argv, 0) })
-    {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    let Some((array, length)) = entries_of(this_value) else {
-        return this_value;
-    };
-    let mut values: Vec<u64> = (0..length).map(|index| element_at(array, index)).collect();
-    values.extend((0..other_length).map(|index| element_at(other_array, index)));
-    build_set(&values)
+    with_set_record(this_value, argc, argv, |record| {
+        let (iterator, next) = set_record_keys(record)?;
+        with_rooted(&[iterator, next], || {
+            // Copied after `keys()` ran, so whatever it did to this set is in the result.
+            let mut values = set_elements(this_value);
+            loop {
+                let step = with_rooted(&values, || set_keys_step(iterator, next))?;
+                let Some(value) = step else { break };
+                if !list_has(&values, value) {
+                    values.push(value);
+                }
+            }
+            Ok(build_set(&values))
+        })
+    })
 }
 
 /// `Set.prototype.intersection` — a new set with the elements in both.
@@ -9559,23 +10055,31 @@ extern "C" fn set_intersection(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_set(this_value) {
-        return thrown;
-    }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let (other_array, other_length) = match require_set_argument(unsafe { argument(argc, argv, 0) })
-    {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    let Some((array, length)) = entries_of(this_value) else {
-        return this_value;
-    };
-    let values: Vec<u64> = (0..length)
-        .map(|index| element_at(array, index))
-        .filter(|&value| find_entry(other_array, other_length, 1, value).is_some())
-        .collect();
-    build_set(&values)
+    with_set_record(this_value, argc, argv, |record| {
+        let mut values: Vec<u64> = Vec::new();
+        if set_data_count(this_value) <= record.size {
+            walk_set_live(this_value, |element| {
+                let present = with_rooted(&values, || set_record_has(record, element))?;
+                if present && !list_has(&values, element) {
+                    values.push(element);
+                }
+                Ok(false)
+            })?;
+        } else {
+            let (iterator, next) = set_record_keys(record)?;
+            with_rooted(&[iterator, next], || {
+                loop {
+                    let step = with_rooted(&values, || set_keys_step(iterator, next))?;
+                    let Some(value) = step else { break };
+                    if set_data_has(this_value, value) && !list_has(&values, value) {
+                        values.push(value);
+                    }
+                }
+                Ok::<(), u64>(())
+            })?;
+        }
+        Ok(build_set(&values))
+    })
 }
 
 /// `Set.prototype.difference` — a new set with the elements of this one that are not in the other.
@@ -9586,23 +10090,39 @@ extern "C" fn set_difference(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_set(this_value) {
-        return thrown;
-    }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let (other_array, other_length) = match require_set_argument(unsafe { argument(argc, argv, 0) })
-    {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    let Some((array, length)) = entries_of(this_value) else {
-        return this_value;
-    };
-    let values: Vec<u64> = (0..length)
-        .map(|index| element_at(array, index))
-        .filter(|&value| find_entry(other_array, other_length, 1, value).is_none())
-        .collect();
-    build_set(&values)
+    with_set_record(this_value, argc, argv, |record| {
+        // The result starts as a copy and loses members; `None` is the specification's `empty`.
+        let mut values: Vec<Option<u64>> = set_elements(this_value).into_iter().map(Some).collect();
+        let held = |values: &[Option<u64>]| values.iter().flatten().copied().collect::<Vec<u64>>();
+        if set_data_count(this_value) <= record.size {
+            for index in 0..values.len() {
+                let Some(element) = values[index] else {
+                    continue;
+                };
+                let roots = held(&values);
+                if with_rooted(&roots, || set_record_has(record, element))? {
+                    values[index] = None;
+                }
+            }
+        } else {
+            let (iterator, next) = set_record_keys(record)?;
+            with_rooted(&[iterator, next], || {
+                loop {
+                    let roots = held(&values);
+                    let step = with_rooted(&roots, || set_keys_step(iterator, next))?;
+                    let Some(value) = step else { break };
+                    if let Some(slot) = values
+                        .iter_mut()
+                        .find(|slot| slot.is_some_and(|held| same_value_zero(held, value)))
+                    {
+                        *slot = None;
+                    }
+                }
+                Ok::<(), u64>(())
+            })?;
+        }
+        Ok(build_set(&held(&values)))
+    })
 }
 
 /// `Set.prototype.symmetricDifference` — a new set with the elements in exactly one of the two.
@@ -9613,28 +10133,31 @@ extern "C" fn set_symmetric_difference(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_set(this_value) {
-        return thrown;
-    }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let (other_array, other_length) = match require_set_argument(unsafe { argument(argc, argv, 0) })
-    {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    let Some((array, length)) = entries_of(this_value) else {
-        return this_value;
-    };
-    let mut values: Vec<u64> = (0..length)
-        .map(|index| element_at(array, index))
-        .filter(|&value| find_entry(other_array, other_length, 1, value).is_none())
-        .collect();
-    values.extend(
-        (0..other_length)
-            .map(|index| element_at(other_array, index))
-            .filter(|&value| find_entry(array, length, 1, value).is_none()),
-    );
-    build_set(&values)
+    with_set_record(this_value, argc, argv, |record| {
+        let (iterator, next) = set_record_keys(record)?;
+        with_rooted(&[iterator, next], || {
+            let mut values: Vec<Option<u64>> =
+                set_elements(this_value).into_iter().map(Some).collect();
+            let held =
+                |values: &[Option<u64>]| values.iter().flatten().copied().collect::<Vec<u64>>();
+            loop {
+                let roots = held(&values);
+                let step = with_rooted(&roots, || set_keys_step(iterator, next))?;
+                let Some(value) = step else { break };
+                let at = values
+                    .iter()
+                    .position(|slot| slot.is_some_and(|held| same_value_zero(held, value)));
+                if set_data_has(this_value, value) {
+                    if let Some(at) = at {
+                        values[at] = None;
+                    }
+                } else if at.is_none() {
+                    values.push(Some(value));
+                }
+            }
+            Ok(build_set(&held(&values)))
+        })
+    })
 }
 
 /// `Set.prototype.isSubsetOf` — whether every element of this one is in the other.
@@ -9645,21 +10168,13 @@ extern "C" fn set_is_subset_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_set(this_value) {
-        return thrown;
-    }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let (other_array, other_length) = match require_set_argument(unsafe { argument(argc, argv, 0) })
-    {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    let Some((array, length)) = entries_of(this_value) else {
-        return Value::TRUE.to_bits();
-    };
-    let subset = (0..length)
-        .all(|index| find_entry(other_array, other_length, 1, element_at(array, index)).is_some());
-    boolean(subset).to_bits()
+    with_set_record(this_value, argc, argv, |record| {
+        if set_data_count(this_value) > record.size {
+            return Ok(Value::FALSE.to_bits());
+        }
+        let missing = walk_set_live(this_value, |element| Ok(!set_record_has(record, element)?))?;
+        Ok(boolean(!missing).to_bits())
+    })
 }
 
 /// `Set.prototype.isSupersetOf` — whether every element of the other is in this one.
@@ -9670,21 +10185,13 @@ extern "C" fn set_is_superset_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_set(this_value) {
-        return thrown;
-    }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let (other_array, other_length) = match require_set_argument(unsafe { argument(argc, argv, 0) })
-    {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    let Some((array, length)) = entries_of(this_value) else {
-        return Value::FALSE.to_bits();
-    };
-    let superset = (0..other_length)
-        .all(|index| find_entry(array, length, 1, element_at(other_array, index)).is_some());
-    boolean(superset).to_bits()
+    with_set_record(this_value, argc, argv, |record| {
+        if set_data_count(this_value) < record.size {
+            return Ok(Value::FALSE.to_bits());
+        }
+        let missing = walk_set_keys(record, |value| !set_data_has(this_value, value))?;
+        Ok(boolean(!missing).to_bits())
+    })
 }
 
 /// `Set.prototype.isDisjointFrom` — whether the two share no element.
@@ -9695,21 +10202,14 @@ extern "C" fn set_is_disjoint_from(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_set(this_value) {
-        return thrown;
-    }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let (other_array, other_length) = match require_set_argument(unsafe { argument(argc, argv, 0) })
-    {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    let Some((array, length)) = entries_of(this_value) else {
-        return Value::TRUE.to_bits();
-    };
-    let disjoint = (0..length)
-        .all(|index| find_entry(other_array, other_length, 1, element_at(array, index)).is_none());
-    boolean(disjoint).to_bits()
+    with_set_record(this_value, argc, argv, |record| {
+        let shared = if set_data_count(this_value) <= record.size {
+            walk_set_live(this_value, |element| set_record_has(record, element))?
+        } else {
+            walk_set_keys(record, |value| set_data_has(this_value, value))?
+        };
+        Ok(boolean(!shared).to_bits())
+    })
 }
 
 /// `Set.prototype.forEach`, which passes `(value, value, set)`.
@@ -9739,20 +10239,22 @@ extern "C" fn set_for_each(
         return raise("a callback must be a function", "TypeError");
     }
     // SAFETY: as above.
+    let this_arg = unsafe { argument(argc, argv, 1) };
+    // SAFETY: as above.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
-        let mut index = 0;
-        while index < entries_of(this_value).map_or(0, |(_, len)| len) {
+        let cursor = LiveCursor::open(array);
+        loop {
+            let index = cursor.get();
+            if index >= entries_of(this_value).map_or(0, |(_, len)| len) {
+                break;
+            }
             let value = element_at(array, index);
-            let outcome = call_value(
-                callback,
-                Value::UNDEFINED.to_bits(),
-                &[value, value, this_value],
-            );
+            cursor.advance(1);
+            let outcome = call_value(callback, this_arg, &[value, value, this_value]);
             if Value::from_bits(outcome).is_exception() {
                 return outcome;
             }
-            index += 1;
         }
         Value::UNDEFINED.to_bits()
     })
@@ -15739,30 +16241,42 @@ extern "C" fn map_group_by(
         }
         let groups = new_collection(MAP_PROTOTYPE.with(std::cell::Cell::get), false);
         with_rooted(&[groups, items, classify], || {
-            let length = match indexed_length(items) {
-                Ok(length) => length,
+            // **Through the iterator protocol**, as `GroupBy` specifies: a string groups by code
+            // point, `next` is read once, and a throwing callback closes the iterator.
+            let (iterator, next) = match open_iterator(items) {
+                Ok(parts) => parts,
                 Err(thrown) => return thrown,
             };
-            for index in 0..length {
-                let value = indexed_get(items, index);
+            let mut index = 0usize;
+            loop {
+                let step = with_rooted(&[iterator, next], || step_cached_iterator(iterator, next));
+                let value = match step {
+                    Ok(Some(value)) => value,
+                    Ok(None) => break,
+                    Err(thrown) => return thrown,
+                };
                 let arguments = [value, Value::number(index_as_f64(index)).to_bits()];
-                let key = with_rooted(&arguments, || {
+                index += 1;
+                let key = with_rooted(&[iterator, next, value], || {
                     call_value(classify, Value::UNDEFINED.to_bits(), &arguments)
                 });
                 if Value::from_bits(key).is_exception() {
+                    close_after_throw(iterator);
                     return key;
                 }
+                let key = canonical_key(key);
                 // The group is read back and extended rather than rebuilt, so two items with
                 // the same key land in one array instead of the second replacing the first.
                 let read = [key];
-                let existing =
-                    with_rooted(&[value, key], || map_get(0, groups, 0, 1, read.as_ptr()));
+                let existing = with_rooted(&[iterator, next, value, key], || {
+                    map_get(0, groups, 0, 1, read.as_ptr())
+                });
                 let list = if elements_of(existing).is_some() {
                     existing
                 } else {
-                    with_rooted(&[value, key], || crisol_create_array(0))
+                    with_rooted(&[iterator, next, value, key], || crisol_create_array(0))
                 };
-                with_rooted(&[list, key, value], || {
+                with_rooted(&[iterator, next, list, key, value], || {
                     if let Some((array, count)) = elements_of(list) {
                         with_runtime(|runtime| {
                             runtime
@@ -18221,6 +18735,31 @@ impl Runtime {
                     );
                 }
             }
+            // `Map.prototype[Symbol.toStringTag]` and `Set.prototype[Symbol.toStringTag]` — data
+            // properties, non-writable but configurable.
+            for (cell, name) in [(&MAP_PROTOTYPE, "Map"), (&SET_PROTOTYPE, "Set")] {
+                let Some(prototype) = cell.with(std::cell::Cell::get) else {
+                    continue;
+                };
+                let text = self.string(name);
+                self.define_keyed(prototype, &key, text);
+                let slot = self
+                    .heap
+                    .shape_of(prototype)
+                    .and_then(|shape| self.shapes.borrow().lookup(shape, &key));
+                if let Some(slot) = slot {
+                    self.heap.set_attributes(
+                        prototype,
+                        slot.index(),
+                        crisol_value::Attributes {
+                            writable: false,
+                            enumerable: false,
+                            configurable: true,
+                            accessor: false,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -19256,6 +19795,33 @@ impl Runtime {
             for (index, (name, _)) in natives.iter().enumerate() {
                 let method = self.native_function(base + offset + index);
                 self.define_method(prototype.handle(), owner, name, method.to_value());
+            }
+        }
+        // `get Map.prototype.size` and `get Set.prototype.size`, accessors named and sized as
+        // the specification gives them; installed before being named, so the name string's
+        // allocation cannot free them.
+        let getter_base = collection_getter_natives_base();
+        for (index, cell) in [&MAP_PROTOTYPE, &SET_PROTOTYPE].into_iter().enumerate() {
+            let Some(prototype) = cell.with(std::cell::Cell::get) else {
+                continue;
+            };
+            let getter = self.native_function(getter_base + index);
+            self.install_accessor(prototype, "size", getter);
+            let named = self.string("get size");
+            self.define_named(getter, "name", named);
+            self.define_named(getter, "length", Value::number(0.0));
+        }
+        // `Set.prototype.keys` *is* `Set.prototype.values` — the same function object.
+        if let Some(prototype) = SET_PROTOTYPE.with(std::cell::Cell::get) {
+            let values = {
+                let named = PropertyKey::new("values");
+                self.heap
+                    .shape_of(prototype)
+                    .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
+                    .and_then(|slot| self.heap.get(prototype, slot.index()))
+            };
+            if let Some(values) = values {
+                self.define_keyed(prototype, &PropertyKey::new("keys"), values);
             }
         }
     }
@@ -22651,7 +23217,11 @@ pub extern "C" fn crisol_closure_code(closure: u64) -> *const u8 {
             return *function as *const u8;
         }
         let offset = offset + ASYNC_ITERATOR_INTERNAL_NATIVES.len();
-        return REGEXP_GETTER_NATIVES
+        if let Some((_, function)) = REGEXP_GETTER_NATIVES.get(native.wrapping_sub(offset)) {
+            return *function as *const u8;
+        }
+        let offset = offset + REGEXP_GETTER_NATIVES.len();
+        return COLLECTION_GETTER_NATIVES
             .get(native.wrapping_sub(offset))
             .map_or(fallback, |(_, function)| *function as *const u8);
     }
