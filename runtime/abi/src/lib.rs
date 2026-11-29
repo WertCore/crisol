@@ -2758,9 +2758,28 @@ fn set_collection_size(collection: u64, entries: usize, stride: usize) {
     }
 }
 
+/// The receiver a native constructor should initialize in place, if it was reached through
+/// `new`/`super()`: an object allocated from `new.target.prototype` that does not already carry
+/// `brand`. `None` means build a fresh object — a plain call, or a receiver some earlier
+/// `super()` already initialized. Initializing the receiver is what makes `class M extends Map {}`
+/// instances real collections rather than branded-less objects every method rejects (D-372).
+fn constructed_receiver(this_value: u64, new_target: u64, brand: &str) -> Option<u64> {
+    (!Value::from_bits(new_target).is_undefined()
+        && Value::from_bits(this_value).kind() == crisol_value::Kind::Object
+        && own_property(this_value, brand).is_none())
+    .then_some(this_value)
+}
+
 /// Builds a `Map` or a `Set`: an object with a backing array and a size.
 fn new_collection(prototype: Option<GcRef>, is_set: bool) -> u64 {
-    let object = crisol_create_object();
+    new_collection_into(None, prototype, is_set)
+}
+
+/// [`new_collection`] onto `target` (a constructed receiver, rooted by the caller) when given,
+/// keeping the prototype `new.target` gave it.
+fn new_collection_into(target: Option<u64>, prototype: Option<GcRef>, is_set: bool) -> u64 {
+    let object = target.unwrap_or_else(|| crisol_create_object());
+    let fresh = target.is_none();
     with_rooted(&[object], || {
         let Some(handle) = handle_of(object) else {
             return;
@@ -2773,7 +2792,9 @@ fn new_collection(prototype: Option<GcRef>, is_set: bool) -> u64 {
             // The brand, so a method can tell a Map from a Set from anything else.
             let brand = if is_set { SET_BRAND } else { MAP_BRAND };
             runtime.define_hidden(handle, brand, Value::TRUE);
-            if let Some(prototype) = prototype {
+            if (fresh || runtime.heap.prototype_of(handle).is_none())
+                && let Some(prototype) = prototype
+            {
                 runtime.heap.set_prototype(handle, Some(prototype));
             }
         });
@@ -2854,8 +2875,8 @@ fn fill_collection(collection: u64, iterable: u64, is_map: bool, weak: bool) -> 
 /// `new Map(iterable?)`.
 extern "C" fn make_map(
     _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
+    this_value: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
@@ -2864,8 +2885,12 @@ extern "C" fn make_map(
     // **Rooted before the first allocation, not after.** `new_collection` allocates, so under
     // collect-on-every-allocation the argument — often a throwaway array literal the caller no
     // longer holds — is freed between entry and the drain unless it is pinned here first.
-    with_rooted(&[iterable], || {
-        let collection = new_collection(MAP_PROTOTYPE.with(std::cell::Cell::get), false);
+    with_rooted(&[iterable, this_value], || {
+        let collection = new_collection_into(
+            constructed_receiver(this_value, new_target, MAP_BRAND),
+            MAP_PROTOTYPE.with(std::cell::Cell::get),
+            false,
+        );
         fill_collection(collection, iterable, true, false)
     })
 }
@@ -2873,16 +2898,20 @@ extern "C" fn make_map(
 /// `new Set(iterable?)`.
 extern "C" fn make_set(
     _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
+    this_value: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let iterable = unsafe { argument(argc, argv, 0) };
     // Rooted before `new_collection` allocates, as in `make_map`.
-    with_rooted(&[iterable], || {
-        let collection = new_collection(SET_PROTOTYPE.with(std::cell::Cell::get), true);
+    with_rooted(&[iterable, this_value], || {
+        let collection = new_collection_into(
+            constructed_receiver(this_value, new_target, SET_BRAND),
+            SET_PROTOTYPE.with(std::cell::Cell::get),
+            true,
+        );
         fill_collection(collection, iterable, false, false)
     })
 }
@@ -2951,8 +2980,9 @@ fn is_registered_symbol(value: u64) -> bool {
 
 /// Builds a weak collection: an object carrying `brand`, an empty backing array, and `prototype`.
 /// Unlike [`new_collection`] it writes no `size`, since no weak collection reports one.
-fn new_weak_collection(prototype: Option<GcRef>, brand: &str) -> u64 {
-    let object = crisol_create_object();
+fn new_weak_collection(target: Option<u64>, prototype: Option<GcRef>, brand: &str) -> u64 {
+    let object = target.unwrap_or_else(|| crisol_create_object());
+    let fresh = target.is_none();
     with_rooted(&[object], || {
         let Some(handle) = handle_of(object) else {
             return;
@@ -2961,7 +2991,9 @@ fn new_weak_collection(prototype: Option<GcRef>, brand: &str) -> u64 {
         with_runtime(|runtime| {
             runtime.define_hidden(handle, COLLECTION_ENTRIES, Value::from_bits(entries));
             runtime.define_hidden(handle, brand, Value::TRUE);
-            if let Some(prototype) = prototype {
+            if (fresh || runtime.heap.prototype_of(handle).is_none())
+                && let Some(prototype) = prototype
+            {
                 runtime.heap.set_prototype(handle, Some(prototype));
             }
         });
@@ -2988,17 +3020,20 @@ fn weak_remove_entry(array: GcRef, length: usize, at: usize, stride: usize) {
 /// also rejects a key that cannot be held weakly (D-302).
 extern "C" fn make_weakmap(
     _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
+    this_value: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let iterable = unsafe { argument(argc, argv, 0) };
     // Rooted before `new_weak_collection` allocates, as in `make_map`/`make_weakref`.
-    with_rooted(&[iterable], || {
-        let collection =
-            new_weak_collection(WEAKMAP_PROTOTYPE.with(std::cell::Cell::get), WEAKMAP_BRAND);
+    with_rooted(&[iterable, this_value], || {
+        let collection = new_weak_collection(
+            constructed_receiver(this_value, new_target, WEAKMAP_BRAND),
+            WEAKMAP_PROTOTYPE.with(std::cell::Cell::get),
+            WEAKMAP_BRAND,
+        );
         fill_collection(collection, iterable, true, true)
     })
 }
@@ -3006,17 +3041,20 @@ extern "C" fn make_weakmap(
 /// `new WeakSet(iterable?)` — drains its argument like `new Set()`, through the weak insert.
 extern "C" fn make_weakset(
     _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
+    this_value: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let iterable = unsafe { argument(argc, argv, 0) };
     // Rooted before `new_weak_collection` allocates, as in `make_map`/`make_weakref`.
-    with_rooted(&[iterable], || {
-        let collection =
-            new_weak_collection(WEAKSET_PROTOTYPE.with(std::cell::Cell::get), WEAKSET_BRAND);
+    with_rooted(&[iterable, this_value], || {
+        let collection = new_weak_collection(
+            constructed_receiver(this_value, new_target, WEAKSET_BRAND),
+            WEAKSET_PROTOTYPE.with(std::cell::Cell::get),
+            WEAKSET_BRAND,
+        );
         fill_collection(collection, iterable, false, true)
     })
 }
@@ -3029,8 +3067,8 @@ extern "C" fn make_weakset(
 /// a value in a slot of a now-dead container was being reclaimed a beat early.
 extern "C" fn make_weakref(
     _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
+    this_value: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
@@ -3049,9 +3087,12 @@ extern "C" fn make_weakref(
     // WeakRef ended up holding a stale handle. It is the same store `WeakMap`/`WeakSet` use, whose
     // `set`/`add` only ever grow a Rust `Vec` and so never reach a collection with an unrooted
     // argument.
-    with_rooted(&[target], || {
-        let object =
-            new_weak_collection(WEAKREF_PROTOTYPE.with(std::cell::Cell::get), WEAKREF_BRAND);
+    with_rooted(&[target, this_value], || {
+        let object = new_weak_collection(
+            constructed_receiver(this_value, new_target, WEAKREF_BRAND),
+            WEAKREF_PROTOTYPE.with(std::cell::Cell::get),
+            WEAKREF_BRAND,
+        );
         with_rooted(&[object, target], || {
             if let Some((array, _)) = entries_of(object) {
                 with_runtime(|runtime| {
@@ -3066,8 +3107,8 @@ extern "C" fn make_weakref(
 /// `new FinalizationRegistry(cleanupCallback)` — throws unless the callback is callable.
 extern "C" fn make_finalization_registry(
     _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
+    this_value: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
@@ -3082,8 +3123,9 @@ extern "C" fn make_finalization_registry(
     // `callback` is rooted before the collection is allocated, for the reason `make_weakref`
     // spells out: an argument in `argv` is not on the compiled caller's stack, so allocating
     // first would let a stress collection reclaim it.
-    with_rooted(&[callback], || {
+    with_rooted(&[callback, this_value], || {
         let object = new_weak_collection(
+            constructed_receiver(this_value, new_target, FINREG_BRAND),
             FINALIZATION_REGISTRY_PROTOTYPE.with(std::cell::Cell::get),
             FINREG_BRAND,
         );
@@ -11194,6 +11236,12 @@ extern "C" fn regexp_symbol_match(
                 break;
             }
             let first = with_rooted(&collected, || indexed_get(result, 0));
+            // **A throwing `Get(result, "0")` aborts too** (`g-get-result-err`): the exception
+            // sentinel stringified to `""`, an empty match, so the loop stepped `lastIndex` and called
+            // the same poisoned `exec` again — for ever.
+            if Value::from_bits(first).is_exception() {
+                return first;
+            }
             // **A throwing `ToString(result[0])` aborts the match** (spec 21.2.5.6 step 8.g.iv), it is
             // not swallowed to `""` (D-353) — on an `exec` that never returns `null`, swallowing it was
             // the only exit the loop had, so it spun forever and the process was killed.
@@ -12807,6 +12855,11 @@ fn coercible_text(this_value: u64) -> Result<String, u64> {
 /// default, has no channel to surface that. A primitive coerces exactly as before.
 fn string_argument(bits: u64) -> Result<String, u64> {
     let value = Value::from_bits(bits);
+    // An exception sentinel handed straight from a failed `Get` is the throw itself, never a value
+    // to stringify — answering text for it turned a poisoned getter into an empty match.
+    if value.is_exception() {
+        return Err(bits);
+    }
     if value.kind() == crisol_value::Kind::Symbol {
         return Err(raise(
             "a symbol cannot be converted to a string",
@@ -18622,6 +18675,19 @@ pub extern "C" fn crisol_global_object() -> u64 {
             |globals| globals.to_value().to_bits(),
         )
     })
+}
+
+/// The `this` a **sloppy-mode** function sees (`OrdinaryCallBindThis`): `undefined`/`null` become
+/// the global object and a primitive is boxed with `ToObject`, so `function f() { return this; }`
+/// called bare answers `globalThis` and `f.call(1)` a `Number` wrapper. Strict functions (modules,
+/// classes, `"use strict"`) never call this — their `this` is exactly what the caller passed.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_sloppy_this(value: u64) -> u64 {
+    if Value::from_bits(value).is_nullish() {
+        return crisol_global_object();
+    }
+    to_object(value).unwrap_or(value)
 }
 
 /// Allocates `{}` — an object at the root shape, with no properties.

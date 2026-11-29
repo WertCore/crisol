@@ -1283,15 +1283,15 @@ bb0:  ; entry
     v0: number = const 1.0
     store $1, v0
     v1: bool = const false
-    store $2, v1
+    store $3, v1
     branch v1 -> bb1, bb2
 bb1:
     v2: unknown = load $1
-    store $2, v2
+    store $3, v2
     jump bb2
 bb2:
-    v3: unknown = load $2
-    store $3, v3
+    v3: unknown = load $3
+    store $2, v3
     return
 }
 
@@ -1304,15 +1304,15 @@ bb0:  ; entry
     v0: number = const 1.0
     store $1, v0
     v1: bool = const true
-    store $2, v1
+    store $3, v1
     branch v1 -> bb2, bb1
 bb1:
     v2: unknown = load $1
-    store $2, v2
+    store $3, v2
     jump bb2
 bb2:
-    v3: unknown = load $2
-    store $3, v3
+    v3: unknown = load $3
+    store $2, v3
     return
 }
 
@@ -1325,17 +1325,17 @@ bb0:  ; entry
     v0: number = const 0.0
     store $1, v0
     v1: unknown = load $1
-    store $2, v1
+    store $3, v1
     v2: null = const null
     v3: bool = == v1, v2
     branch v3 -> bb1, bb2
 bb1:
     v4: number = const 1.0
-    store $2, v4
+    store $3, v4
     jump bb2
 bb2:
-    v5: unknown = load $2
-    store $3, v5
+    v5: unknown = load $3
+    store $2, v5
     return
 }
 
@@ -1349,15 +1349,15 @@ bb0:  ; entry
     branch v0 -> bb1, bb2
 bb1:
     v1: number = const 1.0
-    store $1, v1
+    store $2, v1
     jump bb3
 bb2:
     v2: number = const 2.0
-    store $1, v2
+    store $2, v2
     jump bb3
 bb3:
-    v3: unknown = load $1
-    store $2, v3
+    v3: unknown = load $2
+    store $1, v3
     return
 }
 
@@ -1901,15 +1901,15 @@ bb0:  ; entry
     v3: number = const 0.0
     name-closure v1 name=v2 length=v3  ; safepoint []
     set v1."prototype" = v0  ; safepoint []
-    store $1, v1
-    v4: unknown = load $1
+    store $2, v1
+    v4: unknown = load $2
     v5: object = new v4()  ; safepoint []
     v6: bool = is-exception v5
     branch v6 -> bb1, bb2
 bb1:
     return v5
 bb2:
-    store $2, v5
+    store $1, v5
     return
 }
 function C.constructor {
@@ -1929,8 +1929,8 @@ bb0:  ; entry
     v3: number = const 1.0
     name-closure v1 name=v2 length=v3  ; safepoint []
     set v1."prototype" = v0  ; safepoint []
-    store $1, v1
-    v4: unknown = load $1
+    store $2, v1
+    v4: unknown = load $2
     v5: number = const 1.0
     v6: object = new v4(v5)  ; safepoint []
     v7: bool = is-exception v6
@@ -1938,7 +1938,7 @@ bb0:  ; entry
 bb1:
     return v6
 bb2:
-    store $2, v6
+    store $1, v6
     return
 }
 function C.constructor($1) {

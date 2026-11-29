@@ -207,6 +207,7 @@ const ARRAY_EXTEND_SYMBOL: &str = "crisol_array_extend";
 const OBJECT_SPREAD_SYMBOL: &str = "crisol_object_spread";
 const APPLY_SYMBOL: &str = "crisol_apply";
 const APPLY_NEW_TARGET_SYMBOL: &str = "crisol_apply_new_target";
+const SLOPPY_THIS_SYMBOL: &str = "crisol_sloppy_this";
 const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
 const GLOBAL_LOAD_OPTIONAL_SYMBOL: &str = "crisol_global_load_optional";
 const RELATIONAL_SYMBOL: &str = "crisol_relational";
@@ -300,6 +301,8 @@ struct ObjectHelpers<T> {
     apply: T,
     /// `crisol_apply_new_target(callee, this, new_target, arguments) -> value` — `super(...xs)`
     apply_new_target: T,
+    /// `crisol_sloppy_this(this) -> this` — a sloppy function's `this` binding
+    sloppy_this: T,
     /// `crisol_create_arguments(argc, argv) -> array`
     create_arguments: T,
     /// `crisol_global_load_optional(name, length) -> value or undefined`
@@ -517,6 +520,12 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     }
     apply_new_target.returns.push(AbiParam::new(types::I64));
 
+    // `crisol_sloppy_this` maps a sloppy function's incoming `this` (nullish → global, primitive →
+    // wrapper).
+    let mut sloppy_this = module.make_signature();
+    sloppy_this.params.push(AbiParam::new(types::I64));
+    sloppy_this.returns.push(AbiParam::new(types::I64));
+
     let mut create_regexp = module.make_signature();
     create_regexp.params.push(AbiParam::new(pointer));
     create_regexp.params.push(AbiParam::new(types::I64));
@@ -584,6 +593,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         object_spread: declare(OBJECT_SPREAD_SYMBOL, &object_spread)?,
         apply: declare(APPLY_SYMBOL, &apply)?,
         apply_new_target: declare(APPLY_NEW_TARGET_SYMBOL, &apply_new_target)?,
+        sloppy_this: declare(SLOPPY_THIS_SYMBOL, &sloppy_this)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
         global_load_optional: declare(GLOBAL_LOAD_OPTIONAL_SYMBOL, &global_load_optional)?,
         relational: declare(RELATIONAL_SYMBOL, &relational)?,
@@ -1180,6 +1190,9 @@ impl Backend for Cranelift {
             apply_new_target: self
                 .module
                 .declare_func_in_func(self.objects.apply_new_target, &mut context.func),
+            sloppy_this: self
+                .module
+                .declare_func_in_func(self.objects.sloppy_this, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
@@ -1330,8 +1343,19 @@ impl Lowering<'_> {
         // the enclosing `this` instead, so the value arrives as a capture below and the one
         // passed here is ignored.
         if let Some(slot) = function.this_slot {
+            // A sloppy function's `this` is coerced on entry (`OrdinaryCallBindThis`): nullish is
+            // the global object and a primitive is boxed. A strict one binds the value as passed.
+            let this_value = if function.sloppy_this {
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.sloppy_this, &[incoming[1]]);
+                self.builder.inst_results(call)[0]
+            } else {
+                incoming[1]
+            };
             let variable = self.variable(slot);
-            self.builder.def_var(variable, incoming[1]);
+            self.builder.def_var(variable, this_value);
         }
         // `incoming[2]` is `new.target` — the constructor for a `new` call, `undefined` otherwise.
         // Bound only for a function whose body reads it, the same deal `this_slot` gets.
@@ -2559,6 +2583,9 @@ impl Jit {
             apply_new_target: self
                 .module
                 .declare_func_in_func(self.objects.apply_new_target, &mut context.func),
+            sloppy_this: self
+                .module
+                .declare_func_in_func(self.objects.sloppy_this, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),

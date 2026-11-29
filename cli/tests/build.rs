@@ -1298,6 +1298,121 @@ fn regexp_subclass_instances_are_regexps() {
     );
 }
 
+/// Keyed and weak collections initialize the `new`/`super()` receiver too, so subclass instances
+/// carry the brand every method checks and keep the subclass prototype.
+#[test]
+fn collection_subclass_instances_are_collections() {
+    check(
+        "map-subclass",
+        "class M extends Map {} var m = new M([[1, 2]]); m.set(3, 4); \
+         return m.get(1) + ',' + m.size + ',' + (Object.getPrototypeOf(m) === M.prototype);",
+        "2,2,true",
+    );
+    check(
+        "set-subclass-super-method",
+        "class S extends Set { has(v) { return super.has(v); } } var s = new S([1, 1, 2]); \
+         return s.size + ',' + s.has(2);",
+        "2,true",
+    );
+    check(
+        "weak-collection-subclasses",
+        "var k = {}; class W extends WeakMap {} class WS extends WeakSet {} \
+         class R extends WeakRef {} class F extends FinalizationRegistry {} \
+         return new W([[k, 1]]).get(k) + ',' + new WS([k]).has(k) + ',' \
+              + (new R(k).deref() === k) + ',' + typeof new F(function () {}).register;",
+        "1,true,true,function",
+    );
+}
+
+/// A hoisted function declaration sees the `let`/`const` bindings of its scope, even though its
+/// closure is built before their statements run — at the top level, inside functions and
+/// generators, and through destructuring.
+#[test]
+fn hoisted_functions_see_lexical_bindings() {
+    check(
+        "hoisted-fn-top-level-const",
+        "const text = 'x'; function doExec(re) { return re.exec(text)[0]; } \
+         let n = 1; function readN() { return n; } n = 2; \
+         return doExec(/x/) + ',' + readN();",
+        "x,2",
+    );
+    check(
+        "hoisted-fn-nested-const",
+        "function g() { const t = 'ab'; function f() { return t; } return f(); } \
+         function* h() { const k = 5; function f() { return k; } yield f(); } \
+         const {a, b: [c]} = {a: 1, b: [2]}; function sum() { return a + c; } \
+         return g() + ',' + h().next().value + ',' + sum();",
+        "ab,5,3",
+    );
+}
+
+/// `for (let …)` gives every iteration its own binding, so closures made in the body keep their
+/// iteration's value (`CreatePerIterationEnvironment`), while the loop still counts normally.
+#[test]
+fn for_let_bindings_are_per_iteration() {
+    check(
+        "for-let-per-iteration",
+        "var fs = []; for (let i = 0, j = 10; i < 3; i++, j--) { fs.push(() => i + ':' + j); } \
+         var gs = []; for (let i = 0; i < 3; i++) { gs.push(() => i); i++; } \
+         var s = 0; for (let i = 0; i < 5; i++) { s += i; } \
+         return fs.map(f => f()).join() + '/' + gs.map(f => f()).join() + '/' + s;",
+        "0:10,1:9,2:8/1,3/10",
+    );
+}
+
+/// Function declarations inside blocks, `try`/`catch`/`finally` and `switch` cases are hoisted
+/// to the top of their statement list rather than dropped.
+#[test]
+fn block_level_function_declarations_are_hoisted() {
+    check(
+        "block-function-declarations",
+        "var out = []; \
+         { const t = 'b'; function f() { return t; } out.push(f()); } \
+         try { throw 1; } catch (e) { function h() { return e + 1; } out.push(h()); } \
+         switch (1) { case 1: out.push(k()); break; case 2: function k() { return 'sw'; } } \
+         var fs = []; for (let i = 0; i < 3; i++) { let y = i * 3; function g() { return y; } fs.push(g); } \
+         out.push(fs.map(f => f()).join('')); \
+         if (true) { function a() { return 'if'; } } out.push(a()); \
+         return out.join(',');",
+        "b,2,sw,036,if",
+    );
+}
+
+/// A sloppy-mode function coerces its `this` (nullish → the global object, primitive → wrapper);
+/// strict code — a `"use strict"` function, a class — sees exactly what the caller passed, and an
+/// arrow keeps its lexical `this`.
+#[test]
+fn sloppy_functions_coerce_this() {
+    check(
+        "sloppy-this",
+        "function f() { return this; } \
+         function g() { 'use strict'; return this; } \
+         class C { m() { return this; } } var m = new C().m; \
+         var mapped = [1].map(function () { return this; })[0]; \
+         return (f() === globalThis) + ',' + typeof f.call(1) + ',' + String(g()) + ',' \
+              + typeof g.call(1) + ',' + String(m()) + ',' + (mapped === globalThis);",
+        "true,object,undefined,number,undefined,true",
+    );
+    check(
+        "strict-script-this",
+        "'use strict'; function f() { return this; } return String(f());",
+        "undefined",
+    );
+}
+
+/// `@@match` on a global pattern propagates a throwing `Get(result, "0")` instead of treating the
+/// exception as an empty match and looping for ever (`g-get-result-err`).
+#[test]
+fn regexp_match_propagates_a_throwing_result_getter() {
+    check(
+        "match-get-result-err",
+        "var r = /./g; var poisoned = { get 0() { throw new RangeError('p'); } }; \
+         r.exec = function () { return poisoned; }; \
+         try { r[Symbol.match](''); return 'no'; } catch (e) { return e.constructor.name; }",
+        "RangeError",
+    );
+}
+
 /// The implicit derived constructor is `constructor(...args) { super(...args); }`: every argument
 /// reaches the parent, through any depth of implicit constructors, with fields after `super`.
 #[test]

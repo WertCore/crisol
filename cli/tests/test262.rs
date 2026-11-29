@@ -87,6 +87,13 @@ fn assemble(root: &Path, case: &Path, metadata: &Metadata) -> Option<String> {
         return Some(body);
     }
     let mut source = String::new();
+    // **An `onlyStrict` case runs as strict code**, as every test262 runner does it: the directive
+    // goes first, ahead of the harness, so it is the program's directive prologue. Without it such a
+    // case ran sloppy — now that sloppy functions coerce `this`, a case asserting `this === undefined`
+    // would fail for the wrong reason.
+    if metadata.flags.iter().any(|flag| flag == "onlyStrict") {
+        source.push_str("\"use strict\";\n");
+    }
     // An `async`-flagged case calls `$DONE` to report completion but does not list the harness file
     // that defines it — a test262 runner always adds `doneprintHandle.js` for such a case. Without it
     // `$DONE` is an undefined global and every async case throws a `ReferenceError` instead of running

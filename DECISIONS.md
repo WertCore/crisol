@@ -9555,5 +9555,48 @@ undefined`, so a native parent saw a plain call; it now emits `Op::SuperCallSpre
 `crisol_apply_new_target(callee, this, new_target, arguments)`. The RegExp slots joined `INTERNAL_PROPERTIES`, so
 `Object.getOwnPropertyNames(/a/)` is `["lastIndex"]`.
 
+The keyed and weak collections (`Map`, `Set`, `WeakMap`, `WeakSet`, `WeakRef`, `FinalizationRegistry`) had the same flaw —
+`class M extends Map {}` instances lacked the brand and every method threw "this is not a Map" — and now initialize the
+receiver through the shared `constructed_receiver(this, new.target, brand)`.
+
 Not covered: a parent constructor that *returns* an object still does not replace the derived `this` (the shared-receiver
-model), and `Map`/`Set` still build their own object rather than initializing the receiver.
+model), and a collection's `size` is still an own data property rather than a `%Map.prototype%` accessor.
+
+## D-373
+
+**Hoisted function declarations see their scope's `let`/`const`; every statement list hoists; `for (let …)` is per-iteration.**
+
+Status: Accepted
+
+Three scoping gaps, found while triaging `RegExp/prototype/exec/regexp-builtin-exec-v-u-flag` ("text is not defined"):
+
+1. `hoist` lowered function declarations before the scope's `let`/`const` existed, so `const t = 1; function f() {
+   return t; }` resolved `t` as a global. `hoist` now pre-declares the list's lexical names (binding only — the value
+   still arrives at the statement), and escape analysis counts a `let`/`const` beside a function declaration as assigned,
+   so a capture of it is a shared cell rather than a copy of the empty slot. The first `bind` of such a slot reuses the
+   pre-made cell (`Scope::predeclared`) instead of making a second one.
+2. `Statement::FunctionDeclaration` lowers to nothing on the understanding that `hoist` bound it — but only function
+   bodies and the program were hoisted, so a function declared in a block, `try`/`catch`/`finally`, or a `switch` case
+   was silently dropped. Each of those statement lists now hoists (a switch hoists all its cases before dispatch).
+3. `for (let i = …; …; i++)` shared one `i` across iterations, so closures read its final value.
+   `CreatePerIterationEnvironment` is now emitted at the top of the update block: each cell-held `let` header binding
+   gets a fresh cell carrying the current value.
+
+The IR corpus snapshot changed only by slot renumbering (lexical slots are declared earlier).
+
+## D-374
+
+**Sloppy-mode functions coerce `this`; strictness is tracked lexically.**
+
+Status: Accepted
+
+Every function bound its incoming `this` unchanged, which is strict semantics; a sloppy function called bare must see the
+global object, and one called with a primitive a wrapper (`OrdinaryCallBindThis`). The lowering now tracks strictness —
+a module, a class body, or a `"use strict"` directive prologue (program or function), inherited by nested functions —
+and marks a non-strict function that binds its own `this` `sloppy_this`. Codegen routes such a function's incoming
+`this` through `crisol_sloppy_this` (nullish → `crisol_global_object`, primitive → `to_object`). Arrows (lexical `this`),
+generator bodies (whose `this` is the generator object), and strict code are untouched. The test262 runner now prefixes
+`"use strict";` for `onlyStrict` cases, as reference runners do, so those keep running strict.
+
+`RegExp.prototype[@@match]` also stops looping on a throwing `Get(result, "0")`: `string_argument` treats an exception
+sentinel as the throw itself, and the global loop checks the read (`g-get-result-err`, the corpus's only crash).

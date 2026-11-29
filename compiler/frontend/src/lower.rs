@@ -117,6 +117,8 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
         });
     }
     let mut lowering = Lowering::new(name);
+    // A script is sloppy unless its directive prologue says otherwise.
+    lowering.strict = has_use_strict(&parsed.program.directives);
     // Answered before lowering, because whether a variable is a cell changes every read and
     // write of it — and the lowering only discovers a capture once it has already emitted the
     // enclosing function's code.
@@ -293,6 +295,8 @@ pub fn lower_modules(entry: &std::path::Path) -> Result<Lowered, ModuleError> {
 
     // Lower every module into one lowering (function 0 reserved for the driver), then build the driver.
     let mut lowering = Lowering::new("crisol_program");
+    // Module code is always strict.
+    lowering.strict = true;
     let mut init_ids = Vec::with_capacity(paths.len());
     for index in 0..paths.len() {
         let allocator = Allocator::default();
@@ -555,6 +559,12 @@ struct Scope {
     /// `continue` target — `None` for a label on a non-loop (`break` leaves it; `continue` to it
     /// is a syntax error a program does not reach here).
     labels: Vec<(String, BlockId, Option<BlockId>)>,
+    /// `let`/`const` slots [`Lowering::hoist`] declared (and, when shared, gave a cell) ahead of the
+    /// function declarations that capture them. Their own statement must write into that cell
+    /// rather than make a new one — a fresh cell there left every hoisted function holding the
+    /// empty first one. Consumed on that first binding, so a later re-binding (a loop body's
+    /// per-iteration `let`) still gets its fresh cell.
+    predeclared: std::collections::HashSet<u32>,
 }
 
 /// The resolved target of a logical assignment (`&&=`/`||=`/`??=`), evaluated once (D-264).
@@ -659,6 +669,10 @@ struct Lowering {
     unsupported: Vec<Unsupported>,
     /// Names a closure must share rather than copy, from [`crate::escape`].
     shared: std::collections::HashSet<String>,
+    /// Whether the code being lowered is strict — a module, a class body, or under a `"use strict"`
+    /// directive. Lexical: a nested function inherits it. A non-strict function that binds its own
+    /// `this` is marked `sloppy_this`, so its incoming `this` is coerced on entry.
+    strict: bool,
     /// Functions that would bind `arguments` if something asked for it, innermost last.
     ///
     /// An arrow is absent from this, which is what makes it inherit the enclosing function's —
@@ -741,6 +755,7 @@ impl Lowering {
         let mut lowering = Self {
             functions: vec![function],
             shared: std::collections::HashSet::new(),
+            strict: false,
             binds_arguments: Vec::new(),
             binds_new_target: Vec::new(),
             pending_labels: Vec::new(),
@@ -760,6 +775,7 @@ impl Lowering {
                 value_types: Vec::new(),
                 finalizers: Vec::new(),
                 labels: Vec::new(),
+                predeclared: std::collections::HashSet::new(),
             }],
             unsupported: Vec::new(),
             module_index: None,
@@ -888,6 +904,7 @@ impl Lowering {
             value_types: Vec::new(),
             finalizers: Vec::new(),
             labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
         });
         // `this` is slot 0 and `undefined` in a module — the driver calls the init with no `this`.
         let this_slot = self.declare("this");
@@ -2249,10 +2266,23 @@ impl Lowering {
     ///
     /// An absent test means `true`: `for (;;)` is an infinite loop, not one that never runs.
     fn for_statement(&mut self, statement: &oxc_ast::ast::ForStatement<'_>) {
+        // The `let` names the header declares, whose bindings are renewed per iteration.
+        let mut per_iteration_slots: Vec<u32> = Vec::new();
         if let Some(init) = &statement.init {
             match init {
                 oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration) => {
                     self.variable_declaration(declaration);
+                    if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Let {
+                        let mut names = Vec::new();
+                        for declarator in &declaration.declarations {
+                            collect_binding_names(&declarator.id, &mut names);
+                        }
+                        for name in names {
+                            if let Some(slot) = self.scope().slots.get(&name).copied() {
+                                per_iteration_slots.push(slot);
+                            }
+                        }
+                    }
                 }
                 other => {
                     if let Some(expression) = other.as_expression() {
@@ -2301,6 +2331,18 @@ impl Lowering {
         });
 
         self.switch_to(update);
+        // **`CreatePerIterationEnvironment`**: each iteration of `for (let i …)` gets its own `i`, so a
+        // closure made in the body keeps the value of *its* iteration —
+        // `for (let i = 0; i < 3; i++) fs.push(() => i)` answers 0, 1, 2, not 3, 3, 3. Only a
+        // variable held in a cell can be captured that way, and for those the slot gets a fresh cell
+        // carrying the current value before the update runs; earlier closures keep the old one.
+        for slot in per_iteration_slots {
+            if self.scope().cells.contains(&slot) {
+                let current = self.read(slot);
+                self.make_cell(slot);
+                self.write(slot, current);
+            }
+        }
         if let Some(step) = &statement.update {
             self.expression(step);
         }
@@ -2370,6 +2412,8 @@ impl Lowering {
         let end = self.new_block();
 
         self.scope_mut().handlers.push(handler);
+        // Each statement list hoists its own declarations (see `Statement::BlockStatement`).
+        self.hoist(&statement.block.body);
         for inner in &statement.block.body {
             self.statement(inner);
         }
@@ -2381,6 +2425,7 @@ impl Lowering {
 
         self.switch_to(handler);
         self.bind_caught(catch);
+        self.hoist(&catch.body.body);
         for inner in &catch.body.body {
             self.statement(inner);
         }
@@ -2441,6 +2486,7 @@ impl Lowering {
         let catch_entry = statement.handler.as_ref().map(|_| self.new_block());
         let body_handler = catch_entry.unwrap_or(throw_land);
         self.scope_mut().handlers.push(body_handler);
+        self.hoist(&statement.block.body);
         for inner in &statement.block.body {
             self.statement(inner);
         }
@@ -2459,6 +2505,7 @@ impl Lowering {
             self.switch_to(catch_entry);
             self.bind_caught(catch);
             self.scope_mut().handlers.push(throw_land);
+            self.hoist(&catch.body.body);
             for inner in &catch.body.body {
                 self.statement(inner);
             }
@@ -2490,6 +2537,7 @@ impl Lowering {
 
         // The finally block: run the body, then replay whatever completion brought us here.
         self.switch_to(finally_entry);
+        self.hoist(&finally_body.body);
         for inner in &finally_body.body {
             self.statement(inner);
         }
@@ -2726,6 +2774,10 @@ impl Lowering {
             value: discriminant,
         });
 
+        // The cases share one block scope, so their declarations are hoisted before any test runs.
+        for case in &statement.cases {
+            self.hoist(&case.consequent);
+        }
         let bodies: Vec<BlockId> = statement.cases.iter().map(|_| self.new_block()).collect();
         let end = self.new_block();
         let default = statement
@@ -2854,6 +2906,34 @@ impl Lowering {
             let slot = self.declare(name);
             if self.shared.contains(name) {
                 self.make_cell(slot);
+            }
+        }
+
+        // **`let`/`const` at this level are bound from the top of the scope too** — only the binding,
+        // not a value (the declaration is in its temporal dead zone until its statement runs). A
+        // function declaration is lowered here, before any statement, and resolved a name that did
+        // not exist yet as a *global*: `const t = 1; function f() { return t; }` read `t is not
+        // defined`, and so did every test262 case shaped `const x = …; function helper() { … x … }`.
+        // The cell, when the name is shared, is made here so the closure and the later declaration
+        // share it; `bind` skips its own `make_cell` for these slots (`predeclared`).
+        let mut lexical = Vec::new();
+        for statement in statements {
+            if let Statement::VariableDeclaration(declaration) = statement
+                && !declaration.kind.is_var()
+            {
+                for declarator in &declaration.declarations {
+                    collect_binding_names(&declarator.id, &mut lexical);
+                }
+            }
+        }
+        for name in lexical {
+            if self.scope().slots.contains_key(&name) {
+                continue;
+            }
+            let slot = self.declare(&name);
+            if self.shared.contains(&name) {
+                self.make_cell(slot);
+                self.scope_mut().predeclared.insert(slot);
             }
         }
 
@@ -3083,7 +3163,9 @@ impl Lowering {
     /// making a second one at the use site would hand the closure a private copy, which is
     /// precisely the bug cells exist to fix.
     fn bind(&mut self, name: &str, slot: u32, value: ValueId) {
-        if self.shared.contains(name) {
+        // A slot `hoist` pre-declared already has its cell, which hoisted functions captured.
+        let predeclared = self.scope_mut().predeclared.remove(&slot);
+        if self.shared.contains(name) && !predeclared {
             self.make_cell(slot);
         }
         self.write(slot, value);
@@ -3429,6 +3511,12 @@ impl Lowering {
                 // No scope of its own: locals are slots keyed by name, so a shadowing `let`
                 // inside a block would reuse the outer slot. Recorded rather than pretended
                 // away — see the note in `slot`.
+                //
+                // **Its function declarations are hoisted to the top of the block**, as at the top
+                // of a function: `Statement::FunctionDeclaration` lowers to nothing on the
+                // understanding that `hoist` bound it, so a block that skipped `hoist` dropped every
+                // function it declared — `{ function f() {} f(); }` read `f is not defined`.
+                self.hoist(&block.body);
                 for statement in &block.body {
                     self.statement(statement);
                 }
@@ -5170,6 +5258,37 @@ impl Lowering {
         // arrow's (D-291). Every non-arrow form passes `true`.
         binds_this: bool,
     ) -> (FunctionId, Vec<String>) {
+        let strict = self.strict || body.is_some_and(|body| has_use_strict(&body.directives));
+        let was = std::mem::replace(&mut self.strict, strict);
+        let lowered = self.lower_generator_inner(
+            name,
+            params,
+            body,
+            expression_body,
+            is_async,
+            is_async_generator,
+            binds_this,
+        );
+        self.strict = was;
+        // The outer stub binds the caller's `this`; the body's `this` is the generator object.
+        if binds_this && !strict {
+            self.functions[lowered.0.0 as usize].sloppy_this = true;
+        }
+        lowered
+    }
+
+    /// [`Lowering::lower_generator`] once its strictness is settled.
+    #[expect(clippy::too_many_arguments, reason = "mirrors lower_generator")]
+    fn lower_generator_inner(
+        &mut self,
+        name: &str,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+        body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+        expression_body: Option<&Expression<'_>>,
+        is_async: bool,
+        is_async_generator: bool,
+        binds_this: bool,
+    ) -> (FunctionId, Vec<String>) {
         let (body_id, body_captures) = self.lower_generator_body(
             name,
             params,
@@ -5202,6 +5321,7 @@ impl Lowering {
             value_types: Vec::new(),
             finalizers: Vec::new(),
             labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
         });
         // A non-arrow declares `this` as slot 0, so codegen binds the incoming `this` argument to it.
         // An async arrow does not: its `this` is lexical, so it is left to resolve outward and be
@@ -5373,6 +5493,7 @@ impl Lowering {
             value_types: Vec::new(),
             finalizers: Vec::new(),
             labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
         });
         // The body's `this` is the generator object — how it reaches its resume state and its
         // locals.
@@ -5918,6 +6039,34 @@ impl Lowering {
         // constructor, where they initialise each instance ahead of the user's code (D-263).
         constructor_fields: &[(FieldKey, Option<&Expression<'_>>)],
     ) -> (FunctionId, Vec<String>) {
+        // Strict if the enclosing code is, or its own directive prologue says so.
+        let strict = self.strict || body.is_some_and(|body| has_use_strict(&body.directives));
+        let was = std::mem::replace(&mut self.strict, strict);
+        let lowered = self.lower_function_inner(
+            name,
+            params,
+            body,
+            expression_body,
+            binds_this,
+            constructor_fields,
+        );
+        self.strict = was;
+        if binds_this && !strict {
+            self.functions[lowered.0.0 as usize].sloppy_this = true;
+        }
+        lowered
+    }
+
+    /// [`Lowering::lower_function`] once its strictness is settled.
+    fn lower_function_inner(
+        &mut self,
+        name: &str,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+        body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+        expression_body: Option<&Expression<'_>>,
+        binds_this: bool,
+        constructor_fields: &[(FieldKey, Option<&Expression<'_>>)],
+    ) -> (FunctionId, Vec<String>) {
         let index = self.functions.len();
         let mut function = Function::new(name);
         // Stamped here rather than left at zero: `verify_module` checks it against the
@@ -5944,6 +6093,7 @@ impl Lowering {
             value_types: Vec::new(),
             finalizers: Vec::new(),
             labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
         });
 
         if binds_this {
@@ -6159,6 +6309,21 @@ impl Lowering {
     /// implementation that stored them on the instance would work until someone compared two
     /// objects' methods for identity, or counted `Object.keys`.
     fn class(
+        &mut self,
+        class: &oxc_ast::ast::Class<'_>,
+        name: &str,
+        reuse_slot: Option<u32>,
+        is_expression: bool,
+    ) -> ValueId {
+        // **All parts of a class are strict code**, whatever surrounds it.
+        let was = std::mem::replace(&mut self.strict, true);
+        let value = self.class_body(class, name, reuse_slot, is_expression);
+        self.strict = was;
+        value
+    }
+
+    /// [`Lowering::class`] under strict mode.
+    fn class_body(
         &mut self,
         class: &oxc_ast::ast::Class<'_>,
         name: &str,
@@ -6590,6 +6755,7 @@ impl Lowering {
             value_types: Vec::new(),
             finalizers: Vec::new(),
             labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
         });
         // `this_slot` recorded so the backend binds the incoming receiver — the base constructor did
         // not need it while its body was empty, but a field store writes through `this`.
@@ -6680,6 +6846,7 @@ impl Lowering {
             value_types: Vec::new(),
             finalizers: Vec::new(),
             labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
         });
         // **Recorded on the function**, exactly as `lower_function` does, so the backend binds the
         // incoming receiver to this slot — without it `this` reads `undefined` and `super()`
@@ -7259,6 +7426,43 @@ fn expression_kind(expression: &Expression<'_>) -> &'static str {
 fn collect_var_names(statements: &[Statement<'_>], into: &mut Vec<String>) {
     for statement in statements {
         collect_var_names_of(statement, into);
+    }
+}
+
+/// Whether a directive prologue contains `"use strict"`.
+fn has_use_strict(directives: &[oxc_ast::ast::Directive<'_>]) -> bool {
+    directives
+        .iter()
+        .any(|directive| directive.directive.as_str() == "use strict")
+}
+
+/// Every name a binding pattern binds — `x`, `{a, b: [c]}`, `[d = 1, ...e]`.
+pub(crate) fn collect_binding_names(
+    pattern: &oxc_ast::ast::BindingPattern<'_>,
+    into: &mut Vec<String>,
+) {
+    use oxc_ast::ast::BindingPattern;
+    match pattern {
+        BindingPattern::BindingIdentifier(identifier) => into.push(identifier.name.to_string()),
+        BindingPattern::AssignmentPattern(assignment) => {
+            collect_binding_names(&assignment.left, into);
+        }
+        BindingPattern::ObjectPattern(object) => {
+            for property in &object.properties {
+                collect_binding_names(&property.value, into);
+            }
+            if let Some(rest) = &object.rest {
+                collect_binding_names(&rest.argument, into);
+            }
+        }
+        BindingPattern::ArrayPattern(array) => {
+            for element in array.elements.iter().flatten() {
+                collect_binding_names(element, into);
+            }
+            if let Some(rest) = &array.rest {
+                collect_binding_names(&rest.argument, into);
+            }
+        }
     }
 }
 

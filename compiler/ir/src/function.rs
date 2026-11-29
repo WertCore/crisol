@@ -926,6 +926,11 @@ pub struct Function {
     /// earlier, and the failure would be a `this` bound to some other local — a plausible
     /// value, not a crash.
     pub this_slot: Option<u32>,
+    /// Whether the incoming `this` is coerced on entry, as a **sloppy-mode** function's is:
+    /// `undefined`/`null` become the global object and a primitive is boxed (`OrdinaryCallBindThis`).
+    /// `false` for strict code (modules, classes, `"use strict"`), arrows (no own `this`), and a
+    /// generator's body (whose `this` is the generator object).
+    pub sloppy_this: bool,
     /// The slot holding `arguments`, for a function whose body names it.
     ///
     /// `None` when the body never mentions it, which is almost every function — **building the
@@ -972,6 +977,7 @@ impl Function {
             arity: 0,
             parameters: Vec::new(),
             this_slot: None,
+            sloppy_this: false,
             arguments_slot: None,
             new_target_slot: None,
             captures: Vec::new(),

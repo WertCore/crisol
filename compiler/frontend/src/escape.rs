@@ -32,7 +32,7 @@ use std::collections::HashSet;
 
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentTarget, IdentifierReference, Program,
-    SimpleAssignmentTarget, UpdateExpression,
+    SimpleAssignmentTarget, Statement, UpdateExpression,
 };
 use oxc_ast_visit::Visit;
 
@@ -79,6 +79,32 @@ impl<'a> Visit<'a> for Escape {
         }
     }
 
+    /// **A `let`/`const` beside a function declaration is written after that function captured
+    /// it.** The declaration is hoisted and its closure built at the top of the scope, before the
+    /// `let`/`const` statement runs — so a copied capture saw the empty slot and
+    /// `const t = 1; function f() { return t; }` read nothing. Counting such a binding as assigned
+    /// gives it a cell whenever a function mentions it; a `let`/`const` with no sibling function
+    /// declaration is still copied, as before.
+    fn visit_statements(&mut self, statements: &oxc_allocator::ArenaVec<'a, Statement<'a>>) {
+        if statements
+            .iter()
+            .any(|statement| matches!(statement, Statement::FunctionDeclaration(_)))
+        {
+            for statement in statements {
+                if let Statement::VariableDeclaration(declaration) = statement
+                    && !declaration.kind.is_var()
+                {
+                    for declarator in &declaration.declarations {
+                        let mut names = Vec::new();
+                        crate::lower::collect_binding_names(&declarator.id, &mut names);
+                        self.assigned.extend(names);
+                    }
+                }
+            }
+        }
+        oxc_ast_visit::walk::walk_statements(self, statements);
+    }
+
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
         self.note_assignment(&assignment.left);
         oxc_ast_visit::walk::walk_assignment_expression(self, assignment);
@@ -92,8 +118,8 @@ impl<'a> Visit<'a> for Escape {
     /// then permanently blind to the value the declaration assigned a line later, which is the
     /// shape of `function read() { return x; } var x = 7;`.
     ///
-    /// `let` and `const` do not need it: their binding *is* the declaration, so nothing can
-    /// capture them before it runs.
+    /// `let` and `const` mostly do not need it — their binding *is* the declaration — except
+    /// beside a hoisted function declaration, which [`Visit::visit_statements`] handles.
     fn visit_variable_declaration(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'a>) {
         if declaration.kind.is_var() {
             for declarator in &declaration.declarations {
