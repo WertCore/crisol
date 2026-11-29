@@ -7891,7 +7891,7 @@ const DATE_NATIVES: &[(&str, Native)] = &[
     ("getUTCMilliseconds", date_milliseconds),
     ("getTimezoneOffset", date_timezone_offset),
     ("toISOString", date_to_iso),
-    ("toJSON", date_to_iso),
+    ("toJSON", date_to_json),
     ("toString", date_to_text),
     ("toLocaleString", date_to_text),
     ("toUTCString", date_to_utc_text),
@@ -7915,7 +7915,13 @@ const DATE_NATIVES: &[(&str, Native)] = &[
     ("setUTCSeconds", date_set_seconds),
     ("setMilliseconds", date_set_milliseconds),
     ("setUTCMilliseconds", date_set_milliseconds),
+    // Symbol-keyed, so not installed by name: `install_date_to_primitive` hangs it under the
+    // well-known symbol once that exists. Last, so no named method's index depends on it.
+    (DATE_TO_PRIMITIVE, date_to_primitive_method),
 ];
+
+/// The `DATE_NATIVES` entry that is `Date.prototype[Symbol.toPrimitive]`, not a named method.
+const DATE_TO_PRIMITIVE: &str = "@@toPrimitive";
 
 /// `MakeDay` — a day number from a year, a **0-based** month and a **1-based** date.
 ///
@@ -7967,9 +7973,14 @@ const DATE_YEAR: usize = 0;
 /// separately they are the same decompose-replace-recompose seven times over — with seven
 /// chances to get the argument count subtly wrong in a way only one test notices.
 ///
-/// **The arguments are coerced before the date is checked.** Coercion runs user code, and the
-/// specification orders those effects before the answer — so an invalid date still calls the
-/// `valueOf` it was handed. The first argument is coerced even when absent, which is why
+/// **The date value is read first, then the arguments are coerced, then the date is
+/// checked.** Coercion runs user code, and the specification orders those effects before the
+/// answer — so an invalid date still calls the `valueOf` it was handed. And the value the
+/// arithmetic starts from is the one read *before* that code ran: a `valueOf` that calls
+/// `setTime` on the same date does not change what this setter computes from
+/// (`date-value-read-before-tonumber-when-date-is-valid`), and when the date was invalid the
+/// setter answers `NaN` *without storing*, leaving whatever the `valueOf` wrote
+/// (`…-when-date-is-invalid`). The first argument is coerced even when absent, which is why
 /// `d.setHours()` yields an invalid date rather than leaving the date alone.
 fn date_set(this_value: u64, argc: u64, argv: *const u64, first: usize, count: usize) -> u64 {
     // **The receiver is checked before a single argument is converted**, which is the
@@ -7978,6 +7989,7 @@ fn date_set(this_value: u64, argc: u64, argv: *const u64, first: usize, count: u
     if own_property(this_value, DATE_TIME).is_none() {
         return raise("not a date", "TypeError");
     }
+    let time = time_of(this_value);
     let supplied = (argc as usize).min(count).max(1);
     let mut given = [f64::NAN; 7];
     // **Rooted before the first conversion, not during it.** A conversion runs user code
@@ -8007,15 +8019,14 @@ fn date_set(this_value: u64, argc: u64, argv: *const u64, first: usize, count: u
         return raise("not a date", "TypeError");
     };
 
-    let time = time_of(this_value);
     // **`setFullYear` starts from the epoch when the date is invalid**, and every other setter
-    // answers `NaN`. That asymmetry is the specification's: a year is enough to name a date
-    // and an hour is not.
+    // answers `NaN` — without writing it. That asymmetry is the specification's: a year is
+    // enough to name a date and an hour is not.
     let base = if time.is_nan() {
         if first == DATE_YEAR {
             0.0
         } else {
-            return store_time(handle, f64::NAN);
+            return from_number(f64::NAN);
         }
     } else {
         time
@@ -8321,6 +8332,149 @@ extern "C" fn date_to_iso(
         || raise("this date cannot be represented as ISO text", "RangeError"),
         |text| new_string(&text),
     )
+}
+
+/// `OrdinaryToPrimitive(value, hint)` — `toString` then `valueOf` for a string hint, the other
+/// way round for a number one; the first callable that answers a primitive wins, and an
+/// accessor or method that throws is the answer. **No `@@toPrimitive` step**, which is what
+/// lets `Date.prototype[Symbol.toPrimitive]` call it without finding itself. `value` must be
+/// rooted by the caller.
+fn date_ordinary_to_primitive(value: u64, string_first: bool) -> Result<u64, u64> {
+    let order = if string_first {
+        ["toString", "valueOf"]
+    } else {
+        ["valueOf", "toString"]
+    };
+    for name in order {
+        let method = property_of(value, name);
+        if Value::from_bits(method).is_exception() {
+            return Err(method);
+        }
+        if !is_callable(method) {
+            continue;
+        }
+        let result = with_rooted(&[value, method], || call_value(method, value, &[]));
+        if Value::from_bits(result).is_exception() {
+            return Err(result);
+        }
+        if Value::from_bits(result).kind() != crisol_value::Kind::Object {
+            return Ok(result);
+        }
+    }
+    Err(raise(
+        "cannot convert an object to a primitive",
+        "TypeError",
+    ))
+}
+
+/// `ToPrimitive(value, hint)` with every abrupt step propagated: a throwing `@@toPrimitive`
+/// getter, a present but non-callable `@@toPrimitive`, one that returns an object, and the
+/// ordinary conversion's own failures. The `Date` constructor asks with the `"default"` hint and
+/// `toJSON` with `"number"`; the shared coercions read a throwing getter as absence and pass a
+/// different hint, which is observable here. `value` must be rooted by the caller.
+fn date_to_primitive(value: u64, hint: &str) -> Result<u64, u64> {
+    if Value::from_bits(value).kind() != crisol_value::Kind::Object {
+        return Ok(value);
+    }
+    let method = symbol_method(value, "toPrimitive");
+    if Value::from_bits(method).is_exception() {
+        return Err(method);
+    }
+    let held = Value::from_bits(method);
+    if held.is_undefined() || held.kind() == crisol_value::Kind::Null {
+        return date_ordinary_to_primitive(value, hint == "string");
+    }
+    if !is_callable(method) {
+        return Err(raise("Symbol.toPrimitive is not a function", "TypeError"));
+    }
+    let hinted = with_rooted(&[value, method], || new_string(hint));
+    let result = with_rooted(&[value, method, hinted], || {
+        call_value(method, value, &[hinted])
+    });
+    if Value::from_bits(result).is_exception() {
+        return Err(result);
+    }
+    if Value::from_bits(result).kind() == crisol_value::Kind::Object {
+        return Err(raise(
+            "Symbol.toPrimitive must return a primitive value",
+            "TypeError",
+        ));
+    }
+    Ok(result)
+}
+
+/// `Date.prototype[Symbol.toPrimitive](hint)` — `"string"` and `"default"` prefer `toString`
+/// (which is why `date + ""` is text where `obj + ""` would ask `valueOf` first), `"number"`
+/// prefers `valueOf`, and anything else — including a missing hint — is a `TypeError`, as is a
+/// receiver that is not an object. Generic: any object will do, not only a date.
+extern "C" fn date_to_primitive_method(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object {
+        return raise(
+            "Date.prototype[Symbol.toPrimitive] requires an object",
+            "TypeError",
+        );
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let hint = unsafe { argument(argc, argv, 0) };
+    let is_string = Value::from_bits(hint).kind() == crisol_value::Kind::String;
+    let string_first = match (is_string, text_of(hint).as_deref()) {
+        (true, Some("string" | "default")) => true,
+        (true, Some("number")) => false,
+        _ => {
+            return raise(
+                "Invalid hint for Date.prototype[Symbol.toPrimitive]",
+                "TypeError",
+            );
+        }
+    };
+    with_rooted(&[this_value], || {
+        date_ordinary_to_primitive(this_value, string_first).unwrap_or_else(|thrown| thrown)
+    })
+}
+
+/// `Date.prototype.toJSON` — **generic, and not `toISOString` under another name.** It takes
+/// any receiver: `ToObject(this)`, then `ToPrimitive(O, number)` — a non-finite number answers
+/// `null` — and otherwise *invokes* `O.toISOString()`, so an object that is not a date but has
+/// such a method serialises through it, and a date whose method was replaced uses the
+/// replacement.
+extern "C" fn date_to_json(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    let Some(object) = with_rooted(&[this_value], || to_object(this_value)) else {
+        return raise(
+            "Date.prototype.toJSON called on null or undefined",
+            "TypeError",
+        );
+    };
+    with_rooted(&[object], || {
+        let primitive = match date_to_primitive(object, "number") {
+            Ok(primitive) => primitive,
+            Err(thrown) => return thrown,
+        };
+        if let Some(number) = Value::from_bits(primitive).as_number()
+            && !number.is_finite()
+        {
+            return Value::NULL.to_bits();
+        }
+        let method = property_of(object, "toISOString");
+        if Value::from_bits(method).is_exception() {
+            return method;
+        }
+        if !is_callable(method) {
+            return raise("toISOString is not a function", "TypeError");
+        }
+        with_rooted(&[method], || call_value(method, object, &[]))
+    })
 }
 
 /// `Date.prototype.toString` — `"Thu Jan 01 1970 00:00:00 GMT+0000 (…)"`.
@@ -11136,41 +11290,47 @@ extern "C" fn date_utc(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let part = |position: usize, fallback: f64| -> f64 {
-        if (position as u64) < argc {
-            // SAFETY: the position was just checked against `argc`.
-            to_number(unsafe { argument(argc, argv, position) })
-        } else {
-            fallback
-        }
-    };
-    let year = part(0, f64::NAN);
-    let month = part(1, 0.0);
-    let day = part(2, 1.0);
-    if !year.is_finite() || !month.is_finite() || !day.is_finite() {
-        return from_number(f64::NAN);
+    match date_from_fields(argc, argv) {
+        Ok(time) => from_number(time),
+        Err(thrown) => thrown,
     }
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "checked finite just above; TimeClip rejects anything out of range"
-    )]
-    let (year, month, day) = (year as i64, month as i64, day as i64);
-    from_number(crisol_builtins::time_from_civil(
-        year,
-        month,
-        day,
-        part(3, 0.0),
-        part(4, 0.0),
-        part(5, 0.0),
-        part(6, 0.0),
-    ))
 }
 
-/// `Date.parse(text)`.
+/// The time value of `(year, month[, date[, hours[, minutes[, seconds[, ms]]]]])`, shared by
+/// `Date.UTC` and the many-argument `Date` constructor (local time being UTC here).
 ///
-/// **Only the ISO form**, which is the one the specification actually requires an
-/// implementation to accept. Everything else is implementation-defined, and answering `NaN` for
-/// a format this does not read is within that — inventing a guess would not be.
+/// **Every argument present is `ToNumber`ed, in order, before any is looked at** — a `NaN`
+/// year does not skip the `valueOf` of the month after it, and a throw propagates. An absent
+/// month is 0, an absent date 1 and the clock parts 0; a year whose integer part is 0 to 99
+/// means 1900 to 1999. Then `MakeDay`/`MakeTime`/`MakeDate`, whose arithmetic is IEEE-exact as
+/// the specification spells it, and `TimeClip`.
+fn date_from_fields(argc: u64, argv: *const u64) -> Result<f64, u64> {
+    let mut parts = [f64::NAN, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    let present = (argc as usize).min(parts.len());
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(Value::UNDEFINED.to_bits(), argc, argv) };
+    with_rooted(&live, || {
+        for (index, slot) in parts.iter_mut().enumerate().take(present) {
+            // SAFETY: `index` is below `argc`.
+            *slot = coerce_number(unsafe { argument(argc, argv, index) })?;
+        }
+        Ok::<(), u64>(())
+    })?;
+    let year = parts[0];
+    let year = if !year.is_nan() && (0.0..=99.0).contains(&year.trunc()) {
+        1900.0 + year.trunc()
+    } else {
+        year
+    };
+    Ok(crisol_builtins::time_clip(crisol_builtins::make_date(
+        make_day(year, parts[1], parts[2]),
+        crisol_builtins::make_time(parts[3], parts[4], parts[5], parts[6]),
+    )))
+}
+
+/// `Date.parse(text)` — `ToString` of the argument (which may run user code and throw), then
+/// the Date Time String Format or one of the forms `toString`/`toUTCString` print; anything
+/// else is `NaN`, which the specification leaves to the implementation.
 extern "C" fn date_parse(
     _closure: u64,
     _this_value: u64,
@@ -11179,43 +11339,15 @@ extern "C" fn date_parse(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let Some(text) = to_text(unsafe { argument(argc, argv, 0) }) else {
-        return from_number(f64::NAN);
-    };
-    from_number(parse_iso_date(&text).unwrap_or(f64::NAN))
-}
-
-/// Reads `YYYY-MM-DD` with an optional `THH:MM:SS.sssZ`.
-fn parse_iso_date(text: &str) -> Option<f64> {
-    let (date, time) = text.split_once('T').unwrap_or((text, ""));
-    let mut parts = date.split('-');
-    let year: i64 = parts.next()?.parse().ok()?;
-    let month: i64 = parts.next().map_or(Some(1), |m| m.parse().ok())?;
-    let day: i64 = parts.next().map_or(Some(1), |d| d.parse().ok())?;
-
-    let clock = time.trim_end_matches('Z');
-    let mut fields = clock.split(':');
-    let hour: f64 = fields.next().map_or(Some(0.0), |h| {
-        if h.is_empty() {
-            Some(0.0)
-        } else {
-            h.parse().ok()
+    let given = unsafe { argument(argc, argv, 0) };
+    let text = match with_rooted(&[given], || date_to_primitive(given, "string")) {
+        Ok(primitive) if Value::from_bits(primitive).kind() == crisol_value::Kind::Symbol => {
+            return raise("a symbol cannot be converted to a string", "TypeError");
         }
-    })?;
-    let minute: f64 = fields.next().map_or(Some(0.0), |m| m.parse().ok())?;
-    let second: f64 = fields.next().map_or(Some(0.0), |s| s.parse().ok())?;
-
-    // **Months are 1-based in the text and 0-based in the time value**, which is the one
-    // conversion this function exists to get right.
-    Some(crisol_builtins::time_from_civil(
-        year,
-        month - 1,
-        day,
-        hour,
-        minute,
-        second.trunc(),
-        (second.fract() * 1000.0).round(),
-    ))
+        Ok(primitive) => to_text(primitive).unwrap_or_default(),
+        Err(thrown) => return thrown,
+    };
+    from_number(crisol_builtins::parse_date(&text))
 }
 
 /// `Number.isInteger`.
@@ -11444,73 +11576,81 @@ extern "C" fn date_now(
 /// is an invalid date where `new Date()` is not.
 extern "C" fn make_date_object(
     _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
+    this_value: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    let now = || {
+        Value::from_bits(date_now(0, 0, 0, 0, std::ptr::null()))
+            .as_number()
+            .unwrap_or(f64::NAN)
+    };
+    // **Called rather than constructed, `Date(…)` is a string** — the current time as
+    // `toString` prints it, whatever the arguments.
+    if Value::from_bits(new_target).is_undefined() {
+        return new_string(
+            &crisol_builtins::to_date_time_string(now())
+                .unwrap_or_else(|| crisol_builtins::INVALID_DATE.to_owned()),
+        );
+    }
     let time = match argc {
         // No arguments is now, which is the same clock `Date.now` reads.
-        0 => Value::from_bits(date_now(0, 0, 0, 0, std::ptr::null()))
-            .as_number()
-            .unwrap_or(f64::NAN),
+        0 => now(),
         1 => {
             // SAFETY: the convention guarantees `argc` readable values at `argv`.
             let given = unsafe { argument(argc, argv, 0) };
             // **One argument is a time value *or* a date string** (D-334). `new Date(aDate)` copies the
-            // other's time directly; otherwise `ToPrimitive` decides — a string is parsed as a date (the
-            // same parser `Date.parse` uses), anything else is `ToNumber`'d. Before this a string went
-            // straight to `to_number` and every `new Date("…")` was `Invalid Date`. `given` is rooted
-            // across `ToPrimitive`, which may run `valueOf`, since this constructor takes no live guard.
-            if let Some((_, time)) = own_property(given, DATE_TIME) {
+            // other's time directly; otherwise `ToPrimitive` (default hint) decides — a string is parsed
+            // as a date (the same parser `Date.parse` uses), anything else is `ToNumber`'d. Every step
+            // can throw — a `@@toPrimitive` getter, one that answers an object, a `valueOf` that throws,
+            // a symbol — and the throw is the answer. `given` and the receiver are rooted across it.
+            if handle_of(given).is_some()
+                && let Some((_, time)) = own_property(given, DATE_TIME)
+            {
                 time.as_number().unwrap_or(f64::NAN)
             } else {
-                let primitive = with_rooted(&[given], || to_primitive(given));
-                if Value::from_bits(primitive).kind() == crisol_value::Kind::String {
-                    to_text(primitive)
-                        .and_then(|text| parse_iso_date(&text))
-                        .unwrap_or(f64::NAN)
-                } else {
-                    to_number(primitive)
+                let converted = with_rooted(&[given, this_value], || {
+                    let primitive = date_to_primitive(given, "default")?;
+                    if Value::from_bits(primitive).kind() == crisol_value::Kind::String {
+                        Ok(to_text(primitive)
+                            .map_or(f64::NAN, |text| crisol_builtins::parse_date(&text)))
+                    } else {
+                        coerce_number(primitive)
+                    }
+                });
+                match converted {
+                    Ok(time) => time,
+                    Err(thrown) => return thrown,
                 }
             }
         }
-        _ => {
-            let part = |position: usize, fallback: f64| -> f64 {
-                if (position as u64) < argc {
-                    // SAFETY: the position was just checked against `argc`.
-                    to_number(unsafe { argument(argc, argv, position) })
-                } else {
-                    fallback
-                }
-            };
-            let year = part(0, f64::NAN);
-            let month = part(1, 0.0);
-            let day = part(2, 1.0);
-            // The calendar parts are whole numbers and the clock parts are not, which is the
-            // signature `time_from_civil` has. A non-finite year makes the whole date invalid,
-            // so it is checked rather than cast.
-            if !year.is_finite() || !month.is_finite() || !day.is_finite() {
-                f64::NAN
-            } else {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "checked finite just above; TimeClip rejects anything out of range"
-                )]
-                let (year, month, day) = (year as i64, month as i64, day as i64);
-                crisol_builtins::time_from_civil(
-                    year,
-                    month,
-                    day,
-                    part(3, 0.0),
-                    part(4, 0.0),
-                    part(5, 0.0),
-                    part(6, 0.0),
-                )
-            }
-        }
+        _ => match with_rooted(&[this_value], || date_from_fields(argc, argv)) {
+            Ok(time) => time,
+            Err(thrown) => return thrown,
+        },
     };
     let time = crisol_builtins::time_clip(time);
+
+    // **`new` already allocated the receiver from `new.target.prototype`**, which is what makes
+    // `class D extends Date {}` instances, and `Reflect.construct(Date, [], F)`, inherit the right
+    // prototype. The time value is branded onto it; a receiver some earlier `super()` already
+    // branded, or none at all, gets a fresh date instead.
+    if let Some(receiver) = constructed_receiver(this_value, new_target, DATE_TIME)
+        && let Some(handle) = handle_of(receiver)
+    {
+        with_runtime(|runtime| {
+            runtime.define_hidden(handle, DATE_TIME, Value::number(time));
+            // A `new.target` whose `prototype` is not an object leaves the receiver without one;
+            // the specification falls back to the realm's `Date.prototype` there.
+            if runtime.heap.prototype_of(handle).is_none()
+                && let Some(prototype) = DATE_PROTOTYPE.with(std::cell::Cell::get)
+            {
+                runtime.heap.set_prototype(handle, Some(prototype));
+            }
+        });
+        return receiver;
+    }
 
     let object = crisol_create_object();
     with_rooted(&[object], || {
@@ -18598,6 +18738,7 @@ impl Runtime {
         // **Last, because it needs both halves.** A symbol-keyed method needs the prototypes
         // *and* the well-known symbols, and the symbols are made inside `build_globals`.
         runtime.build_symbol_keyed_methods();
+        runtime.install_date_to_primitive();
         runtime
     }
 
@@ -20170,6 +20311,9 @@ impl Runtime {
             + STRING_NATIVES.len()
             + REGEXP_NATIVES.len();
         for (index, (name, _)) in DATE_NATIVES.iter().enumerate() {
+            if *name == DATE_TO_PRIMITIVE {
+                continue;
+            }
             let method = self.native_function(base + index);
             self.define_method(
                 prototype.handle(),
@@ -20178,6 +20322,73 @@ impl Runtime {
                 method.to_value(),
             );
         }
+    }
+
+    /// `Date.prototype[Symbol.toPrimitive]` — `{ writable: false, enumerable: false,
+    /// configurable: true }`, named `[Symbol.toPrimitive]`, length 1. Runs after
+    /// `build_globals`, which is where the well-known symbols are made.
+    fn install_date_to_primitive(&self) {
+        let (Some(globals), Some(prototype)) = (
+            GLOBALS.with(std::cell::Cell::get),
+            DATE_PROTOTYPE.with(std::cell::Cell::get),
+        ) else {
+            return;
+        };
+        let Some(symbol) = self.global_object(globals, "Symbol") else {
+            return;
+        };
+        let named = PropertyKey::new("toPrimitive");
+        let Some(address) = self
+            .heap
+            .shape_of(symbol)
+            .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
+            .and_then(|slot| self.heap.get(symbol, slot.index()))
+            .and_then(|value| value.as_address())
+        else {
+            return;
+        };
+        // Rooted like every symbol a shape names (D-192).
+        KEY_SYMBOLS.with(|symbols| {
+            if let Ok(mut entries) = symbols.try_borrow_mut() {
+                entries.insert(Value::symbol(address).to_bits());
+            }
+        });
+        let Some(position) = DATE_NATIVES
+            .iter()
+            .position(|(name, _)| *name == DATE_TO_PRIMITIVE)
+        else {
+            return;
+        };
+        let base = NATIVES.len()
+            + GLOBAL_NATIVES.len()
+            + NAMESPACE_NATIVES.len()
+            + ANONYMOUS_NATIVES.len()
+            + FUNCTION_NATIVES.len()
+            + STRING_NATIVES.len()
+            + REGEXP_NATIVES.len();
+        let function = self.native_function(base + position);
+        // Stored before anything else allocates: `native_function` answers an unrooted handle.
+        let key = PropertyKey::symbol(address, "Symbol.toPrimitive");
+        self.define_keyed(prototype, &key, function.to_value());
+        if let Some(slot) = self
+            .heap
+            .shape_of(prototype)
+            .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
+        {
+            self.heap.set_attributes(
+                prototype,
+                slot.index(),
+                crisol_value::Attributes {
+                    writable: false,
+                    enumerable: false,
+                    configurable: true,
+                    accessor: false,
+                },
+            );
+        }
+        let text = self.string("[Symbol.toPrimitive]");
+        self.define_named(function, "name", text);
+        self.define_named(function, "length", Value::number(1.0));
     }
 
     /// Builds the prototypes `Map` and `Set` instances inherit from.

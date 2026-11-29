@@ -6967,6 +6967,106 @@ fn a_date_setter_converts_what_it_is_given() {
          let d = new Date(0); d.setHours(mark(\"a\"), mark(\"b\"), mark(\"c\")); return seen;",
         "abc",
     );
+    // **The date value is read before the arguments are converted.** A `valueOf` that moves
+    // the date does not change what the setter computes from, and on an invalid date the
+    // setter answers `NaN` without overwriting what the `valueOf` stored.
+    check(
+        "set-hours-reads-date-first-valid",
+        "let d = new Date(2016, 6); \
+         let r = d.setHours({valueOf: function () { d.setTime(0); return 1; }}); \
+         return (r === new Date(2016, 6, 1, 1).getTime()) + \",\" + (d.getTime() === r);",
+        "true,true",
+    );
+    check(
+        "set-month-reads-date-first-invalid",
+        "let d = new Date(NaN); \
+         let r = d.setMonth({valueOf: function () { d.setTime(0); return 1; }}); \
+         return r + \",\" + d.getTime();",
+        "NaN,0",
+    );
+    check(
+        "set-hours-truncates-fractions",
+        "let d = new Date(0); d.setUTCHours(1.9, 2.9); return d.getTime();",
+        "3720000",
+    );
+}
+
+/// **`Date` follows the specification's conversions, not best-effort ones.** Called as a
+/// function it is a string; `ToPrimitive` with the default hint (whose `@@toPrimitive` must
+/// answer a primitive) decides between parsing and `ToNumber`; `Date.UTC` maps two-digit years
+/// and does its arithmetic exactly as written; `toJSON` is generic; and `Date.prototype` has
+/// its own `@@toPrimitive`, which prefers `toString` for the default hint.
+#[test]
+fn date_conversions_follow_the_specification() {
+    check(
+        "date-called-is-string",
+        "return typeof Date(2000, 1);",
+        "string",
+    );
+    check(
+        "date-to-primitive-object-throws",
+        "try { new Date({[Symbol.toPrimitive]: function () { return {}; }}); return \"no\"; } \
+         catch (e) { return e.name; }",
+        "TypeError",
+    );
+    check(
+        "date-to-primitive-default-hint",
+        "let hint; new Date({[Symbol.toPrimitive]: function (h) { hint = h; return 0; }}); \
+         return hint;",
+        "default",
+    );
+    check(
+        "date-fields-poisoned-month",
+        "try { new Date(2000, {valueOf: function () { throw new RangeError(\"m\"); }}); \
+               return \"no\"; } catch (e) { return e.name; }",
+        "RangeError",
+    );
+    check(
+        "date-utc-two-digit-year",
+        "return Date.UTC(99, 0) + \",\" + Date.UTC(-0.5, 0) + \",\" + Date.UTC(100, 0);",
+        "915148800000,-2208988800000,-59011459200000",
+    );
+    check(
+        "date-utc-ieee-order",
+        "return Date.UTC(1970, 0, 1, 80063993375, 29, 1, -288230376151711740);",
+        "29312",
+    );
+    check(
+        "date-to-json-generic",
+        "return Date.prototype.toJSON.call({toISOString: function () { return \"iso\"; }}) + \
+         \",\" + Date.prototype.toJSON.call({valueOf: function () { return Infinity; }, \
+         toISOString: function () { return \"x\"; }});",
+        "iso,null",
+    );
+    check(
+        "date-symbol-to-primitive",
+        "let d = new Date(0); let f = Date.prototype[Symbol.toPrimitive]; \
+         let bad; try { f.call(d, \"bogus\"); bad = \"no\"; } catch (e) { bad = e.name; } \
+         return typeof f.call(d, \"default\") + \",\" + f.call(d, \"number\") + \",\" + bad + \
+         \",\" + f.name + \",\" + f.length;",
+        "string,0,TypeError,[Symbol.toPrimitive],1",
+    );
+    check(
+        "date-subclass-prototype-from-new-target",
+        "function F() {} let d = Reflect.construct(Date, [64], F); \
+         return (Object.getPrototypeOf(d) === F.prototype) + \",\" + \
+         Date.prototype.getTime.call(d);",
+        "true,64",
+    );
+    check(
+        "date-negative-year-text",
+        "return new Date(\"-000001-07-01T00:00Z\").toUTCString();",
+        "Thu, 01 Jul -0001 00:00:00 GMT",
+    );
+    check(
+        "date-parse-round-trips",
+        "let d = new Date(1234567890000); \
+         return (Date.parse(d.toString()) === 1234567890000) + \",\" + \
+         (Date.parse(d.toUTCString()) === 1234567890000) + \",\" + \
+         Date.parse(\"+275760-09-13T00:00:00.001Z\") + \",\" + \
+         Date.parse(\"2000-01-01T00:00:00+01:00\") + \",\" + Date.parse(\"2000-13-01\");",
+        "true,true,NaN,946681200000,NaN",
+    );
 }
 
 /// **A symbol is a property key, including where a descriptor is involved.**
