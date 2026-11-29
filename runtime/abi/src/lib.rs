@@ -1045,7 +1045,7 @@ const NATIVES: &[(&str, Native)] = &[
     ("sort", array_sort),
     ("splice", array_splice),
     ("toString", array_to_text),
-    ("toLocaleString", array_to_text),
+    ("toLocaleString", array_to_locale_text),
     ("copyWithin", array_copy_within),
     ("toReversed", array_to_reversed),
     ("toSorted", array_to_sorted),
@@ -1109,6 +1109,11 @@ extern "C" fn array_keys(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
+    // `ToObject(this)` first: a primitive receiver is boxed and a nullish one is a `TypeError`.
+    let this_value = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
     new_array_iterator(this_value, 0.0)
 }
 
@@ -1120,6 +1125,11 @@ extern "C" fn array_values(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
+    // `ToObject(this)` first: a primitive receiver is boxed and a nullish one is a `TypeError`.
+    let this_value = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
     new_array_iterator(this_value, 1.0)
 }
 
@@ -1131,6 +1141,11 @@ extern "C" fn array_entries(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
+    // `ToObject(this)` first: a primitive receiver is boxed and a nullish one is a `TypeError`.
+    let this_value = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
     new_array_iterator(this_value, 2.0)
 }
 
@@ -1171,11 +1186,22 @@ extern "C" fn array_iterator_next(
         // receiver may be an array-like — `Array.prototype.values.call({0:…, length:…})` is a
         // whole family of test262 cases — and reading its elements as though it were a dense
         // array answered `undefined` for every one.
-        let length = match indexed_length(target) {
-            Ok(len) => len,
-            Err(thrown) => return thrown,
+        let length = if at == usize::MAX {
+            0
+        } else {
+            match indexed_length(target) {
+                Ok(len) => len,
+                Err(thrown) => return thrown,
+            }
         };
         if at >= length {
+            // **Exhaustion is permanent**: the specification forgets the target, so an array that
+            // grows afterwards does not revive the iterator. A position of +∞ is past any length.
+            if let Some(handle) = handle_of(this_value) {
+                with_runtime(|runtime| {
+                    runtime.define_hidden(handle, ITERATOR_POSITION, Value::number(f64::INFINITY));
+                });
+            }
             let result = crisol_create_object();
             with_rooted(&[result], || {
                 if let Some(into) = handle_of(result) {
@@ -1224,10 +1250,8 @@ extern "C" fn array_iterator_next(
     })
 }
 
-/// `Array.prototype.copyWithin` — moves a run within the array, in place.
-///
-/// **The length never changes.** A run copied past the end is truncated rather than growing the
-/// array, which is what separates this from `splice`.
+/// `Array.prototype.copyWithin` — moves a run within the array, in place. The length never
+/// changes; overlapping runs copy in the direction that reads each source before it is written.
 extern "C" fn array_copy_within(
     _closure: u64,
     this_value: u64,
@@ -1235,56 +1259,37 @@ extern "C" fn array_copy_within(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let length = match indexed_length(this_value) {
-        Ok(length) => length,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let target = match relative_index(unsafe { argument(argc, argv, 0) }, length, 0) {
-        Ok(target) => target,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: as above.
-    let start = match relative_index(unsafe { argument(argc, argv, 1) }, length, 0) {
-        Ok(start) => start,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: as above.
-    let end = match relative_index(unsafe { argument(argc, argv, 2) }, length, length) {
-        Ok(end) => end,
-        Err(thrown) => return thrown,
-    };
-
-    let taken = end.saturating_sub(start).min(length - target);
-    // Read before writing, because the source and destination runs may overlap — copying in
-    // place forwards would read values it had already overwritten.
-    let mut moved: Vec<u64> = Vec::with_capacity(taken);
-    for at in 0..taken {
-        // A getter may throw, and a walk that swallowed it would keep going over a length
-        // the receiver only claims to have.
-        match with_rooted(&moved, || indexed_get_checked(this_value, start + at)) {
-            Ok(value) => moved.push(value),
-            Err(thrown) => return thrown,
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        // SAFETY: as above.
+        let target = relative_index(unsafe { argument(argc, argv, 0) }, length, 0)?;
+        // SAFETY: as above.
+        let start = relative_index(unsafe { argument(argc, argv, 1) }, length, 0)?;
+        // SAFETY: as above.
+        let end = relative_index(unsafe { argument(argc, argv, 2) }, length, length)?;
+        let count = end.saturating_sub(start).min(length - target);
+        if start < target && target < start + count {
+            for offset in (0..count).rev() {
+                move_index(object, start + offset, target + offset)?;
+            }
+        } else {
+            for offset in 0..count {
+                move_index(object, start + offset, target + offset)?;
+            }
         }
-    }
-    if elements_write_refused(this_value, target, target + moved.len()) {
-        return raise(
-            "cannot write an array with a non-writable element",
-            "TypeError",
-        );
-    }
-    with_rooted(&moved, || {
-        for (at, value) in moved.iter().enumerate() {
-            indexed_set(this_value, target + at, *value);
-        }
-    });
-    this_value
+        Ok(object)
+    }))
 }
 
-/// `Array.prototype.toReversed` — a reversed copy.
-///
-/// **The copying counterparts leave the original alone**, which is the whole of why they exist
-/// alongside `reverse`, `sort` and `splice`.
+/// `Array.prototype.toReversed` — a reversed copy, every index read through `Get` (a hole reads
+/// as `undefined` or as whatever the prototype chain holds there).
 extern "C" fn array_to_reversed(
     _closure: u64,
     this_value: u64,
@@ -1292,19 +1297,25 @@ extern "C" fn array_to_reversed(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    let Some((array, length)) = elements_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
     };
-    with_rooted(&[this_value], || {
-        let reversed: Vec<u64> = (0..length)
-            .rev()
-            .map(|index| element_at(array, index))
-            .collect();
-        array_of_values(&reversed)
-    })
+    settle(with_rooted(&[object], || {
+        let length = indexed_length(object)?;
+        let result = array_create(index_as_f64(length))?;
+        with_rooted(&[result], || {
+            for index in 0..length {
+                let value = indexed_get_checked(object, length - index - 1)?;
+                with_rooted(&[value], || create_index_or_throw(result, index, value))?;
+            }
+            Ok(result)
+        })
+    }))
 }
 
-/// `Array.prototype.toSorted` — a sorted copy.
+/// `Array.prototype.toSorted` — a sorted copy. Holes read as `undefined` (they are not skipped),
+/// and the comparator is checked before the receiver is even converted.
 extern "C" fn array_to_sorted(
     _closure: u64,
     this_value: u64,
@@ -1312,24 +1323,112 @@ extern "C" fn array_to_sorted(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((array, length)) = elements_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    let copy = with_rooted(&live, || {
-        let values: Vec<u64> = (0..length).map(|index| element_at(array, index)).collect();
-        array_of_values(&values)
-    });
-    // Sorted through the same code the in-place sort uses, so the two cannot drift apart on
-    // the default ordering or on where `undefined` lands.
-    with_rooted(&[copy], || {
-        array_sort(0, copy, 0, argc, argv);
-        copy
+    let comparator = unsafe { argument(argc, argv, 0) };
+    if !Value::from_bits(comparator).is_undefined() && !is_callable(comparator) {
+        return raise("a comparator must be a function", "TypeError");
+    }
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
+    // SAFETY: as above.
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        let result = array_create(index_as_f64(length))?;
+        with_rooted(&[result], || {
+            let sorted = sort_indexed_properties(object, length, comparator, false)?;
+            with_rooted(&sorted, || {
+                for (index, value) in sorted.iter().enumerate() {
+                    create_index_or_throw(result, index, *value)?;
+                }
+                Ok(result)
+            })
+        })
+    }))
+}
+
+/// `SortIndexedProperties(obj, len, SortCompare, holes)`: the values read (skipping absent
+/// indices when `skip_holes`), sorted stably by `SortCompare`. A throw from a read, the
+/// comparator, or a `ToString`/`ToNumber` inside it stops the sort and is the answer.
+fn sort_indexed_properties(
+    object: u64,
+    length: usize,
+    comparator: u64,
+    skip_holes: bool,
+) -> Result<Vec<u64>, u64> {
+    // The values are gathered into a rooted holding array, which keeps every one of them alive
+    // through the reads and comparator calls that follow — rooting a growing `Vec` on each step
+    // would be quadratic.
+    with_new_array(0, |holder| {
+        let mut count = 0;
+        for index in 0..length {
+            if skip_holes && !has_index(object, index)? {
+                continue;
+            }
+            let value = indexed_get_checked(object, index)?;
+            with_runtime(|runtime| {
+                runtime
+                    .heap
+                    .set_element(holder, count, Value::from_bits(value));
+            });
+            count += 1;
+        }
+        let mut items: Vec<u64> = (0..count).map(|index| element_at(holder, index)).collect();
+        let mut failure: Option<u64> = None;
+        let mut before = |left: u64, right: u64| -> bool {
+            if failure.is_some() {
+                return false;
+            }
+            match sort_compare(left, right, comparator) {
+                Ok(order) => order < 0.0,
+                Err(thrown) => {
+                    failure = Some(thrown);
+                    false
+                }
+            }
+        };
+        merge_sort(&mut items, &mut before);
+        match failure {
+            Some(thrown) => Err(thrown),
+            None => Ok(items),
+        }
     })
 }
 
-/// `Array.prototype.toSpliced` — a copy with a run replaced.
+/// `SortCompare(x, y)`: `undefined` after everything, then the comparator's answer through
+/// `ToNumber` (`NaN` is `+0`), or else the two `ToString`s by UTF-16 code units.
+fn sort_compare(left: u64, right: u64, comparator: u64) -> Result<f64, u64> {
+    let left_undefined = Value::from_bits(left).is_undefined();
+    let right_undefined = Value::from_bits(right).is_undefined();
+    match (left_undefined, right_undefined) {
+        (true, true) => return Ok(0.0),
+        (true, false) => return Ok(1.0),
+        (false, true) => return Ok(-1.0),
+        (false, false) => {}
+    }
+    if !Value::from_bits(comparator).is_undefined() {
+        let verdict = call_value(comparator, Value::UNDEFINED.to_bits(), &[left, right]);
+        if Value::from_bits(verdict).is_exception() {
+            return Err(verdict);
+        }
+        let order = coerce_number_strict(verdict)?;
+        return Ok(if order.is_nan() { 0.0 } else { order });
+    }
+    let left_text = string_argument(left)?;
+    let right_text = string_argument(right)?;
+    Ok(
+        match left_text.encode_utf16().cmp(right_text.encode_utf16()) {
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+            std::cmp::Ordering::Greater => 1.0,
+        },
+    )
+}
+
+/// `Array.prototype.toSpliced` — a copy with a run replaced, every kept index read through `Get`.
 extern "C" fn array_to_spliced(
     _closure: u64,
     this_value: u64,
@@ -1337,46 +1436,59 @@ extern "C" fn array_to_spliced(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((array, length)) = elements_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
-    };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let start = match relative_index(unsafe { argument(argc, argv, 0) }, length, 0) {
-        Ok(start) => start,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
-    let removing = if argc < 2 {
-        length - start
-    } else {
-        // Coerced, and a throw from the coercion is the answer — the same rule as the start
-        // index beside it.
-        let asked = match integer_argument(argc, argv, 1) {
-            Ok(asked) => asked,
-            Err(thrown) => return thrown,
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        // SAFETY: as above.
+        let start = clamp_relative(
+            integer_or_infinity(unsafe { argument(argc, argv, 0) })?,
+            length,
+        );
+        let inserted = (argc as usize).saturating_sub(2);
+        let skipped = match argc {
+            0 => 0,
+            1 => length - start,
+            _ => {
+                // SAFETY: as above.
+                let asked = integer_or_infinity(unsafe { argument(argc, argv, 1) })?;
+                clamp_relative(asked.max(0.0), length - start)
+            }
         };
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped into 0..=remaining"
-        )]
-        let count = asked.max(0.0) as usize;
-        count.min(length - start)
-    };
-
-    // SAFETY: as above.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        let mut built: Vec<u64> = (0..start).map(|index| element_at(array, index)).collect();
-        for position in 2..argc as usize {
-            // SAFETY: as above.
-            built.push(unsafe { argument(argc, argv, position) });
+        let new_length = index_as_f64(length) + index_as_f64(inserted) - index_as_f64(skipped);
+        if new_length > crisol_builtins::MAX_SAFE_INTEGER {
+            return Err(raise("the array would grow past 2^53 - 1", "TypeError"));
         }
-        built.extend((start + removing..length).map(|index| element_at(array, index)));
-        array_of_values(&built)
-    })
+        let result = array_create(new_length)?;
+        with_rooted(&[result], || {
+            let mut at = 0;
+            for index in 0..start {
+                let value = indexed_get_checked(object, index)?;
+                with_rooted(&[value], || create_index_or_throw(result, at, value))?;
+                at += 1;
+            }
+            for position in 0..inserted {
+                // SAFETY: as above.
+                let value = unsafe { argument(argc, argv, position + 2) };
+                create_index_or_throw(result, at, value)?;
+                at += 1;
+            }
+            for index in start + skipped..length {
+                let value = indexed_get_checked(object, index)?;
+                with_rooted(&[value], || create_index_or_throw(result, at, value))?;
+                at += 1;
+            }
+            Ok(result)
+        })
+    }))
 }
 
-/// `Array.prototype.with` — a copy with one index replaced.
+/// `Array.prototype.with` — a copy with one index replaced; out of range is a `RangeError`.
 extern "C" fn array_with(
     _closure: u64,
     this_value: u64,
@@ -1384,44 +1496,47 @@ extern "C" fn array_with(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((array, length)) = elements_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let wanted = Value::from_bits(unsafe { argument(argc, argv, 0) })
-        .as_number()
-        .unwrap_or(0.0);
-    #[expect(clippy::cast_precision_loss, reason = "lengths are far below 2^53")]
-    let span = length as f64;
-    let resolved = if wanted < 0.0 { span + wanted } else { wanted };
-    // **Out of range is a `RangeError`**, where `at` answers `undefined` — this one builds an
-    // array and there is no array to build for an index that does not exist.
-    if resolved < 0.0 || resolved >= span || wanted.is_nan() {
-        return raise("index is out of range", "RangeError");
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "checked against both ends just above"
-    )]
-    let at = resolved as usize;
-    // SAFETY: as above.
-    let replacement = unsafe { argument(argc, argv, 1) };
-
-    // SAFETY: as above.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        let values: Vec<u64> = (0..length)
-            .map(|index| {
-                if index == at {
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        // SAFETY: as above.
+        let relative = integer_or_infinity(unsafe { argument(argc, argv, 0) })?;
+        let span = index_as_f64(length);
+        let actual = if relative >= 0.0 {
+            relative
+        } else {
+            span + relative
+        };
+        if actual < 0.0 || actual >= span {
+            return Err(raise("index is out of range", "RangeError"));
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked against both ends just above"
+        )]
+        let at = actual as usize;
+        // SAFETY: as above.
+        let replacement = unsafe { argument(argc, argv, 1) };
+        let result = array_create(span)?;
+        with_rooted(&[result], || {
+            for index in 0..length {
+                let value = if index == at {
                     replacement
                 } else {
-                    element_at(array, index)
-                }
-            })
-            .collect();
-        array_of_values(&values)
-    })
+                    indexed_get_checked(object, index)?
+                };
+                with_rooted(&[value], || create_index_or_throw(result, index, value))?;
+            }
+            Ok(result)
+        })
+    }))
 }
 
 /// A stable merge sort over `values`, ordered by `before`.
@@ -1475,11 +1590,9 @@ fn merge_sort(values: &mut Vec<u64>, before: &mut impl FnMut(u64, u64) -> bool) 
 
 /// `Array.prototype.sort`.
 ///
-/// **The default order is by text, not by number.** `[10, 9].sort()` is `[10, 9]`, because
-/// `"10"` sorts before `"9"`. That surprises everyone once and is the specification's rule.
-///
-/// **`undefined` sorts to the end** and never reaches the comparator, which is why it is
-/// partitioned out rather than compared.
+/// **The default order is by text, not by number**, and `undefined` sorts after everything else
+/// without reaching the comparator. Holes are skipped by the read and re-created at the end by
+/// deleting the indices past the sorted values, each write and delete with the Throw flag.
 extern "C" fn array_sort(
     _closure: u64,
     this_value: u64,
@@ -1487,77 +1600,40 @@ extern "C" fn array_sort(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((array, length)) = elements_of(this_value) else {
-        return this_value;
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let comparator = unsafe { argument(argc, argv, 0) };
-    // **A comparator is optional and, when given, has to be callable.**
-    // `[3, 1].sort(5)` is a `TypeError` before anything is compared; without
-    // the check every comparison reached `crisol_not_a_function`, which
-    // answers `undefined`, and the sort silently kept its input order.
+    // **A comparator is optional and, when given, has to be callable** — checked before the
+    // receiver is converted.
     if !Value::from_bits(comparator).is_undefined() && !is_callable(comparator) {
         return raise("a comparator must be a function", "TypeError");
     }
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
     // SAFETY: as above.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        // Every value here is still in the array, which is rooted, so the collector can see
-        // them all while the comparator runs.
-        let mut present = Vec::with_capacity(length);
-        let mut absent = 0;
-        for index in 0..length {
-            let element = element_at(array, index);
-            if Value::from_bits(element).kind() == crisol_value::Kind::Undefined {
-                absent += 1;
-            } else {
-                present.push(element);
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        let sorted = sort_indexed_properties(object, length, comparator, true)?;
+        with_rooted(&sorted, || {
+            for (index, value) in sorted.iter().enumerate() {
+                set_index_or_throw(object, index, *value)?;
             }
-        }
-
-        let mut before = |left: u64, right: u64| -> bool {
-            if is_callable(comparator) {
-                let verdict = call_value(comparator, Value::UNDEFINED.to_bits(), &[left, right]);
-                return Value::from_bits(verdict)
-                    .as_number()
-                    .is_some_and(|order| order < 0.0);
+            for index in sorted.len()..length {
+                delete_index_or_throw(object, index)?;
             }
-            to_text(left)
-                .zip(to_text(right))
-                .is_some_and(|(a, b)| a < b)
-        };
-        merge_sort(&mut present, &mut before);
-
-        // A frozen array's elements cannot be rewritten; the write-back would be a `TypeError`, so
-        // raise it now — after the comparator has run, before the array is touched — rather than let
-        // the raw element store silently reorder a frozen array (D-326).
-        if elements_write_refused(this_value, 0, length) {
-            return raise(
-                "cannot sort an array with a non-writable element",
-                "TypeError",
-            );
-        }
-        with_runtime(|runtime| {
-            for (index, value) in present.iter().enumerate() {
-                runtime
-                    .heap
-                    .set_element(array, index, Value::from_bits(*value));
-            }
-            for offset in 0..absent {
-                runtime
-                    .heap
-                    .set_element(array, present.len() + offset, Value::UNDEFINED);
-            }
-        });
-        this_value
-    })
+            Ok(object)
+        })
+    }))
 }
 
 /// `Array.prototype.splice`.
 ///
-/// **Answers the removed elements and mutates in place**, which is the pair of jobs that makes
-/// it the odd one out among the array methods — every other mutator answers the array or a
-/// count.
+/// **Answers the removed elements and mutates in place.** The removed run is built through
+/// `ArraySpeciesCreate`, and every move, delete and the final `length` write carry the Throw
+/// flag, in the specification's order.
 extern "C" fn array_splice(
     _closure: u64,
     this_value: u64,
@@ -1565,83 +1641,76 @@ extern "C" fn array_splice(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((array, length)) = elements_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
-    };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let start = match relative_index(unsafe { argument(argc, argv, 0) }, length, 0) {
-        Ok(start) => start,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
-    // **No second argument removes everything from `start` on**; a second argument of
-    // `undefined` removes nothing. The two are different, which is why `argc` is read rather
-    // than the value.
-    let removing = if argc < 2 {
-        length - start
-    } else {
-        // Coerced, and a throw from the coercion is the answer — the same rule as the start
-        // index beside it.
-        let asked = match integer_argument(argc, argv, 1) {
-            Ok(asked) => asked,
-            Err(thrown) => return thrown,
-        };
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "clamped into 0..=remaining"
-        )]
-        let count = asked.max(0.0) as usize;
-        count.min(length - start)
-    };
-
-    // `splice` always writes `length` at the end (with the Throw flag), so a non-writable length
-    // refuses it whatever the counts — even a no-op `splice`. Raised up front, so the array is left
-    // whole; the specification writes the length last, after shifting the tail, but a program cannot
-    // observe the difference on an array it could not resize — the removed-array it would have built
-    // is discarded on the throw.
-    if length_resize_refused(this_value) {
-        return raise(
-            "cannot resize an array with a non-writable length",
-            "TypeError",
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        // SAFETY: as above.
+        let start = clamp_relative(
+            integer_or_infinity(unsafe { argument(argc, argv, 0) })?,
+            length,
         );
-    }
-
-    // SAFETY: as above.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        // Species is consulted with the delete count, which `splice(0, -0)` makes a `+0`
-        // passed as the one argument — `create-species-neg-zero` checks exactly that. Inside
-        // `with_rooted` so the discarded probe allocation cannot collect the receiver.
-        let probe = array_species_create(this_value, removing);
-        if Value::from_bits(probe).is_exception() {
-            return probe;
-        }
-        let removed: Vec<u64> = (0..removing)
-            .map(|offset| element_at(array, start + offset))
-            .collect();
-        let inserted: Vec<u64> = (2..argc as usize)
-            // SAFETY: as above.
-            .map(|position| unsafe { argument(argc, argv, position) })
-            .collect();
-        let tail: Vec<u64> = (start + removing..length)
-            .map(|index| element_at(array, index))
-            .collect();
-
-        with_runtime(|runtime| {
-            let mut at = start;
-            for value in inserted.iter().chain(tail.iter()) {
-                runtime
-                    .heap
-                    .set_element(array, at, Value::from_bits(*value));
-                at += 1;
+        let inserted = (argc as usize).saturating_sub(2);
+        // **No second argument removes everything from `start` on**; a second argument of
+        // `undefined` removes nothing. The two are different, which is why `argc` is read.
+        let removing = match argc {
+            0 => 0,
+            1 => length - start,
+            _ => {
+                // SAFETY: as above.
+                let asked = integer_or_infinity(unsafe { argument(argc, argv, 1) })?;
+                clamp_relative(asked.max(0.0), length - start)
             }
-            runtime.heap.truncate_elements(array, at);
-        });
-        array_of_values(&removed)
-    })
+        };
+        if index_as_f64(length) + index_as_f64(inserted) - index_as_f64(removing)
+            > crisol_builtins::MAX_SAFE_INTEGER
+        {
+            return Err(raise(
+                "the array-like would grow past 2^53 - 1",
+                "TypeError",
+            ));
+        }
+        let removed = species_create(object, index_as_f64(removing))?;
+        with_rooted(&[removed], || {
+            for offset in 0..removing {
+                let from = start + offset;
+                if has_index(object, from)? {
+                    let value = indexed_get_checked(object, from)?;
+                    with_rooted(&[value], || create_index_or_throw(removed, offset, value))?;
+                }
+            }
+            set_length_or_throw(removed, removing)?;
+            if inserted < removing {
+                for index in start..length - removing {
+                    move_index(object, index + removing, index + inserted)?;
+                }
+                let floor = length - removing + inserted;
+                for index in (floor..length).rev() {
+                    delete_index_or_throw(object, index)?;
+                }
+            } else if inserted > removing {
+                for index in (start..length - removing).rev() {
+                    move_index(object, index + removing, index + inserted)?;
+                }
+            }
+            for position in 0..inserted {
+                // SAFETY: as above.
+                let value = unsafe { argument(argc, argv, position + 2) };
+                set_index_or_throw(object, start + position, value)?;
+            }
+            set_length_or_throw(object, length - removing + inserted)?;
+            Ok(removed)
+        })
+    }))
 }
 
-/// `Array.prototype.toString` and `toLocaleString` — the elements, comma-separated.
+/// `Array.prototype.toString` — `this.join()` when `join` is callable, and
+/// `Object.prototype.toString` otherwise.
 extern "C" fn array_to_text(
     _closure: u64,
     this_value: u64,
@@ -1649,32 +1718,39 @@ extern "C" fn array_to_text(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    let length = match indexed_length(this_value) {
-        Ok(length) => length,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
-    with_rooted(&[this_value], || {
-        let mut out = String::new();
-        for index in 0..length {
-            // As in `join`: the length is the program's, so the result is unbounded unless
-            // something bounds it.
-            if out.len() > MAX_STRING_UNITS {
-                return raise("joined string is too long", "RangeError");
-            }
-            if index > 0 {
-                out.push(',');
-            }
-            let element = Value::from_bits(indexed_get(this_value, index));
-            if !matches!(
-                element.kind(),
-                crisol_value::Kind::Null | crisol_value::Kind::Undefined
-            ) && let Some(text) = to_text(element.to_bits())
-            {
-                out.push_str(&text);
-            }
+    with_rooted(&[object], || {
+        let join = property_of(object, "join");
+        if Value::from_bits(join).is_exception() {
+            return join;
         }
-        new_string(&out)
+        if is_callable(join) {
+            return with_rooted(&[join], || call_value(join, object, &[]));
+        }
+        object_to_text(0, object, 0, 0, std::ptr::null())
     })
+}
+
+/// `Array.prototype.toLocaleString` — each element's own `toLocaleString()`, comma-separated.
+extern "C" fn array_to_locale_text(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
+    settle(with_rooted(&[object], || {
+        let length = indexed_length(object)?;
+        let text = join_elements(object, length, ",", true)?;
+        Ok(new_string(&text))
+    }))
 }
 
 /// `Array.prototype.reduceRight`.
@@ -1764,18 +1840,6 @@ extern "C" fn array_reduce_right(
     })
 }
 
-/// Appends `value` to `into`, spreading it if it is an array and `depth` allows.
-fn flatten_into(into: &mut Vec<u64>, value: u64, depth: i32) {
-    match elements_of(value) {
-        Some((array, length)) if depth > 0 => {
-            for index in 0..length {
-                flatten_into(into, element_at(array, index), depth - 1);
-            }
-        }
-        _ => into.push(value),
-    }
-}
-
 /// `Array.prototype.flat`.
 extern "C" fn array_flat(
     _closure: u64,
@@ -1784,33 +1848,71 @@ extern "C" fn array_flat(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((array, length)) = elements_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let given = Value::from_bits(unsafe { argument(argc, argv, 0) });
-    // **One level by default**, not all of them — `[[1, [2]]].flat()` still holds an array.
-    let depth = given
-        .as_number()
-        .map_or(1.0, |number| if number.is_nan() { 0.0 } else { number });
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "clamped to a depth no array can exceed"
-    )]
-    let depth = depth.clamp(0.0, f64::from(i32::MAX)) as i32;
-
-    // SAFETY: as above.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        let mut flattened = Vec::new();
-        for index in 0..length {
-            flatten_into(&mut flattened, element_at(array, index), depth);
-        }
-        array_of_values(&flattened)
-    })
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        // SAFETY: as above.
+        let given = unsafe { argument(argc, argv, 0) };
+        // **One level by default**, not all of them — `[[1, [2]]].flat()` still holds an array.
+        let depth = if Value::from_bits(given).is_undefined() {
+            1.0
+        } else {
+            integer_or_infinity(given)?.max(0.0)
+        };
+        let result = species_create(object, 0.0)?;
+        with_rooted(&[result], || {
+            flatten_into_array(result, object, length, 0, depth, None)?;
+            Ok(result)
+        })
+    }))
 }
 
-/// `Array.prototype.flatMap` — map, then flatten one level.
+/// `FlattenIntoArray(target, source, sourceLen, start, depth [, mapper, thisArg])`, answering
+/// the next target index.
+fn flatten_into_array(
+    target: u64,
+    source: u64,
+    length: usize,
+    start: usize,
+    depth: f64,
+    mapper: Option<(u64, u64)>,
+) -> Result<usize, u64> {
+    let mut next = start;
+    for index in 0..length {
+        if !has_index(source, index)? {
+            continue;
+        }
+        let mut element = indexed_get_checked(source, index)?;
+        if let Some((callback, this_arg)) = mapper {
+            element = with_rooted(&[element], || {
+                call_value(callback, this_arg, &[element, index_value(index), source])
+            });
+            if Value::from_bits(element).is_exception() {
+                return Err(element);
+            }
+        }
+        next = with_rooted(&[element], || {
+            if depth > 0.0 && is_array_checked(element)? {
+                let inner = indexed_length(element)?;
+                return flatten_into_array(target, element, inner, next, depth - 1.0, None);
+            }
+            if index_as_f64(next) >= crisol_builtins::MAX_SAFE_INTEGER {
+                return Err(raise("the result would grow past 2^53 - 1", "TypeError"));
+            }
+            create_index_or_throw(target, next, element)?;
+            Ok(next + 1)
+        })?;
+    }
+    Ok(next)
+}
+
+/// `Array.prototype.flatMap` — map, then flatten exactly one level.
 extern "C" fn array_flat_map(
     _closure: u64,
     this_value: u64,
@@ -1818,49 +1920,29 @@ extern "C" fn array_flat_map(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((array, length)) = elements_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let callback = unsafe { argument(argc, argv, 0) };
-    // **Checked before a single element is read.** `[1, 2].map(5)` throws
-    // rather than calling nothing twice and answering `[undefined,
-    // undefined]` — which is what reaching `crisol_not_a_function` per
-    // element produced, and it looked like a working call every time.
-    if !is_callable(callback) {
-        return raise("a callback must be a function", "TypeError");
-    }
-    // SAFETY: as above.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        // **Mapped into a rooted array before anything is flattened.** The callback allocates,
-        // and a plain `Vec` of results is invisible to the collector — every result but the
-        // newest would be freed under it. Flattening afterwards runs no JavaScript, so nothing
-        // can move once the loop is done.
-        with_new_array(length, |mapped| {
-            for index in 0..length {
-                let result = call_value(
-                    callback,
-                    Value::UNDEFINED.to_bits(),
-                    &[element_at(array, index), index_value(index), this_value],
-                );
-                if Value::from_bits(result).is_exception() {
-                    return result;
-                }
-                with_runtime(|runtime| {
-                    runtime
-                        .heap
-                        .set_element(mapped, index, Value::from_bits(result));
-                });
-            }
-            let mut flattened = Vec::new();
-            for index in 0..length {
-                // Exactly one level, always — `flatMap` takes no depth.
-                flatten_into(&mut flattened, element_at(mapped, index), 1);
-            }
-            array_of_values(&flattened)
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        // SAFETY: as above.
+        let callback = unsafe { argument(argc, argv, 0) };
+        // **Checked before a single element is read.**
+        if !is_callable(callback) {
+            return Err(raise("a callback must be a function", "TypeError"));
+        }
+        // SAFETY: as above.
+        let this_arg = unsafe { argument(argc, argv, 1) };
+        let result = species_create(object, 0.0)?;
+        with_rooted(&[result], || {
+            flatten_into_array(result, object, length, 0, 1.0, Some((callback, this_arg)))?;
+            Ok(result)
         })
-    })
+    }))
 }
 
 /// `Array.prototype.at`.
@@ -1874,6 +1956,11 @@ extern "C" fn array_at(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // `ToObject(this)` first: a primitive receiver is boxed and a nullish one is a `TypeError`.
+    let this_value = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
     let length = match indexed_length(this_value) {
         Ok(length) => length,
         Err(thrown) => return thrown,
@@ -7723,37 +7810,55 @@ const DENSE_ELEMENT_LIMIT: usize = 4_194_303;
 extern "C" fn construct_array(
     _closure: u64,
     _this_value: u64,
-    _new_target: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if argc == 1 {
-        // SAFETY: the convention guarantees `argc` readable values at `argv`.
-        let only = Value::from_bits(unsafe { argument(argc, argv, 0) });
-        if let Some(length) = only.as_number() {
-            if !length.is_finite()
-                || length < 0.0
-                || length.fract() != 0.0
-                || length > 4_294_967_295.0
-            {
-                return raise("invalid array length", "RangeError");
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(new_target, argc, argv) };
+    let made = with_rooted(&live, || {
+        if argc == 1 {
+            // SAFETY: as above.
+            let only = Value::from_bits(unsafe { argument(argc, argv, 0) });
+            if let Some(length) = only.as_number() {
+                // `ToUint32(len)` must equal `len`, or it is a `RangeError`.
+                if !length.is_finite()
+                    || length < 0.0
+                    || length.fract() != 0.0
+                    || length > 4_294_967_295.0
+                {
+                    return raise("invalid array length", "RangeError");
+                }
+                // `new Array(n)` is `n` holes; a length past the dense limit is recorded rather
+                // than materialised (D-329), so `new Array(4294967295)` is not four billion slots.
+                return settle(array_create(length));
             }
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "range-checked immediately above"
-            )]
-            let length = length as usize;
-            // `new Array(n)` is `n` holes — `make_array` now fills them (D-286), and the length is
-            // `n` because `make_array` sized the element store, so nothing more is written.
-            return with_new_array(length, |array| array.to_value().to_bits());
+        }
+        let given: Vec<u64> = (0..argc as usize)
+            // SAFETY: as above.
+            .map(|position| unsafe { argument(argc, argv, position) })
+            .collect();
+        array_of_values(&given)
+    });
+    if Value::from_bits(made).is_exception() {
+        return made;
+    }
+    // **`GetPrototypeFromConstructor(newTarget, %Array.prototype%)`** — `Reflect.construct(Array,
+    // [], Other)` answers an array inheriting from `Other.prototype`.
+    if Value::from_bits(new_target).kind() == crisol_value::Kind::Object
+        && !is_intrinsic_array_constructor(new_target)
+    {
+        let prototype = with_rooted(&[made, new_target], || property_of(new_target, "prototype"));
+        if Value::from_bits(prototype).is_exception() {
+            return prototype;
+        }
+        if Value::from_bits(prototype).kind() == crisol_value::Kind::Object
+            && let (Some(array), Some(parent)) = (handle_of(made), handle_of(prototype))
+        {
+            with_runtime(|runtime| runtime.heap.set_prototype(array, Some(parent)));
         }
     }
-    let given: Vec<u64> = (0..argc as usize)
-        // SAFETY: the convention guarantees `argc` readable values at `argv`.
-        .map(|position| unsafe { argument(argc, argv, position) })
-        .collect();
-    with_rooted(&given, || array_of_values(&given))
+    made
 }
 
 /// Where a bound function keeps what it was bound to.
@@ -16275,7 +16380,7 @@ fn store_element(object: u64, index: usize, value: u64) -> bool {
         // **An index past the end has to grow `length`**, so a non-writable length refuses it
         // just as a non-extensible object does — `[1,2,3]` with its length pinned does not become
         // `[1,2,3,,,9]` on `a[5] = 9`. Silently here; `push`, which writes `length` with the
-        // Throw flag, raises instead (see `length_resize_refused`).
+        // Throw flag, raises instead (see `set_length_or_throw`).
         !is_extensible(object) || own_flag(object, FIXED_LENGTH)
     };
     if refused {
@@ -17894,131 +17999,145 @@ extern "C" fn math_random(
     })
 }
 
-/// `Array.from(source, mapper?)`.
+/// `Array.from(items, mapfn?, thisArg?)`.
 ///
-/// **Array-like before iterable.** The specification asks for an iterator first and falls back
-/// to `length` — without `Symbol.iterator` usable as a key (D-149) there is nothing to ask, so
-/// this takes what `for-of` takes (an array or a string) and otherwise reads `length` and
-/// indexes, which covers any `{length, 0, 1, …}`. A user-defined iterable that is not
-/// array-like answers an empty array rather than its elements: a gap, not a decision.
-/// Whether `value` is iterable — has a callable `Symbol.iterator`, inherited or own.
-fn has_symbol_iterator(value: u64) -> bool {
-    iterator_key().is_some_and(|key| is_callable(symbol_property_load(value, &key)))
-}
-
+/// **Iterable first, then array-like**, as the specification orders it: a usable
+/// `Symbol.iterator` drives the walk (closing the iterator when the mapper or a define throws),
+/// and only a value without one is read through `length` and indices. The result is built by
+/// `this` when it is a constructor — `Array.from.call(C, …)` answers a `C` — and by `ArrayCreate`
+/// otherwise, filled through `CreateDataPropertyOrThrow` and finished with a throwing `length`
+/// write.
 extern "C" fn array_from(
     _closure: u64,
-    _this_value: u64,
+    this_value: u64,
     _new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let source = unsafe { argument(argc, argv, 0) };
+    let items = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
     let mapper = unsafe { argument(argc, argv, 1) };
     // SAFETY: as above.
-    let live = unsafe { live_values(source, argc, argv) };
-    with_rooted(&live, || {
-        let values: Vec<u64> = match elements_of(source) {
-            Some((array, length)) => (0..length).map(|index| element_at(array, index)).collect(),
-            None if Value::from_bits(source).kind() == crisol_value::Kind::String => {
-                // **The code points are held only by `taken`**, and `array_of_values` below
-                // allocates — so the array of them has to stay rooted until its contents are
-                // somewhere the collector can see. Collecting into a `Vec` first roots
-                // nothing (D-127).
-                let taken = crisol_iterate(source);
-                return with_rooted(&[taken], || {
-                    let values: Vec<u64> = match elements_of(taken) {
-                        Some((array, length)) => {
-                            (0..length).map(|index| element_at(array, index)).collect()
-                        }
-                        None => Vec::new(),
-                    };
-                    if is_callable(mapper) {
-                        map_into_array(&values, mapper)
-                    } else {
-                        array_of_values(&values)
-                    }
-                });
-            }
-            None => {
-                // **An iterable takes the iterator path** — `Array.from(m.keys())` and
-                // `Array.from(anySet)` drain via `Symbol.iterator` rather than reading a
-                // `length` that an iterator does not have.
-                if has_symbol_iterator(source) {
-                    let taken = crisol_iterate(source);
-                    if Value::from_bits(taken).is_exception() {
-                        return taken;
-                    }
-                    return with_rooted(&[taken], || {
-                        let values: Vec<u64> = match elements_of(taken) {
-                            Some((array, length)) => {
-                                (0..length).map(|index| element_at(array, index)).collect()
-                            }
-                            None => Vec::new(),
-                        };
-                        if is_callable(mapper) {
-                            map_into_array(&values, mapper)
-                        } else {
-                            array_of_values(&values)
-                        }
-                    });
-                }
-                // Array-like: `length` and indices.
-                let count = property_number(source, "length").unwrap_or(0.0);
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "clamped to a length no array can exceed"
-                )]
-                let count = count.max(0.0).min(f64::from(u32::MAX)) as usize;
-                (0..count)
-                    .map(|index| {
-                        #[expect(
-                            clippy::cast_precision_loss,
-                            reason = "an index below the clamp above"
-                        )]
-                        let key = number_text(index as f64);
-                        // SAFETY: `key` is a live Rust string.
-                        unsafe { crisol_property_load(source, key.as_ptr(), key.len() as u64) }
-                    })
-                    .collect()
-            }
-        };
-
-        if is_callable(mapper) {
-            map_into_array(&values, mapper)
-        } else {
-            array_of_values(&values)
+    let this_arg = unsafe { argument(argc, argv, 2) };
+    // SAFETY: as above.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    settle(with_rooted(&live, || {
+        let mapping = !Value::from_bits(mapper).is_undefined();
+        if mapping && !is_callable(mapper) {
+            return Err(raise(
+                "Array.from: a mapper must be a function",
+                "TypeError",
+            ));
         }
-    })
-}
-
-/// Maps `values` through `mapper` into a fresh array.
-///
-/// **Into a rooted array one at a time**, because the callback allocates and a `Vec` of
-/// results is invisible to the collector — every result but the newest would be freed under
-/// it (D-127).
-fn map_into_array(values: &[u64], mapper: u64) -> u64 {
-    with_new_array(values.len(), |mapped| {
-        for (index, value) in values.iter().enumerate() {
-            let result = call_value(
-                mapper,
-                Value::UNDEFINED.to_bits(),
-                &[*value, index_value(index)],
-            );
-            if Value::from_bits(result).is_exception() {
-                return result;
+        let method = match well_known_symbol("iterator") {
+            Some(symbol) if !Value::from_bits(items).is_nullish() => {
+                let method = crisol_computed_load(items, symbol);
+                if Value::from_bits(method).is_exception() {
+                    return Err(method);
+                }
+                method
             }
-            with_runtime(|runtime| {
-                runtime
-                    .heap
-                    .set_element(mapped, index, Value::from_bits(result));
+            _ => Value::UNDEFINED.to_bits(),
+        };
+        if !Value::from_bits(method).is_nullish() {
+            if !is_callable(method) {
+                return Err(raise(
+                    "Array.from: Symbol.iterator is not a function",
+                    "TypeError",
+                ));
+            }
+            let target = construct_or_array(this_value, None)?;
+            return with_rooted(&[target, method], || {
+                let iterator = call_value(method, items, &[]);
+                if Value::from_bits(iterator).is_exception() {
+                    return Err(iterator);
+                }
+                if Value::from_bits(iterator).kind() != crisol_value::Kind::Object {
+                    return Err(raise("an iterator must be an object", "TypeError"));
+                }
+                with_rooted(&[iterator], || {
+                    let next = property_of(iterator, "next");
+                    if Value::from_bits(next).is_exception() {
+                        return Err(next);
+                    }
+                    with_rooted(&[next], || {
+                        let mut index = 0usize;
+                        loop {
+                            let Some(value) = step_cached_iterator(iterator, next)? else {
+                                set_length_or_throw(target, index)?;
+                                return Ok(target);
+                            };
+                            let value = if mapping {
+                                let mapped = with_rooted(&[value], || {
+                                    call_value(mapper, this_arg, &[value, index_value(index)])
+                                });
+                                if Value::from_bits(mapped).is_exception() {
+                                    close_after_throw(iterator);
+                                    return Err(mapped);
+                                }
+                                mapped
+                            } else {
+                                value
+                            };
+                            if let Err(thrown) = with_rooted(&[value], || {
+                                create_index_or_throw(target, index, value)
+                            }) {
+                                close_after_throw(iterator);
+                                return Err(thrown);
+                            }
+                            index += 1;
+                        }
+                    })
+                })
             });
         }
-        mapped.to_value().to_bits()
-    })
+        let source = object_receiver(items)?;
+        with_rooted(&[source], || {
+            let length = indexed_length(source)?;
+            let target = construct_or_array(this_value, Some(length))?;
+            with_rooted(&[target], || {
+                for index in 0..length {
+                    let value = indexed_get_checked(source, index)?;
+                    let value = if mapping {
+                        let mapped = with_rooted(&[value], || {
+                            call_value(mapper, this_arg, &[value, index_value(index)])
+                        });
+                        if Value::from_bits(mapped).is_exception() {
+                            return Err(mapped);
+                        }
+                        mapped
+                    } else {
+                        value
+                    };
+                    with_rooted(&[value], || create_index_or_throw(target, index, value))?;
+                }
+                set_length_or_throw(target, length)?;
+                Ok(target)
+            })
+        })
+    }))
+}
+
+/// The object `Array.from` and `Array.of` build into: `Construct(C, «length»)` (or no argument
+/// when `length` is `None`) when `C` is a constructor, and `ArrayCreate` otherwise. Unrooted.
+fn construct_or_array(constructor: u64, length: Option<usize>) -> Result<u64, u64> {
+    if !is_constructor(constructor) || is_intrinsic_array_constructor(constructor) {
+        return array_create(index_as_f64(length.unwrap_or(0)));
+    }
+    let arguments = [index_value(length.unwrap_or(0))];
+    let count = u64::from(length.is_some());
+    // SAFETY: `arguments` holds one readable value and outlives the call.
+    let made = with_rooted(&[constructor], || unsafe {
+        construct_with(constructor, constructor, count, arguments.as_ptr())
+    });
+    if Value::from_bits(made).is_exception() {
+        return Err(made);
+    }
+    if Value::from_bits(made).kind() != crisol_value::Kind::Object {
+        return Err(raise("a constructor must answer an object", "TypeError"));
+    }
+    Ok(made)
 }
 
 /// The name of the accessor `Object.prototype` publishes for the prototype link.
@@ -18108,18 +18227,6 @@ fn element_rule(object: u64, index: usize) -> crisol_value::Attributes {
     at(index + 1)
         .or_else(|| at(0))
         .map_or(ORDINARY_ELEMENT, unpack_attributes)
-}
-
-/// Whether an in-place write to the elements in `start..end` is refused (D-326). A frozen array — or
-/// one with any non-writable element in that range — rejects it, and the in-place methods (`sort`,
-/// `reverse`, `fill`, `copyWithin`) write with the Throw flag, so the method is a `TypeError` rather
-/// than a raw element store that would silently rewrite a frozen array. The fast path is the common
-/// case: an array nobody has restricted has no rule table, so one probe answers and no walk runs.
-fn elements_write_refused(object: u64, start: usize, end: usize) -> bool {
-    if own_property(object, ELEMENT_RULES).is_none() {
-        return false;
-    }
-    (start..end).any(|index| !element_rule(object, index).writable)
 }
 
 /// Records what one element permits, or what every element permits when `index` is `None`.
@@ -18621,7 +18728,8 @@ extern "C" fn array_is_array(
     }
 }
 
-/// `Array.of(…values)`.
+/// `Array.of(…items)` — built by `this` when it is a constructor (`Construct(C, «len»)`), each
+/// item defined with `CreateDataPropertyOrThrow`, then a throwing `length` write.
 extern "C" fn array_of(
     _closure: u64,
     this_value: u64,
@@ -18631,13 +18739,19 @@ extern "C" fn array_of(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        let values: Vec<u64> = (0..argc as usize)
-            // SAFETY: as above.
-            .map(|position| unsafe { argument(argc, argv, position) })
-            .collect();
-        array_of_values(&values)
-    })
+    settle(with_rooted(&live, || {
+        let length = argc as usize;
+        let target = construct_or_array(this_value, Some(length))?;
+        with_rooted(&[target], || {
+            for index in 0..length {
+                // SAFETY: as above.
+                let value = unsafe { argument(argc, argv, index) };
+                create_index_or_throw(target, index, value)?;
+            }
+            set_length_or_throw(target, length)?;
+            Ok(target)
+        })
+    }))
 }
 
 /// One argument of a native call, or `undefined` if it was not passed.
@@ -19791,6 +19905,70 @@ impl Runtime {
             }
         }
 
+        // **`Array.prototype[Symbol.unscopables]`**: a null-prototype object naming, each with
+        // `true`, the methods added since ES5 that a `with (array)` block must not let shadow
+        // outer bindings. Non-writable, non-enumerable, configurable, as the specification has it.
+        if let Some(symbol) = self.global_object(globals.handle(), "Symbol")
+            && let Some(prototype) = ARRAY_PROTOTYPE.with(std::cell::Cell::get)
+        {
+            let named = PropertyKey::new("unscopables");
+            let address = self
+                .heap
+                .shape_of(symbol)
+                .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
+                .and_then(|slot| self.heap.get(symbol, slot.index()))
+                .and_then(|value| value.as_address());
+            if let Some(address) = address {
+                KEY_SYMBOLS.with(|symbols| {
+                    if let Ok(mut entries) = symbols.try_borrow_mut() {
+                        entries.insert(Value::symbol(address).to_bits());
+                    }
+                });
+                let shape = self.shapes.borrow().root();
+                let scope = self.heap.scope();
+                let list = scope.alloc(shape, 0).handle();
+                self.heap.set_prototype(list, None);
+                for name in [
+                    "at",
+                    "copyWithin",
+                    "entries",
+                    "fill",
+                    "find",
+                    "findIndex",
+                    "findLast",
+                    "findLastIndex",
+                    "flat",
+                    "flatMap",
+                    "includes",
+                    "keys",
+                    "toReversed",
+                    "toSorted",
+                    "toSpliced",
+                    "values",
+                ] {
+                    self.define(list, name, Value::TRUE);
+                }
+                let key = PropertyKey::symbol(address, "Symbol.unscopables");
+                self.define_keyed(prototype, &key, list.to_value());
+                let slot = self
+                    .heap
+                    .shape_of(prototype)
+                    .and_then(|shape| self.shapes.borrow().lookup(shape, &key));
+                if let Some(slot) = slot {
+                    self.heap.set_attributes(
+                        prototype,
+                        slot.index(),
+                        crisol_value::Attributes {
+                            writable: false,
+                            enumerable: false,
+                            configurable: true,
+                            accessor: false,
+                        },
+                    );
+                }
+            }
+        }
+
         // `Math`'s constants, which are properties rather than functions and so have no table
         // entry. The object itself already exists: naming a method in `NAMESPACE_NATIVES` is
         // what creates it.
@@ -20501,6 +20679,9 @@ impl Runtime {
         let shape = self.shapes.borrow().root();
         let scope = self.heap.scope();
         let prototype = scope.alloc(shape, 0);
+        // **`Array.prototype` is itself an Array exotic object** of length 0 —
+        // `Array.isArray(Array.prototype)` is true and its `length` is an own `0`.
+        self.heap.make_array(prototype.handle(), 0);
         ARRAY_PROTOTYPE.with(|cell| cell.set(Some(prototype.handle())));
         self.inherit_from_object(prototype.handle());
 
@@ -21031,6 +21212,27 @@ pub unsafe extern "C" fn crisol_property_store(
     {
         return Value::UNDEFINED.to_bits();
     }
+    // **An index past the dense limit is a slot, but it is still an array index**: writing one at or
+    // past `length` grows `length` to index + 1 (recorded, D-329), and a non-writable `length`
+    // refuses the write. `x[2147483648] = 1` makes `x.length` 2147483649.
+    if let Some(index) = canonical_index(&name)
+        && index < u32::MAX as usize
+        && let Some(count) = with_runtime(|runtime| runtime.heap.element_count(handle))
+    {
+        let logical = indexed_length(object).unwrap_or(count);
+        if index >= logical {
+            if own_flag(object, FIXED_LENGTH) || !is_extensible(object) {
+                return Value::UNDEFINED.to_bits();
+            }
+            with_runtime(|runtime| {
+                runtime.define_hidden(
+                    handle,
+                    SPARSE_LENGTH,
+                    Value::number(index_as_f64(index + 1)),
+                );
+            });
+        }
+    }
 
     // **A non-extensible object refuses a property it does not already have.** Silently,
     // outside strict mode — the same rule a non-writable property follows, and the reason
@@ -21334,6 +21536,7 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
         // Bounded rather than "until the chain ends": `a.__proto__ = b; b.__proto__ = a` is a
         // cycle the specification forbids, and nothing has rejected it yet. An unbounded walk
         // would hang inside a property read, which is a far worse failure than a miss.
+        let element_index = canonical_index(&name);
         let mut current = Some(handle);
         for _ in 0..PROTOTYPE_CHAIN_LIMIT {
             let Some(object) = current else { break };
@@ -21352,6 +21555,22 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
                     return Found::Get(value.to_bits());
                 }
                 return Found::Value(value.to_bits());
+            }
+            // **An array on the chain holds its indices as elements**, not slots: an index the
+            // receiver lacks is read from a prototype that is itself an array
+            // (`Object.setPrototypeOf(a, [1, 2])`).
+            if let Some(index) = element_index
+                && let Some(value) = runtime.heap.element(object, index)
+                && !value.is_empty()
+            {
+                return Found::Value(value.to_bits());
+            }
+            // Likewise its `length`, which is derived rather than stored: an object inheriting from
+            // an array (`F.prototype = [1, 2]`) reads the prototype's length.
+            if name == "length"
+                && let Some(count) = runtime.heap.element_count(object)
+            {
+                return Found::Value(Value::number(index_as_f64(count)).to_bits());
             }
             // **`__proto__` is an accessor on `Object.prototype`**, not a property anything
             // stores — so it is answered here, at the point the walk arrives at the object
@@ -21910,58 +22129,425 @@ fn with_new_array<R>(length: usize, body: impl FnOnce(GcRef) -> R) -> R {
     })
 }
 
-/// `ArraySpeciesCreate(originalArray, length)` — the array a species-aware method builds into.
+/// `ArrayCreate(length)` — a fresh array of `length` holes, or the `RangeError` a length past
+/// 2^32 - 1 is. A length past the dense limit is recorded rather than materialised (D-329).
+fn array_create(length: f64) -> Result<u64, u64> {
+    if !(0.0..=f64::from(u32::MAX)).contains(&length) {
+        return Err(raise("invalid array length", "RangeError"));
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "range-checked into 0..=u32::MAX just above"
+    )]
+    let wanted = length as usize;
+    if wanted <= DENSE_ELEMENT_LIMIT {
+        return Ok(with_new_array(wanted, |array| array.to_value().to_bits()));
+    }
+    Ok(with_new_array(0, |array| {
+        resize_array(array.to_value().to_bits(), array, 0, wanted);
+        array.to_value().to_bits()
+    }))
+}
+
+/// Whether `value` is the intrinsic `Array` constructor, which a species lookup may answer with
+/// `ArrayCreate` directly rather than a full `Construct`.
+fn is_intrinsic_array_constructor(value: u64) -> bool {
+    if Value::from_bits(value).kind() != crisol_value::Kind::Object {
+        return false;
+    }
+    let Some(handle) = handle_of(value) else {
+        return false;
+    };
+    let index = with_runtime(|runtime| {
+        runtime
+            .heap
+            .internal(handle, 0)
+            .and_then(|slot| slot.as_number())
+    });
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "there are a handful of built-ins"
+    )]
+    let encoded =
+        -((NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len() + CONSTRUCT_ARRAY)
+            as f64
+            + 1.0);
+    index == Some(encoded)
+}
+
+/// `ArraySpeciesCreate(originalArray, length)` — the object a species-aware method builds into.
 ///
-/// **crisol has no `Array` subclassing** (`class X extends Array` is refused), so a species
-/// that resolves to a real `Array` — which is every non-throwing case — produces an array
-/// indistinguishable from `ArrayCreate(length)`. What this call is *for*, then, is its
-/// observable lookups: reading `originalArray.constructor` and `constructor[@@species]`, either
-/// of which may be a getter that throws, and calling a custom species constructor, which may
-/// throw or may not be a constructor. test262 checks each of those directly, and checks that
-/// they happen *before* the method touches an element.
+/// **The species result is used**, not discarded: a custom `constructor[Symbol.species]` answers
+/// whatever object it likes, and the method fills that object through `CreateDataPropertyOrThrow`
+/// and (for the length-setting methods) a throwing `Set` of its `length`. An ordinary array — no
+/// `constructor` override — takes the `ArrayCreate` path with no `Construct` at all.
 ///
-/// The result is used only to propagate a throw; the caller builds the array it returns with
-/// [`with_new_array`]. A custom species that returns without throwing has its result discarded
-/// — a deviation with no observable consequence while `Array` cannot be subclassed, and
-/// recorded rather than pretended away (D-222).
-fn array_species_create(original: u64, length: usize) -> u64 {
-    // `IsArray(O)` is false → `ArrayCreate`, with no constructor lookup at all.
-    if elements_of(original).is_none() {
-        return with_new_array(length, |array| array.to_value().to_bits());
+/// The answer is **unrooted**: the caller roots it before its next allocation.
+fn species_create(original: u64, length: f64) -> Result<u64, u64> {
+    // `IsArray(O)` is false → `ArrayCreate`, with no constructor lookup at all. A proxy is looked
+    // through, and a revoked one throws.
+    if !is_array_checked(original)? {
+        return array_create(length);
     }
     // **`C` starts as the constructor itself**, not as `undefined`. A non-object, non-nullish
     // constructor — `a.constructor = 1` — is neither replaced by a species (it has none) nor
-    // taken as the default; it falls through to the `IsConstructor` check and throws, which is
-    // what `create-ctor-non-object` requires. Defaulting `C` to `undefined` here quietly used
-    // `Array` instead.
-    let mut c = property_of(original, "constructor");
+    // taken as the default; it falls through to the `IsConstructor` check and throws.
+    let mut c = with_rooted(&[original], || property_of(original, "constructor"));
     if Value::from_bits(c).is_exception() {
-        return c;
+        return Err(c);
     }
     if Value::from_bits(c).kind() == crisol_value::Kind::Object {
         let Some(symbol) = well_known_symbol("species") else {
-            return with_new_array(length, |array| array.to_value().to_bits());
+            return array_create(length);
         };
-        c = crisol_computed_load(c, symbol);
+        c = with_rooted(&[original, c], || crisol_computed_load(c, symbol));
         if Value::from_bits(c).is_exception() {
-            return c;
+            return Err(c);
+        }
+        if Value::from_bits(c).kind() == crisol_value::Kind::Null {
+            c = Value::UNDEFINED.to_bits();
         }
     }
-    let held = Value::from_bits(c);
-    // **`null` and `undefined` both mean the default**, which is `Array` — the one place the
-    // two nullish values are treated alike here.
-    if held.is_undefined() || held.kind() == crisol_value::Kind::Null {
-        return with_new_array(length, |array| array.to_value().to_bits());
+    if Value::from_bits(c).is_undefined() || is_intrinsic_array_constructor(c) {
+        return array_create(length);
     }
     if !is_constructor(c) {
-        return raise("the array species is not a constructor", "TypeError");
+        return Err(raise("the array species is not a constructor", "TypeError"));
     }
-    #[expect(clippy::cast_precision_loss, reason = "a length below 2^32")]
-    let arg = [Value::number(length as f64).to_bits()];
+    let arg = [Value::number(length).to_bits()];
     // SAFETY: `arg` holds exactly one readable value and outlives the call.
-    with_rooted(&[original, c], || unsafe {
+    let made = with_rooted(&[original, c], || unsafe {
         construct_with(c, c, 1, arg.as_ptr())
+    });
+    if Value::from_bits(made).is_exception() {
+        return Err(made);
+    }
+    Ok(made)
+}
+
+/// Whether `object` is an ordinary array whose elements a method may read and write raw: no
+/// proxy, no per-element rules, extensible, a writable `length`, and no length recorded past the
+/// dense part. Holes are still possible and are the caller's to check.
+fn plain_array(object: u64) -> Option<(GcRef, usize)> {
+    let (handle, count) = elements_of(object)?;
+    if proxy_parts(object).is_some()
+        || own_property(object, ELEMENT_RULES).is_some()
+        || !is_extensible(object)
+        || own_flag(object, FIXED_LENGTH)
+        || own_property(object, SPARSE_LENGTH)
+            .and_then(|(_, logical)| logical.as_number())
+            .is_some_and(|logical| logical > wanted_as_f64(count))
+    {
+        return None;
+    }
+    Some((handle, count))
+}
+
+/// [`plain_array`] with every element present — no holes, so no read can reach the prototype
+/// chain and the whole run may be moved raw.
+fn packed_array(object: u64) -> Option<(GcRef, usize)> {
+    let (handle, count) = plain_array(object)?;
+    (0..count)
+        .all(|index| element_present(handle, index))
+        .then_some((handle, count))
+}
+
+thread_local! {
+    /// Shapes known to carry no index-named key — see [`chain_free_of_indices`]. A shape's key set
+    /// never changes (adding a property makes a new shape), so a positive answer stays true.
+    static INDEX_FREE_SHAPES: RefCell<std::collections::HashSet<crisol_value::ShapeId>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+/// Whether nothing on `object`'s prototype chain holds an index-named property — no inherited
+/// element, accessor or setter a write to a fresh index could reach. What lets `push` and
+/// `unshift` grow an array raw; `Array.prototype` with a `"0"` setter takes the full `[[Set]]`.
+fn chain_free_of_indices(object: u64) -> bool {
+    let Some(handle) = handle_of(object) else {
+        return false;
+    };
+    let mut current = with_runtime(|runtime| runtime.heap.prototype_of(handle));
+    for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+        let Some(step) = current else {
+            return true;
+        };
+        if proxy_parts(step.to_value().to_bits()).is_some() {
+            return false;
+        }
+        let free = with_runtime(|runtime| {
+            if runtime
+                .heap
+                .element_count(step)
+                .is_some_and(|count| count > 0)
+            {
+                return false;
+            }
+            let Some(shape) = runtime.heap.shape_of(step) else {
+                return true;
+            };
+            INDEX_FREE_SHAPES.with(|cache| {
+                if cache.borrow().contains(&shape) {
+                    return true;
+                }
+                let free = runtime
+                    .shapes
+                    .borrow()
+                    .properties(shape)
+                    .iter()
+                    .all(|(key, _)| key.is_symbol() || canonical_index(key.as_str()).is_none());
+                if free {
+                    cache.borrow_mut().insert(shape);
+                }
+                free
+            })
+        });
+        if !free {
+            return false;
+        }
+        current = with_runtime(|runtime| runtime.heap.prototype_of(step));
+    }
+    false
+}
+
+/// `CreateDataPropertyOrThrow(target, index, value)`.
+///
+/// The fast path is an ordinary array taking a fresh element; everything else — a species
+/// result that is a plain object, a proxy, a non-extensible or frozen target — goes through
+/// `[[DefineOwnProperty]]`, whose refusal is the `TypeError`.
+fn create_index_or_throw(target: u64, index: usize, value: u64) -> Result<(), u64> {
+    if index <= DENSE_ELEMENT_LIMIT
+        && let Some((handle, count)) = plain_array(target)
+        && ((index < count && element_present(handle, index))
+            || own_property(target, &number_text(index_as_f64(index))).is_none())
+    {
+        with_runtime(|runtime| {
+            runtime
+                .heap
+                .set_element(handle, index, Value::from_bits(value));
+        });
+        return Ok(());
+    }
+    // **The key is the index's canonical string**, as `ToString(𝔽(k))` makes it — a proxy's
+    // `defineProperty` trap compares it with `"0"`, not with `0`.
+    let key = with_rooted(&[target, value], || {
+        new_string(&number_text(index_as_f64(index)))
+    });
+    with_rooted(&[target, value, key], || {
+        let descriptor = crisol_create_object();
+        with_rooted(&[target, value, key, descriptor], || {
+            let Some(handle) = handle_of(descriptor) else {
+                return Ok(());
+            };
+            with_runtime(|runtime| {
+                runtime.define(handle, "value", Value::from_bits(value));
+                runtime.define(handle, "writable", Value::TRUE);
+                runtime.define(handle, "enumerable", Value::TRUE);
+                runtime.define(handle, "configurable", Value::TRUE);
+            });
+            let arguments = [target, key, descriptor];
+            let outcome = object_define_property(0, 0, 0, 3, arguments.as_ptr());
+            if Value::from_bits(outcome).is_exception() {
+                Err(outcome)
+            } else {
+                Ok(())
+            }
+        })
     })
+}
+
+/// What an ordinary `[[Set]]` of a key does, decided by walking the prototype chain.
+enum SetPlan {
+    /// The write answers `false` — the refusal a `Set(O, P, V, true)` turns into a `TypeError`.
+    Refused,
+    /// An accessor (own or inherited) with this setter takes the write.
+    Setter(u64),
+    /// An ordinary store: an own writable data property, or an addition.
+    Store,
+}
+
+/// How `[[Set]]` of `name` on `object` resolves: a non-writable data property (own or inherited)
+/// or an accessor without a setter refuses, an accessor with one calls it, and an absent key is an
+/// addition a non-extensible object (or a non-writable array `length`) refuses. A proxy or typed
+/// array on the chain answers for itself in the store.
+fn set_plan(object: u64, name: &str) -> SetPlan {
+    let key = PropertyKey::new(name);
+    let mut current = object;
+    for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+        if proxy_parts(current).is_some() || is_typed_array(current) {
+            return SetPlan::Store;
+        }
+        let Some(handle) = handle_of(current) else {
+            break;
+        };
+        if let Some((_, attributes)) = derived_own_property(current, name) {
+            return if attributes.writable {
+                SetPlan::Store
+            } else {
+                SetPlan::Refused
+            };
+        }
+        if let Some((slot, value)) = own_property_keyed(current, &key) {
+            let attributes = with_runtime(|runtime| runtime.heap.attributes_of(handle, slot));
+            if attributes.accessor {
+                return match elements_of(value.to_bits()) {
+                    Some((pair, _)) if is_callable(element_at(pair, 1)) => {
+                        SetPlan::Setter(element_at(pair, 1))
+                    }
+                    _ => SetPlan::Refused,
+                };
+            }
+            return if attributes.writable {
+                SetPlan::Store
+            } else {
+                SetPlan::Refused
+            };
+        }
+        match with_runtime(|runtime| runtime.heap.prototype_of(handle)) {
+            Some(prototype) => current = prototype.to_value().to_bits(),
+            None => break,
+        }
+    }
+    let refused = !is_extensible(object)
+        || (elements_of(object).is_some()
+            && own_flag(object, FIXED_LENGTH)
+            && canonical_index(name)
+                .is_some_and(|index| index >= indexed_length(object).unwrap_or(0)));
+    if refused {
+        SetPlan::Refused
+    } else {
+        SetPlan::Store
+    }
+}
+
+/// `Set(object, name, value, true)` — a write whose refusal is a `TypeError`.
+fn set_named_or_throw(object: u64, name: &str, value: u64) -> Result<(), u64> {
+    let outcome = with_rooted(&[object, value], || match set_plan(object, name) {
+        SetPlan::Refused => raise(
+            &format!("cannot assign to read-only property '{name}'"),
+            "TypeError",
+        ),
+        SetPlan::Setter(setter) => call_value(setter, object, &[value]),
+        // SAFETY: `name` is a live Rust string; both values are rooted for the store.
+        SetPlan::Store => unsafe {
+            crisol_property_store(object, name.as_ptr(), name.len() as u64, value)
+        },
+    });
+    if Value::from_bits(outcome).is_exception() {
+        return Err(outcome);
+    }
+    Ok(())
+}
+
+/// `Set(object, index, value, true)`.
+fn set_index_or_throw(object: u64, index: usize, value: u64) -> Result<(), u64> {
+    if let Some((handle, count)) = elements_of(object)
+        && index < count
+        && element_present(handle, index)
+        && proxy_parts(object).is_none()
+        && own_property(object, ELEMENT_RULES).is_none()
+    {
+        with_runtime(|runtime| {
+            runtime
+                .heap
+                .set_element(handle, index, Value::from_bits(value));
+        });
+        return Ok(());
+    }
+    set_named_or_throw(object, &number_text(index_as_f64(index)), value)
+}
+
+/// `DeletePropertyOrThrow(object, index)`.
+fn delete_index_or_throw(object: u64, index: usize) -> Result<(), u64> {
+    let outcome = with_rooted(&[object], || crisol_delete(object, index_value(index)));
+    if Value::from_bits(outcome).is_exception() {
+        return Err(outcome);
+    }
+    if Value::from_bits(outcome).as_boolean() == Some(false) {
+        return Err(raise(
+            "cannot delete a non-configurable property",
+            "TypeError",
+        ));
+    }
+    Ok(())
+}
+
+/// `HasProperty(object, index)`, with a throwing `has` trap propagating.
+fn has_index(object: u64, index: usize) -> Result<bool, u64> {
+    if let Some((array, length)) = elements_of(object)
+        && index < length
+        && element_present(array, index)
+    {
+        return Ok(true);
+    }
+    if handle_of(object).is_none() {
+        return Ok(false);
+    }
+    let answer = with_rooted(&[object], || crisol_in(index_value(index), object));
+    if Value::from_bits(answer).is_exception() {
+        return Err(answer);
+    }
+    Ok(Value::from_bits(answer).as_boolean().unwrap_or(false))
+}
+
+/// `Set(object, "length", length, true)`. An array's length is resized through
+/// `ArraySetLength`, where a non-writable `length` or a non-configurable element stopping a
+/// shrink is the `TypeError`.
+fn set_length_or_throw(object: u64, length: usize) -> Result<(), u64> {
+    if proxy_parts(object).is_none()
+        && let Some((handle, count)) = elements_of(object)
+    {
+        if own_flag(object, FIXED_LENGTH) {
+            return Err(raise(
+                "cannot assign to the non-writable length of an array",
+                "TypeError",
+            ));
+        }
+        if length > u32::MAX as usize {
+            return Err(raise("invalid array length", "RangeError"));
+        }
+        if resize_array(object, handle, count, length) != length {
+            return Err(raise(
+                "cannot delete a non-configurable array element",
+                "TypeError",
+            ));
+        }
+        return Ok(());
+    }
+    set_named_or_throw(object, "length", index_value(length))
+}
+
+/// A `Result` from one of the generic array algorithms, as the value a native answers.
+fn settle(result: Result<u64, u64>) -> u64 {
+    result.unwrap_or_else(|thrown| thrown)
+}
+
+/// `ToIntegerOrInfinity` of an optional argument, or the throw its coercion raised.
+fn integer_or_infinity(value: u64) -> Result<f64, u64> {
+    let number = coerce_number_strict(value)?;
+    if number.is_nan() {
+        return Ok(0.0);
+    }
+    Ok(number.trunc())
+}
+
+/// A relative index already reduced by `ToIntegerOrInfinity`, resolved against `length` the
+/// way `slice`, `splice`, `fill` and friends do: negative counts from the end, and both ends
+/// clamp.
+fn clamp_relative(relative: f64, length: usize) -> usize {
+    let span = index_as_f64(length);
+    let resolved = if relative < 0.0 {
+        (span + relative).max(0.0)
+    } else {
+        relative.min(span)
+    };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped into 0..=length just above"
+    )]
+    let index = resolved as usize;
+    index
 }
 
 /// Reads one element, or `undefined` past the end.
@@ -22044,24 +22630,9 @@ fn relative_index(value: u64, length: usize, fallback: usize) -> Result<usize, u
     if Value::from_bits(value).is_undefined() {
         return Ok(fallback);
     }
-    let number = coerce_number_strict(value)?;
-    if number.is_nan() {
-        return Ok(0);
-    }
-    #[expect(clippy::cast_precision_loss, reason = "lengths are far below 2^53")]
-    let span = length as f64;
-    let resolved = if number < 0.0 {
-        (span + number).max(0.0)
-    } else {
-        number.min(span)
-    };
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "clamped into 0..=length just above"
-    )]
-    let index = resolved as usize;
-    Ok(index)
+    // `ToIntegerOrInfinity` truncates *before* the end-relative arithmetic: `slice(-1.5)` on five
+    // elements starts at 4, not at the 3 that truncating `5 - 1.5` gave.
+    Ok(clamp_relative(integer_or_infinity(value)?, length))
 }
 
 /// How many elements an **array-like** has.
@@ -22409,19 +22980,6 @@ fn coerce_number_strict(bits: u64) -> Result<f64, u64> {
     }
 }
 
-/// Whether an array-like's `length` is one an array could actually have.
-///
-/// **2^32 is not a length**, and a method that builds a result sized by it has to say so rather
-/// than try. `indexed_length` clamps, which is right for walking — it keeps a loop finite — and
-/// wrong for allocating, because the clamped value looks buildable and is not. So the question
-/// is asked separately by the methods that allocate.
-fn indexed_length_is_valid(value: u64) -> bool {
-    if elements_of(value).is_some() {
-        return true;
-    }
-    property_number(value, "length").is_none_or(|length| length < 4_294_967_296.0)
-}
-
 /// The element at `index` of an array-like.
 fn indexed_get(value: u64, index: usize) -> u64 {
     // The fast path is a present dense element. A hole — or an index past the dense part — is a
@@ -22493,52 +23051,6 @@ fn indexed_get_checked(value: u64, index: usize) -> Result<u64, u64> {
     Ok(element)
 }
 
-/// Writes the element at `index` of an array-like.
-///
-/// The counterpart of [`indexed_get`], and it exists for the same reason: **test262 applies
-/// the array methods to anything with a `length`**, and a method that wrote only to real
-/// elements silently did nothing on `Array.prototype.reverse.call({0: 1, 1: 2, length: 2})`.
-///
-/// A real array still takes the element path; the branch costs one test per element, which is
-/// what generality over a plain object costs when the fast case has to stay fast.
-fn indexed_set(value: u64, index: usize, item: u64) {
-    if let Some((array, length)) = elements_of(value)
-        && index < length
-    {
-        with_runtime(|runtime| {
-            runtime
-                .heap
-                .set_element(array, index, Value::from_bits(item));
-        });
-        return;
-    }
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "an index below the clamp in `indexed_length`"
-    )]
-    let key = number_text(index as f64);
-    // SAFETY: `key` is a live Rust string, and `item` is rooted by the caller.
-    unsafe {
-        crisol_property_store(value, key.as_ptr(), key.len() as u64, item);
-    }
-}
-
-/// Removes the element at `index` of an array-like.
-///
-/// **A hole is not `undefined`**, which is the whole reason this is separate from writing one:
-/// `delete` leaves the position absent, and `"0" in a` is how the corpus tells the two apart.
-fn indexed_delete(value: u64, index: usize) {
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "an index below the clamp in `indexed_length`"
-    )]
-    let key = Value::number(index as f64);
-    // The answer is whether the delete was allowed; a method that is removing an element it
-    // has already read has nothing to do with a refusal, and the specification does not look
-    // at it either.
-    let _allowed = crisol_delete(value, key.to_bits());
-}
-
 /// Writes an array-like's `length`.
 ///
 /// A real array's is derived from its elements and cannot be assigned here, so this only has
@@ -22595,18 +23107,45 @@ fn resize_array(object: u64, handle: GcRef, count: usize, wanted: usize) -> usiz
         with_runtime(|runtime| {
             runtime.define_hidden(handle, SPARSE_LENGTH, Value::number(wanted_as_f64(wanted)));
         });
+        drop_named_indices(handle, wanted);
         return wanted;
     }
     // Materialisable: forget any recorded logical length, then grow with holes or shrink the dense part.
     clear_sparse_length(object);
     if wanted < count {
-        truncate_respecting_rules(object, handle, count, wanted)
+        let reached = truncate_respecting_rules(object, handle, count, wanted);
+        drop_named_indices(handle, reached);
+        reached
     } else {
         if wanted > count {
             with_runtime(|runtime| runtime.heap.set_element(handle, wanted - 1, Value::EMPTY));
         }
         wanted
     }
+}
+
+/// Deletes the configurable index-named slots at or above `floor` — the accessor elements an
+/// array keeps as a hole plus a named slot — so a shrinking `length` removes them along with the
+/// dense elements rather than leaving `0 in a` true after `a.length = 0`.
+fn drop_named_indices(handle: GcRef, floor: usize) {
+    with_runtime(|runtime| {
+        let Some(shape) = runtime.heap.shape_of(handle) else {
+            return;
+        };
+        for (key, slot) in runtime.shapes.borrow().properties(shape) {
+            if key.is_symbol()
+                || canonical_index(key.as_str()).is_none_or(|index| index < floor)
+                || runtime.heap.is_deleted(handle, slot.index())
+                || !runtime
+                    .heap
+                    .attributes_of(handle, slot.index())
+                    .configurable
+            {
+                continue;
+            }
+            runtime.heap.set_deleted(handle, slot.index(), true);
+        }
+    });
 }
 
 /// A dense-array length as `f64`, exact for every value a length can take (`<= 2^32 - 1`).
@@ -22618,35 +23157,9 @@ fn wanted_as_f64(length: usize) -> f64 {
     length as f64
 }
 
-fn indexed_set_length(value: u64, length: usize) {
-    if let Some((handle, physical)) = elements_of(value) {
-        // For a dense array the length *is* the element count, so an ordinary write is already done by
-        // the element change itself. The exceptions are the length running past the dense part — a push
-        // whose high index landed in a slot, not the vector — which is recorded (D-329); and a length
-        // falling back within the dense part, which forgets a record it may have carried.
-        if length > physical {
-            with_runtime(|runtime| {
-                runtime.define_hidden(handle, SPARSE_LENGTH, Value::number(wanted_as_f64(length)));
-            });
-        } else {
-            clear_sparse_length(value);
-        }
-        return;
-    }
-    let key = "length";
-    #[expect(clippy::cast_precision_loss, reason = "lengths are far below 2^53")]
-    let count = Value::number(length as f64).to_bits();
-    // SAFETY: `key` is a live Rust string.
-    unsafe {
-        crisol_property_store(value, key.as_ptr(), key.len() as u64, count);
-    }
-}
-
-/// `Array.prototype.map` — a new array of the results.
+/// `Array.prototype.map` — a new object, built through `ArraySpeciesCreate`, of the results.
 ///
-/// The callback gets `(element, index, array)`, which is the specification's signature and not
-/// a convenience: code that passes a method as a callback depends on the extra arguments
-/// arriving, and code that ignores them is unaffected by their presence.
+/// The callback gets `(element, index, array)`, and its `this` is the second argument.
 extern "C" fn array_map(
     _closure: u64,
     this_value: u64,
@@ -22659,67 +23172,41 @@ extern "C" fn array_map(
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        with_rooted(&[receiver], || {
-            // **A length of 2^32 or more is a `RangeError`**, because the result cannot exist.
-            // Walking such a thing is merely slow; building one is four billion allocations,
-            // and that arrived as a killed process rather than an error a program could catch.
-            if !indexed_length_is_valid(receiver) {
-                return raise("invalid array length", "RangeError");
-            }
-            let length = match indexed_length(receiver) {
-                Ok(length) => length,
-                Err(thrown) => return thrown,
-            };
-            // SAFETY: the convention guarantees `argc` readable values at `argv`.
-            let callback = unsafe { argument(argc, argv, 0) };
-            if !is_callable(callback) {
-                return raise("a callback must be a function", "TypeError");
-            }
-            // Before a single element is read, so a throwing species lookup leaves the callback
-            // uncalled — `create-species-poisoned` asserts a call count of zero.
-            let probe = array_species_create(receiver, length);
-            if Value::from_bits(probe).is_exception() {
-                return probe;
-            }
-            // SAFETY: as above.
-            let this_arg = unsafe { argument(argc, argv, 1) };
-            with_new_array(length, |result| {
-                for index in 0..length {
-                    // A hole is preserved, not mapped: the callback is not called and the result
-                    // keeps a hole at the same index (D-282).
-                    if element_is_hole(receiver, index) {
-                        with_runtime(|runtime| {
-                            runtime.heap.set_element(result, index, Value::EMPTY)
-                        });
-                        continue;
-                    }
-                    let element = match indexed_get_checked(receiver, index) {
-                        Ok(element) => element,
-                        Err(thrown) => return thrown,
-                    };
-                    // **The callback's `this` is the second argument, not the array.**
-                    // `[11].map(fn, o)` runs `fn` with `this === o`.
-                    let mapped =
-                        call_value(callback, this_arg, &[element, index_value(index), receiver]);
-                    // A throw from the callback stops the walk and reaches the caller.
-                    if Value::from_bits(mapped).is_exception() {
-                        return mapped;
-                    }
-                    with_runtime(|runtime| {
-                        runtime
-                            .heap
-                            .set_element(result, index, Value::from_bits(mapped))
-                    });
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(receiver);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(receiver)?;
+        // SAFETY: as above.
+        let callback = unsafe { argument(argc, argv, 0) };
+        if !is_callable(callback) {
+            return Err(raise("a callback must be a function", "TypeError"));
+        }
+        // Before a single element is read, so a throwing species lookup leaves the callback
+        // uncalled.
+        let result = species_create(receiver, index_as_f64(length))?;
+        // SAFETY: as above.
+        let this_arg = unsafe { argument(argc, argv, 1) };
+        with_rooted(&[result], || {
+            for index in 0..length {
+                // A hole is preserved, not mapped (D-282).
+                if !has_index(receiver, index)? {
+                    continue;
                 }
-                result.to_value().to_bits()
-            })
+                let element = indexed_get_checked(receiver, index)?;
+                let mapped = with_rooted(&[element], || {
+                    call_value(callback, this_arg, &[element, index_value(index), receiver])
+                });
+                if Value::from_bits(mapped).is_exception() {
+                    return Err(mapped);
+                }
+                with_rooted(&[mapped], || create_index_or_throw(result, index, mapped))?;
+            }
+            Ok(result)
         })
-    })
+    }))
 }
 
-/// `Array.prototype.filter` — the elements the callback keeps.
+/// `Array.prototype.filter` — the elements the callback keeps, in an `ArraySpeciesCreate` result.
 extern "C" fn array_filter(
     _closure: u64,
     this_value: u64,
@@ -22732,61 +23219,40 @@ extern "C" fn array_filter(
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        with_rooted(&[receiver], || {
-            let length = match indexed_length(receiver) {
-                Ok(length) => length,
-                Err(thrown) => return thrown,
-            };
-            // SAFETY: as above.
-            let callback = unsafe { argument(argc, argv, 0) };
-            if !is_callable(callback) {
-                return raise("a callback must be a function", "TypeError");
-            }
-            // Like `map`, before the callback so a throwing species lookup leaves the count at
-            // zero. `filter` species-creates with length zero in the specification; the result
-            // is discarded either way (see `array_species_create`).
-            let probe = array_species_create(receiver, 0);
-            if Value::from_bits(probe).is_exception() {
-                return probe;
-            }
-            // Allocated at full length and shortened after, because the result is rooted
-            // through the whole loop and the count is not known until the end.
-            // SAFETY: as above.
-            let this_arg = unsafe { argument(argc, argv, 1) };
-            with_new_array(length, |result| {
-                let mut kept = 0;
-                for index in 0..length {
-                    // A hole is skipped — never tested, never kept (D-282).
-                    if element_is_hole(receiver, index) {
-                        continue;
-                    }
-                    let element = match indexed_get_checked(receiver, index) {
-                        Ok(element) => element,
-                        Err(thrown) => return thrown,
-                    };
-                    let verdict =
-                        call_value(callback, this_arg, &[element, index_value(index), receiver]);
-                    if Value::from_bits(verdict).is_exception() {
-                        return verdict;
-                    }
-                    if is_truthy(Value::from_bits(verdict)) {
-                        with_runtime(|runtime| {
-                            runtime
-                                .heap
-                                .set_element(result, kept, Value::from_bits(element))
-                        });
-                        kept += 1;
-                    }
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(receiver);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(receiver)?;
+        // SAFETY: as above.
+        let callback = unsafe { argument(argc, argv, 0) };
+        if !is_callable(callback) {
+            return Err(raise("a callback must be a function", "TypeError"));
+        }
+        let result = species_create(receiver, 0.0)?;
+        // SAFETY: as above.
+        let this_arg = unsafe { argument(argc, argv, 1) };
+        with_rooted(&[result], || {
+            let mut kept = 0;
+            for index in 0..length {
+                // A hole is skipped — never tested, never kept (D-282).
+                if !has_index(receiver, index)? {
+                    continue;
                 }
-                // `truncate_elements`, not `make_array`: the latter replaces the elements, so
-                // sizing the result this way discarded everything `filter` had just kept.
-                with_runtime(|runtime| runtime.heap.truncate_elements(result, kept));
-                result.to_value().to_bits()
-            })
+                let element = indexed_get_checked(receiver, index)?;
+                let verdict = with_rooted(&[element], || {
+                    call_value(callback, this_arg, &[element, index_value(index), receiver])
+                });
+                if Value::from_bits(verdict).is_exception() {
+                    return Err(verdict);
+                }
+                if is_truthy(Value::from_bits(verdict)) {
+                    with_rooted(&[element], || create_index_or_throw(result, kept, element))?;
+                    kept += 1;
+                }
+            }
+            Ok(result)
         })
-    })
+    }))
 }
 
 /// `Array.prototype.forEach` — the callback for its effects, and `undefined`.
@@ -22922,20 +23388,6 @@ extern "C" fn array_reduce(
     })
 }
 
-/// **A non-writable `length` makes every length-changing method a `TypeError`** (D-325 corrects the
-/// D-317 over-allowance). `push`, `pop`, `shift`, `unshift`, and `splice` each finish by writing
-/// `length` with the Throw flag — through `[[Set]]`, which returns false for a non-writable property
-/// *whatever the value*, so even a call that would not change the length throws rather than quietly
-/// succeeding: `push()`/`unshift()` with no arguments, `pop()`/`shift()` on an empty array, a no-op
-/// `splice`. (That is `[[Set]]`; the `[[DefineOwnProperty]]` an `a.length = n` assignment uses *does*
-/// keep a same value, which is why those two paths differ.) Raised before anything is touched, so the
-/// array is left whole. Only a real array carries the marker, so array-likes are unaffected.
-fn length_resize_refused(this_value: u64) -> bool {
-    // **A string's `length` is non-writable**, so the final `Set(O, "length", …, true)` every
-    // mutator does on `ToObject(this)` throws — `Array.prototype.push.call("")` is a `TypeError`.
-    own_flag(this_value, FIXED_LENGTH) || wrapped_text(this_value).is_some()
-}
-
 /// `Array.prototype.push` — appends, and answers the new length.
 extern "C" fn array_push(
     _closure: u64,
@@ -22944,42 +23396,50 @@ extern "C" fn array_push(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        let mut at = match indexed_length(this_value) {
-            Ok(length) => length,
-            Err(thrown) => return thrown,
-        };
-        if length_resize_refused(this_value) {
-            return raise(
-                "cannot add to an array with a non-writable length",
-                "TypeError",
-            );
-        }
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let mut at = indexed_length(object)?;
         // `len + argCount > 2^53 - 1` is a `TypeError`, checked before anything is written.
-        #[expect(clippy::cast_precision_loss, reason = "lengths below 2^53")]
-        if at as f64 + argc as f64 > crisol_builtins::MAX_SAFE_INTEGER {
-            return raise("the array-like would grow past 2^53 - 1", "TypeError");
+        if index_as_f64(at) + index_as_f64(argc as usize) > crisol_builtins::MAX_SAFE_INTEGER {
+            return Err(raise(
+                "the array-like would grow past 2^53 - 1",
+                "TypeError",
+            ));
+        }
+        if let Some((array, count)) = plain_array(object)
+            && count == at
+            && at + argc as usize <= DENSE_ELEMENT_LIMIT
+            && chain_free_of_indices(object)
+        {
+            with_runtime(|runtime| {
+                for position in 0..argc as usize {
+                    // SAFETY: as above.
+                    let value = unsafe { argument(argc, argv, position) };
+                    runtime
+                        .heap
+                        .set_element(array, at + position, Value::from_bits(value));
+                }
+            });
+            return Ok(index_value(at + argc as usize));
         }
         for position in 0..argc as usize {
             // SAFETY: as above.
             let value = unsafe { argument(argc, argv, position) };
-            indexed_set(this_value, at, value);
+            set_index_or_throw(object, at, value)?;
             at += 1;
         }
-        // **A new length past 2^32-1 is a `RangeError`** — the final `Set(O, "length", …)` the
-        // specification does, which `ArraySetLength` rejects (D-329). The elements were written first
-        // (above), so they survive the throw, which is the order a program can observe.
-        // Only an Array has that limit; an array-like's `length` goes up to 2^53 - 1.
-        if at > u32::MAX as usize && elements_of(this_value).is_some() {
-            return raise("invalid array length", "RangeError");
-        }
         // **Written back even when nothing was pushed**, which is what `push()` on a frozen
-        // array-like throws on and what the specification's step order requires.
-        indexed_set_length(this_value, at);
-        index_value(at)
-    })
+        // array-like throws on. A new array length past 2^32-1 is the `RangeError` `ArraySetLength`
+        // raises, after the elements were written.
+        set_length_or_throw(object, at)?;
+        Ok(index_value(at))
+    }))
 }
 
 /// `Array.prototype.lastIndexOf`.
@@ -22990,6 +23450,11 @@ extern "C" fn array_last_index_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // `ToObject(this)` first: a primitive receiver is boxed and a nullish one is a `TypeError`.
+    let this_value = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
@@ -23054,6 +23519,11 @@ extern "C" fn array_includes(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // `ToObject(this)` first: a primitive receiver is boxed and a nullish one is a `TypeError`.
+    let this_value = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
@@ -23112,7 +23582,8 @@ extern "C" fn array_includes(
     })
 }
 
-/// `Array.prototype.join`.
+/// `Array.prototype.join` — each element `ToString`ed (`null` and `undefined` as empty), a
+/// throwing getter or conversion propagating.
 extern "C" fn array_join(
     _closure: u64,
     this_value: u64,
@@ -23120,45 +23591,67 @@ extern "C" fn array_join(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let length = match indexed_length(this_value) {
-        Ok(length) => length,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let given = unsafe { argument(argc, argv, 0) };
-    let separator = if Value::from_bits(given).kind() == crisol_value::Kind::Undefined {
-        ",".to_owned()
-    } else {
-        to_text(given).unwrap_or_else(|| ",".to_owned())
-    };
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        // SAFETY: as above.
+        let given = unsafe { argument(argc, argv, 0) };
+        let separator = if Value::from_bits(given).is_undefined() {
+            ",".to_owned()
+        } else {
+            string_argument(given)?
+        };
+        let text = join_elements(object, length, &separator, false)?;
+        Ok(new_string(&text))
+    }))
+}
 
-    // SAFETY: as above.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        let mut out = String::new();
-        for index in 0..length {
-            // **The length comes from the program**, so the result does too — and a walk
-            // that only checks the index would build until it ran out of memory. Checked as
-            // it grows rather than predicted, because each element's text is whatever its
-            // `toString` decides.
-            if out.len() > MAX_STRING_UNITS {
-                return raise("joined string is too long", "RangeError");
-            }
-            if index > 0 {
-                out.push_str(&separator);
-            }
-            let element = Value::from_bits(indexed_get(this_value, index));
-            // **`null` and `undefined` join as empty**, not as their names.
-            if !matches!(
-                element.kind(),
-                crisol_value::Kind::Null | crisol_value::Kind::Undefined
-            ) && let Some(text) = to_text(element.to_bits())
-            {
-                out.push_str(&text);
-            }
+/// The walk `join` and `toLocaleString` share: each element read through `Get`, `null` and
+/// `undefined` as empty, everything else `ToString`ed — or, for `toLocaleString`, its own
+/// `toLocaleString()` called and that `ToString`ed.
+fn join_elements(object: u64, length: usize, separator: &str, locale: bool) -> Result<String, u64> {
+    let mut out = String::new();
+    for index in 0..length {
+        // **The length comes from the program**, so the result is unbounded unless bounded here.
+        if out.len() > MAX_STRING_UNITS {
+            return Err(raise("joined string is too long", "RangeError"));
         }
-        new_string(&out)
-    })
+        if index > 0 {
+            out.push_str(separator);
+        }
+        let element = indexed_get_checked(object, index)?;
+        if Value::from_bits(element).is_nullish() {
+            continue;
+        }
+        let text = if locale {
+            let method = with_rooted(&[element], || {
+                let key = "toLocaleString";
+                // SAFETY: `key` is a live Rust string.
+                unsafe { crisol_property_load(element, key.as_ptr(), key.len() as u64) }
+            });
+            if Value::from_bits(method).is_exception() {
+                return Err(method);
+            }
+            if !is_callable(method) {
+                return Err(raise("toLocaleString is not a function", "TypeError"));
+            }
+            let shown = with_rooted(&[element, method], || call_value(method, element, &[]));
+            if Value::from_bits(shown).is_exception() {
+                return Err(shown);
+            }
+            with_rooted(&[shown], || string_argument(shown))?
+        } else {
+            with_rooted(&[element], || string_argument(element))?
+        };
+        out.push_str(&text);
+    }
+    Ok(out)
 }
 
 /// `Array.prototype.slice`.
@@ -23169,53 +23662,44 @@ extern "C" fn array_slice(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let length = match indexed_length(this_value) {
-        Ok(length) => length,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let start = match relative_index(unsafe { argument(argc, argv, 0) }, length, 0) {
-        Ok(start) => start,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: as above.
-    let end = match relative_index(unsafe { argument(argc, argv, 1) }, length, length) {
-        Ok(end) => end,
-        Err(thrown) => return thrown,
-    };
-    let taken = end.saturating_sub(start);
-
-    // SAFETY: as above.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        // **The species lookup happens before any element is read**, and it can throw — a
-        // constructor or `@@species` getter that does is the whole of `create-species-abrupt`
-        // and its neighbours. Inside `with_rooted` so the discarded probe array's allocation
-        // cannot collect the receiver that is not yet held anywhere else (D-208 territory).
-        let probe = array_species_create(this_value, taken);
-        if Value::from_bits(probe).is_exception() {
-            return probe;
-        }
-        with_new_array(taken, |result| {
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        // SAFETY: as above.
+        let start = relative_index(unsafe { argument(argc, argv, 0) }, length, 0)?;
+        // SAFETY: as above.
+        let end = relative_index(unsafe { argument(argc, argv, 1) }, length, length)?;
+        let taken = end.saturating_sub(start);
+        // **The species lookup happens before any element is read**, and it can throw.
+        let result = species_create(object, index_as_f64(taken))?;
+        with_rooted(&[result], || {
             for offset in 0..taken {
-                // A hole is preserved, not copied as `undefined`: the result starts all holes
-                // (D-286), so skipping the source's hole leaves one here too (D-287).
-                if element_is_hole(this_value, start + offset) {
+                // A hole is preserved, not copied as `undefined` (D-287).
+                if !has_index(object, start + offset)? {
                     continue;
                 }
-                let element = indexed_get(this_value, start + offset);
-                with_runtime(|runtime| {
-                    runtime
-                        .heap
-                        .set_element(result, offset, Value::from_bits(element))
-                });
+                let element = indexed_get_checked(object, start + offset)?;
+                with_rooted(&[element], || {
+                    create_index_or_throw(result, offset, element)
+                })?;
             }
-            result.to_value().to_bits()
+            set_length_or_throw(result, taken)?;
+            Ok(result)
         })
-    })
+    }))
 }
 
 /// `Array.prototype.concat`.
+///
+/// **`IsConcatSpreadable` decides, not `IsArray` alone**: a `Symbol.isConcatSpreadable` property
+/// (read through any getter) overrides, so an array-like can be spread and an array kept whole.
+/// The result is an `ArraySpeciesCreate` of the receiver.
 extern "C" fn array_concat(
     _closure: u64,
     this_value: u64,
@@ -23223,42 +23707,72 @@ extern "C" fn array_concat(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        // **An array argument is spread and anything else appended whole**, which is what makes
-        // `[1].concat([2, 3])` three elements and `[1].concat(2)` two.
-        let mut flattened: Vec<u64> = Vec::new();
-        let mut take = |value: u64| {
-            if let Some((array, length)) = elements_of(value) {
-                for index in 0..length {
-                    // A hole in a spread array stays a hole in the result: push the marker, which
-                    // `array_of_values` turns back into a hole (D-287). A present element is pushed
-                    // as its value.
-                    if element_present(array, index) {
-                        flattened.push(element_at(array, index));
-                    } else {
-                        flattened.push(Value::EMPTY.to_bits());
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let result = species_create(object, 0.0)?;
+        with_rooted(&[result], || {
+            let mut next = 0usize;
+            for position in 0..=argc as usize {
+                let item = if position == 0 {
+                    object
+                } else {
+                    // SAFETY: as above.
+                    unsafe { argument(argc, argv, position - 1) }
+                };
+                if !is_concat_spreadable(item)? {
+                    if index_as_f64(next) >= crisol_builtins::MAX_SAFE_INTEGER {
+                        return Err(raise("the result would grow past 2^53 - 1", "TypeError"));
                     }
+                    create_index_or_throw(result, next, item)?;
+                    next += 1;
+                    continue;
                 }
-            } else {
-                flattened.push(value);
+                let length = indexed_length(item)?;
+                if index_as_f64(next) + index_as_f64(length) > crisol_builtins::MAX_SAFE_INTEGER {
+                    return Err(raise("the result would grow past 2^53 - 1", "TypeError"));
+                }
+                for index in 0..length {
+                    if has_index(item, index)? {
+                        let element = indexed_get_checked(item, index)?;
+                        with_rooted(&[element], || create_index_or_throw(result, next, element))?;
+                    }
+                    next += 1;
+                }
             }
-        };
-        take(this_value);
-        for position in 0..argc as usize {
-            // SAFETY: as above.
-            take(unsafe { argument(argc, argv, position) });
+            set_length_or_throw(result, next)?;
+            Ok(result)
+        })
+    }))
+}
+
+/// `IsConcatSpreadable(value)`.
+fn is_concat_spreadable(value: u64) -> Result<bool, u64> {
+    if Value::from_bits(value).kind() != crisol_value::Kind::Object {
+        return Ok(false);
+    }
+    if let Some(symbol) = well_known_symbol("isConcatSpreadable") {
+        let spreadable = with_rooted(&[value], || crisol_computed_load(value, symbol));
+        if Value::from_bits(spreadable).is_exception() {
+            return Err(spreadable);
         }
-        array_of_values(&flattened)
-    })
+        if !Value::from_bits(spreadable).is_undefined() {
+            return Ok(is_truthy(Value::from_bits(spreadable)));
+        }
+    }
+    is_array_checked(value)
 }
 
 /// `Array.prototype.reverse`, in place.
 ///
-/// **Not just an array.** `Array.prototype.reverse.call({0: 1, 1: 2, length: 2})` reverses
-/// that object's properties, and reading its `length` may throw — which has to reach the
-/// caller rather than be a quiet no-op.
+/// **Presence is mirrored too**: a pair where only one side exists moves the value across and
+/// deletes the other, so holes travel. Lower is read before upper, which is observable when both
+/// are getters.
 extern "C" fn array_reverse(
     _closure: u64,
     this_value: u64,
@@ -23266,43 +23780,77 @@ extern "C" fn array_reverse(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    let length = match walk_length(this_value) {
-        Ok(length) => length,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
-    if elements_write_refused(this_value, 0, length) {
-        return raise(
-            "cannot reverse an array with a non-writable element",
-            "TypeError",
-        );
-    }
-    for index in 0..length / 2 {
-        let mirror = length - 1 - index;
-        // **Lower then upper, which is the specification's order and is observable**: both
-        // may be getters, and which one throws first decides what the program sees.
-        let left = match indexed_get_checked(this_value, index) {
-            Ok(left) => left,
-            Err(thrown) => return thrown,
-        };
-        let right = match with_rooted(&[this_value, left], || {
-            indexed_get_checked(this_value, mirror)
-        }) {
-            Ok(right) => right,
-            Err(thrown) => return thrown,
-        };
-        with_rooted(&[this_value, left, right], || {
-            indexed_set(this_value, index, right);
-            indexed_set(this_value, mirror, left);
-        });
-    }
-    this_value
+    settle(with_rooted(&[object], || {
+        let length = indexed_length(object)?;
+        if let Some((array, count)) = packed_array(object)
+            && count == length
+        {
+            with_runtime(|runtime| {
+                for lower in 0..length / 2 {
+                    let upper = length - 1 - lower;
+                    let low = runtime
+                        .heap
+                        .element(array, lower)
+                        .unwrap_or(Value::UNDEFINED);
+                    let high = runtime
+                        .heap
+                        .element(array, upper)
+                        .unwrap_or(Value::UNDEFINED);
+                    runtime.heap.set_element(array, lower, high);
+                    runtime.heap.set_element(array, upper, low);
+                }
+            });
+            return Ok(object);
+        }
+        for lower in 0..length / 2 {
+            let upper = length - 1 - lower;
+            let lower_exists = has_index(object, lower)?;
+            let lower_value = if lower_exists {
+                indexed_get_checked(object, lower)?
+            } else {
+                Value::UNDEFINED.to_bits()
+            };
+            with_rooted(&[lower_value], || {
+                let upper_exists = has_index(object, upper)?;
+                let upper_value = if upper_exists {
+                    indexed_get_checked(object, upper)?
+                } else {
+                    Value::UNDEFINED.to_bits()
+                };
+                with_rooted(&[upper_value], || {
+                    match (lower_exists, upper_exists) {
+                        (true, true) => {
+                            set_index_or_throw(object, lower, upper_value)?;
+                            set_index_or_throw(object, upper, lower_value)?;
+                        }
+                        (false, true) => {
+                            set_index_or_throw(object, lower, upper_value)?;
+                            delete_index_or_throw(object, upper)?;
+                        }
+                        (true, false) => {
+                            delete_index_or_throw(object, lower)?;
+                            set_index_or_throw(object, upper, lower_value)?;
+                        }
+                        (false, false) => {}
+                    }
+                    Ok::<(), u64>(())
+                })
+            })?;
+        }
+        Ok(object)
+    }))
 }
 
 /// `Array.prototype.pop`.
 ///
 /// **An empty array-like still has its `length` written back**, and that write is what
-/// `Array.prototype.pop.call("")` throws on — a string's `length` is not writable. Returning
-/// early on an empty receiver skipped it and answered `undefined` quietly.
+/// `Array.prototype.pop.call("")` throws on — a string's `length` is not writable. The element is
+/// read, deleted, and only then is the length set, each with the Throw flag, so a getter that
+/// freezes the array mid-pop makes the final write the `TypeError`.
 extern "C" fn array_pop(
     _closure: u64,
     this_value: u64,
@@ -23310,31 +23858,31 @@ extern "C" fn array_pop(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    let length = match indexed_length(this_value) {
-        Ok(length) => length,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
-    if length_resize_refused(this_value) {
-        return raise(
-            "cannot shorten an array with a non-writable length",
-            "TypeError",
-        );
-    }
-    if length == 0 {
-        indexed_set_length(this_value, 0);
-        return Value::UNDEFINED.to_bits();
-    }
-    if let Some((array, count)) = elements_of(this_value) {
-        let last = element_at(array, count - 1);
-        with_runtime(|runtime| runtime.heap.truncate_elements(array, count - 1));
-        return last;
-    }
-    let last = indexed_get(this_value, length - 1);
-    with_rooted(&[this_value, last], || {
-        indexed_delete(this_value, length - 1);
-        indexed_set_length(this_value, length - 1);
-    });
-    last
+    settle(with_rooted(&[object], || {
+        let length = indexed_length(object)?;
+        if length == 0 {
+            set_length_or_throw(object, 0)?;
+            return Ok(Value::UNDEFINED.to_bits());
+        }
+        if let Some((array, count)) = plain_array(object)
+            && count == length
+            && element_present(array, length - 1)
+        {
+            let last = element_at(array, length - 1);
+            with_runtime(|runtime| runtime.heap.truncate_elements(array, length - 1));
+            return Ok(last);
+        }
+        let last = indexed_get_checked(object, length - 1)?;
+        with_rooted(&[last], || {
+            delete_index_or_throw(object, length - 1)?;
+            set_length_or_throw(object, length - 1)?;
+            Ok(last)
+        })
+    }))
 }
 
 /// `Array.prototype.shift`.
@@ -23345,48 +23893,53 @@ extern "C" fn array_shift(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    let length = match indexed_length(this_value) {
-        Ok(length) => length,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
-    if length_resize_refused(this_value) {
-        return raise(
-            "cannot shorten an array with a non-writable length",
-            "TypeError",
-        );
-    }
-    if length == 0 {
-        indexed_set_length(this_value, 0);
-        return Value::UNDEFINED.to_bits();
-    }
-    if let Some((array, count)) = elements_of(this_value) {
-        let first = element_at(array, 0);
-        with_runtime(|runtime| {
-            for index in 1..count {
-                let moved = runtime
-                    .heap
-                    .element(array, index)
-                    .unwrap_or(Value::UNDEFINED);
-                runtime.heap.set_element(array, index - 1, moved);
-            }
-            runtime.heap.truncate_elements(array, count - 1);
-        });
-        return first;
-    }
-    let first = indexed_get(this_value, 0);
-    with_rooted(&[this_value, first], || {
-        for index in 1..length {
-            let Ok(moved) = indexed_get_checked(this_value, index) else {
-                // A getter threw. The move stops here rather than reading past it; the
-                // signal reaches the caller through the value this answers.
-                break;
-            };
-            with_rooted(&[moved], || indexed_set(this_value, index - 1, moved));
+    settle(with_rooted(&[object], || {
+        let length = indexed_length(object)?;
+        if length == 0 {
+            set_length_or_throw(object, 0)?;
+            return Ok(Value::UNDEFINED.to_bits());
         }
-        indexed_delete(this_value, length - 1);
-        indexed_set_length(this_value, length - 1);
-    });
-    first
+        if let Some((array, count)) = packed_array(object)
+            && count == length
+        {
+            let first = element_at(array, 0);
+            with_runtime(|runtime| {
+                for index in 1..count {
+                    let moved = runtime
+                        .heap
+                        .element(array, index)
+                        .unwrap_or(Value::UNDEFINED);
+                    runtime.heap.set_element(array, index - 1, moved);
+                }
+                runtime.heap.truncate_elements(array, count - 1);
+            });
+            return Ok(first);
+        }
+        let first = indexed_get_checked(object, 0)?;
+        with_rooted(&[first], || {
+            for from in 1..length {
+                move_index(object, from, from - 1)?;
+            }
+            delete_index_or_throw(object, length - 1)?;
+            set_length_or_throw(object, length - 1)?;
+            Ok(first)
+        })
+    }))
+}
+
+/// The step `shift`, `unshift`, `splice` and `copyWithin` repeat: if `from` is present its value
+/// is written to `to`, and if it is not, `to` is deleted — so a hole moves as a hole.
+fn move_index(object: u64, from: usize, to: usize) -> Result<(), u64> {
+    if has_index(object, from)? {
+        let value = indexed_get_checked(object, from)?;
+        with_rooted(&[value], || set_index_or_throw(object, to, value))
+    } else {
+        delete_index_or_throw(object, to)
+    }
 }
 
 /// `Array.prototype.unshift`.
@@ -23397,64 +23950,65 @@ extern "C" fn array_unshift(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let length = match indexed_length(this_value) {
-        Ok(length) => length,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
-    let added = argc as usize;
-    if length_resize_refused(this_value) {
-        return raise(
-            "cannot grow an array with a non-writable length",
-            "TypeError",
-        );
-    }
-    if added == 0 {
-        // **Still written back.** `unshift()` with nothing sets `length` to what it already
-        // was, and on a receiver that refuses the write that is where it throws.
-        indexed_set_length(this_value, length);
-        return index_value(length);
-    }
-    if let Some((array, count)) = elements_of(this_value) {
-        with_runtime(|runtime| {
-            // Grown first, then moved from the back, so nothing is overwritten before it has
-            // moved.
-            runtime
-                .heap
-                .set_element(array, count + added - 1, Value::UNDEFINED);
-            for index in (0..count).rev() {
-                let moved = runtime
-                    .heap
-                    .element(array, index)
-                    .unwrap_or(Value::UNDEFINED);
-                runtime.heap.set_element(array, index + added, moved);
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        let added = argc as usize;
+        if added > 0 {
+            if index_as_f64(length) + index_as_f64(added) > crisol_builtins::MAX_SAFE_INTEGER {
+                return Err(raise(
+                    "the array-like would grow past 2^53 - 1",
+                    "TypeError",
+                ));
+            }
+            if let Some((array, count)) = packed_array(object)
+                && count == length
+                && length + added <= DENSE_ELEMENT_LIMIT
+                && chain_free_of_indices(object)
+            {
+                with_runtime(|runtime| {
+                    // Grown first, then moved from the back, so nothing is overwritten before it
+                    // has moved.
+                    runtime
+                        .heap
+                        .set_element(array, count + added - 1, Value::UNDEFINED);
+                    for index in (0..count).rev() {
+                        let moved = runtime
+                            .heap
+                            .element(array, index)
+                            .unwrap_or(Value::UNDEFINED);
+                        runtime.heap.set_element(array, index + added, moved);
+                    }
+                    for position in 0..added {
+                        // SAFETY: as above.
+                        let value = unsafe { argument(argc, argv, position) };
+                        runtime
+                            .heap
+                            .set_element(array, position, Value::from_bits(value));
+                    }
+                });
+                return Ok(index_value(length + added));
+            }
+            for from in (0..length).rev() {
+                move_index(object, from, from + added)?;
             }
             for position in 0..added {
-                // SAFETY: the convention guarantees `argc` readable values at `argv`.
+                // SAFETY: as above.
                 let value = unsafe { argument(argc, argv, position) };
-                runtime
-                    .heap
-                    .set_element(array, position, Value::from_bits(value));
+                set_index_or_throw(object, position, value)?;
             }
-        });
-        return index_value(count + added);
-    }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        for index in (0..length).rev() {
-            let Ok(moved) = indexed_get_checked(this_value, index) else {
-                break;
-            };
-            with_rooted(&[moved], || indexed_set(this_value, index + added, moved));
         }
-        for position in 0..added {
-            // SAFETY: as above.
-            let value = unsafe { argument(argc, argv, position) };
-            indexed_set(this_value, position, value);
-        }
-        indexed_set_length(this_value, length + added);
-    });
-    index_value(length + added)
+        // **Still written back** when nothing was added: `unshift()` sets `length` to what it
+        // already was, and a receiver that refuses the write throws there.
+        set_length_or_throw(object, length + added)?;
+        Ok(index_value(length + added))
+    }))
 }
 
 /// `find` and `findIndex`, which differ only in what they answer with.
@@ -23623,34 +24177,26 @@ extern "C" fn array_fill(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let length = match indexed_length(this_value) {
-        Ok(length) => length,
+    let object = match object_receiver(this_value) {
+        Ok(object) => object,
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let value = unsafe { argument(argc, argv, 0) };
-    // SAFETY: as above.
-    let start = match relative_index(unsafe { argument(argc, argv, 1) }, length, 0) {
-        Ok(start) => start,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: as above.
-    let end = match relative_index(unsafe { argument(argc, argv, 2) }, length, length) {
-        Ok(end) => end,
-        Err(thrown) => return thrown,
-    };
-    if elements_write_refused(this_value, start, end) {
-        return raise(
-            "cannot fill an array with a non-writable element",
-            "TypeError",
-        );
-    }
-    with_rooted(&[this_value, value], || {
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(object);
+    settle(with_rooted(&live, || {
+        let length = indexed_length(object)?;
+        // SAFETY: as above.
+        let value = unsafe { argument(argc, argv, 0) };
+        // SAFETY: as above.
+        let start = relative_index(unsafe { argument(argc, argv, 1) }, length, 0)?;
+        // SAFETY: as above.
+        let end = relative_index(unsafe { argument(argc, argv, 2) }, length, length)?;
         for index in start..end {
-            indexed_set(this_value, index, value);
+            set_index_or_throw(object, index, value)?;
         }
-    });
-    this_value
+        Ok(object)
+    }))
 }
 
 /// `Array.prototype.indexOf`, by `===` on numbers and by identity otherwise.
@@ -23697,6 +24243,11 @@ extern "C" fn array_index_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // `ToObject(this)` first: a primitive receiver is boxed and a nullish one is a `TypeError`.
+    let this_value = match object_receiver(this_value) {
+        Ok(object) => object,
+        Err(thrown) => return thrown,
+    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
@@ -24830,8 +25381,16 @@ pub extern "C" fn crisol_delete(object: u64, key: u64) -> u64 {
         let configurable = element_rule(object, index).configurable;
         let handled = with_runtime(|runtime| {
             let count = runtime.heap.element_count(handle)?;
-            if index >= count {
-                return Some(true);
+            // **A hole or an index past the dense part is not an element**, but it may still be a
+            // named slot — an accessor element is stored as a hole plus a slot, and an index past
+            // the dense limit is a slot outright — so the named walk below decides it.
+            if index >= count
+                || runtime
+                    .heap
+                    .element(handle, index)
+                    .is_none_or(|v| v.is_empty())
+            {
+                return None;
             }
             if !configurable {
                 // **Non-configurable answers `false`**, as a sealed named property does.
@@ -30159,10 +30718,25 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
             proxy_has(target, handler, &name)
         });
     }
+    // **An index spelled as text is the same key** — `"0" in [1]` is `true`, and a proxy's `has`
+    // trap forwarding `Reflect.has(target, "0")` reaches here with the string.
+    let index = as_index(Value::from_bits(key)).or_else(|| {
+        (Value::from_bits(key).kind() == crisol_value::Kind::String)
+            .then(|| text_of(key))
+            .flatten()
+            .and_then(|text| canonical_index(&text))
+    });
+    // A typed array's integer indices are its elements: present exactly below its length.
+    if let Some(index) = index
+        && is_typed_array(object)
+    {
+        return boolean(typed_array_parts(object).is_some_and(|(_, _, length, _)| index < length))
+            .to_bits();
+    }
     // A present element answers `true` straight away; a hole or an out-of-range index falls
     // through to the general own-and-prototype walk, which finds neither and answers `false` —
     // so `0 in [0, , 2]` is `true` but `1 in [0, , 2]` is `false` (D-282).
-    if let Some(index) = as_index(Value::from_bits(key))
+    if let Some(index) = index
         && let Some((array, length)) = elements_of(object)
         && index < length
         && element_present(array, index)
@@ -30175,7 +30749,7 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
     // the wrapper as `__primitive`), not stored as slots, so the ordinary name walk below would miss
     // them. Gated on the wrapper's primitive being a string, so a boxed number or a plain object does
     // not match.
-    if let Some(index) = as_index(Value::from_bits(key))
+    if let Some(index) = index
         && let Some((_, primitive)) = own_property(object, STRING_PRIMITIVE)
         && let Some(text) = text_of(primitive.to_bits())
         && index < text.encode_utf16().count()
@@ -30208,6 +30782,14 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
     let mut current = object;
     for _ in 0..PROTOTYPE_CHAIN_LIMIT {
         if own_property(current, &name).is_some() {
+            return Value::TRUE.to_bits();
+        }
+        // An array further up the chain holds its indices as elements, not slots.
+        if let Some(index) = index
+            && let Some((array, length)) = elements_of(current)
+            && index < length
+            && element_present(array, index)
+        {
             return Value::TRUE.to_bits();
         }
         let Some(handle) = handle_of(current) else {

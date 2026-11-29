@@ -1652,6 +1652,101 @@ fn reflect_symbol_error_and_promise_try_details() {
     );
 }
 
+/// The generic `Array.prototype` algorithms per the specification: `ToObject(this)`, the species
+/// result actually used, `IsConcatSpreadable`, throwing `Set`/`Delete`/length writes in spec order,
+/// holes read through `Get` by the copying methods, and a comparator throw that stops the sort.
+#[test]
+fn array_prototype_generic_algorithms_follow_the_specification() {
+    check(
+        "array-flatmap-primitive-this",
+        "var r = Array.prototype.flatMap.call(true, function (x) { return x; }); \
+         return Array.isArray(r) + ',' + r.length;",
+        "true,0",
+    );
+    check(
+        "array-species-result-used",
+        "var a = [1, 2]; a.constructor = {}; \
+         a.constructor[Symbol.species] = function (n) { this.n = n; }; \
+         var r = a.map(function (x) { return x * 2; }); \
+         return r.n + ',' + r[0] + ',' + r[1] + ',' + Array.isArray(r);",
+        "2,2,4,false",
+    );
+    check(
+        "array-concat-spreadable",
+        "var o = { length: 2, 0: 'x', 1: 'y' }; o[Symbol.isConcatSpreadable] = true; \
+         var b = [3]; b[Symbol.isConcatSpreadable] = false; \
+         var r = [1].concat(o, b); return r.length + ':' + r[1] + r[2] + ',' + (r[3] === b);",
+        "4:xy,true",
+    );
+    check(
+        "array-pop-frozen-in-getter",
+        "var a = new Array(1); \
+         Object.defineProperty(Array.prototype, '0', { configurable: true, get: function () { Object.freeze(a); } }); \
+         var t; try { a.pop(); t = 'no'; } catch (e) { t = e.name; } \
+         delete Array.prototype[0]; return t + a.length;",
+        "TypeError1",
+    );
+    check(
+        "array-push-inherited-setter",
+        "var a = [], seen = 0; \
+         Object.defineProperty(Array.prototype, '0', { configurable: true, set: function (v) { seen = v; } }); \
+         a.push(7); var r = seen + ',' + a.hasOwnProperty(0) + ',' + a.length; \
+         delete Array.prototype[0]; return r;",
+        "7,false,1",
+    );
+    check(
+        "array-copying-methods-read-holes",
+        "Array.prototype[1] = 'p'; var x = [0, , 2]; \
+         var r = [x.toSorted().join(), x.toReversed().join(), x.with(0, 9).join(), \
+                  x.toSpliced(0, 1).join()].join('|'); \
+         delete Array.prototype[1]; return r;",
+        "0,2,p|2,p,0|9,p,2|p,2",
+    );
+    check(
+        "array-sort-holes-and-throw",
+        "var a = [3, undefined, , 1]; a.sort(); \
+         var n = 0; try { [3, 2, 1].sort(function () { n++; throw 1; }); } catch (e) {} \
+         return a.join() + ',' + a.length + ',' + (3 in a) + ',' + n;",
+        "1,3,,,4,false,1",
+    );
+    check(
+        "array-splice-generic",
+        "var o = { 0: 'a', 1: 'b', 2: 'c', length: 3 }; \
+         var r = Array.prototype.splice.call(o, 0, 1, 'x', 'y'); \
+         return r.join() + '|' + o.length + o[0] + o[1] + o[2] + o[3] + '|' + [1, 2, 3].slice(-1.5);",
+        "a|4xybc|3",
+    );
+    check(
+        "array-string-index-in",
+        "var p = new Proxy([1], { has: function (t, k) { return Reflect.has(t, k); } }); \
+         return ('0' in [1]) + ',' + (0 in p) + ',' + (0 in new Int8Array(1)) + ',' + \
+                (0 in Object.create([5])) + Object.create([5])[0];",
+        "true,true,true,true5",
+    );
+    check(
+        "array-from-of-constructor",
+        "function C(n) { this.made = n; } \
+         var a = Array.of.call(C, 1, 2), b = Array.from.call(C, { length: 1, 0: 'z' }); \
+         var c = Array.from(new Set([4, 5]), function (v, i) { return v + i; }); \
+         return a.made + ',' + a.length + a[1] + ',' + b.made + b[0] + ',' + c.join();",
+        "2,22,1z,4,6",
+    );
+    check(
+        "array-unscopables",
+        "var u = Array.prototype[Symbol.unscopables]; \
+         return (Object.getPrototypeOf(u) === null) + ',' + u.flat + u.toSorted + ',' + \
+                Object.getOwnPropertyDescriptor(Array.prototype, Symbol.unscopables).writable;",
+        "true,truetrue,false",
+    );
+    check(
+        "array-length-shrink-drops-accessor",
+        "var a = ['a', 'b']; \
+         Object.defineProperty(a, 0, { get: function () { a.length = 0; return 'a'; } }); \
+         a.reverse(); return (0 in a) + ',' + (1 in a) + ',' + a[1];",
+        "false,true,a",
+    );
+}
+
 /// `@@match` on a global pattern propagates a throwing `Get(result, "0")` instead of treating the
 /// exception as an empty match and looping for ever (`g-get-result-err`).
 #[test]
@@ -10589,9 +10684,8 @@ fn the_array_constructor_refuses_an_impossible_length() {
 
 /// **A sparse index becomes a named property rather than four billion slots.** Elements are a
 /// dense `Vec`, so `a[4294967294] = 2` — a legal array index — asks for every slot below it as
-/// well. The value is still stored and still readable by the same key; what it is not is an
-/// element, so `length` does not count it. That is wrong, and wrong in a way a test can report
-/// rather than a way that kills the process.
+/// well. The value is still stored and still readable by the same key; it is not an element, but
+/// it is still an array index, so `length` grows to cover it (recorded, not materialised).
 #[test]
 fn a_sparse_index_does_not_exhaust_memory() {
     check(
@@ -10602,7 +10696,7 @@ fn a_sparse_index_does_not_exhaust_memory() {
     check(
         "sparse-length",
         "let a = [0, 1]; a[4294967294] = 2; return a.length;",
-        "2",
+        "4294967295",
     );
     check(
         "sparse-survives",
