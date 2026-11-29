@@ -438,6 +438,14 @@ fn format_number(number: f64) -> String {
     out
 }
 
+/// `QuoteJSONString` — `text` as a JSON string literal, quotes included.
+#[must_use]
+pub fn quote_json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    write_string(&mut out, text);
+    out
+}
+
 /// Escapes a string the way `JSON.stringify` does.
 fn write_string(out: &mut String, text: &str) {
     out.push('"');

@@ -9624,3 +9624,31 @@ non-configurable) and each built-in constructor's `prototype` is `{ !writable, !
 
 `delete a[i]` truncated the array when `i` was the last index (shrinking `length`) and otherwise wrote `undefined`, so the
 element stayed own; it now writes a hole (`Value::EMPTY`, D-286) and leaves `length` alone.
+
+## D-376
+
+**`JSON` follows the specification's walk; `Number` conversion and formatting are spec-exact.**
+
+Status: Accepted
+
+`JSON.stringify` built a Rust JSON tree and printed it, which hid the observable protocol. It now emits text directly
+through a `JsonSerializer` (`SerializeJSONProperty`/`Object`/`Array`): every `Get`, `toJSON` (asked of BigInts too, via
+`GetV`), replacer call and wrapper coercion (`ToNumber`/`ToString` on `Number`/`String` objects) happens in order; arrays —
+including proxies of arrays, via a new spec `IsArray` (`is_array_checked`, also behind `Array.isArray`) — use
+`LengthOfArrayLike`; the replacer array coerces numbers and wrappers and dedupes; `space` objects unwrap; BigInt is a
+`TypeError`; the top-level wrapper is defined, not assigned. `JSON.rawJSON`/`JSON.isRawJSON` are added (a frozen
+null-prototype object branded `[[IsRawJSON]]`, written verbatim). `JSON.parse` takes `ToString(text)` with propagation
+and its reviver walk uses `IsArray`, `LengthOfArrayLike`, a throwing `[[Delete]]`, and `CreateDataProperty` (a refusal is
+silent, a proxy trap's throw is not). JSON slice: 97 → 149 of 165.
+
+`number_text` is now `Number::toString`: both zeroes are `"0"` (`String(-0)` was `"-0"`), and the exponent form is used
+outside `1e-6 ≤ |x| < 1e21`. `StringToNumber` is the spec grammar (`0x`/`0o`/`0b`, exact `Infinity`, JS whitespace) rather
+than Rust's `f64::from_str`, which took `inf`/`nan` in any case. `toFixed`/`toExponential`/`toPrecision` round **half-up on
+the double's exact expansion** (Rust rounds half-even), render `-0` as `0`, and coerce with `ToIntegerOrInfinity`;
+`toString(radix)` writes fraction digits and rejects `NaN`/`±∞` radices. `Number.prototype`/`Boolean.prototype` carry
+`+0`/`false`; `new Number()` with no argument wraps `0`; only `new` brands the receiver; `Number(1n)` converts;
+`Number.MIN_VALUE` is `5e-324`; `Number.parseFloat === parseFloat`. Number slice: 241 → 337 of 340.
+
+Eleven acceptance cases shared a scratch-directory name with another, so parallel runs deleted each other's half-linked
+binary (an intermittent `ld: cannot open output file` on CI); they are renamed and `acceptance_case_names_are_unique`
+guards it.

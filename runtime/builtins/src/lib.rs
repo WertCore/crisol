@@ -37,7 +37,7 @@ pub use date::{
 pub use descriptor::{Entry, PartialDescriptor, Property, Rejected, validate_and_apply};
 pub use error::{ErrorKind, JsError};
 pub use iterator::{AsyncStepIterator, Step, StepIterator, collect, read_step, take};
-pub use json::{Json, ParseError, parse, stringify};
+pub use json::{Json, ParseError, parse, quote_json_string, stringify};
 pub use object::{Got, ObjectId, OrdinaryObject, Realm, Setting};
 pub use promise::{Agent, Outcome, PromiseId, Reaction, State};
 pub use proxy::{Proxy, ProxyError, Target, Trap};

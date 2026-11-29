@@ -1470,6 +1470,79 @@ fn regexp_duplicate_named_groups() {
     );
 }
 
+/// `JSON.stringify` follows the specification's walk: proxies of arrays serialize as arrays, wrappers
+/// unwrap, `space` objects unwrap, replacer arrays coerce numbers, BigInt throws, `rawJSON` is written
+/// verbatim, and the top-level wrapper is defined rather than assigned.
+#[test]
+fn json_stringify_follows_the_specification() {
+    check(
+        "json-stringify-spec",
+        "var p = new Proxy([1, [2]], {}); \
+         var out = [JSON.stringify(p), JSON.stringify(new Number(3)), JSON.stringify({a: 1}, null, new String('--')), \
+                    JSON.stringify({1: 'x', 2: 'y'}, [1, new String('2')]), JSON.stringify([-0, 1e21]), \
+                    JSON.stringify({r: JSON.rawJSON('1e1000')}), JSON.isRawJSON(JSON.rawJSON('1'))]; \
+         try { JSON.stringify(1n); out.push('no'); } catch (e) { out.push(e.constructor.name); } \
+         return out.join(' | ');",
+        "[1,[2]] | 3 | {\n--\"a\": 1\n} | {\"1\":\"x\",\"2\":\"y\"} | [0,1e+21] | {\"r\":1e1000} | true | TypeError",
+    );
+}
+
+/// `JSON.parse` coerces its text with `ToString` (a throwing one propagates), and the reviver walk
+/// defines rather than assigns, deleting on `undefined`.
+#[test]
+fn json_parse_reviver_and_coercion() {
+    check(
+        "json-parse-spec",
+        "var seen = []; \
+         var r = JSON.parse('[1, {\"a\": 2}]', function (k, v) { seen.push(k); return v === 2 ? undefined : v; }); \
+         var out = [JSON.stringify(r), seen.join(','), 1 / JSON.parse('-0'), JSON.parse(-0)]; \
+         try { JSON.parse({ toString: function () { throw new RangeError('t'); } }); } \
+         catch (e) { out.push(e.constructor.name); } \
+         return out.join(' | ');",
+        "[1,{}] | 0,a,1, | -Infinity | 0 | RangeError",
+    );
+}
+
+/// `Number::toString`: both zeroes are `"0"`, and the exponent form takes over outside
+/// `1e-6 <= |x| < 1e21`.
+#[test]
+fn number_to_string_follows_the_specification() {
+    check(
+        "number-to-string",
+        "return [String(-0), String(1e21), String(1e-7), String(123.456), String(0.000001), \
+                 String(1.5e300), String(-2e-10), String(2 ** 53), String(0.1 + 0.2)].join(' ');",
+        "0 1e+21 1e-7 123.456 0.000001 1.5e+300 -2e-10 9007199254740992 0.30000000000000004",
+    );
+}
+
+/// `Number.prototype.toFixed`/`toExponential`/`toPrecision` round exact ties up, render `-0` as `0`,
+/// and coerce their argument with `ToIntegerOrInfinity`; `toString(radix)` writes fractions.
+#[test]
+fn number_formatting_methods_follow_the_specification() {
+    check(
+        "number-formatting",
+        "return [(2.5).toFixed(0), (1.25).toFixed(1), (-0).toFixed(2), (1.005).toFixed(2), \
+                 (0.000001).toFixed(7), (1e21).toFixed(2), (25).toExponential(0), (-0).toExponential(), \
+                 (123456).toExponential(2), (-0).toPrecision(2), (123.456).toPrecision(4), \
+                 (1e21).toPrecision(3), (0.5).toString(2), (1).toFixed(-0.1)].join(' ');",
+        "3 1.3 0.00 1.00 0.0000010 1e+21 3e+1 0e+0 1.23e+5 0.0 123.5 1.00e+21 0.1 1",
+    );
+}
+
+/// `StringToNumber` takes `0x`/`0o`/`0b`, `Infinity` spelled exactly, and nothing else; `Number`
+/// converts a BigInt; `Number.prototype` is a Number object holding `+0`.
+#[test]
+fn number_conversion_follows_the_specification() {
+    check(
+        "number-conversion",
+        "return [Number('0x1f'), Number('0b101'), Number('0o17'), Number('INFINITY'), \
+                 Number('-Infinity'), Number(' 12 '), Number('1e'), Number('.5'), Number(1n), \
+                 Number.prototype.toString(), Object.prototype.toString.call(Number.prototype), \
+                 String(new Number()), Number.parseFloat === parseFloat, Number.MIN_VALUE / 2].join(' ');",
+        "31 5 15 NaN -Infinity 12 NaN 0.5 1 0 [object Number] 0 true 0",
+    );
+}
+
 /// `@@match` on a global pattern propagates a throwing `Get(result, "0")` instead of treating the
 /// exception as an empty match and looping for ever (`g-get-result-err`).
 #[test]
@@ -6755,7 +6828,7 @@ fn a_string_method_asks_the_pattern() {
     );
     // A global match collects the text of every one, and `null` rather than an empty array.
     check(
-        "symbol-match-global",
+        "symbol-match-global-b",
         "return /[0-9]/g[Symbol.match](\"a1b2\").join(\",\");",
         "1,2",
     );
@@ -7528,7 +7601,7 @@ fn a_string_replacement_expands_its_dollar_patterns() {
 #[test]
 fn replace_all_refuses_a_non_global_pattern() {
     check(
-        "replaceall-nonglobal",
+        "replaceall-nonglobal-b",
         "let r = \"\"; try { \"aa\".replaceAll(/a/, \"b\"); } catch (e) { r = e.name; } return r;",
         "TypeError",
     );
@@ -9543,7 +9616,11 @@ fn entries_and_from_entries_are_inverses() {
         "2",
     );
     check("entries-pair", "return Object.entries({a: 1})[0][0];", "a");
-    check("entries-value", "return Object.entries({a: 1})[0][1];", "1");
+    check(
+        "entries-value-b",
+        "return Object.entries({a: 1})[0][1];",
+        "1",
+    );
     check(
         "from-entries",
         "return Object.fromEntries([[\"a\", 1], [\"b\", 2]]).b;",
@@ -10069,7 +10146,7 @@ fn a_string_wrapper_is_indexed() {
 #[test]
 fn index_of_finds_a_string() {
     check(
-        "indexof-string",
+        "indexof-string-b",
         "return [\"a\", \"b\"].indexOf(\"b\");",
         "1",
     );
@@ -11000,17 +11077,17 @@ fn the_class_tag_names_the_class() {
         "[object String]",
     );
     check(
-        "tag-null",
+        "tag-null-b",
         "return Object.prototype.toString.call(null);",
         "[object Null]",
     );
     check(
-        "tag-undefined",
+        "tag-undefined-b",
         "return Object.prototype.toString.call(undefined);",
         "[object Undefined]",
     );
     check(
-        "tag-array",
+        "tag-array-b",
         "return Object.prototype.toString.call([]);",
         "[object Array]",
     );
@@ -12211,7 +12288,7 @@ fn a_namespace_is_not_a_function() {
     check("typeof-json", "return typeof JSON;", "object");
     check("typeof-reflect", "return typeof Reflect;", "object");
     // The two that are both, which is why this cannot simply be "a namespace is not callable".
-    check("typeof-object", "return typeof Object;", "function");
+    check("typeof-object-b", "return typeof Object;", "function");
     check("typeof-array", "return typeof Array;", "function");
     // Their methods are still reachable, which is what the namespaces exist for.
     check("math-still-works", "return Math.max(1, 2);", "2");
@@ -13497,7 +13574,7 @@ fn a_proxy_traps_the_reflective_operations() {
     );
     // A definition that does not take is an error, unlike `Reflect.defineProperty`.
     check(
-        "proxy-define-refused",
+        "proxy-define-refused-b",
         "let p = new Proxy({}, {defineProperty: function () { return false; }}); \
          try { Object.defineProperty(p, \"z\", {value: 1}); return \"no\"; } \
          catch (e) { return e.name; }",
@@ -14853,7 +14930,7 @@ fn fresh_array_of_length_is_holes() {
         "true,false,4",
     );
     check(
-        "length-truncate",
+        "length-truncate-b",
         "var a = [1, 2, 3]; a.length = 1; return a.length + ',' + a[0];",
         "1,1",
     );
@@ -15047,7 +15124,7 @@ fn loops_survive_a_suspension_in_the_body() {
         "6\n0",
     );
     check(
-        "for-await-over-async-generator",
+        "for-await-over-async-generator-b",
         "async function* g() { yield 1; yield 2; yield 3; } async function f() { var s = 0; for await (const x of g()) { s += x; } return s; } f().then(print); return 0;",
         "6\n0",
     );
@@ -15280,5 +15357,32 @@ fn a_function_has_length_and_name() {
         "anonymous-function-empty-name",
         "return '[' + (function () {}).name + '],[' + (() => 0).name + ']';",
         "[],[]",
+    );
+}
+
+/// **Every acceptance case has its own name.** The name is the scratch directory under the temp
+/// dir, and the cases run in parallel: two sharing one deleted each other's half-linked binary, which
+/// surfaced as an intermittent `ld: cannot open output file` on CI.
+#[test]
+fn acceptance_case_names_are_unique() {
+    let source = include_str!("build.rs");
+    let mut seen = std::collections::HashSet::new();
+    let mut duplicates = Vec::new();
+    for (at, _) in source.match_indices("check(") {
+        let rest = source[at + "check(".len()..].trim_start();
+        let Some(rest) = rest.strip_prefix('"') else {
+            continue;
+        };
+        let Some(end) = rest.find('"') else {
+            continue;
+        };
+        let name = &rest[..end];
+        if !seen.insert(name.to_owned()) {
+            duplicates.push(name.to_owned());
+        }
+    }
+    assert!(
+        duplicates.is_empty(),
+        "duplicate acceptance case names: {duplicates:?}"
     );
 }

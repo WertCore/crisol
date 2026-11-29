@@ -107,14 +107,9 @@ fn to_number(bits: u64) -> f64 {
         crisol_value::Kind::Number => value.as_number().unwrap_or(f64::NAN),
         // **An empty or all-whitespace string is `0`, not `NaN`** — `+"" === 0` — which is the
         // one case a plain `parse` gets wrong, because Rust rejects an empty string.
-        crisol_value::Kind::String => text_of(bits).map_or(f64::NAN, |text| {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                0.0
-            } else {
-                trimmed.parse().unwrap_or(f64::NAN)
-            }
-        }),
+        crisol_value::Kind::String => {
+            text_of(bits).map_or(f64::NAN, |text| string_to_number(&text))
+        }
         crisol_value::Kind::Boolean => {
             if value.as_boolean().unwrap_or(false) {
                 1.0
@@ -128,6 +123,98 @@ fn to_number(bits: u64) -> f64 {
         // An object needs `ToPrimitive`, which calls user code.
         _ => f64::NAN,
     }
+}
+
+/// Whether `ch` is JavaScript `WhiteSpace` or `LineTerminator` — what `StringToNumber` trims.
+/// Unlike Rust's `char::is_whitespace`, this includes U+FEFF and excludes U+0085.
+const fn is_js_trim_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | ' ' | '\u{a0}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+                | '\u{feff}'
+    )
+}
+
+/// `StringToNumber` (§7.1.4.1.1). **Only the `StringNumericLiteral` grammar**: whitespace-trimmed;
+/// empty is `0`; `0x`/`0o`/`0b` integers (unsigned); `Infinity` with an optional sign, spelled exactly;
+/// otherwise a decimal literal with optional sign, fraction and exponent. Rust's `f64::from_str`
+/// accepted `inf`, `INFINITY` and `nan` in any case and rejected the prefixed forms, so
+/// `Number("INFINITY")` was `Infinity` and `Number("0x10")` was `NaN`.
+fn string_to_number(text: &str) -> f64 {
+    let trimmed = text.trim_matches(is_js_trim_space);
+    if trimmed.is_empty() {
+        return 0.0;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 2 && bytes[0] == b'0' {
+        let radix = match bytes[1] {
+            b'x' | b'X' => 16,
+            b'o' | b'O' => 8,
+            b'b' | b'B' => 2,
+            _ => 0,
+        };
+        if radix != 0 {
+            let mut value = 0.0_f64;
+            for ch in trimmed[2..].chars() {
+                let Some(digit) = ch.to_digit(radix) else {
+                    return f64::NAN;
+                };
+                value = value * f64::from(radix) + f64::from(digit);
+            }
+            return value;
+        }
+    }
+    let (sign, unsigned) = match bytes[0] {
+        b'+' => (1.0, &trimmed[1..]),
+        b'-' => (-1.0, &trimmed[1..]),
+        _ => (1.0, trimmed),
+    };
+    if unsigned == "Infinity" {
+        return sign * f64::INFINITY;
+    }
+    // StrUnsignedDecimalLiteral: digits [. digits] [e[+-]digits], or . digits [exponent].
+    let mut chars = unsigned.chars().peekable();
+    let mut digits = 0;
+    while chars.peek().is_some_and(char::is_ascii_digit) {
+        chars.next();
+        digits += 1;
+    }
+    if chars.peek() == Some(&'.') {
+        chars.next();
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return f64::NAN;
+    }
+    if matches!(chars.peek(), Some('e' | 'E')) {
+        chars.next();
+        if matches!(chars.peek(), Some('+' | '-')) {
+            chars.next();
+        }
+        let mut exponent_digits = 0;
+        while chars.peek().is_some_and(char::is_ascii_digit) {
+            chars.next();
+            exponent_digits += 1;
+        }
+        if exponent_digits == 0 {
+            return f64::NAN;
+        }
+    }
+    if chars.next().is_some() {
+        return f64::NAN;
+    }
+    unsigned
+        .parse::<f64>()
+        .map_or(f64::NAN, |magnitude| sign * magnitude)
 }
 
 fn from_number(number: f64) -> u64 {
@@ -2242,6 +2329,8 @@ const SYMBOL_DESCRIPTION: &str = "description";
 /// them, mirroring how the iterator internals are held.
 const REGEXP_ORIGINAL_SOURCE: &str = "[[OriginalSource]]";
 const REGEXP_ORIGINAL_FLAGS: &str = "[[OriginalFlags]]";
+/// The `[[IsRawJSON]]` brand `JSON.rawJSON` puts on its result.
+const JSON_RAW_BRAND: &str = "[[IsRawJSON]]";
 
 /// `Symbol(description)`.
 ///
@@ -2406,6 +2495,72 @@ fn require_number(this_value: u64) -> Result<f64, u64> {
     Err(raise("this is not a Number", "TypeError"))
 }
 
+/// `ToIntegerOrInfinity(argument)` — `NaN` is `0`, `±∞` stay, everything else truncates; a throwing
+/// coercion, a symbol or a BigInt is the `Err`.
+fn to_integer_or_infinity(argument: u64) -> Result<f64, u64> {
+    if Value::from_bits(argument).is_bigint() {
+        return Err(raise(
+            "a BigInt cannot be converted to a number",
+            "TypeError",
+        ));
+    }
+    let number = with_rooted(&[argument], || coerce_number(argument))?;
+    Ok(if number.is_nan() {
+        0.0
+    } else {
+        number.trunc() + 0.0
+    })
+}
+
+/// The exact decimal expansion of a finite, positive `x`, rounded **half-up** to `count` significant
+/// digits: the digits and the decimal exponent of the first one (`x ≈ d.ddd × 10^exponent`).
+///
+/// `toFixed`/`toExponential`/`toPrecision` pick "the larger n" on an exact tie, which is half-up on
+/// the double's exact value — Rust's `{:.N}`/`{:.Ne}` round half-to-even, so `(2.5).toFixed(0)` came
+/// out `"2"` and `(1.25).toFixed(1)` `"1.2"`. A double's exact expansion is at most 767 significant
+/// digits, so 800 places captures it exactly.
+fn round_significant(x: f64, count: usize) -> (Vec<u8>, i32) {
+    let exact = format!("{x:.800e}");
+    let (mantissa, exponent) = exact.split_once('e').unwrap_or((&exact, "0"));
+    let mut exponent: i32 = exponent.parse().unwrap_or(0);
+    let all: Vec<u8> = mantissa
+        .bytes()
+        .filter(u8::is_ascii_digit)
+        .map(|digit| digit - b'0')
+        .collect();
+    let mut digits: Vec<u8> = all.iter().copied().take(count).collect();
+    while digits.len() < count {
+        digits.push(0);
+    }
+    if all.get(count).is_some_and(|&next| next >= 5) {
+        // Round up, carrying.
+        let mut at = count;
+        loop {
+            if at == 0 {
+                digits.insert(0, 1);
+                digits.truncate(count);
+                exponent += 1;
+                break;
+            }
+            at -= 1;
+            if digits[at] == 9 {
+                digits[at] = 0;
+            } else {
+                digits[at] += 1;
+                break;
+            }
+        }
+    }
+    (digits, exponent)
+}
+
+fn digits_text(digits: &[u8]) -> String {
+    digits
+        .iter()
+        .map(|digit| char::from(b'0' + digit))
+        .collect()
+}
+
 /// `Number.prototype.toString(radix)`.
 extern "C" fn number_to_text(
     _closure: u64,
@@ -2419,45 +2574,81 @@ extern "C" fn number_to_text(
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let radix = to_number(unsafe { argument(argc, argv, 0) });
-    if !radix.is_finite() || radix == 10.0 {
+    let radix_arg = unsafe { argument(argc, argv, 0) };
+    // `undefined` is ten; anything else is `ToIntegerOrInfinity`'d and must land in 2..=36 — so
+    // `NaN` (zero) and the infinities are a `RangeError`, not base ten.
+    let radix = if Value::from_bits(radix_arg).is_undefined() {
+        10.0
+    } else {
+        match to_integer_or_infinity(radix_arg) {
+            Ok(radix) => radix,
+            Err(thrown) => return thrown,
+        }
+    };
+    if !(2.0..=36.0).contains(&radix) {
+        return raise("radix must be between 2 and 36", "RangeError");
+    }
+    if radix == 10.0 || !value.is_finite() {
         return new_string(&number_text(value));
     }
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "checked finite, and rejected below unless 2..=36"
+        reason = "range-checked into 2..=36"
     )]
     let radix = radix as u32;
-    if !(2..=36).contains(&radix) {
-        return raise("radix must be between 2 and 36", "RangeError");
-    }
-    if !value.is_finite() {
-        return new_string(&number_text(value));
-    }
+    new_string(&number_in_radix(value, radix))
+}
 
-    // **Whole part only.** A fraction in another radix is a longer story than this needs, and
-    // truncating quietly would be worse than saying so here.
+/// `value` written in `radix` (2..=36, not 10): the whole part exactly, then up to 52 fraction
+/// digits — enough to name every bit of a double's mantissa — with trailing zeros dropped.
+fn number_in_radix(value: f64, radix: u32) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
+    }
     let negative = value < 0.0;
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "the fractional part is deliberately dropped"
-    )]
-    let mut whole = value.abs().trunc() as i64;
-    let mut digits = Vec::new();
-    if whole == 0 {
-        digits.push(b'0');
+    let magnitude = value.abs();
+    let mut whole = magnitude.trunc();
+    let mut fraction = magnitude - whole;
+    let base = f64::from(radix);
+    let mut whole_digits = Vec::new();
+    if whole == 0.0 {
+        whole_digits.push('0');
     }
-    while whole > 0 {
-        let digit = u32::try_from(whole % i64::from(radix)).unwrap_or(0);
-        digits.push(char::from_digit(digit, radix).unwrap_or('0') as u8);
-        whole /= i64::from(radix);
+    while whole >= 1.0 {
+        let digit = (whole % base) as u32;
+        whole_digits.push(char::from_digit(digit, radix).unwrap_or('0'));
+        whole = (whole / base).trunc();
     }
+    whole_digits.reverse();
+    let mut out = String::new();
     if negative {
-        digits.push(b'-');
+        out.push('-');
     }
-    digits.reverse();
-    new_string(&String::from_utf8_lossy(&digits))
+    out.extend(whole_digits);
+    if fraction > 0.0 {
+        out.push('.');
+        let mut produced = 0;
+        while fraction > 0.0 && produced < 52 {
+            fraction *= base;
+            let digit = fraction.trunc();
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a single digit below the radix"
+            )]
+            out.push(char::from_digit(digit as u32, radix).unwrap_or('0'));
+            fraction -= digit;
+            produced += 1;
+        }
+        while out.ends_with('0') {
+            out.pop();
+        }
+        if out.ends_with('.') {
+            out.pop();
+        }
+    }
+    out
 }
 
 /// `Number.prototype.valueOf`.
@@ -2474,7 +2665,7 @@ extern "C" fn number_value_of(
     }
 }
 
-/// `Number.prototype.toFixed(digits)`.
+/// `Number.prototype.toFixed(fractionDigits)` (§21.1.3.3).
 extern "C" fn number_to_fixed(
     _closure: u64,
     this_value: u64,
@@ -2487,10 +2678,15 @@ extern "C" fn number_to_fixed(
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let digits = to_number(unsafe { argument(argc, argv, 0) });
-    let digits = if digits.is_finite() { digits } else { 0.0 };
+    let digits = match to_integer_or_infinity(unsafe { argument(argc, argv, 0) }) {
+        Ok(digits) => digits,
+        Err(thrown) => return thrown,
+    };
     if !(0.0..=100.0).contains(&digits) {
         return raise("digits must be between 0 and 100", "RangeError");
+    }
+    if !value.is_finite() || value.abs() >= 1e21 {
+        return new_string(&number_text(value));
     }
     #[expect(
         clippy::cast_possible_truncation,
@@ -2498,30 +2694,61 @@ extern "C" fn number_to_fixed(
         reason = "range-checked immediately above"
     )]
     let places = digits as usize;
-    if !value.is_finite() {
-        return new_string(&number_text(value));
-    }
-    new_string(&format!("{value:.places$}"))
-}
-
-/// Rewrites Rust's exponential form into JavaScript's: Rust writes `1.5e4` and `1.5e-4`, JS writes
-/// `1.5e+4` and `1.5e-4` — a `+` on a non-negative exponent is the only difference.
-fn jsify_exponent(rust_exponential: &str) -> String {
-    match rust_exponential.rfind('e') {
-        Some(at) => {
-            let mantissa = &rust_exponential[..at];
-            let exponent = &rust_exponential[at + 1..];
-            if exponent.starts_with('-') {
-                format!("{mantissa}e{exponent}")
+    let sign = if value < 0.0 { "-" } else { "" };
+    let magnitude = value.abs();
+    // The integer n with n / 10^f closest to x (ties up), written with f fraction digits.
+    let n_digits: Vec<u8> = if magnitude == 0.0 {
+        vec![0]
+    } else {
+        // The exact expansion's leading digit and decimal exponent (not the shortest round-trip
+        // digits, which can round up across a power of ten).
+        let exact = format!("{magnitude:.800e}");
+        let (mantissa, exponent) = exact.split_once('e').unwrap_or((&exact, "0"));
+        let exponent: i32 = exponent.parse().unwrap_or(0);
+        let count = exponent + 1 + i32::try_from(places).unwrap_or(0);
+        if count < 0 {
+            vec![0]
+        } else if count == 0 {
+            // x · 10^f lies in [0.1, 1): it rounds to 1 exactly when it is at least one half.
+            if mantissa
+                .as_bytes()
+                .first()
+                .is_some_and(|&first| first >= b'5')
+            {
+                vec![1]
             } else {
-                format!("{mantissa}e+{exponent}")
+                vec![0]
             }
+        } else {
+            #[expect(clippy::cast_sign_loss, reason = "count > 0 here")]
+            let (mut digits, rounded_exponent) = round_significant(magnitude, count as usize);
+            if rounded_exponent > exponent {
+                digits.push(0);
+            }
+            digits
         }
-        None => rust_exponential.to_owned(),
+    };
+    let mut text = digits_text(&n_digits);
+    if places > 0 {
+        if text.len() <= places {
+            text = format!("{}{text}", "0".repeat(places + 1 - text.len()));
+        }
+        let split = text.len() - places;
+        text = format!("{}.{}", &text[..split], &text[split..]);
+    }
+    new_string(&format!("{sign}{text}"))
+}
+
+/// `e` written the way JavaScript does: `e+N` / `e-N`.
+fn exponent_text(exponent: i32) -> String {
+    if exponent < 0 {
+        format!("e-{}", -exponent)
+    } else {
+        format!("e+{exponent}")
     }
 }
 
-/// `Number.prototype.toExponential(fractionDigits)`.
+/// `Number.prototype.toExponential(fractionDigits)` (§21.1.3.2).
 extern "C" fn number_to_exponential(
     _closure: u64,
     this_value: u64,
@@ -2535,9 +2762,10 @@ extern "C" fn number_to_exponential(
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let argument = unsafe { argument(argc, argv, 0) };
-    // `ToIntegerOrInfinity`: `NaN` becomes zero, an infinity stays one to fail the range check.
-    let digits = to_number(argument);
-    let digits = if digits.is_nan() { 0.0 } else { digits.trunc() };
+    let digits = match to_integer_or_infinity(argument) {
+        Ok(digits) => digits,
+        Err(thrown) => return thrown,
+    };
     // **A non-finite value answers its `toString` before the range is checked**, exactly as the
     // specification orders the two steps.
     if !value.is_finite() {
@@ -2546,23 +2774,53 @@ extern "C" fn number_to_exponential(
     if !(0.0..=100.0).contains(&digits) {
         return raise("fraction digits must be between 0 and 100", "RangeError");
     }
-    let raw = if Value::from_bits(argument).is_undefined() {
-        // As many digits as it takes to name the value, which Rust's default exponential gives.
-        format!("{value:e}")
+    let sign = if value < 0.0 { "-" } else { "" };
+    let magnitude = value.abs();
+    let (digit_list, exponent) = if magnitude == 0.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "range-checked into 0..=100"
+        )]
+        let count = if Value::from_bits(argument).is_undefined() {
+            1
+        } else {
+            digits as usize + 1
+        };
+        (vec![0; count], 0)
+    } else if Value::from_bits(argument).is_undefined() {
+        // As many digits as it takes to name the value: the shortest round-trip ones.
+        let shortest = format!("{magnitude:e}");
+        let (mantissa, exponent) = shortest.split_once('e').unwrap_or((&shortest, "0"));
+        (
+            mantissa
+                .bytes()
+                .filter(u8::is_ascii_digit)
+                .map(|digit| digit - b'0')
+                .collect(),
+            exponent.parse().unwrap_or(0),
+        )
     } else {
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
-            reason = "range-checked into 0..=100 just above"
+            reason = "range-checked into 0..=100"
         )]
-        let places = digits as usize;
-        format!("{value:.places$e}")
+        let count = digits as usize + 1;
+        round_significant(magnitude, count)
     };
-    new_string(&jsify_exponent(&raw))
+    let text = digits_text(&digit_list);
+    let (first, rest) = text.split_at(1);
+    let mantissa = if rest.is_empty() {
+        first.to_owned()
+    } else {
+        format!("{first}.{rest}")
+    };
+    new_string(&format!("{sign}{mantissa}{}", exponent_text(exponent)))
 }
 
-/// `Number.prototype.toPrecision(precision)` — `precision` significant digits, in fixed notation
-/// when the exponent is small and exponential otherwise, as the specification chooses between them.
+/// `Number.prototype.toPrecision(precision)` (§21.1.3.5) — `precision` significant digits, in fixed
+/// notation when the exponent is small and exponential otherwise.
 extern "C" fn number_to_precision(
     _closure: u64,
     this_value: u64,
@@ -2580,11 +2838,9 @@ extern "C" fn number_to_precision(
     if Value::from_bits(argument).is_undefined() {
         return new_string(&number_text(value));
     }
-    let precision = to_number(argument);
-    let precision = if precision.is_nan() {
-        0.0
-    } else {
-        precision.trunc()
+    let precision = match to_integer_or_infinity(argument) {
+        Ok(precision) => precision,
+        Err(thrown) => return thrown,
     };
     if !value.is_finite() {
         return new_string(&number_text(value));
@@ -2598,24 +2854,36 @@ extern "C" fn number_to_precision(
         reason = "range-checked into 1..=100 just above"
     )]
     let significant = precision as usize;
-    // Rounding to `significant` digits in exponential form also yields the decimal exponent `e`,
-    // which decides between the two notations: exponential when `e < -6` or `e >= significant`,
-    // fixed otherwise — the specification's own split.
-    let exponential = format!("{value:.*e}", significant - 1);
-    let exponent = exponential
-        .rfind('e')
-        .and_then(|at| exponential[at + 1..].parse::<i32>().ok())
-        .unwrap_or(0);
+    let sign = if value < 0.0 { "-" } else { "" };
+    let magnitude = value.abs();
+    let (digit_list, exponent) = if magnitude == 0.0 {
+        (vec![0; significant], 0)
+    } else {
+        round_significant(magnitude, significant)
+    };
+    let text = digits_text(&digit_list);
     let significant_i32 = i32::try_from(significant).unwrap_or(i32::MAX);
     if exponent < -6 || exponent >= significant_i32 {
-        return new_string(&jsify_exponent(&exponential));
+        let (first, rest) = text.split_at(1);
+        let mantissa = if rest.is_empty() {
+            first.to_owned()
+        } else {
+            format!("{first}.{rest}")
+        };
+        return new_string(&format!("{sign}{mantissa}{}", exponent_text(exponent)));
     }
-    #[expect(
-        clippy::cast_sign_loss,
-        reason = "the difference is clamped to be non-negative just here"
-    )]
-    let fraction = (significant_i32 - 1 - exponent).max(0) as usize;
-    new_string(&format!("{value:.fraction$}"))
+    let body = if exponent == significant_i32 - 1 {
+        text
+    } else if exponent >= 0 {
+        #[expect(clippy::cast_sign_loss, reason = "exponent >= 0")]
+        let (whole, fraction) = text.split_at(exponent as usize + 1);
+        format!("{whole}.{fraction}")
+    } else {
+        #[expect(clippy::cast_sign_loss, reason = "exponent < 0")]
+        let zeros = "0".repeat((-exponent - 1) as usize);
+        format!("0.{zeros}{text}")
+    };
+    new_string(&format!("{sign}{body}"))
 }
 
 /// The boolean a receiver stands for.
@@ -6282,20 +6550,31 @@ extern "C" fn to_string_global(
 extern "C" fn to_number_global(
     _closure: u64,
     this_value: u64,
-    _new_target: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    // `Number()` with no argument is `0`, not `NaN`.
-    if argc == 0 {
-        return Value::number(0.0).to_bits();
-    }
-    // A `new Number(…)` wrapper records what it wraps, so its methods have a value to read
-    // rather than coercing the wrapper and recursing (D-146).
-    let number = to_number(value);
-    if let Some(handle) = handle_of(this_value) {
+    // `Number()` with no argument is `0`, not `NaN`; otherwise `ToNumeric` — a BigInt converts to
+    // its Number value (`Number(1n)` is `1`), and a throwing `valueOf`/`toString` or a symbol is the
+    // answer rather than `NaN`.
+    let number = if argc == 0 {
+        0.0
+    } else if let Some(big) = bigint_of(value) {
+        big.to_f64().unwrap_or(f64::NAN)
+    } else {
+        match with_rooted(&[value, this_value], || coerce_number(value)) {
+            Ok(number) => number,
+            Err(thrown) => return thrown,
+        }
+    };
+    // **Only `new Number(…)` makes a wrapper** — it records what it wraps on the receiver `new`
+    // allocated, so its methods have a value to read (D-146). A plain call (`Number.call(o, 5)`)
+    // must not brand whatever `this` happened to be.
+    if !Value::from_bits(new_target).is_undefined()
+        && let Some(handle) = handle_of(this_value)
+    {
         with_runtime(|runtime| {
             runtime.define_hidden(handle, STRING_PRIMITIVE, Value::number(number));
         });
@@ -6550,7 +6829,7 @@ extern "C" fn bigint_to_locale_string(
 extern "C" fn to_boolean_global(
     _closure: u64,
     this_value: u64,
-    _new_target: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
@@ -6560,8 +6839,10 @@ extern "C" fn to_boolean_global(
     // A `new Boolean(…)` wrapper records what it wraps, as the number and string ones do —
     // **as a boolean**, not as one or zero. Stored as a number it was indistinguishable from a
     // `Number` wrapper, which is the only thing `Object.prototype.toString` has to tell them
-    // apart by.
-    if let Some(handle) = handle_of(this_value) {
+    // apart by. Only under `new`: a plain `Boolean.call(o, 1)` must not brand `o`.
+    if !Value::from_bits(new_target).is_undefined()
+        && let Some(handle) = handle_of(this_value)
+    {
         with_runtime(|runtime| {
             runtime.define_hidden(handle, STRING_PRIMITIVE, Value::from_bits(truth));
         });
@@ -6706,6 +6987,8 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Function.prototype", "call", 1),
     ("JSON", "parse", 2),
     ("JSON", "stringify", 3),
+    ("JSON", "rawJSON", 1),
+    ("JSON", "isRawJSON", 1),
     ("Map.prototype", "clear", 0),
     ("Map.prototype", "delete", 1),
     ("Map.prototype", "forEach", 1),
@@ -6754,6 +7037,8 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Number", "parseFloat", 1),
     ("Number", "parseInt", 2),
     ("Number.prototype", "toFixed", 1),
+    ("Number.prototype", "toExponential", 1),
+    ("Number.prototype", "toPrecision", 1),
     ("Number.prototype", "toLocaleString", 0),
     ("Number.prototype", "toString", 1),
     ("Number.prototype", "valueOf", 0),
@@ -13878,6 +14163,8 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("String", "raw", string_raw),
     ("JSON", "parse", json_parse),
     ("JSON", "stringify", json_stringify),
+    ("JSON", "rawJSON", json_raw_json),
+    ("JSON", "isRawJSON", json_is_raw_json),
     ("Object", "getOwnPropertyDescriptor", object_own_descriptor),
     ("Object", "values", object_values),
     ("Object", "create", object_create),
@@ -14841,7 +15128,6 @@ extern "C" fn object_define_property(
             });
             return target;
         }
-
         let outcome = define_keyed_ignoring_writability(handle, &property, stored);
         if Value::from_bits(outcome).is_exception() {
             return outcome;
@@ -15229,6 +15515,7 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     // A RegExp's matcher slots: `Object.getOwnPropertyNames(/a/)` is `["lastIndex"]`.
     REGEXP_ORIGINAL_SOURCE,
     REGEXP_ORIGINAL_FLAGS,
+    JSON_RAW_BRAND,
 ];
 
 /// Whether `name` is one of this engine's stand-ins for an internal slot.
@@ -16775,9 +17062,11 @@ extern "C" fn array_is_array(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    let is = handle_of(value)
-        .is_some_and(|handle| with_runtime(|runtime| runtime.heap.element_count(handle).is_some()));
-    if is { Value::TRUE } else { Value::FALSE }.to_bits()
+    // `IsArray`: a proxy answers for its target, and a revoked one throws.
+    match is_array_checked(value) {
+        Ok(is) => boolean(is).to_bits(),
+        Err(thrown) => thrown,
+    }
 }
 
 /// `Array.of(…values)`.
@@ -17851,7 +18140,9 @@ impl Runtime {
                 ("MAX_SAFE_INTEGER", crisol_builtins::MAX_SAFE_INTEGER),
                 ("MIN_SAFE_INTEGER", -crisol_builtins::MAX_SAFE_INTEGER),
                 ("MAX_VALUE", f64::MAX),
-                ("MIN_VALUE", f64::MIN_POSITIVE),
+                // The smallest positive *denormal*, `5e-324` — not `f64::MIN_POSITIVE`, the smallest
+                // normal (`2.2e-308`), which made `Number.MIN_VALUE / 2` a non-zero number.
+                ("MIN_VALUE", 5e-324),
                 ("EPSILON", f64::EPSILON),
                 ("POSITIVE_INFINITY", f64::INFINITY),
                 ("NEGATIVE_INFINITY", f64::NEG_INFINITY),
@@ -17892,6 +18183,34 @@ impl Runtime {
     /// listed fifty-odd names, `for (k in this)` walked them, `NaN = 1` stuck, and every
     /// `<Constructor>/prop-desc` case failed on `enumerable`.
     fn settle_global_attributes(&self, globals: GcRef) {
+        // `Number.prototype` is itself a Number object whose `[[NumberData]]` is `+0`, and
+        // `Boolean.prototype` a Boolean object holding `false` — so `Number.prototype.toString()` is
+        // `"0"` and `Object.prototype.toString.call(Number.prototype)` is `"[object Number]"`.
+        if let Some(prototype) = NUMBER_PROTOTYPE.with(std::cell::Cell::get) {
+            self.define_hidden(prototype, STRING_PRIMITIVE, Value::number(0.0));
+        }
+        if let Some(prototype) = BOOLEAN_PROTOTYPE.with(std::cell::Cell::get) {
+            self.define_hidden(prototype, STRING_PRIMITIVE, Value::FALSE);
+        }
+        // **`Number.parseFloat`/`Number.parseInt` are the global functions themselves**
+        // (`Number.parseFloat === parseFloat`), not look-alikes built from the same native.
+        let lookup = |object: GcRef, name: &str| {
+            let key = PropertyKey::new(name);
+            self.heap
+                .shape_of(object)
+                .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
+                .map(|slot| slot.index())
+        };
+        if let Some(number) = self.global_object(globals, "Number") {
+            for name in ["parseFloat", "parseInt"] {
+                if let (Some(global_slot), Some(number_slot)) =
+                    (lookup(globals, name), lookup(number, name))
+                    && let Some(function) = self.heap.get(globals, global_slot)
+                {
+                    self.heap.set(number, number_slot, function);
+                }
+            }
+        }
         let Some(shape) = self.heap.shape_of(globals) else {
             return;
         };
@@ -21780,11 +22099,44 @@ fn number_text(number: f64) -> String {
         }
         .to_owned();
     }
-    // Whole numbers print without a decimal point, as JavaScript does — `1`, not `1.0`.
-    if number.fract() == 0.0 && number.abs() < 1e21 {
-        return format!("{number:.0}");
+    // `Number::toString` (§6.1.6.1.20): **both zeroes are `"0"`** — `format!("{:.0}", -0.0)` gave
+    // `"-0"`, so `String(-0)` and `JSON.stringify(-0)` were wrong — and the exponent form takes over
+    // outside `1e-6 ≤ |x| < 1e21` (`1e21` is `"1e+21"`, `1e-7` is `"1e-7"`), which Rust's `{}` never
+    // uses. The digits are Rust's shortest round-trip ones, the same digits the specification's
+    // "k as small as possible" asks for.
+    if number == 0.0 {
+        return "0".to_owned();
     }
-    format!("{number}")
+    let sign = if number < 0.0 { "-" } else { "" };
+    let scientific = format!("{:e}", number.abs());
+    let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
+    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
+    let exponent: i32 = exponent.parse().unwrap_or(0);
+    let k = i32::try_from(digits.len()).unwrap_or(i32::MAX);
+    let n = exponent + 1;
+    let body = if k <= n && n <= 21 {
+        #[expect(clippy::cast_sign_loss, reason = "n >= k here")]
+        let zeros = "0".repeat((n - k) as usize);
+        format!("{digits}{zeros}")
+    } else if 0 < n && n <= 21 {
+        #[expect(clippy::cast_sign_loss, reason = "0 < n here")]
+        let (whole, fraction) = digits.split_at(n as usize);
+        format!("{whole}.{fraction}")
+    } else if -6 < n && n <= 0 {
+        #[expect(clippy::cast_sign_loss, reason = "n <= 0 here")]
+        let zeros = "0".repeat((-n) as usize);
+        format!("0.{zeros}{digits}")
+    } else {
+        let e = n - 1;
+        let e_sign = if e < 0 { '-' } else { '+' };
+        let (first, rest) = digits.split_at(1);
+        if rest.is_empty() {
+            format!("{first}e{e_sign}{}", e.abs())
+        } else {
+            format!("{first}.{rest}e{e_sign}{}", e.abs())
+        }
+    };
+    format!("{sign}{body}")
 }
 
 /// The array index a value names, if it names one.
@@ -26921,164 +27273,6 @@ fn is_constructor(value: u64) -> bool {
     false
 }
 
-/// A heap value as JSON, or `None` for one JSON has no spelling for.
-///
-/// **`undefined` and functions are `None`, not null.** The difference is what makes
-/// `JSON.stringify({a: undefined})` the string `"{}"` rather than `{"a":null}`, while
-/// `JSON.stringify([undefined])` *is* `[null]` — an array cannot drop an element without
-/// changing its length, so the two containers treat the same absence differently.
-///
-/// `visiting` carries the objects above this one, so a cycle is caught rather than followed.
-/// An array replacer as its key allowlist (D-335): each element that is a string or a number becomes a
-/// property name — a number as its text — in order, without repeats. A replacer that is not an array
-/// (including a function, which is not yet applied) yields `None`, which leaves every key to serialize.
-fn json_allowlist(replacer: u64) -> Option<Vec<String>> {
-    let (array, length) = elements_of(replacer)?;
-    let mut names: Vec<String> = Vec::new();
-    for index in 0..length {
-        let element = Value::from_bits(element_at(array, index));
-        let name = match element.kind() {
-            crisol_value::Kind::String => text_of(element.to_bits()),
-            crisol_value::Kind::Number => element.as_number().map(number_text),
-            _ => None,
-        };
-        if let Some(name) = name
-            && !names.contains(&name)
-        {
-            names.push(name);
-        }
-    }
-    Some(names)
-}
-
-/// `JSON.stringify`'s per-property hooks: first `toJSON` (D-336), then a function replacer (D-337). An
-/// object with a callable `toJSON` is replaced by what `value.toJSON(key)` returns — which is how
-/// `JSON.stringify(new Date())` is the ISO string and not `{}`; then, if `replacer` is callable, the value
-/// becomes `replacer.call(holder, key, value)`. Either throwing propagates. Everything live is rooted
-/// across each call, which runs user code and allocates.
-fn apply_json_hooks(holder: u64, key: u64, value: u64, replacer: u64) -> Result<u64, u64> {
-    let mut value = value;
-    if Value::from_bits(value).kind() == crisol_value::Kind::Object {
-        let method = property_of(value, "toJSON");
-        if is_callable(method) {
-            let result = with_rooted(&[holder, key, value, method, replacer], || {
-                call_value(method, value, &[key])
-            });
-            if Value::from_bits(result).is_exception() {
-                return Err(result);
-            }
-            value = result;
-        }
-    }
-    if is_callable(replacer) {
-        let result = with_rooted(&[holder, key, value, replacer], || {
-            call_value(replacer, holder, &[key, value])
-        });
-        if Value::from_bits(result).is_exception() {
-            return Err(result);
-        }
-        value = result;
-    }
-    Ok(value)
-}
-
-fn to_json(
-    holder: u64,
-    key: u64,
-    value: u64,
-    replacer: u64,
-    visiting: &mut Vec<GcRef>,
-    allowlist: Option<&[String]>,
-) -> Result<Option<crisol_builtins::Json>, u64> {
-    // **The per-property hooks run first** (D-336 `toJSON`, D-337 function replacer), on `holder[key]`
-    // before its own shape is read; either throwing propagates.
-    let value = apply_json_hooks(holder, key, value, replacer)?;
-    let held = Value::from_bits(value);
-    match held.kind() {
-        crisol_value::Kind::Undefined => return Ok(None),
-        crisol_value::Kind::Null => return Ok(Some(crisol_builtins::Json::Null)),
-        crisol_value::Kind::Boolean => {
-            return Ok(Some(crisol_builtins::Json::Bool(
-                held.as_boolean().unwrap_or(false),
-            )));
-        }
-        crisol_value::Kind::String => {
-            return Ok(text_of(value).map(crisol_builtins::Json::String));
-        }
-        _ => {}
-    }
-    if let Some(number) = held.as_number() {
-        // **A non-finite number is `null`**, because JSON has no spelling for `NaN` or an
-        // infinity and refusing the whole document over one would be worse.
-        return Ok(Some(if number.is_finite() {
-            crisol_builtins::Json::Number(number)
-        } else {
-            crisol_builtins::Json::Null
-        }));
-    }
-
-    let Some(handle) = handle_of(value) else {
-        return Ok(None);
-    };
-    if visiting.contains(&handle) {
-        // A cycle. `Err` rather than a truncated document, because a document that silently
-        // stops describing the value is worse than no document; the error channel now carries the
-        // exception itself (D-336), so the `TypeError` is raised here rather than at the top.
-        return Err(raise(
-            "cannot stringify a structure that contains itself",
-            "TypeError",
-        ));
-    }
-    if is_callable(value) {
-        return Ok(None);
-    }
-    visiting.push(handle);
-    // `value` may be a fresh object a `toJSON` just returned — outside the rooted input graph — and each
-    // child allocates a key string, so it is rooted across every allocating step below (D-336). Between
-    // those steps nothing allocates, so a plain local holds it safely.
-    let converted = if let Some((array, length)) = elements_of(value) {
-        let mut items = Vec::with_capacity(length);
-        for index in 0..length {
-            let child = element_at(array, index);
-            // The element's key is its index as a string — what `toJSON` and a replacer are handed.
-            let child_key = with_rooted(&[value], || new_string(&index.to_string()));
-            // An element with no JSON spelling becomes `null`: an array cannot drop one
-            // without changing its length.
-            let item = with_rooted(&[value, child_key], || {
-                to_json(value, child_key, child, replacer, visiting, allowlist)
-            })?;
-            items.push(item.unwrap_or(crisol_builtins::Json::Null));
-        }
-        crisol_builtins::Json::Array(items)
-    } else {
-        let mut entries = Vec::new();
-        // **An array replacer is a key allowlist** (D-335): its names, in its order, stand in for the
-        // object's own enumerable keys, and a name the object lacks reads `undefined` and is dropped. It
-        // applies to every object in the structure, so it is threaded down the recursion unchanged.
-        let names = match allowlist {
-            Some(list) => list.to_vec(),
-            None => enumerable_keys(value),
-        };
-        for name in names {
-            let child_key = with_rooted(&[value], || new_string(&name));
-            let held = with_rooted(&[value, child_key], || {
-                // SAFETY: `name` is a live Rust string.
-                unsafe { crisol_property_load(value, name.as_ptr(), name.len() as u64) }
-            });
-            // A property with no JSON spelling is dropped, which is what makes
-            // `{a: undefined}` stringify as `{}`.
-            if let Some(item) = with_rooted(&[value, child_key, held], || {
-                to_json(value, child_key, held, replacer, visiting, allowlist)
-            })? {
-                entries.push((name, item));
-            }
-        }
-        crisol_builtins::Json::Object(entries)
-    };
-    visiting.pop();
-    Ok(Some(converted))
-}
-
 /// JSON as a heap value.
 fn from_json(json: &crisol_builtins::Json) -> u64 {
     match json {
@@ -27126,13 +27320,23 @@ fn internalize_json(holder: u64, key: u64, reviver: u64) -> u64 {
     let value = with_rooted(&[holder, key, reviver], || {
         crisol_computed_load(holder, key)
     });
+    if Value::from_bits(value).is_exception() {
+        return value;
+    }
     if Value::from_bits(value).kind() == crisol_value::Kind::Object {
-        // The keys to visit, snapshotted before the walk: an array's indices as their strings (the
-        // reviver is handed `"0"`, not `0`), an object's own enumerable names.
-        let names: Vec<String> = match elements_of(value) {
-            Some((_, length)) => (0..length).map(|index| index.to_string()).collect(),
-            None => enumerable_keys(value),
-        };
+        // `IsArray` (a revoked proxy throws), then the keys to visit: an array's indices up to
+        // `LengthOfArrayLike` (a throwing `length` propagates), or its own enumerable names.
+        let names: Vec<String> =
+            match with_rooted(&[holder, key, reviver, value], || is_array_checked(value)) {
+                Err(thrown) => return thrown,
+                Ok(true) => {
+                    match with_rooted(&[holder, key, reviver, value], || indexed_length(value)) {
+                        Ok(length) => (0..length).map(|index| index.to_string()).collect(),
+                        Err(thrown) => return thrown,
+                    }
+                }
+                Ok(false) => with_rooted(&[holder, key, reviver, value], || enumerable_keys(value)),
+            };
         for name in names {
             let element = with_rooted(&[holder, key, reviver, value], || new_string(&name));
             let revived = with_rooted(&[holder, key, reviver, value, element], || {
@@ -27141,13 +27345,23 @@ fn internalize_json(holder: u64, key: u64, reviver: u64) -> u64 {
             if Value::from_bits(revived).is_exception() {
                 return revived;
             }
-            with_rooted(&[holder, key, reviver, value, element, revived], || {
+            // `undefined` deletes the property (`? [[Delete]]` — a throwing trap propagates);
+            // anything else is `? CreateDataProperty` — a refusal is silent, a throw is not.
+            let outcome = with_rooted(&[holder, key, reviver, value, element, revived], || {
                 if Value::from_bits(revived).kind() == crisol_value::Kind::Undefined {
-                    let _ = crisol_delete(value, element);
+                    let deleted = crisol_delete(value, element);
+                    if Value::from_bits(deleted).is_exception() {
+                        Err(deleted)
+                    } else {
+                        Ok(())
+                    }
                 } else {
-                    crisol_computed_store(value, element, revived);
+                    create_data_property(value, element, revived)
                 }
             });
+            if let Err(thrown) = outcome {
+                return thrown;
+            }
         }
     }
     with_rooted(&[holder, key, reviver, value], || {
@@ -27163,8 +27377,14 @@ extern "C" fn json_parse(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let Some(text) = to_text(unsafe { argument(argc, argv, 0) }) else {
-        return raise("cannot parse this value as JSON", "SyntaxError");
+    let given = unsafe { argument(argc, argv, 0) };
+    // SAFETY: as above.
+    let reviver_held = unsafe { argument(argc, argv, 1) };
+    // `ToString(text)` — a symbol is a `TypeError` and a throwing `toString` propagates, rather than
+    // both becoming a `SyntaxError` about the text.
+    let text = match with_rooted(&[given, reviver_held], || string_argument(given)) {
+        Ok(text) => text,
+        Err(thrown) => return thrown,
     };
     // SAFETY: as above — the reviver, applied below when it is callable.
     let reviver = unsafe { argument(argc, argv, 1) };
@@ -27182,16 +27402,298 @@ extern "C" fn json_parse(
     // gives the top-level value a holder and a key to be handed to the reviver like every other.
     with_rooted(&[parsed, reviver], || {
         let root = crisol_create_object();
+        // `CreateDataProperty`, not `[[Set]]`: an inherited `""` setter must not run.
+        if let Some(handle) = handle_of(root) {
+            with_runtime(|runtime| runtime.define(handle, "", Value::from_bits(parsed)));
+        }
         let empty = with_rooted(&[parsed, reviver, root], || new_string(""));
         with_rooted(&[parsed, reviver, root, empty], || {
-            crisol_computed_store(root, empty, parsed);
-        });
-        internalize_json(root, empty, reviver)
+            internalize_json(root, empty, reviver)
+        })
     })
 }
 
-/// `JSON.stringify`.
-extern "C" fn json_stringify(
+/// `IsArray(value)` — an `Array` exotic object, or a proxy whose target is one (looked through
+/// recursively). A revoked proxy throws, as the specification's `IsArray` does.
+fn is_array_checked(value: u64) -> Result<bool, u64> {
+    if let Some((target, handler)) = proxy_parts(value) {
+        if proxy_of(target, handler).is_revoked() {
+            return Err(raise(
+                &crisol_builtins::ProxyError::Revoked.to_string(),
+                "TypeError",
+            ));
+        }
+        return is_array_checked(target);
+    }
+    Ok(handle_of(value)
+        .is_some_and(|handle| with_runtime(|runtime| runtime.heap.element_count(handle).is_some())))
+}
+
+/// `CreateDataProperty(object, key, value)` for the JSON reviver walk: defines an ordinary
+/// enumerable/writable/configurable data property. A refusal is `Ok` (the specification's `false`);
+/// only an abrupt completion — a proxy's throwing `defineProperty` trap — is `Err`.
+fn create_data_property(object: u64, key: u64, value: u64) -> Result<(), u64> {
+    with_rooted(&[object, key, value], || {
+        let descriptor = crisol_create_object();
+        with_rooted(&[object, key, value, descriptor], || {
+            let Some(handle) = handle_of(descriptor) else {
+                return Ok(());
+            };
+            with_runtime(|runtime| {
+                runtime.define(handle, "value", Value::from_bits(value));
+                runtime.define(handle, "writable", Value::TRUE);
+                runtime.define(handle, "enumerable", Value::TRUE);
+                runtime.define(handle, "configurable", Value::TRUE);
+            });
+            if let Some((target, handler)) = proxy_parts(object) {
+                let outcome = proxy_define(target, handler, key, descriptor);
+                return if Value::from_bits(outcome).is_exception() {
+                    Err(outcome)
+                } else {
+                    Ok(())
+                };
+            }
+            let arguments = [object, key, descriptor];
+            let outcome = object_define_property(0, 0, 0, 3, arguments.as_ptr());
+            // An ordinary object's refusal (a non-configurable property) is not an error here.
+            let _ = swallow_exception(outcome);
+            Ok(())
+        })
+    })
+}
+
+/// The state `JSON.stringify` threads through its walk (`JSON Serialization Record`).
+struct JsonSerializer {
+    /// A callable replacer, or `undefined`.
+    replacer: u64,
+    /// The array replacer's allowlist (`PropertyList`), in order and without duplicates.
+    property_list: Option<Vec<String>>,
+    /// The indentation unit — up to ten spaces, or the first ten characters of a string.
+    gap: String,
+    /// The current indentation.
+    indent: String,
+    /// The objects being serialized, for the cycle `TypeError`.
+    stack: Vec<u64>,
+}
+
+impl JsonSerializer {
+    /// Everything this walk holds that the collector must see across a call into user code.
+    fn live(&self, extra: &[u64]) -> Vec<u64> {
+        let mut live = Vec::with_capacity(self.stack.len() + extra.len() + 1);
+        live.push(self.replacer);
+        live.extend_from_slice(&self.stack);
+        live.extend_from_slice(extra);
+        live
+    }
+
+    /// `SerializeJSONProperty(state, key, holder)` — `None` is `undefined` (nothing to write).
+    fn property(&mut self, holder: u64, key: &str) -> Result<Option<String>, u64> {
+        let key_value = with_rooted(&self.live(&[holder]), || new_string(key));
+        let live = self.live(&[holder, key_value]);
+        let mut value = with_rooted(&live, || crisol_computed_load(holder, key_value));
+        if Value::from_bits(value).is_exception() {
+            return Err(value);
+        }
+        // `toJSON`, asked of an object or a BigInt (`GetV`, so a primitive BigInt reaches
+        // `BigInt.prototype.toJSON` with itself as the receiver).
+        let held = Value::from_bits(value);
+        if held.kind() == crisol_value::Kind::Object || held.is_bigint() {
+            let live = self.live(&[holder, key_value, value]);
+            let method = with_rooted(&live, || property_of(value, "toJSON"));
+            if Value::from_bits(method).is_exception() {
+                return Err(method);
+            }
+            if is_callable(method) {
+                let live = self.live(&[holder, key_value, value, method]);
+                value = with_rooted(&live, || call_value(method, value, &[key_value]));
+                if Value::from_bits(value).is_exception() {
+                    return Err(value);
+                }
+            }
+        }
+        if is_callable(self.replacer) {
+            let live = self.live(&[holder, key_value, value]);
+            let replacer = self.replacer;
+            value = with_rooted(&live, || call_value(replacer, holder, &[key_value, value]));
+            if Value::from_bits(value).is_exception() {
+                return Err(value);
+            }
+        }
+        // A `Number`/`String`/`Boolean`/`BigInt` wrapper serializes as its primitive — the first two
+        // through `ToNumber`/`ToString`, which run a program's `valueOf`/`toString`.
+        if Value::from_bits(value).kind() == crisol_value::Kind::Object {
+            if let Some(raw) = raw_json_text(value) {
+                return Ok(Some(raw));
+            }
+            if let Some((_, primitive)) = own_property(value, STRING_PRIMITIVE) {
+                let live = self.live(&[value]);
+                value = match primitive.kind() {
+                    crisol_value::Kind::Number => {
+                        let number = with_rooted(&live, || coerce_number(value))?;
+                        Value::number(number).to_bits()
+                    }
+                    crisol_value::Kind::String => {
+                        let text = with_rooted(&live, || string_argument(value))?;
+                        return Ok(Some(crisol_builtins::quote_json_string(&text)));
+                    }
+                    crisol_value::Kind::Boolean => primitive.to_bits(),
+                    _ if primitive.is_bigint() => primitive.to_bits(),
+                    _ => value,
+                };
+            }
+        }
+        let held = Value::from_bits(value);
+        match held.kind() {
+            crisol_value::Kind::Null => return Ok(Some("null".to_owned())),
+            crisol_value::Kind::Boolean => {
+                return Ok(Some(
+                    if is_truthy(held) { "true" } else { "false" }.to_owned(),
+                ));
+            }
+            crisol_value::Kind::String => {
+                let text = text_of(value).unwrap_or_default();
+                return Ok(Some(crisol_builtins::quote_json_string(&text)));
+            }
+            _ => {}
+        }
+        if held.is_bigint() {
+            return Err(raise("a BigInt cannot be serialized in JSON", "TypeError"));
+        }
+        if let Some(number) = held.as_number() {
+            return Ok(Some(if number.is_finite() {
+                number_text(number)
+            } else {
+                "null".to_owned()
+            }));
+        }
+        if held.kind() == crisol_value::Kind::Object && !is_callable(value) {
+            return if is_array_checked(value)? {
+                self.array(value).map(Some)
+            } else {
+                self.object(value).map(Some)
+            };
+        }
+        Ok(None)
+    }
+
+    /// Enters `value` for the cycle check.
+    fn enter(&mut self, value: u64) -> Result<String, u64> {
+        if self.stack.contains(&value) {
+            return Err(raise("cannot serialize a cyclic structure", "TypeError"));
+        }
+        self.stack.push(value);
+        let stepback = self.indent.clone();
+        self.indent.push_str(&self.gap);
+        Ok(stepback)
+    }
+
+    /// Joins the members of an object or array the way the specification lays them out.
+    fn wrap(&self, open: char, close: char, parts: &[String], stepback: &str) -> String {
+        if parts.is_empty() {
+            return format!("{open}{close}");
+        }
+        if self.gap.is_empty() {
+            return format!("{open}{}{close}", parts.join(","));
+        }
+        let separator = format!(",\n{}", self.indent);
+        format!(
+            "{open}\n{}{}\n{stepback}{close}",
+            self.indent,
+            parts.join(&separator)
+        )
+    }
+
+    /// `SerializeJSONObject(state, value)`.
+    fn object(&mut self, value: u64) -> Result<String, u64> {
+        let stepback = self.enter(value)?;
+        let keys = match &self.property_list {
+            Some(list) => list.clone(),
+            None => {
+                let live = self.live(&[]);
+                with_rooted(&live, || enumerable_keys(value))
+            }
+        };
+        let mut parts = Vec::new();
+        for key in keys {
+            if let Some(text) = self.property(value, &key)? {
+                let colon = if self.gap.is_empty() { ":" } else { ": " };
+                parts.push(format!(
+                    "{}{colon}{text}",
+                    crisol_builtins::quote_json_string(&key)
+                ));
+            }
+        }
+        let out = self.wrap('{', '}', &parts, &stepback);
+        self.stack.pop();
+        self.indent = stepback;
+        Ok(out)
+    }
+
+    /// `SerializeJSONArray(state, value)`.
+    fn array(&mut self, value: u64) -> Result<String, u64> {
+        let stepback = self.enter(value)?;
+        let live = self.live(&[]);
+        let length = with_rooted(&live, || indexed_length(value))?;
+        let mut parts = Vec::with_capacity(length);
+        for index in 0..length {
+            let text = self.property(value, &index.to_string())?;
+            parts.push(text.unwrap_or_else(|| "null".to_owned()));
+        }
+        let out = self.wrap('[', ']', &parts, &stepback);
+        self.stack.pop();
+        self.indent = stepback;
+        Ok(out)
+    }
+}
+
+/// `JSON.rawJSON(text)` — a frozen, null-prototype `{ rawJSON }` that `JSON.stringify` writes
+/// verbatim. The text must be a JSON *primitive* with no leading or trailing whitespace.
+extern "C" fn json_raw_json(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let given = unsafe { argument(argc, argv, 0) };
+    let text = match with_rooted(&[given], || string_argument(given)) {
+        Ok(text) => text,
+        Err(thrown) => return thrown,
+    };
+    let edge = |ch: Option<char>| matches!(ch, None | Some('\t' | '\n' | '\r' | ' '));
+    if edge(text.chars().next()) || edge(text.chars().last()) {
+        return raise(
+            "JSON.rawJSON needs text without surrounding whitespace",
+            "SyntaxError",
+        );
+    }
+    match crisol_builtins::parse(&text) {
+        Ok(crisol_builtins::Json::Array(_) | crisol_builtins::Json::Object(_)) => {
+            return raise("JSON.rawJSON cannot hold an object or array", "SyntaxError");
+        }
+        Ok(_) => {}
+        Err(error) => return raise(&format!("{error}"), "SyntaxError"),
+    }
+    let object = crisol_create_object();
+    with_rooted(&[object], || {
+        let raw = new_string(&text);
+        let Some(handle) = handle_of(object) else {
+            return;
+        };
+        with_runtime(|runtime| {
+            runtime.heap.set_prototype(handle, None);
+            runtime.define(handle, "rawJSON", Value::from_bits(raw));
+            runtime.define_internal(handle, JSON_RAW_BRAND, Value::TRUE);
+        });
+        restrict_own_properties(object, false);
+        prevent_extensions(object);
+    });
+    object
+}
+
+/// `JSON.isRawJSON(value)` — whether `value` came from `JSON.rawJSON`.
+extern "C" fn json_is_raw_json(
     _closure: u64,
     _this_value: u64,
     _new_target: u64,
@@ -27200,61 +27702,137 @@ extern "C" fn json_stringify(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    // SAFETY: as above. The replacer is applied as a function (D-337) when callable, otherwise as an
-    // array key allowlist (D-335); `json_allowlist` answers `None` for a function, so the two never clash.
-    let replacer_arg = unsafe { argument(argc, argv, 1) };
-    let replacer = if is_callable(replacer_arg) {
-        replacer_arg
-    } else {
-        Value::UNDEFINED.to_bits()
-    };
-    let allowlist = json_allowlist(replacer_arg);
-    // SAFETY: as above.
-    let space = Value::from_bits(unsafe { argument(argc, argv, 2) })
-        .as_number()
-        .unwrap_or(0.0);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "an indent, clamped to what the specification allows"
-    )]
-    let indent = space.clamp(0.0, 10.0) as usize;
+    boolean(
+        Value::from_bits(value).kind() == crisol_value::Kind::Object
+            && own_property(value, JSON_RAW_BRAND).is_some(),
+    )
+    .to_bits()
+}
 
-    let mut visiting = Vec::new();
-    // The top value is serialized as if held under the key `""` (D-336) — the holder the specification
-    // wraps it in, and the key a top-level `toJSON` or replacer is handed. A function replacer is called on
-    // that wrapper object; without one the holder is never read, so it stays `undefined`. Everything live
-    // is rooted across the walk, which runs user code and allocates.
-    let empty = with_rooted(&[value, replacer], || new_string(""));
-    let holder = if is_callable(replacer) {
-        with_rooted(&[value, empty, replacer], || {
-            let wrapper = crisol_create_object();
-            with_rooted(&[value, empty, replacer, wrapper], || {
-                crisol_computed_store(wrapper, empty, value);
-            });
-            wrapper
-        })
-    } else {
-        Value::UNDEFINED.to_bits()
-    };
-    let result = with_rooted(&[value, empty, replacer, holder], || {
-        to_json(
-            holder,
-            empty,
-            value,
-            replacer,
-            &mut visiting,
-            allowlist.as_deref(),
-        )
-    });
-    match result {
-        // **`undefined` for a value JSON cannot spell**, which is what
-        // `JSON.stringify(undefined)` answers — not the string `"undefined"`.
-        Ok(None) => Value::UNDEFINED.to_bits(),
-        Ok(Some(json)) => new_string(&crisol_builtins::stringify(&json, indent)),
-        // A thrown `toJSON`, or the cycle `TypeError`: the error channel now carries the exception.
-        Err(thrown) => thrown,
+/// The text a `JSON.rawJSON` object carries, if `value` is one.
+fn raw_json_text(value: u64) -> Option<String> {
+    own_property(value, JSON_RAW_BRAND)?;
+    property_text(value, "rawJSON")
+}
+
+/// `JSON.stringify(value, replacer, space)` (§25.5.2), emitting text directly as the specification's
+/// walk does — every `Get`, `toJSON`, replacer call, and wrapper coercion is observable, in order.
+extern "C" fn json_stringify(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(0, argc, argv) };
+    with_rooted(&live, || {
+        // SAFETY: as above.
+        let value = unsafe { argument(argc, argv, 0) };
+        // SAFETY: as above.
+        let replacer_arg = unsafe { argument(argc, argv, 1) };
+        // SAFETY: as above.
+        let space_arg = unsafe { argument(argc, argv, 2) };
+        match json_stringify_inner(value, replacer_arg, space_arg) {
+            Ok(Some(text)) => new_string(&text),
+            Ok(None) => Value::UNDEFINED.to_bits(),
+            Err(thrown) => thrown,
+        }
+    })
+}
+
+fn json_stringify_inner(
+    value: u64,
+    replacer_arg: u64,
+    space_arg: u64,
+) -> Result<Option<String>, u64> {
+    let mut replacer = Value::UNDEFINED.to_bits();
+    let mut property_list = None;
+    if is_callable(replacer_arg) {
+        replacer = replacer_arg;
+    } else if Value::from_bits(replacer_arg).kind() == crisol_value::Kind::Object
+        && is_array_checked(replacer_arg)?
+    {
+        // **The array replacer's allowlist** — strings as they are, numbers and `Number`/`String`
+        // wrappers through `ToString`, everything else skipped, duplicates dropped.
+        let length = indexed_length(replacer_arg)?;
+        let mut list: Vec<String> = Vec::new();
+        for index in 0..length {
+            let element = indexed_get_checked(replacer_arg, index)?;
+            let held = Value::from_bits(element);
+            let item = match held.kind() {
+                crisol_value::Kind::String => text_of(element),
+                crisol_value::Kind::Number => held.as_number().map(number_text),
+                crisol_value::Kind::Object => match own_property(element, STRING_PRIMITIVE)
+                    .map(|(_, primitive)| primitive.kind())
+                {
+                    Some(crisol_value::Kind::String | crisol_value::Kind::Number) => {
+                        Some(with_rooted(&[replacer_arg, element], || {
+                            string_argument(element)
+                        })?)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(item) = item
+                && !list.contains(&item)
+            {
+                list.push(item);
+            }
+        }
+        property_list = Some(list);
     }
+    // `space`: a `Number`/`String` wrapper is unwrapped through `ToNumber`/`ToString`; a number
+    // gives up to ten spaces, a string its first ten characters.
+    let mut space = space_arg;
+    if Value::from_bits(space).kind() == crisol_value::Kind::Object
+        && let Some((_, primitive)) = own_property(space, STRING_PRIMITIVE)
+    {
+        match primitive.kind() {
+            crisol_value::Kind::Number => {
+                space = Value::number(coerce_number(space)?).to_bits();
+            }
+            crisol_value::Kind::String => {
+                let text = string_argument(space)?;
+                space = with_rooted(&[value, replacer, replacer_arg], || new_string(&text));
+            }
+            _ => {}
+        }
+    }
+    let gap = match Value::from_bits(space).as_number() {
+        Some(number) => {
+            let count = if number.is_nan() {
+                0.0
+            } else {
+                number.trunc().clamp(0.0, 10.0)
+            };
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped to 0..=10"
+            )]
+            " ".repeat(count as usize)
+        }
+        None => text_of(space)
+            .filter(|_| Value::from_bits(space).kind() == crisol_value::Kind::String)
+            .map(|text| text.chars().take(10).collect())
+            .unwrap_or_default(),
+    };
+    // The top value is serialized as the `""` property of a fresh wrapper object.
+    // `CreateDataProperty`, not `[[Set]]`: an inherited `""` setter must not run.
+    let wrapper = with_rooted(&[value, replacer, replacer_arg], || crisol_create_object());
+    if let Some(handle) = handle_of(wrapper) {
+        with_runtime(|runtime| runtime.define(handle, "", Value::from_bits(value)));
+    }
+    let mut serializer = JsonSerializer {
+        replacer,
+        property_list,
+        gap,
+        indent: String::new(),
+        stack: Vec::new(),
+    };
+    with_rooted(&[wrapper, replacer], || serializer.property(wrapper, ""))
 }
 
 /// `left == right` — equality after coercion.
