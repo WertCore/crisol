@@ -21431,7 +21431,8 @@ fn indexed_length(value: u64) -> Result<usize, u64> {
         return Err(asked);
     }
     let asked = coerce_number(asked)?;
-    if !asked.is_finite() || asked <= 0.0 {
+    // `ToLength`: `NaN` and non-positive are 0; `+∞` clamps to 2^53 - 1 below, not to 0.
+    if asked.is_nan() || asked <= 0.0 {
         return Ok(0);
     }
     #[expect(
@@ -21799,7 +21800,8 @@ fn walk_length(value: u64) -> Result<usize, u64> {
         return Err(asked);
     }
     let asked = coerce_number(asked)?;
-    if !asked.is_finite() || asked <= 0.0 {
+    // `ToLength`: `NaN` and non-positive are 0; `+∞` clamps to 2^53 - 1 below, not to 0.
+    if asked.is_nan() || asked <= 0.0 {
         return Ok(0);
     }
     #[expect(
@@ -22263,7 +22265,9 @@ extern "C" fn array_reduce(
 /// keep a same value, which is why those two paths differ.) Raised before anything is touched, so the
 /// array is left whole. Only a real array carries the marker, so array-likes are unaffected.
 fn length_resize_refused(this_value: u64) -> bool {
-    own_flag(this_value, FIXED_LENGTH)
+    // **A string's `length` is non-writable**, so the final `Set(O, "length", …, true)` every
+    // mutator does on `ToObject(this)` throws — `Array.prototype.push.call("")` is a `TypeError`.
+    own_flag(this_value, FIXED_LENGTH) || wrapped_text(this_value).is_some()
 }
 
 /// `Array.prototype.push` — appends, and answers the new length.
@@ -22287,6 +22291,11 @@ extern "C" fn array_push(
                 "TypeError",
             );
         }
+        // `len + argCount > 2^53 - 1` is a `TypeError`, checked before anything is written.
+        #[expect(clippy::cast_precision_loss, reason = "lengths below 2^53")]
+        if at as f64 + argc as f64 > crisol_builtins::MAX_SAFE_INTEGER {
+            return raise("the array-like would grow past 2^53 - 1", "TypeError");
+        }
         for position in 0..argc as usize {
             // SAFETY: as above.
             let value = unsafe { argument(argc, argv, position) };
@@ -22296,7 +22305,8 @@ extern "C" fn array_push(
         // **A new length past 2^32-1 is a `RangeError`** — the final `Set(O, "length", …)` the
         // specification does, which `ArraySetLength` rejects (D-329). The elements were written first
         // (above), so they survive the throw, which is the order a program can observe.
-        if at > u32::MAX as usize {
+        // Only an Array has that limit; an array-like's `length` goes up to 2^53 - 1.
+        if at > u32::MAX as usize && elements_of(this_value).is_some() {
             return raise("invalid array length", "RangeError");
         }
         // **Written back even when nothing was pushed**, which is what `push()` on a frozen

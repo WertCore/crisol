@@ -1613,6 +1613,22 @@ fn promise_protocol_follows_the_specification() {
     );
 }
 
+/// Array mutators on array-likes: `ToLength` clamps `+Infinity` to 2^53 - 1, `push` past 2^53 - 1 is
+/// a `TypeError` (not the array-only `RangeError`), and a string receiver's fixed `length` refuses.
+#[test]
+fn array_mutators_on_array_likes_follow_the_specification() {
+    check(
+        "array-like-mutators",
+        "var o = { length: Infinity }; Array.prototype.pop.call(o); \
+         var big = { length: 2 ** 53 - 3 }; Array.prototype.push.call(big, 1, 2); \
+         var r = [o.length === 2 ** 53 - 2, big.length === 2 ** 53 - 1]; \
+         try { Array.prototype.push.call({ length: 2 ** 53 - 1 }, 1); r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         try { Array.prototype.push.call('abc', 1); r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         return r.join();",
+        "true,true,TypeError,TypeError",
+    );
+}
+
 /// `@@match` on a global pattern propagates a throwing `Get(result, "0")` instead of treating the
 /// exception as an empty match and looping for ever (`g-get-result-err`).
 #[test]
