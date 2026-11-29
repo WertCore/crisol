@@ -1400,6 +1400,76 @@ fn sloppy_functions_coerce_this() {
     );
 }
 
+/// Built-in globals are non-enumerable (`NaN`/`Infinity`/`undefined` fully locked), and a built-in
+/// constructor's `prototype` is non-writable; a compiled function's stays writable.
+#[test]
+fn global_and_constructor_prototype_attributes() {
+    check(
+        "global-attributes",
+        "var d = Object.getOwnPropertyDescriptor(globalThis, 'RegExp'); \
+         var n = Object.getOwnPropertyDescriptor(globalThis, 'NaN'); \
+         var p = Object.getOwnPropertyDescriptor(RegExp, 'prototype'); \
+         var old = RegExp.prototype; RegExp.prototype = {}; \
+         function F() {} F.prototype = { a: 1 }; \
+         globalThis.zz = 1; \
+         return [d.writable, d.enumerable, d.configurable, n.writable, n.configurable, \
+                 p.writable, p.configurable, RegExp.prototype === old, new F().a, \
+                 Object.keys(globalThis).join('')].join();",
+        "true,false,true,false,false,false,false,true,1,zz",
+    );
+}
+
+/// `delete` leaves a hole and never shortens the array, so an element reads back absent.
+#[test]
+fn delete_leaves_a_hole() {
+    check(
+        "delete-element-hole",
+        "var a = [1, 2, 3]; delete a[2]; delete a[0]; \
+         var i = /b(c)/d.exec('abcd').indices; delete i[0]; \
+         return [a.length, 0 in a, 2 in a, a.hasOwnProperty(1), a.join('-'), i.hasOwnProperty(0)].join();",
+        "3,false,false,true,-2-,false",
+    );
+}
+
+/// `super(...)` binds `this` to the parent's result: an object a parent constructor returns
+/// replaces the receiver, and a built-in parent's own object takes the subclass prototype — so
+/// `Date`, `Array`, `Promise` and `Boolean` subclass.
+#[test]
+fn super_binds_the_parent_result() {
+    check(
+        "super-returned-object",
+        "var o = { k: 1 }; class A { constructor() { return o; } } class B extends A {} \
+         class C extends A { constructor() { super(); this.z = 2; } } \
+         class X { constructor(x) { this.x = x; } } class Y extends X { constructor() { super(4); return; } } \
+         return (new B() === o) + ',' + (new C() === o) + ',' + o.z + ',' + new Y().x;",
+        "true,true,2,4",
+    );
+    check(
+        "builtin-subclasses",
+        "class D extends Date {} var d = new D(0); \
+         class L extends Array {} var l = new L(); l.push(1, 2); \
+         class P extends Promise {} var p = new P(function (r) { r(1); }); \
+         class T extends Boolean {} var t = new T(true); \
+         return [d instanceof D, d.getTime(), l instanceof L, l.length, Array.isArray(l), \
+                 p instanceof P, typeof p.then, t instanceof T, t.valueOf()].join();",
+        "true,0,true,2,true,true,function,true,true",
+    );
+}
+
+/// Duplicate named groups in different alternatives: `\k<x>` and `groups.x` follow whichever group
+/// named `x` participated.
+#[test]
+fn regexp_duplicate_named_groups() {
+    check(
+        "regexp-duplicate-names",
+        "var m = /(?:(?:(?<x>a)|(?<x>b))\\k<x>){2}/.exec('aabb'); \
+         return [String(/(?:(?<x>a)|(?<x>b))\\k<x>/.exec('bb')), String(m), m.groups.x, \
+                 /(?:(?:(?<x>a)|(?<x>b))\\k<x>){2}/.test('abab'), \
+                 'aXbX'.replace(/(?<x>a)|(?<x>b)/g, '[$<x>]')].join(' | ');",
+        "bb,,b | aabb,,b | b | false | [a]X[b]X",
+    );
+}
+
 /// `@@match` on a global pattern propagates a throwing `Get(result, "0")` instead of treating the
 /// exception as an empty match and looping for ever (`g-get-result-err`).
 #[test]
@@ -6196,12 +6266,13 @@ fn delete_of_a_non_property_is_true() {
     check("delete-value", "return delete 1;", "true");
 }
 
+/// `delete` on an element leaves a hole: `length` is unchanged even for the last index.
 #[test]
 fn delete_on_an_array_element() {
     check(
         "delete-elem-last",
-        "let a = [1, 2]; delete a[1]; return a.length;",
-        "1",
+        "let a = [1, 2]; delete a[1]; return a.length + ',' + (1 in a);",
+        "2,false",
     );
     check(
         "delete-elem-middle",

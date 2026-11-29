@@ -208,3 +208,19 @@ fn the_advance_is_by_character_so_it_cannot_split_a_code_point() {
         );
     }
 }
+
+/// Duplicate named groups: `\k<x>` refers to whichever group named `x` participated, and the
+/// `named` entry for `x` is that group's range.
+#[test]
+fn duplicate_named_groups_backreference_the_participating_group() {
+    let flags = Flags::parse("").expect("no flags");
+    let mut re = JsRegExp::new(r"(?:(?<x>a)|(?<x>b))\k<x>", flags).expect("compiles");
+    let found = re.exec("bb").expect("matches bb");
+    assert_eq!((found.start, found.end), (0, 2));
+    assert_eq!(found.groups, vec![None, Some((0, 1))]);
+    assert_eq!(found.named, vec![("x".to_owned(), Some((0, 1)))]);
+    assert!(re.exec("ab").is_none());
+    let mut twice = JsRegExp::new(r"(?:(?:(?<x>a)|(?<x>b))\k<x>){2}", flags).expect("compiles");
+    assert!(twice.exec("aabb").is_some());
+    assert!(twice.exec("abab").is_none());
+}

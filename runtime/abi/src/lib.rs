@@ -13778,8 +13778,55 @@ pub extern "C" fn crisol_apply_new_target(
         // SAFETY: `crisol_closure_code` answers either a compiled function or
         // `crisol_not_a_function`, and both have exactly this signature.
         let function: Native = unsafe { std::mem::transmute::<*const u8, Native>(code) };
-        function(callee, this_value, new_target, count, args.as_ptr())
+        let result = function(callee, this_value, new_target, count, args.as_ptr());
+        crisol_super_result(callee, this_value, result)
     })
+}
+
+/// Whether `callee` is a built-in (its code index is negative), as opposed to a compiled function.
+fn is_native_function(callee: u64) -> bool {
+    handle_of(callee).is_some_and(|handle| {
+        with_runtime(|runtime| {
+            runtime
+                .heap
+                .internal(handle, 0)
+                .and_then(|value| value.as_number())
+                .is_some_and(|index| index < 0.0)
+        })
+    })
+}
+
+/// The derived constructor's `this` once `super(...)` has returned `result` (`BindThisValue` of the
+/// `Construct` result).
+///
+/// **A parent that returns an object replaces the receiver** — `class A { constructor() { return
+/// o; } } class B extends A {}` makes `new B()` answer `o` — where the shared receiver used to be
+/// kept and the returned object dropped. A *built-in* parent that built an object of its own rather
+/// than initializing the receiver (`Date`, `Array`, `Promise`, …) gets the receiver's prototype — the
+/// `new.target.prototype` it was allocated from — which is the `GetPrototypeFromConstructor` such a
+/// constructor skipped, so `class D extends Date {}` instances are both dates and `D`s. A primitive
+/// result keeps the receiver; an exception passes through.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_super_result(callee: u64, receiver: u64, result: u64) -> u64 {
+    let returned = Value::from_bits(result);
+    if returned.is_exception() {
+        return result;
+    }
+    if result == receiver || returned.kind() != crisol_value::Kind::Object {
+        return receiver;
+    }
+    if is_native_function(callee)
+        && let (Some(made), Some(allocated)) = (handle_of(result), handle_of(receiver))
+    {
+        with_runtime(|runtime| {
+            let wanted = runtime.heap.prototype_of(allocated);
+            if wanted.is_some() && runtime.heap.prototype_of(made) != wanted {
+                runtime.heap.set_prototype(made, wanted);
+            }
+        });
+    }
+    result
 }
 
 /// `{ ...source }` (D-250): copies `source`'s own enumerable properties onto `object`, the fresh
@@ -17836,6 +17883,79 @@ impl Runtime {
         self.define(globals.handle(), "undefined", Value::UNDEFINED);
         self.define(globals.handle(), "NaN", Value::number(f64::NAN));
         self.define(globals.handle(), "Infinity", Value::number(f64::INFINITY));
+        self.settle_global_attributes(globals.handle());
+    }
+
+    /// **The global object's built-in properties are not enumerable** (§19): every constructor and
+    /// function is `{ writable, !enumerable, configurable }`, and `NaN`/`Infinity`/`undefined` are
+    /// fully locked. They were installed as ordinary data properties, so `Object.keys(globalThis)`
+    /// listed fifty-odd names, `for (k in this)` walked them, `NaN = 1` stuck, and every
+    /// `<Constructor>/prop-desc` case failed on `enumerable`.
+    fn settle_global_attributes(&self, globals: GcRef) {
+        let Some(shape) = self.heap.shape_of(globals) else {
+            return;
+        };
+        let properties: Vec<(String, u32)> = self
+            .shapes
+            .borrow()
+            .properties(shape)
+            .into_iter()
+            .filter(|(key, _)| !key.is_symbol())
+            .map(|(key, slot)| (key.as_str().to_owned(), slot.index()))
+            .collect();
+        for (name, slot) in properties {
+            if self.heap.attributes_of(globals, slot).accessor {
+                continue;
+            }
+            let locked = matches!(name.as_str(), "NaN" | "Infinity" | "undefined");
+            self.heap.set_attributes(
+                globals,
+                slot,
+                crisol_value::Attributes {
+                    writable: !locked,
+                    enumerable: false,
+                    configurable: !locked,
+                    accessor: false,
+                },
+            );
+            // **A built-in constructor's `prototype` is locked** — `{ !writable, !enumerable,
+            // !configurable }` (`S15.10.5.1_A4`, and the same clause for every constructor) —
+            // where `define_hidden` had left it writable, so `RegExp.prototype = {}` replaced the
+            // object every literal still inherits from. A compiled function's stays writable.
+            if name == "globalThis" {
+                continue;
+            }
+            let Some(constructor) = self
+                .heap
+                .get(globals, slot)
+                .and_then(|value| value.as_address())
+                .map(GcRef::from_address)
+            else {
+                continue;
+            };
+            let key = PropertyKey::new("prototype");
+            let prototype_slot = self
+                .heap
+                .shape_of(constructor)
+                .and_then(|shape| self.shapes.borrow().lookup(shape, &key));
+            if let Some(prototype_slot) = prototype_slot
+                && !self
+                    .heap
+                    .attributes_of(constructor, prototype_slot.index())
+                    .accessor
+            {
+                self.heap.set_attributes(
+                    constructor,
+                    prototype_slot.index(),
+                    crisol_value::Attributes {
+                        writable: false,
+                        enumerable: false,
+                        configurable: false,
+                        accessor: false,
+                    },
+                );
+            }
+        }
     }
 
     /// Allocates a built-in function: its index, its `prototype`, and its own prototype link.
@@ -22510,9 +22630,7 @@ pub extern "C" fn crisol_delete(object: u64, key: u64) -> u64 {
     }
     let key_value = Value::from_bits(key);
 
-    // An element is removed by shortening the array when it is the last one, and otherwise left
-    // as `undefined` — a hole and an `undefined` element differ (D-64) and nothing here can say
-    // which it is yet. An index reaches here spelled as text too — `delete o["0"]`, which is
+    // An element is removed by leaving a hole in its place. An index reaches here spelled as text too — `delete o["0"]`, which is
     // exactly how the harness's `isConfigurable` deletes — so a string that is the canonical
     // spelling of one names the element, not a slot (see `crisol_property_store`). Without this
     // the delete silently found no slot, answered `true`, and left the element in place, so a
@@ -22536,11 +22654,11 @@ pub extern "C" fn crisol_delete(object: u64, key: u64) -> u64 {
                 // **Non-configurable answers `false`**, as a sealed named property does.
                 return Some(false);
             }
-            if index + 1 == count {
-                runtime.heap.truncate_elements(handle, index);
-            } else {
-                runtime.heap.set_element(handle, index, Value::UNDEFINED);
-            }
+            // **A deleted element is a hole, and `length` is untouched** — `delete a[a.length - 1]`
+            // used to truncate (shrinking `length`) and any other index was overwritten with
+            // `undefined`, so `hasOwnProperty`/`in` still saw it and every `isConfigurable` check on
+            // an element failed (`indices-array-properties`). Holes exist now (D-286); this writes one.
+            runtime.heap.set_element(handle, index, Value::EMPTY);
             Some(true)
         });
         if let Some(gone) = handled {

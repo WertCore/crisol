@@ -565,6 +565,10 @@ struct Scope {
     /// empty first one. Consumed on that first binding, so a later re-binding (a loop body's
     /// per-iteration `let`) still gets its fresh cell.
     predeclared: std::collections::HashSet<u32>,
+    /// A derived class's constructor: running off the end or a bare `return;` answers `this` (the
+    /// binding `super(...)` set), so a parent that returned an object of its own is what `new`
+    /// produces (D-375).
+    returns_this: bool,
 }
 
 /// The resolved target of a logical assignment (`&&=`/`||=`/`??=`), evaluated once (D-264).
@@ -673,6 +677,8 @@ struct Lowering {
     /// directive. Lexical: a nested function inherits it. A non-strict function that binds its own
     /// `this` is marked `sloppy_this`, so its incoming `this` is coerced on entry.
     strict: bool,
+    /// Set just before a derived class's explicit constructor is lowered, and taken by it.
+    derived_constructor_pending: bool,
     /// Functions that would bind `arguments` if something asked for it, innermost last.
     ///
     /// An arrow is absent from this, which is what makes it inherit the enclosing function's —
@@ -756,6 +762,7 @@ impl Lowering {
             functions: vec![function],
             shared: std::collections::HashSet::new(),
             strict: false,
+            derived_constructor_pending: false,
             binds_arguments: Vec::new(),
             binds_new_target: Vec::new(),
             pending_labels: Vec::new(),
@@ -776,6 +783,7 @@ impl Lowering {
                 finalizers: Vec::new(),
                 labels: Vec::new(),
                 predeclared: std::collections::HashSet::new(),
+                returns_this: false,
             }],
             unsupported: Vec::new(),
             module_index: None,
@@ -905,6 +913,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            returns_this: false,
         });
         // `this` is slot 0 and `undefined` in a module — the driver calls the init with no `this`.
         let this_slot = self.declare("this");
@@ -2652,6 +2661,14 @@ impl Lowering {
     /// `return value` — routing through any active finally first, then finishing a generator with
     /// the value or returning it plainly (D-253).
     fn emit_return(&mut self, value: Option<ValueId>) {
+        // A derived constructor's bare `return;` answers its `this` binding (D-375).
+        let value = match value {
+            None if self.scope().returns_this => {
+                let this_slot = self.slot("this");
+                Some(self.read(this_slot))
+            }
+            other => other,
+        };
         if let Some(finalizer) = self.scope().finalizers.last() {
             let (entry, completion, value_slot) =
                 (finalizer.entry, finalizer.completion, finalizer.value);
@@ -3995,7 +4012,14 @@ impl Lowering {
                         )
                     }
                 };
-                self.propagate(result)
+                let value = self.propagate(result);
+                // **`super(...)` binds `this`** to what it evaluates to — the receiver, or the object
+                // the parent constructor returned instead (D-375).
+                if matches!(call.callee, Expression::Super(_)) {
+                    let this_slot = self.slot("this");
+                    self.write(this_slot, value);
+                }
+                value
             }
             Expression::ObjectExpression(object) => self.object(object),
             Expression::FunctionExpression(function) => {
@@ -5322,6 +5346,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            returns_this: false,
         });
         // A non-arrow declares `this` as slot 0, so codegen binds the incoming `this` argument to it.
         // An async arrow does not: its `this` is lexical, so it is left to resolve outward and be
@@ -5494,6 +5519,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            returns_this: false,
         });
         // The body's `this` is the generator object — how it reaches its resume state and its
         // locals.
@@ -6067,6 +6093,7 @@ impl Lowering {
         binds_this: bool,
         constructor_fields: &[(FieldKey, Option<&Expression<'_>>)],
     ) -> (FunctionId, Vec<String>) {
+        let returns_this = std::mem::take(&mut self.derived_constructor_pending);
         let index = self.functions.len();
         let mut function = Function::new(name);
         // Stamped here rather than left at zero: `verify_module` checks it against the
@@ -6094,6 +6121,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            returns_this,
         });
 
         if binds_this {
@@ -6231,8 +6259,15 @@ impl Lowering {
             self.terminate(Terminator::Return(Some(value)));
         }
         if !self.scope().terminated {
-            // A function that runs off the end returns `undefined`.
-            self.terminate(Terminator::Return(None));
+            if self.scope().returns_this {
+                // A derived constructor that runs off the end answers its `this` binding (D-375).
+                let this_slot = self.slot("this");
+                let this = self.read(this_slot);
+                self.terminate(Terminator::Return(Some(this)));
+            } else {
+                // A function that runs off the end returns `undefined`.
+                self.terminate(Terminator::Return(None));
+            }
         }
 
         if binds_this {
@@ -6580,6 +6615,7 @@ impl Lowering {
                 // The fields are injected into the constructor body — at the top for a base class,
                 // after `super()` for a derived one, which `lower_function` tells apart by whether
                 // the body calls `super` (D-263/D-266).
+                self.derived_constructor_pending = parent.is_some();
                 let (id, captures) = self.lower_function(
                     &format!("{name}.constructor"),
                     &method.value.params,
@@ -6756,6 +6792,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            returns_this: false,
         });
         // `this_slot` recorded so the backend binds the incoming receiver — the base constructor did
         // not need it while its body was empty, but a field store writes through `this`.
@@ -6847,6 +6884,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            returns_this: false,
         });
         // **Recorded on the function**, exactly as `lower_function` does, so the backend binds the
         // incoming receiver to this slot — without it `this` reads `undefined` and `super()`
@@ -6878,10 +6916,13 @@ impl Lowering {
                 arguments,
             },
         );
-        self.propagate(call);
+        let bound = self.propagate(call);
+        // `super(...)` binds `this` — the receiver, or the object the parent returned (D-375).
+        self.write(this_slot, bound);
         // Fields initialise **after** `super()` returns, when `this` exists (D-252).
         self.emit_field_inits(this_slot, fields);
-        self.terminate(Terminator::Return(None));
+        let this = self.read(this_slot);
+        self.terminate(Terminator::Return(Some(this)));
         let scope = self.scopes.pop().expect("just pushed");
         let names: Vec<String> = scope
             .captures

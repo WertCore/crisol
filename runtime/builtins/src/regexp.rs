@@ -140,12 +140,20 @@ pub struct Captured {
     pub named: Vec<(String, Option<(usize, usize)>)>,
 }
 
+/// Each distinct capture-group name with the (0-based) capture indices that carry it.
+type GroupNames = Vec<(String, Vec<usize>)>;
+
 /// A compiled `RegExp`, with its cursor.
 #[derive(Debug)]
 pub struct JsRegExp {
     regex: Regex,
     source: String,
     flags: Flags,
+    /// Each distinct group name with every capture index (0-based into `Captured::groups`) that
+    /// carries it, in source order — `Some` only when some name repeats (duplicate named groups in
+    /// different alternatives). The engine reports one range per name, which for a repeated name is
+    /// not necessarily the group that participated, so `groups.<name>` is computed from this.
+    duplicate_names: Option<GroupNames>,
     /// `regexp.lastIndex` — mutable, and public in JavaScript, so a program may set it.
     last_index: usize,
 }
@@ -165,13 +173,39 @@ impl JsRegExp {
             unicode_sets: flags.unicode_sets,
             ..RegressFlags::default()
         };
-        let regex = Regex::with_flags(pattern, regress_flags).map_err(|error| error.to_string())?;
+        let (rewritten, duplicate_names) = rewrite_duplicate_backreferences(pattern, flags);
+        let regex =
+            Regex::with_flags(&rewritten, regress_flags).map_err(|error| error.to_string())?;
         Ok(Self {
             regex,
             source: pattern.to_owned(),
             flags,
+            duplicate_names,
             last_index: 0,
         })
+    }
+
+    /// The `(name, range)` list for a match: the engine's own, unless a name repeats, in which case
+    /// each name answers its first *participating* group (at most one can, since duplicates sit in
+    /// different alternatives).
+    fn named_of(&self, found: &regress::Match) -> Vec<(String, Option<(usize, usize)>)> {
+        match &self.duplicate_names {
+            Some(names) => names
+                .iter()
+                .map(|(name, indices)| {
+                    let range = indices.iter().find_map(|&index| {
+                        found.captures.get(index).and_then(|capture| {
+                            capture.as_ref().map(|range| (range.start, range.end))
+                        })
+                    });
+                    (name.clone(), range)
+                })
+                .collect(),
+            None => found
+                .named_groups()
+                .map(|(name, range)| (name.to_owned(), range.map(|range| (range.start, range.end))))
+                .collect(),
+        }
     }
 
     /// `regexp.source`.
@@ -254,10 +288,7 @@ impl JsRegExp {
                 .iter()
                 .map(|capture| capture.as_ref().map(|range| (range.start, range.end)))
                 .collect(),
-            named: found
-                .named_groups()
-                .map(|(name, range)| (name.to_owned(), range.map(|range| (range.start, range.end))))
-                .collect(),
+            named: self.named_of(&found),
         })
     }
 
@@ -297,12 +328,7 @@ impl JsRegExp {
                     .iter()
                     .map(|capture| capture.as_ref().map(|range| (range.start, range.end)))
                     .collect(),
-                named: found
-                    .named_groups()
-                    .map(|(name, range)| {
-                        (name.to_owned(), range.map(|range| (range.start, range.end)))
-                    })
-                    .collect(),
+                named: self.named_of(&found),
             });
             if empty && at > text.len() {
                 break;
@@ -313,6 +339,93 @@ impl JsRegExp {
         }
         out
     }
+}
+
+/// **Duplicate named groups** (`/(?<x>a)|(?<x>b)\k<x>/`): the engine accepts the repeated name
+/// but resolves `\k<x>` to a single group, so a backreference to whichever alternative actually
+/// matched could fail. Duplicates must sit in different alternatives, so at most one has
+/// participated — and a group that has not participated matches the empty string — which makes
+/// the concatenation `(?:\1\2)` of every group with that name exactly the backreference the
+/// specification describes. Returns the rewritten pattern, and the name table when some name
+/// repeats (`None` otherwise, leaving the pattern untouched).
+fn rewrite_duplicate_backreferences(pattern: &str, flags: Flags) -> (String, Option<GroupNames>) {
+    if !pattern.contains("(?<") {
+        return (pattern.to_owned(), None);
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    // Pass 1: number the capturing groups and collect their names.
+    let mut names: GroupNames = Vec::new();
+    let mut count = 0usize;
+    let mut class_depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '[' if class_depth == 0 || flags.unicode_sets => class_depth += 1,
+            ']' if class_depth > 0 => class_depth -= 1,
+            '(' if class_depth == 0 => {
+                if chars.get(i + 1) == Some(&'?') {
+                    if chars.get(i + 2) == Some(&'<')
+                        && !matches!(chars.get(i + 3), Some('=' | '!'))
+                    {
+                        let name: String =
+                            chars[i + 3..].iter().take_while(|&&ch| ch != '>').collect();
+                        match names.iter_mut().find(|(known, _)| *known == name) {
+                            Some((_, indices)) => indices.push(count),
+                            None => names.push((name, vec![count])),
+                        }
+                        count += 1;
+                    }
+                } else {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if names.iter().all(|(_, indices)| indices.len() < 2) {
+        return (pattern.to_owned(), None);
+    }
+    // Pass 2: rewrite each `\k<name>` for a repeated name, outside character classes.
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut class_depth = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            if class_depth == 0 && chars.get(i + 1) == Some(&'k') && chars.get(i + 2) == Some(&'<')
+            {
+                let name: String = chars[i + 3..].iter().take_while(|&&ch| ch != '>').collect();
+                if let Some((_, indices)) = names
+                    .iter()
+                    .find(|(known, indices)| *known == name && indices.len() > 1)
+                {
+                    out.push_str("(?:");
+                    for index in indices {
+                        out.push_str(&format!("\\{}", index + 1));
+                    }
+                    out.push(')');
+                    i += 3 + name.chars().count() + 1;
+                    continue;
+                }
+            }
+            out.push(ch);
+            if let Some(&next) = chars.get(i + 1) {
+                out.push(next);
+            }
+            i += 2;
+            continue;
+        }
+        match ch {
+            '[' if class_depth == 0 || flags.unicode_sets => class_depth += 1,
+            ']' if class_depth > 0 => class_depth -= 1,
+            _ => {}
+        }
+        out.push(ch);
+        i += 1;
+    }
+    (out, Some(names))
 }
 
 /// The next character boundary at or after `from`, so advancing never splits a code point.

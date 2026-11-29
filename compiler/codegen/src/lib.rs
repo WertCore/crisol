@@ -208,6 +208,7 @@ const OBJECT_SPREAD_SYMBOL: &str = "crisol_object_spread";
 const APPLY_SYMBOL: &str = "crisol_apply";
 const APPLY_NEW_TARGET_SYMBOL: &str = "crisol_apply_new_target";
 const SLOPPY_THIS_SYMBOL: &str = "crisol_sloppy_this";
+const SUPER_RESULT_SYMBOL: &str = "crisol_super_result";
 const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
 const GLOBAL_LOAD_OPTIONAL_SYMBOL: &str = "crisol_global_load_optional";
 const RELATIONAL_SYMBOL: &str = "crisol_relational";
@@ -303,6 +304,8 @@ struct ObjectHelpers<T> {
     apply_new_target: T,
     /// `crisol_sloppy_this(this) -> this` — a sloppy function's `this` binding
     sloppy_this: T,
+    /// `crisol_super_result(callee, receiver, result) -> this` — the `this` after `super(...)`
+    super_result: T,
     /// `crisol_create_arguments(argc, argv) -> array`
     create_arguments: T,
     /// `crisol_global_load_optional(name, length) -> value or undefined`
@@ -526,6 +529,13 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     sloppy_this.params.push(AbiParam::new(types::I64));
     sloppy_this.returns.push(AbiParam::new(types::I64));
 
+    // `crisol_super_result` decides the derived `this` from what the parent constructor returned.
+    let mut super_result = module.make_signature();
+    for _ in 0..3 {
+        super_result.params.push(AbiParam::new(types::I64));
+    }
+    super_result.returns.push(AbiParam::new(types::I64));
+
     let mut create_regexp = module.make_signature();
     create_regexp.params.push(AbiParam::new(pointer));
     create_regexp.params.push(AbiParam::new(types::I64));
@@ -594,6 +604,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         apply: declare(APPLY_SYMBOL, &apply)?,
         apply_new_target: declare(APPLY_NEW_TARGET_SYMBOL, &apply_new_target)?,
         sloppy_this: declare(SLOPPY_THIS_SYMBOL, &sloppy_this)?,
+        super_result: declare(SUPER_RESULT_SYMBOL, &super_result)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
         global_load_optional: declare(GLOBAL_LOAD_OPTIONAL_SYMBOL, &global_load_optional)?,
         relational: declare(RELATIONAL_SYMBOL, &relational)?,
@@ -1193,6 +1204,9 @@ impl Backend for Cranelift {
             sloppy_this: self
                 .module
                 .declare_func_in_func(self.objects.sloppy_this, &mut context.func),
+            super_result: self
+                .module
+                .declare_func_in_func(self.objects.super_result, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
@@ -1863,7 +1877,14 @@ impl Lowering<'_> {
                 // (D-284), rather than the `undefined` a plain call passes.
                 let new_target = self.value(*new_target);
                 let (argv, argc) = self.build_arguments(args);
-                Some(self.call_through(callee, this_value, new_target, argc, argv))
+                let result = self.call_through(callee, this_value, new_target, argc, argv);
+                // The value of `super(...)` is the derived `this` it binds: the receiver, or the
+                // object the parent returned instead (D-375).
+                let bound = self
+                    .builder
+                    .ins()
+                    .call(self.objects.super_result, &[callee, this_value, result]);
+                Some(self.builder.inst_results(bound)[0])
             }
             Op::Construct { callee, args } => {
                 let callee = self.value(*callee);
@@ -2586,6 +2607,9 @@ impl Jit {
             sloppy_this: self
                 .module
                 .declare_func_in_func(self.objects.sloppy_this, &mut context.func),
+            super_result: self
+                .module
+                .declare_func_in_func(self.objects.super_result, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),

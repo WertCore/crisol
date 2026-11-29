@@ -9600,3 +9600,27 @@ generator bodies (whose `this` is the generator object), and strict code are unt
 
 `RegExp.prototype[@@match]` also stops looping on a throwing `Get(result, "0")`: `string_argument` treats an exception
 sentinel as the throw itself, and the global loop checks the read (`g-get-result-err`, the corpus's only crash).
+
+## D-375
+
+**`super(...)` binds `this` to the parent's result; built-in globals and constructor prototypes get their spec attributes; `delete` leaves a hole.**
+
+Status: Accepted
+
+The derived `this` was always the receiver `new` allocated and shared down the chain, so a parent constructor that
+returned an object was ignored, and a built-in parent that built its own object (`Date`, `Array`, `Promise`, `Boolean`,
+…) left the subclass instance slot-less. The value of `super(...)` now goes through `crisol_super_result(callee,
+receiver, result)` (codegen after `Op::SuperCall`; `crisol_apply_new_target` after a spread): a primitive keeps the
+receiver, an object replaces it, and a built-in's own object additionally takes the receiver's prototype — the
+`new.target.prototype` that `GetPrototypeFromConstructor` would have given it. The lowering writes that value into the
+`this` slot, and a derived constructor (explicit or implicit) answers `this` when it runs off the end or hits a bare
+`return;`, so `crisol_construct_result` sees the bound object. One mechanism subclasses every built-in that does not
+initialize its receiver.
+
+The global object's built-in properties are now non-enumerable (`NaN`/`Infinity`/`undefined` also non-writable and
+non-configurable) and each built-in constructor's `prototype` is `{ !writable, !enumerable, !configurable }`
+(`settle_global_attributes`, run once at the end of bootstrap): `Object.keys(globalThis)` was fifty-odd names and every
+`<Constructor>/prop-desc` case failed.
+
+`delete a[i]` truncated the array when `i` was the last index (shrinking `length`) and otherwise wrote `undefined`, so the
+element stayed own; it now writes a hole (`Value::EMPTY`, D-286) and leaves `length` alone.
