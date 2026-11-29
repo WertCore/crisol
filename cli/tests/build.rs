@@ -11046,7 +11046,8 @@ fn defining_length_through_a_descriptor_resizes() {
          Object.defineProperty(a, \"length\", {value: {valueOf: function () { seen = seen + \"v\"; return {}; }, \
              toString: function () { seen = seen + \"t\"; return \"2\"; }}}); \
          return a.length + \":\" + seen;",
-        "2:vt",
+        // `ArraySetLength` converts twice — `ToUint32`, then `ToNumber` — so the hooks run twice.
+        "2:vtvt",
     );
     // A length that coerces to a non-integer is still a RangeError.
     check(
@@ -15923,6 +15924,155 @@ fn string_methods_follow_the_specification() {
         "string-position-bigint-throws",
         "try { \"abc\".charAt(1n); return \"no\"; } catch (e) { return e.name; }",
         "TypeError",
+    );
+}
+
+/// **The `Object` statics run over the essential internal methods**, so a proxy is asked through its
+/// traps — every invariant checked — and an ordinary object's descriptor rules (inherited descriptor
+/// fields, `ArraySetLength`, non-writable `length`) follow the specification.
+#[test]
+fn object_statics_follow_the_internal_methods() {
+    check(
+        "object-dp-inherited-descriptor-field",
+        "var a = {}; Object.defineProperty(a, 'x', Object.create({ value: 5, enumerable: true })); \
+         return a.x + ',' + Object.keys(a);",
+        "5,x",
+    );
+    check(
+        "object-dp-same-string-value-redefine",
+        "var a = {}; Object.defineProperty(a, 'x', { value: 'ab' }); \
+         Object.defineProperty(a, 'x', { value: 'a' + 'b' }); return a.x;",
+        "ab",
+    );
+    check(
+        "object-dp-length-blocked-shrink",
+        "var a = [1, 2, 3]; Object.defineProperty(a, '1', { value: 2, configurable: false }); \
+         try { Object.defineProperty(a, 'length', { value: 0, writable: false }); return 'no'; } \
+         catch (e) { return a.length + ',' + Object.getOwnPropertyDescriptor(a, 'length').writable + ',' + e.name; }",
+        "2,false,TypeError",
+    );
+    check(
+        "object-dp-index-past-fixed-length",
+        "var a = [1]; Object.defineProperty(a, 'length', { writable: false }); \
+         return Reflect.defineProperty(a, '3', { value: 1 }) + ',' + a.length;",
+        "false,1",
+    );
+    check(
+        "object-define-properties-validates-first",
+        "var o = {}; try { Object.defineProperties(o, { a: { value: 1 }, b: { get: 5 } }); } \
+         catch (e) { return e.name + ',' + o.hasOwnProperty('a'); } return 'no';",
+        "TypeError,false",
+    );
+    check(
+        "object-freeze-proxy-refusal-throws",
+        "var p = new Proxy({}, { preventExtensions: function () { return false; } }); var r = []; \
+         try { Object.freeze(p); } catch (e) { r.push(e.name); } \
+         try { Object.preventExtensions(p); } catch (e) { r.push(e.name); } \
+         r.push(Reflect.preventExtensions(p)); return r.join();",
+        "TypeError,TypeError,false",
+    );
+    check(
+        "object-freeze-symbol-keys",
+        "var s = Symbol(); var o = {}; o[s] = 1; Object.freeze(o); \
+         return Object.isFrozen(o) + ',' + Object.getOwnPropertyDescriptor(o, s).writable;",
+        "true,false",
+    );
+    check(
+        "object-keys-proxy-trap-order",
+        "var log = []; var p = new Proxy({ a: 1, b: 2 }, { \
+           ownKeys: function (t) { log.push('ownKeys'); return Reflect.ownKeys(t); }, \
+           getOwnPropertyDescriptor: function (t, k) { log.push(k); return Reflect.getOwnPropertyDescriptor(t, k); } }); \
+         return Object.keys(p) + '|' + log;",
+        "a,b|ownKeys,a,b",
+    );
+    check(
+        "object-ownkeys-trap-invariants",
+        "function tryKeys(target, keys) { try { Object.keys(new Proxy(target, { ownKeys: function () { return keys; } })); return 'ok'; } catch (e) { return e.name; } } \
+         return [tryKeys({}, [1]), tryKeys({}, ['a', 'a']), tryKeys(Object.preventExtensions({}), ['a'])].join();",
+        "TypeError,TypeError,TypeError",
+    );
+    check(
+        "object-assign-proxy-order-and-symbols",
+        "var log = []; var s = Symbol('s'); var t = { a: 1 }; t[s] = 2; \
+         var src = new Proxy(t, { getOwnPropertyDescriptor: function (t, k) { log.push('d:' + typeof k); return Reflect.getOwnPropertyDescriptor(t, k); }, \
+           get: function (t, k) { log.push('g:' + typeof k); return t[k]; } }); \
+         var r = Object.assign({}, src); return log.join() + '|' + r[s];",
+        "d:string,g:string,d:symbol,g:symbol|2",
+    );
+    check(
+        "object-has-own-to-primitive-key",
+        "var k = { [Symbol.toPrimitive]: function () { return 'x'; } }; var o = { x: 1 }; \
+         return o.hasOwnProperty(k) + ',' + Object.hasOwn(o, k) + ',' + o.propertyIsEnumerable(k);",
+        "true,true,true",
+    );
+    check(
+        "object-values-getter-deletes-later-key",
+        "var o = { get a() { delete this.b; return 1; }, b: 2, c: 3 }; return Object.values(o).join();",
+        "1,3",
+    );
+    check(
+        "object-proto-accessor-descriptor",
+        "var d = Object.getOwnPropertyDescriptor(Object.prototype, '__proto__'); var r = [typeof d.get, typeof d.set, d.enumerable]; \
+         try { Object.preventExtensions({}).__proto__ = {}; r.push('no'); } catch (e) { r.push(e.name); } \
+         var o = {}; o.__proto__ = Array.prototype; r.push(Array.isArray(o), o instanceof Array); return r.join();",
+        "function,function,false,TypeError,false,true",
+    );
+    check(
+        "object-proxy-in-prototype-chain",
+        "var c; var log = []; var p = new Proxy({}, { \
+           get: function (t, k, r) { return r === c; }, has: function (t, k) { log.push(k); return true; } }); \
+         c = Object.create(p); return c.foo + ',' + ('zz' in c) + ',' + log;",
+        "true,true,zz",
+    );
+    check(
+        "object-instanceof-get-prototype-trap",
+        "function F() {} var p = new Proxy({}, { getPrototypeOf: function () { return F.prototype; } }); \
+         return (p instanceof F) + ',' + Object.prototype.toString.call(new Proxy([], {}));",
+        "true,[object Array]",
+    );
+    check(
+        "proxy-callable-apply-construct",
+        "function F(a) { this.a = a; } var p = new Proxy(F, {}); var o = new p(3); \
+         var q = new Proxy(function () {}, { apply: function (t, th, args) { return th + ':' + args.length; }, \
+           construct: function (t, args, nt) { return { v: args[0], same: nt === q }; } }); \
+         var c = new q(7); return [typeof p, o.a, o instanceof F, q.call('x', 1, 2), c.v, c.same, typeof new Proxy({}, {})].join();",
+        "function,3,true,x:2,7,true,object",
+    );
+    check(
+        "proxy-forwarding-keeps-the-receiver",
+        "var g = [], d = []; var p = new Proxy({ foo: 1 }, { \
+           getOwnPropertyDescriptor: function (t, k) { g.push(k); return Reflect.getOwnPropertyDescriptor(t, k); }, \
+           defineProperty: function (t, k, desc) { d.push(k); return Reflect.defineProperty(t, k, desc); } }); \
+         p.foo = 2; p.bar = 3; var target = { get attr() { return this; } }; var q = new Proxy(target, {}); \
+         return g + '|' + d + '|' + (q.attr === q) + ',' + Reflect.set(new Proxy({}, { set: function () { return false; } }), 'a', 1) \
+           + ',' + Reflect.get({ get x() { return this.y; } }, 'x', { y: 7 });",
+        "foo,bar|foo,bar|true,false,7",
+    );
+    check(
+        "object-from-entries-symbols-and-close",
+        "var s = Symbol(); var o = Object.fromEntries([['a', 1], [s, 2]]); var closed = false; var it = {}; \
+         it[Symbol.iterator] = function () { return { next: function () { return { done: false, value: 1 }; }, return: function () { closed = true; return {}; } }; }; \
+         try { Object.fromEntries(it); } catch (e) { return o.a + ',' + o[s] + ',' + e.name + ',' + closed; }",
+        "1,2,TypeError,true",
+    );
+    check(
+        "object-string-wrapper-length-and-past-end",
+        "var s = new String('str'); var d = Object.getOwnPropertyDescriptor(s, 'length'); s.length = 5; \
+         Object.defineProperty(s, '4', { value: 4 }); return d.writable + ',' + s.length + ',' + s[4];",
+        "false,3,4",
+    );
+    check(
+        "object-readded-property-is-listed-last",
+        "var o = { p1: 1, p2: 2, p3: 3 }; delete o.p1; o.p1 = 1; var s = Symbol(); var q = {}; \
+         q.a = 1; q[s] = 2; q.b = 3; delete q.a; Object.defineProperty(q, 'a', { value: 4, enumerable: true }); \
+         function F() {} return Object.keys(o) + '|' + Object.keys(q) + '|' + typeof new F().hasOwnProperty;",
+        "p2,p3,p1|b,a|function",
+    );
+    check(
+        "object-group-by-iterator-error",
+        "var it = {}; it[Symbol.iterator] = function () { return { next: function () { throw new RangeError('x'); } }; }; \
+         try { Object.groupBy(it, function () {}); } catch (e) { return e.name + ',' + Object.keys(Object.groupBy([1, 2, 3], function (x) { return x % 2 ? 'o' : 'e'; })); }",
+        "RangeError,o,e",
     );
 }
 

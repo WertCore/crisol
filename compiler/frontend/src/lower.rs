@@ -4518,8 +4518,9 @@ impl Lowering {
             Type::Unknown
         };
         let result = self.emit(ty, Op::Binary { op, left, right });
-        // **`in` can always raise**, so it always checks.
-        if matches!(op, BinaryOp::In) {
+        // **`in` can always raise**, so it always checks — and so can `instanceof`, whose walk
+        // asks a proxy's `getPrototypeOf` trap.
+        if matches!(op, BinaryOp::In | BinaryOp::InstanceOf) {
             return self.propagate(result);
         }
         // A BigInt operator raises on a type mismatch (`1n + 1`), a zero divisor (`1n / 0n`) or an

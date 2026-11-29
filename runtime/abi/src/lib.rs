@@ -10743,7 +10743,63 @@ const OBJECT_NATIVES: &[(&str, Native)] = &[
     ("toString", object_to_text),
     ("toLocaleString", object_to_locale_text),
     ("valueOf", object_value_of),
+    // The `__proto__` accessor's two halves — installed as one accessor property, not methods.
+    (PROTO_ACCESSOR, object_proto_get),
+    (PROTO_ACCESSOR, object_proto_set),
 ];
+
+/// `get Object.prototype.__proto__` — `ToObject(this).[[GetPrototypeOf]]()`.
+extern "C" fn object_proto_get(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    let Some(object) = to_object(this_value) else {
+        return raise(
+            "cannot read the prototype of null or undefined",
+            "TypeError",
+        );
+    };
+    let arguments = [object];
+    with_rooted(&arguments, || {
+        object_get_prototype(0, 0, 0, 1, arguments.as_ptr())
+    })
+}
+
+/// `set Object.prototype.__proto__` — re-parents an object receiver; a primitive receiver or a
+/// prototype that is neither an object nor `null` is ignored, and a refusal is a `TypeError`.
+extern "C" fn object_proto_set(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if let Some(thrown) = reject_nullish(this_value, "cannot set the prototype") {
+        return thrown;
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let proto = unsafe { argument(argc, argv, 0) };
+    let held = Value::from_bits(proto);
+    if held.kind() != crisol_value::Kind::Object && !held.is_null() {
+        return Value::UNDEFINED.to_bits();
+    }
+    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object {
+        return Value::UNDEFINED.to_bits();
+    }
+    let Some(handle) = handle_of(this_value) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    with_rooted(&[this_value, proto], || {
+        match set_prototype_of(handle, proto) {
+            Ok(_) => Value::UNDEFINED.to_bits(),
+            Err(SetPrototypeError::Refused(message)) => raise(message, "TypeError"),
+            Err(SetPrototypeError::Thrown(bits)) => bits,
+        }
+    })
+}
 
 /// `Object.prototype.toLocaleString` — **`this.toString()`, not `Object.prototype.toString`**.
 ///
@@ -10764,10 +10820,15 @@ extern "C" fn object_to_locale_text(
     // SAFETY: `method` is a live Rust string.
     let to_string =
         unsafe { crisol_property_load(this_value, method.as_ptr(), method.len() as u64) };
+    if Value::from_bits(to_string).is_exception() {
+        return to_string;
+    }
     if !is_callable(to_string) {
         return raise("toString is not a function", "TypeError");
     }
-    call_value(to_string, this_value, &[])
+    with_rooted(&[this_value, to_string], || {
+        call_value(to_string, this_value, &[])
+    })
 }
 
 /// `Object.prototype.__defineGetter__` and `__defineSetter__`.
@@ -10780,30 +10841,43 @@ fn define_accessor(this_value: u64, argc: u64, argv: *const u64, as_getter: bool
     let key = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
     let function = unsafe { argument(argc, argv, 1) };
-    if !is_callable(function) {
-        return raise("an accessor needs a function", "TypeError");
-    }
     // SAFETY: as above.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
-        let descriptor = crisol_create_object();
-        with_rooted(&[descriptor, function], || {
-            if let Some(into) = handle_of(descriptor) {
-                with_runtime(|runtime| {
-                    runtime.define(
-                        into,
-                        if as_getter { "get" } else { "set" },
-                        Value::from_bits(function),
-                    );
-                    // **Enumerable and configurable**, which is what these two make and
-                    // `defineProperty` does not — its defaults are the opposite.
-                    runtime.define(into, "enumerable", Value::TRUE);
-                    runtime.define(into, "configurable", Value::TRUE);
-                });
+        // `ToObject(this)`, then the callable check, then `ToPropertyKey` — the specification's
+        // order, which a throwing `toString` on the key observes.
+        let Some(object) = to_object(this_value) else {
+            return raise(
+                "cannot define an accessor on null or undefined",
+                "TypeError",
+            );
+        };
+        if !is_callable(function) {
+            return raise("an accessor needs a function", "TypeError");
+        }
+        with_rooted(&[object], || {
+            let property = match to_property_key(key) {
+                Ok(Some(property)) => property,
+                Ok(None) => return raise("a property key must be a name", "TypeError"),
+                Err(thrown) => return thrown,
+            };
+            // **Enumerable and configurable**, which is what these two make and
+            // `defineProperty` does not — its defaults are the opposite.
+            let mut descriptor = crisol_builtins::PartialDescriptor {
+                enumerable: Some(true),
+                configurable: Some(true),
+                ..crisol_builtins::PartialDescriptor::default()
+            };
+            if as_getter {
+                descriptor.get = Some(Value::from_bits(function));
+            } else {
+                descriptor.set = Some(Value::from_bits(function));
             }
-            let arguments = [this_value, key, descriptor];
-            with_rooted(&arguments, || {
-                object_define_property(0, 0, 0, 3, arguments.as_ptr())
+            with_holder(|holder| {
+                match define_property_or_throw(object, &property, &descriptor, holder) {
+                    Ok(()) => Value::UNDEFINED.to_bits(),
+                    Err(thrown) => thrown,
+                }
             })
         })
     })
@@ -10993,40 +11067,49 @@ extern "C" fn error_is_error(
 fn lookup_accessor(this_value: u64, argc: u64, argv: *const u64, as_getter: bool) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let key = unsafe { argument(argc, argv, 0) };
-    let Some(name) = to_text(key) else {
-        return Value::UNDEFINED.to_bits();
-    };
-    let Some(handle) = handle_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
-    };
-    let key = PropertyKey::new(&name);
-    let pair = with_runtime(|runtime| {
-        let mut current = Some(handle);
-        for _ in 0..PROTOTYPE_CHAIN_LIMIT {
-            let object = current?;
-            let shape = runtime.heap.shape_of(object)?;
-            let found = runtime.shapes.borrow().lookup(shape, &key);
-            if let Some(slot) = found
-                && !runtime.heap.is_deleted(object, slot.index())
-            {
-                // Found, accessor or not — a data property shadows an inherited accessor, so
-                // the walk stops here either way and answers `undefined` for the data case.
-                return runtime
-                    .heap
-                    .attributes_of(object, slot.index())
-                    .accessor
-                    .then(|| runtime.heap.get(object, slot.index()))
-                    .flatten()
-                    .map(|pair| pair.to_bits());
-            }
-            current = runtime.heap.prototype_of(object);
-        }
-        None
-    });
-    pair.and_then(elements_of)
-        .map_or(Value::UNDEFINED.to_bits(), |(functions, _)| {
-            element_at(functions, usize::from(!as_getter))
+    // SAFETY: as above.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        let Some(object) = to_object(this_value) else {
+            return raise(
+                "cannot look up an accessor on null or undefined",
+                "TypeError",
+            );
+        };
+        with_rooted(&[object], || {
+            let property = match to_property_key(key) {
+                Ok(Some(property)) => property,
+                Ok(None) => return Value::UNDEFINED.to_bits(),
+                Err(thrown) => return thrown,
+            };
+            with_holder(|holder| {
+                let mut current = object;
+                for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+                    match get_own_property(current, &property, holder) {
+                        Err(thrown) => return thrown,
+                        // Found, accessor or not — a data property shadows an inherited
+                        // accessor, so the walk stops here either way.
+                        Ok(Some(crisol_builtins::Property::Accessor { get, set, .. })) => {
+                            return if as_getter { get } else { set }.to_bits();
+                        }
+                        Ok(Some(_)) => return Value::UNDEFINED.to_bits(),
+                        Ok(None) => {}
+                    }
+                    let arguments = [current];
+                    let parent = object_get_prototype(0, 0, 0, 1, arguments.as_ptr());
+                    if Value::from_bits(parent).is_exception() {
+                        return parent;
+                    }
+                    if Value::from_bits(parent).is_null() {
+                        return Value::UNDEFINED.to_bits();
+                    }
+                    hold(holder, Value::from_bits(parent));
+                    current = parent;
+                }
+                Value::UNDEFINED.to_bits()
+            })
         })
+    })
 }
 
 /// `Object.prototype.__lookupGetter__`.
@@ -11073,28 +11156,38 @@ extern "C" fn object_define_setter(
     define_accessor(this_value, argc, argv, false)
 }
 
-/// `Object.prototype.hasOwnProperty`.
+/// `HasOwnProperty(O, P)` — `[[GetOwnProperty]]` answered something, through a proxy's trap.
 ///
-/// **Own means own**: a property found on the prototype answers `false`, which is the whole
-/// reason this exists rather than `key in object`.
-/// `HasOwnProperty(object, key)` — own, and covering the array elements, `length` and string
-/// characters that have no shape slot.
-///
-/// **The key may be a string, a number or a symbol.** `hasOwnProperty("0")` passes the string
-/// `"0"`, which `as_index` (a number test) does not see — so the element check was skipped and
-/// an array element read as absent, which is what made every `verifyProperty` test report
-/// "N should be an own property" (D-237).
-fn has_own_key(object: u64, key: u64) -> bool {
-    if Value::from_bits(key).kind() == crisol_value::Kind::Symbol {
-        return key_of(Value::from_bits(key))
-            .is_some_and(|key| own_property_keyed(object, &key).is_some());
-    }
-    let Some(name) = to_text(key) else {
-        return false;
-    };
-    own_property(object, &name).is_some() || derived_own_property(object, &name).is_some()
+/// **Own means own**: a property found on the prototype answers `false`, and the array
+/// elements, `length` and string characters that have no shape slot count (D-237).
+fn has_own_property(object: u64, key: &PropertyKey) -> Result<bool, u64> {
+    with_rooted(&[object], || {
+        with_holder(|holder| get_own_property(object, key, holder).map(|found| found.is_some()))
+    })
 }
 
+/// `ToPropertyKey(V)` and then `ToObject(this)` — the order `hasOwnProperty` and
+/// `propertyIsEnumerable` take them in, so a throwing key wins over a nullish receiver — and the
+/// receiver's own property under that key.
+fn own_property_of_receiver(
+    this_value: u64,
+    key: u64,
+    holder: u64,
+) -> Result<Option<crisol_builtins::Property>, u64> {
+    let property = to_property_key(key)?;
+    let Some(object) = to_object(this_value) else {
+        return Err(raise(
+            "cannot read a property of null or undefined",
+            "TypeError",
+        ));
+    };
+    let Some(property) = property else {
+        return Ok(None);
+    };
+    with_rooted(&[object], || get_own_property(object, &property, holder))
+}
+
+/// `Object.prototype.hasOwnProperty`.
 extern "C" fn object_has_own_property(
     _closure: u64,
     this_value: u64,
@@ -11102,12 +11195,18 @@ extern "C" fn object_has_own_property(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = reject_nullish(this_value, "cannot read a property") {
-        return thrown;
-    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let key = unsafe { argument(argc, argv, 0) };
-    boolean(has_own_key(this_value, key)).to_bits()
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        // SAFETY: as above.
+        let key = unsafe { argument(argc, argv, 0) };
+        with_holder(
+            |holder| match own_property_of_receiver(this_value, key, holder) {
+                Ok(found) => boolean(found.is_some()).to_bits(),
+                Err(thrown) => thrown,
+            },
+        )
+    })
 }
 
 /// `Object.prototype.propertyIsEnumerable`.
@@ -11118,32 +11217,22 @@ extern "C" fn object_property_is_enumerable(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = reject_nullish(this_value, "cannot read a property") {
-        return thrown;
-    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let Some(name) = to_text(unsafe { argument(argc, argv, 0) }) else {
-        return Value::FALSE.to_bits();
-    };
-    let Some(handle) = handle_of(this_value) else {
-        return Value::FALSE.to_bits();
-    };
-    // An element has no slot to ask, so it answers through the derived descriptor — without
-    // which `[1].propertyIsEnumerable(0)` was `false` about the one property it has.
-    if own_property(this_value, &name).is_none() {
-        return boolean(
-            derived_own_property(this_value, &name)
-                .is_some_and(|(_, attributes)| attributes.enumerable),
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        // SAFETY: as above.
+        let key = unsafe { argument(argc, argv, 0) };
+        with_holder(
+            |holder| match own_property_of_receiver(this_value, key, holder) {
+                Ok(found) => boolean(found.is_some_and(|found| found.enumerable())).to_bits(),
+                Err(thrown) => thrown,
+            },
         )
-        .to_bits();
-    }
-    let found = own_property(this_value, &name).is_some_and(|(slot, _)| {
-        with_runtime(|runtime| runtime.heap.attributes_of(handle, slot).enumerable)
-    });
-    boolean(found).to_bits()
+    })
 }
 
-/// `Object.prototype.isPrototypeOf`.
+/// `Object.prototype.isPrototypeOf` — a primitive argument is `false` before the receiver is
+/// coerced, and the walk asks each object's `[[GetPrototypeOf]]` (a proxy's trap included).
 extern "C" fn object_is_prototype_of(
     _closure: u64,
     this_value: u64,
@@ -11151,27 +11240,38 @@ extern "C" fn object_is_prototype_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = reject_nullish(this_value, "cannot ask about the prototype") {
-        return thrown;
-    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let other = unsafe { argument(argc, argv, 0) };
-    let Some(wanted) = handle_of(this_value) else {
+    if Value::from_bits(other).kind() != crisol_value::Kind::Object {
         return Value::FALSE.to_bits();
-    };
-    let Some(mut current) = handle_of(other) else {
-        return Value::FALSE.to_bits();
-    };
-    for _ in 0..PROTOTYPE_CHAIN_LIMIT {
-        let Some(parent) = with_runtime(|runtime| runtime.heap.prototype_of(current)) else {
-            return Value::FALSE.to_bits();
-        };
-        if parent == wanted {
-            return Value::TRUE.to_bits();
-        }
-        current = parent;
     }
-    Value::FALSE.to_bits()
+    let Some(object) = to_object(this_value) else {
+        return raise(
+            "cannot ask about the prototype of null or undefined",
+            "TypeError",
+        );
+    };
+    with_rooted(&[object, other], || {
+        with_holder(|holder| {
+            let mut current = other;
+            for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+                let arguments = [current];
+                let parent = object_get_prototype(0, 0, 0, 1, arguments.as_ptr());
+                if Value::from_bits(parent).is_exception() {
+                    return parent;
+                }
+                if Value::from_bits(parent).is_null() {
+                    return Value::FALSE.to_bits();
+                }
+                if parent == object {
+                    return Value::TRUE.to_bits();
+                }
+                hold(holder, Value::from_bits(parent));
+                current = parent;
+            }
+            Value::FALSE.to_bits()
+        })
+    })
 }
 
 /// `Object.prototype.toString`.
@@ -11193,7 +11293,12 @@ extern "C" fn object_to_text(
     }
     // The builtin tag, from the internal slot the receiver carries — the fallback when there is
     // no `Symbol.toStringTag`.
-    let builtin = if elements_of(this_value).is_some() {
+    // `IsArray` sees through a proxy (and throws for a revoked one).
+    let is_array = match is_array_checked(this_value) {
+        Ok(is_array) => is_array,
+        Err(thrown) => return thrown,
+    };
+    let builtin = if is_array {
         "Array"
     } else {
         match held.kind() {
@@ -11231,7 +11336,13 @@ extern "C" fn object_to_text(
     // `Reflect` carry one, and a class may define one; a getter there may throw, which
     // propagates (D-233). D-149 is closed, so this lookup is now possible.
     if let Some(symbol) = well_known_symbol("toStringTag") {
-        let tag = with_rooted(&[this_value], || crisol_computed_load(this_value, symbol));
+        // Read from `ToObject(this)`: a primitive's tag comes from its wrapper's prototype.
+        let Some(object) = to_object(this_value) else {
+            return new_string(&format!("[object {builtin}]"));
+        };
+        let tag = with_rooted(&[this_value, object], || {
+            crisol_computed_load(object, symbol)
+        });
         if Value::from_bits(tag).is_exception() {
             return tag;
         }
@@ -11250,10 +11361,9 @@ extern "C" fn object_value_of(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = reject_nullish(this_value, "cannot read the value") {
-        return thrown;
-    }
-    this_value
+    // `ToObject(this)` — a primitive receiver answers its wrapper.
+    to_object(this_value)
+        .unwrap_or_else(|| raise("cannot read the value of null or undefined", "TypeError"))
 }
 
 /// `parseFloat(text)`.
@@ -15714,159 +15824,88 @@ fn reflect_target(argc: u64, argv: *const u64) -> Result<u64, u64> {
     }
 }
 
-/// `Reflect.get(target, key)`.
-///
-/// **The `receiver` argument is ignored.** It exists so a proxy's trap can read through to a
-/// getter with the original receiver, and there are no proxies here — honouring it would need
-/// the property walk to take a receiver separate from the object, which is a change to the
-/// walk rather than to this.
+/// `Reflect.get(target, key, receiver?)` — `target.[[Get]](key, receiver)`, the receiver
+/// defaulting to the target.
 extern "C" fn reflect_get(
     _closure: u64,
-    _this_value: u64,
+    this_value: u64,
     _new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let target = match reflect_target(argc, argv) {
-        Ok(target) => target,
-        Err(thrown) => return thrown,
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let key = unsafe { argument(argc, argv, 1) };
-    crisol_computed_load(target, key)
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        let target = match reflect_target(argc, argv) {
+            Ok(target) => target,
+            Err(thrown) => return thrown,
+        };
+        // SAFETY: as above.
+        let key = unsafe { argument(argc, argv, 1) };
+        let receiver = if argc > 2 {
+            // SAFETY: as above.
+            unsafe { argument(argc, argv, 2) }
+        } else {
+            target
+        };
+        if receiver == target && proxy_parts(target).is_none() {
+            return crisol_computed_load(target, key);
+        }
+        match to_property_key(key) {
+            Ok(Some(property)) => get_with_receiver(target, &property, receiver),
+            Ok(None) => Value::UNDEFINED.to_bits(),
+            Err(thrown) => thrown,
+        }
+    })
 }
 
-/// `Reflect.set(target, key, value)` — **`false` where an assignment would be ignored**, which
-/// is the whole difference from writing the property directly.
+/// `Reflect.set(target, key, value, receiver?)` — **`false` where an assignment would be
+/// ignored**, which is the whole difference from writing the property directly.
 extern "C" fn reflect_set(
     _closure: u64,
-    _this_value: u64,
+    this_value: u64,
     _new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let target = match reflect_target(argc, argv) {
-        Ok(target) => target,
-        Err(thrown) => return thrown,
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let key = unsafe { argument(argc, argv, 1) };
-    // SAFETY: as above.
-    let value = unsafe { argument(argc, argv, 2) };
-    let receiver = if argc >= 4 {
-        // SAFETY: as above, and `argc` covers index 3.
-        unsafe { argument(argc, argv, 3) }
-    } else {
-        target
-    };
-    if receiver != target && proxy_parts(target).is_none() {
-        return with_rooted(&[target, key, value, receiver], || {
-            ordinary_set_with_receiver(target, key, value, receiver)
-        });
-    }
-    let Some(name) = to_text(key) else {
-        return Value::FALSE.to_bits();
-    };
-    if refuses_assignment(target, &name) {
-        return Value::FALSE.to_bits();
-    }
-    let outcome = crisol_computed_store(target, key, value);
-    boolean(!swallow_exception(outcome)).to_bits()
-}
-
-/// `OrdinarySet(O, P, V, Receiver)` with a distinct receiver (§10.1.9.2): the property is found on
-/// `O`'s chain; an accessor's setter runs with the receiver as `this`; a writable data property
-/// makes the write land on the *receiver* — defining the value on an existing receiver data property,
-/// creating one otherwise, and refusing an accessor or non-writable one there.
-fn ordinary_set_with_receiver(target: u64, key: u64, value: u64, receiver: u64) -> u64 {
-    let read = |descriptor: u64, field: &str| property_of(descriptor, field);
-    // Find the property along the chain.
-    let mut holder = target;
-    let mut found = Value::UNDEFINED.to_bits();
-    loop {
-        let descriptor = object_own_descriptor(0, 0, 0, 2, [holder, key].as_ptr());
-        if Value::from_bits(descriptor).is_exception() {
-            return descriptor;
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        let target = match reflect_target(argc, argv) {
+            Ok(target) => target,
+            Err(thrown) => return thrown,
+        };
+        // SAFETY: as above.
+        let key = unsafe { argument(argc, argv, 1) };
+        // SAFETY: as above.
+        let value = unsafe { argument(argc, argv, 2) };
+        let receiver = if argc > 3 {
+            // SAFETY: as above.
+            unsafe { argument(argc, argv, 3) }
+        } else {
+            target
+        };
+        // A proxy, or a receiver other than the target, takes `OrdinarySet` over the internal
+        // methods; the plain case keeps the assignment path (and its typed-array elements).
+        if receiver != target || proxy_parts(target).is_some() {
+            let property = match to_property_key(key) {
+                Ok(Some(property)) => property,
+                Ok(None) => return Value::FALSE.to_bits(),
+                Err(thrown) => return thrown,
+            };
+            return match set_with_receiver(target, &property, value, receiver) {
+                Ok(done) => boolean(done).to_bits(),
+                Err(thrown) => thrown,
+            };
         }
-        if !Value::from_bits(descriptor).is_undefined() {
-            found = descriptor;
-            break;
-        }
-        let parent = object_get_prototype(0, 0, 0, 1, [holder].as_ptr());
-        if Value::from_bits(parent).is_exception() {
-            return parent;
-        }
-        if Value::from_bits(parent).kind() != crisol_value::Kind::Object {
-            break;
-        }
-        holder = parent;
-    }
-    with_rooted(&[found], || {
-        if !Value::from_bits(found).is_undefined() {
-            let getter = read(found, "get");
-            let setter = read(found, "set");
-            let is_accessor =
-                own_property(found, "get").is_some() || own_property(found, "set").is_some();
-            if is_accessor {
-                if !is_callable(setter) {
-                    return Value::FALSE.to_bits();
-                }
-                let _ = getter;
-                let outcome = call_value(setter, receiver, &[value]);
-                if Value::from_bits(outcome).is_exception() {
-                    return outcome;
-                }
-                return Value::TRUE.to_bits();
-            }
-            if !is_truthy(Value::from_bits(read(found, "writable"))) {
-                return Value::FALSE.to_bits();
-            }
-        }
-        if Value::from_bits(receiver).kind() != crisol_value::Kind::Object {
+        let Some(name) = to_text(key) else {
+            return Value::FALSE.to_bits();
+        };
+        if refuses_assignment(target, &name) {
             return Value::FALSE.to_bits();
         }
-        let existing = object_own_descriptor(0, 0, 0, 2, [receiver, key].as_ptr());
-        if Value::from_bits(existing).is_exception() {
-            return existing;
-        }
-        with_rooted(&[existing], || {
-            let made = crisol_create_object();
-            with_rooted(&[made], || {
-                let Some(handle) = handle_of(made) else {
-                    return Value::FALSE.to_bits();
-                };
-                if Value::from_bits(existing).is_undefined() {
-                    with_runtime(|runtime| {
-                        runtime.define(handle, "value", Value::from_bits(value));
-                        runtime.define(handle, "writable", Value::TRUE);
-                        runtime.define(handle, "enumerable", Value::TRUE);
-                        runtime.define(handle, "configurable", Value::TRUE);
-                    });
-                } else {
-                    if own_property(existing, "get").is_some()
-                        || own_property(existing, "set").is_some()
-                    {
-                        return Value::FALSE.to_bits();
-                    }
-                    if !is_truthy(Value::from_bits(read(existing, "writable"))) {
-                        return Value::FALSE.to_bits();
-                    }
-                    with_runtime(|runtime| {
-                        runtime.define(handle, "value", Value::from_bits(value))
-                    });
-                }
-                let arguments = [receiver, key, made];
-                if let Some((behind, handler)) = proxy_parts(receiver) {
-                    let outcome = proxy_define(behind, handler, key, made);
-                    if Value::from_bits(outcome).is_exception() {
-                        return outcome;
-                    }
-                    return boolean(is_truthy(Value::from_bits(outcome))).to_bits();
-                }
-                let outcome = object_define_property(0, 0, 0, 3, arguments.as_ptr());
-                boolean(!swallow_exception(outcome)).to_bits()
-            })
-        })
+        let outcome = crisol_computed_store(target, key, value);
+        boolean(!swallow_exception(outcome)).to_bits()
     })
 }
 
@@ -15904,10 +15943,7 @@ extern "C" fn reflect_delete_property(
     crisol_delete(target, key)
 }
 
-/// `Reflect.ownKeys(target)` — every own key, enumerable or not.
-///
-/// **Symbol keys are missing**, not omitted by choice: a `PropertyKey` is a string here
-/// (D-149), so an object cannot have one to report.
+/// `Reflect.ownKeys(target)` — every own key, strings and symbols, through a proxy's trap.
 extern "C" fn reflect_own_keys(
     _closure: u64,
     this_value: u64,
@@ -15922,26 +15958,25 @@ extern "C" fn reflect_own_keys(
             Ok(target) => target,
             Err(thrown) => return thrown,
         };
-        // `[[OwnPropertyKeys]]`: integer indices, then strings, **then symbols**, in creation order.
-        let names = names_as_array(&own_keys(target));
-        let symbols = with_rooted(&[names], || {
-            object_own_symbols(0, 0, 0, 1, [target].as_ptr())
-        });
-        with_rooted(&[names, symbols], || {
-            if let (Some((_, count)), Some((source, extra))) =
-                (elements_of(names), elements_of(symbols))
-                && let Some(into) = handle_of(names)
-            {
-                for index in 0..extra {
-                    let symbol = element_at(source, index);
-                    with_runtime(|runtime| {
-                        runtime
-                            .heap
-                            .set_element(into, count + index, Value::from_bits(symbol));
-                    });
+        with_holder(|holder| {
+            let keys = match own_property_keys(target, holder) {
+                Ok(keys) => keys,
+                Err(thrown) => return thrown,
+            };
+            let result = crisol_create_array(0);
+            with_rooted(&[result], || {
+                for (index, key) in keys.iter().enumerate() {
+                    let value = key_value(key);
+                    if let Some(array) = handle_of(result) {
+                        with_runtime(|runtime| {
+                            runtime
+                                .heap
+                                .set_element(array, index, Value::from_bits(value));
+                        });
+                    }
                 }
-            }
-            names
+                result
+            })
         })
     })
 }
@@ -15990,7 +16025,8 @@ extern "C" fn reflect_set_prototype_of(
     }
 }
 
-/// `Reflect.defineProperty(target, key, descriptor)` — `false` where `Object`'s throws.
+/// `Reflect.defineProperty(target, key, descriptor)` — `false` where `Object`'s throws; an
+/// abrupt completion (a throwing trap or descriptor getter) still propagates.
 extern "C" fn reflect_define_property(
     _closure: u64,
     this_value: u64,
@@ -15998,94 +16034,30 @@ extern "C" fn reflect_define_property(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let target = match reflect_target(argc, argv) {
-        Ok(target) => target,
-        Err(thrown) => return thrown,
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let key = unsafe { argument(argc, argv, 1) };
-    // SAFETY: as above.
-    let descriptor = unsafe { argument(argc, argv, 2) };
-    // **A descriptor that is not an object still throws.** The specification's `false` is for
-    // a definition the target refuses, not for an argument that describes nothing — the one
-    // check `Reflect` keeps.
-    if Value::from_bits(descriptor).kind() != crisol_value::Kind::Object {
-        return raise("a property description must be an object", "TypeError");
-    }
-    // `ToPropertyDescriptor` runs once, up front, into a plain copy — so a throwing field getter (or a
-    // non-callable `get`/`set`) is the answer — and the definition's refusal becomes `false`.
-    let copy = match with_rooted(&[target, key, descriptor], || {
-        to_property_descriptor_copy(descriptor)
-    }) {
-        Ok(copy) => copy,
-        Err(thrown) => return thrown,
-    };
-    let arguments = [target, key, copy];
-    with_rooted(&arguments, || {
-        let outcome = object_define_property(0, this_value, 0, 3, arguments.as_ptr());
-        boolean(!swallow_exception(outcome)).to_bits()
-    })
-}
-
-/// `ToPropertyDescriptor(descriptor)` into a fresh plain object holding only the fields present
-/// (`HasProperty` then `Get` for each, in the specification's order), so the definition that follows
-/// reads plain data and runs no further user code. A non-callable `get`/`set`, or both a data and an
-/// accessor field, is a `TypeError`.
-fn to_property_descriptor_copy(descriptor: u64) -> Result<u64, u64> {
-    let copy = crisol_create_object();
-    with_rooted(&[descriptor, copy], || {
-        let mut has_data = false;
-        let mut has_accessor = false;
-        for field in [
-            "enumerable",
-            "configurable",
-            "value",
-            "writable",
-            "get",
-            "set",
-        ] {
-            let key = new_string(field);
-            let present = with_rooted(&[key], || crisol_in(key, descriptor));
-            if Value::from_bits(present).is_exception() {
-                return Err(present);
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        let target = match reflect_target(argc, argv) {
+            Ok(target) => target,
+            Err(thrown) => return thrown,
+        };
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        let key = unsafe { argument(argc, argv, 1) };
+        // SAFETY: as above.
+        let descriptor = unsafe { argument(argc, argv, 2) };
+        let property = match to_property_key(key) {
+            Ok(Some(property)) => property,
+            Ok(None) => return raise("a property key must be a name", "TypeError"),
+            Err(thrown) => return thrown,
+        };
+        with_holder(|holder| {
+            let outcome = to_property_descriptor(descriptor, holder)
+                .and_then(|descriptor| define_own_property(target, &property, &descriptor, holder));
+            match outcome {
+                Ok(done) => boolean(done).to_bits(),
+                Err(thrown) => thrown,
             }
-            if !is_truthy(Value::from_bits(present)) {
-                continue;
-            }
-            let value = property_of(descriptor, field);
-            if Value::from_bits(value).is_exception() {
-                return Err(value);
-            }
-            let stored = match field {
-                "enumerable" | "configurable" | "writable" => {
-                    boolean(is_truthy(Value::from_bits(value))).to_bits()
-                }
-                "get" | "set" => {
-                    if !Value::from_bits(value).is_undefined() && !is_callable(value) {
-                        return Err(raise("a getter or setter must be a function", "TypeError"));
-                    }
-                    value
-                }
-                _ => value,
-            };
-            match field {
-                "value" | "writable" => has_data = true,
-                "get" | "set" => has_accessor = true,
-                _ => {}
-            }
-            if let Some(handle) = handle_of(copy) {
-                with_rooted(&[stored], || {
-                    with_runtime(|runtime| runtime.define(handle, field, Value::from_bits(stored)));
-                });
-            }
-        }
-        if has_data && has_accessor {
-            return Err(raise(
-                "a descriptor cannot have both a data field and an accessor",
-                "TypeError",
-            ));
-        }
-        Ok(copy)
+        })
     })
 }
 
@@ -16097,15 +16069,25 @@ extern "C" fn reflect_own_descriptor(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let target = match reflect_target(argc, argv) {
-        Ok(target) => target,
-        Err(thrown) => return thrown,
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let key = unsafe { argument(argc, argv, 1) };
-    let arguments = [target, key];
-    with_rooted(&arguments, || {
-        object_own_descriptor(0, this_value, 0, 2, arguments.as_ptr())
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        let target = match reflect_target(argc, argv) {
+            Ok(target) => target,
+            Err(thrown) => return thrown,
+        };
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        let key = unsafe { argument(argc, argv, 1) };
+        let property = match to_property_key(key) {
+            Ok(Some(property)) => property,
+            Ok(None) => return Value::UNDEFINED.to_bits(),
+            Err(thrown) => return thrown,
+        };
+        with_holder(|holder| match get_own_property(target, &property, holder) {
+            Ok(Some(found)) => from_property(&found),
+            Ok(None) => Value::UNDEFINED.to_bits(),
+            Err(thrown) => thrown,
+        })
     })
 }
 
@@ -16117,13 +16099,13 @@ extern "C" fn reflect_is_extensible(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    match reflect_target(argc, argv) {
-        Ok(target) => boolean(is_extensible(target)).to_bits(),
+    match reflect_target(argc, argv).and_then(is_extensible_checked) {
+        Ok(answer) => boolean(answer).to_bits(),
         Err(thrown) => thrown,
     }
 }
 
-/// `Reflect.preventExtensions(target)`.
+/// `Reflect.preventExtensions(target)` — the status, `false` where a proxy refuses.
 extern "C" fn reflect_prevent_extensions(
     _closure: u64,
     _this_value: u64,
@@ -16131,11 +16113,8 @@ extern "C" fn reflect_prevent_extensions(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    match reflect_target(argc, argv) {
-        Ok(target) => {
-            prevent_extensions(target);
-            Value::TRUE.to_bits()
-        }
+    match reflect_target(argc, argv).and_then(prevent_extensions_checked) {
+        Ok(answer) => boolean(answer).to_bits(),
         Err(thrown) => thrown,
     }
 }
@@ -16225,6 +16204,61 @@ extern "C" fn reflect_construct(
     })
 }
 
+/// Moves `key` — a deleted property about to be added again — to the end of `handle`'s own
+/// property order, and answers the slot it occupies afterwards.
+///
+/// **A property deleted and then added again is a new property**, created last, so it is listed
+/// last (`OrdinaryOwnPropertyKeys` orders string keys by creation). The shape still names the
+/// tombstoned slot in its old position, so reviving it in place listed it where it used to be.
+/// The object moves to a shape with the same keys and `key` last, and its slots — values,
+/// attributes and tombstones — are rewritten to match. Every other key keeps its relative order.
+fn revive_key_last(runtime: &Runtime, handle: GcRef, key: &PropertyKey) -> Option<u32> {
+    let current = runtime.heap.shape_of(handle)?;
+    let (order, shape) = {
+        let mut shapes = runtime.shapes.borrow_mut();
+        let slot = shapes.lookup(current, key)?;
+        if shapes.is_exotic(current) {
+            return Some(slot.index());
+        }
+        let properties = shapes.properties(current);
+        if properties.last().is_some_and(|(last, _)| last == key) {
+            return Some(slot.index());
+        }
+        let mut order: Vec<u32> = properties
+            .iter()
+            .filter(|(name, _)| name != key)
+            .map(|(_, slot)| slot.index())
+            .collect();
+        order.push(slot.index());
+        let mut shape = shapes.root();
+        for (name, _) in properties.iter().filter(|(name, _)| name != key) {
+            shape = shapes.add(shape, name);
+        }
+        shape = shapes.add(shape, key);
+        (order, shape)
+    };
+    let snapshot: Vec<(Value, crisol_value::Attributes, bool)> = order
+        .iter()
+        .map(|slot| {
+            (
+                runtime.heap.get(handle, *slot).unwrap_or(Value::UNDEFINED),
+                runtime.heap.attributes_of(handle, *slot),
+                runtime.heap.is_deleted(handle, *slot),
+            )
+        })
+        .collect();
+    if !runtime.heap.transition(handle, shape, order.len()) {
+        return None;
+    }
+    for (index, (value, attributes, deleted)) in snapshot.into_iter().enumerate() {
+        let index = u32::try_from(index).ok()?;
+        runtime.heap.set(handle, index, value);
+        runtime.heap.set_attributes(handle, index, attributes);
+        runtime.heap.set_deleted(handle, index, deleted);
+    }
+    u32::try_from(order.len() - 1).ok()
+}
+
 /// Writes a property regardless of whether it is writable.
 ///
 /// `defineProperty` redefines rather than assigns, so the check an assignment makes must not
@@ -16244,18 +16278,20 @@ fn define_keyed_ignoring_writability(handle: GcRef, key: &PropertyKey, value: u6
             };
             (shape, slot, shapes.len(shape) as usize)
         };
+        let mut slot = slot.index();
         if shape != current {
             runtime.heap.transition(handle, shape, width);
+        } else if runtime.heap.is_deleted(handle, slot) {
+            // Defined again after a `delete`: a new property, so it moves to the end.
+            slot = revive_key_last(runtime, handle, key).unwrap_or(slot);
         }
         // **A defined property is present**, so the tombstone goes. The shape keeps naming a
         // deleted property's slot, and writing a value into it without clearing the mark left
         // the property both defined and absent: `defineProperty` after a `delete` set the
         // value, found nothing when it went back to set the attributes, and returned as
         // though it had worked.
-        runtime.heap.set_deleted(handle, slot.index(), false);
-        runtime
-            .heap
-            .set(handle, slot.index(), Value::from_bits(value));
+        runtime.heap.set_deleted(handle, slot, false);
+        runtime.heap.set(handle, slot, Value::from_bits(value));
         Value::UNDEFINED.to_bits()
     })
 }
@@ -16394,6 +16430,46 @@ fn store_element(object: u64, index: usize, value: u64) -> bool {
     })
 }
 
+/// Whether a write to element `index` of the array `object` has to be decided by its prototype
+/// chain rather than stored straight into the elements: the element is absent (a hole or past the
+/// end) and some prototype is a proxy or has a property under that index — a setter there
+/// receives the write, a proxy's `set` trap is asked (`OrdinarySet` walks to the parent).
+fn index_store_intercepted(object: u64, index: usize) -> bool {
+    let Some(handle) = handle_of(object) else {
+        return false;
+    };
+    let absent = with_runtime(|runtime| {
+        runtime
+            .heap
+            .element_count(handle)
+            .is_some_and(|count| index >= count || !element_present(handle, index))
+    });
+    if !absent {
+        return false;
+    }
+    let key = PropertyKey::new(&number_text(index_as_f64(index)));
+    with_runtime(|runtime| {
+        let mut current = runtime.heap.prototype_of(handle);
+        for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+            let Some(step) = current else {
+                return false;
+            };
+            if runtime.heap.internal(step, 0) == Some(PROXY_MARKER) {
+                return true;
+            }
+            let slot = runtime
+                .heap
+                .shape_of(step)
+                .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key));
+            if slot.is_some_and(|slot| !runtime.heap.is_deleted(step, slot.index())) {
+                return true;
+            }
+            current = runtime.heap.prototype_of(step);
+        }
+        false
+    })
+}
+
 /// The index `name` spells, if it spells one.
 ///
 /// **Only the canonical spelling.** `"01"` parses as one and `"1.0"` as one, and neither is an
@@ -16424,50 +16500,855 @@ fn read_descriptor_field(descriptor: u64, name: &str) -> u64 {
     unsafe { crisol_property_load(descriptor, field.as_ptr(), field.len() as u64) }
 }
 
-/// Whether a descriptor field is present and truthy.
-fn descriptor_flag(descriptor: u64, name: &str) -> Option<bool> {
-    let key = name.to_owned();
-    // SAFETY: `key` is a live Rust string.
-    let bits = unsafe { crisol_property_load(descriptor, key.as_ptr(), key.len() as u64) };
-    let value = Value::from_bits(bits);
-    // **Absent and `false` are different.** A descriptor that omits `writable` leaves an
-    // existing property's writability alone, and one that says `writable: false` clears it.
-    if value.kind() == crisol_value::Kind::Undefined {
-        return None;
+// ---------------------------------------------------------------------------------------------
+// The essential internal methods, through a proxy's traps where there is one (ECMA-262 §10.1,
+// §10.5). Each answers `Err(bits)` for an abrupt completion — a trap that threw, a revoked proxy,
+// a violated invariant, a getter on a descriptor that threw — and otherwise the specification's
+// value, so every `Object`/`Reflect` static is written once over them, whatever the object is.
+// ---------------------------------------------------------------------------------------------
+
+/// Keeps `value` alive by appending it to the rooted scratch array `holder`.
+///
+/// The internal methods hand back values (a descriptor's `value`, a trap's keys) that nothing
+/// else may reference — a getter's fresh result, a symbol a trap made — and the caller goes on
+/// allocating. Parking them in one rooted array keeps them visible to the collector without a
+/// nest of `with_rooted` per value.
+fn hold(holder: u64, value: Value) {
+    if let Some((array, count)) = elements_of(holder) {
+        with_runtime(|runtime| runtime.heap.set_element(array, count, value));
     }
-    Some(is_truthy(value))
 }
 
-/// A descriptor object read into the partial form [`crisol_builtins::validate_and_apply`] takes —
-/// the way `Object.defineProperty` reads one, where present-and-`undefined` is a field and absent
-/// is not. Used by the proxy `defineProperty`/`getOwnPropertyDescriptor` invariants (D-342) to hold
-/// a reported descriptor against the target's existing property.
-fn partial_descriptor_of(descriptor: u64) -> crisol_builtins::PartialDescriptor {
-    let value = read_descriptor_field(descriptor, "value");
-    let has_value = Value::from_bits(value).kind() != crisol_value::Kind::Undefined
-        || own_property(descriptor, "value").is_some();
-    let get = read_descriptor_field(descriptor, "get");
-    let has_get = Value::from_bits(get).kind() != crisol_value::Kind::Undefined
-        || own_property(descriptor, "get").is_some();
-    let set = read_descriptor_field(descriptor, "set");
-    let has_set = Value::from_bits(set).kind() != crisol_value::Kind::Undefined
-        || own_property(descriptor, "set").is_some();
-    crisol_builtins::PartialDescriptor {
-        value: has_value.then(|| Value::from_bits(value)),
-        get: has_get.then(|| Value::from_bits(get)),
-        set: has_set.then(|| Value::from_bits(set)),
-        writable: descriptor_flag(descriptor, "writable"),
-        enumerable: descriptor_flag(descriptor, "enumerable"),
-        configurable: descriptor_flag(descriptor, "configurable"),
+/// Runs `body` with a fresh, rooted scratch array for [`hold`].
+fn with_holder<R>(body: impl FnOnce(u64) -> R) -> R {
+    let holder = crisol_create_array(0);
+    with_rooted(&[holder], || body(holder))
+}
+
+/// `SameValue` — `NaN` equals itself, `0` and `-0` differ, and strings compare by their text.
+fn same_value_exact(left: Value, right: Value) -> bool {
+    match (left.as_number(), right.as_number()) {
+        (Some(x), Some(y)) if x.is_nan() && y.is_nan() => true,
+        (Some(x), Some(y)) => x == y && x.is_sign_negative() == y.is_sign_negative(),
+        _ => same_value(left, right),
+    }
+}
+
+/// The fields of a property descriptor, in the order `ToPropertyDescriptor` asks for them.
+const DESCRIPTOR_FIELDS: [&str; 6] = [
+    "enumerable",
+    "configurable",
+    "value",
+    "writable",
+    "get",
+    "set",
+];
+
+/// `ToPropertyDescriptor(object)`: each field is asked for with `HasProperty` — **inherited
+/// fields count** — and read with `Get`, in the specification's order, so a getter or a proxy
+/// on the descriptor observes exactly that sequence. The values read are kept alive in `holder`.
+fn to_property_descriptor(
+    object: u64,
+    holder: u64,
+) -> Result<crisol_builtins::PartialDescriptor, u64> {
+    if Value::from_bits(object).kind() != crisol_value::Kind::Object {
+        return Err(raise(
+            "a property description must be an object",
+            "TypeError",
+        ));
+    }
+    with_rooted(&[object, holder], || {
+        let mut fields: [Option<Value>; 6] = [None; 6];
+        for (index, field) in DESCRIPTOR_FIELDS.iter().enumerate() {
+            let name = new_string(field);
+            let present = with_rooted(&[name], || crisol_in(name, object));
+            if Value::from_bits(present).is_exception() {
+                return Err(present);
+            }
+            if !is_truthy(Value::from_bits(present)) {
+                continue;
+            }
+            let value = read_descriptor_field(object, field);
+            if Value::from_bits(value).is_exception() {
+                return Err(value);
+            }
+            hold(holder, Value::from_bits(value));
+            fields[index] = Some(Value::from_bits(value));
+        }
+        let [enumerable, configurable, value, writable, get, set] = fields;
+        for (accessor, message) in [
+            (get, "a getter must be a function"),
+            (set, "a setter must be a function"),
+        ] {
+            if let Some(function) = accessor
+                && !function.is_undefined()
+                && !is_callable(function.to_bits())
+            {
+                return Err(raise(message, "TypeError"));
+            }
+        }
+        if (get.is_some() || set.is_some()) && (value.is_some() || writable.is_some()) {
+            return Err(raise(
+                "a descriptor cannot have both a data field and an accessor",
+                "TypeError",
+            ));
+        }
+        Ok(crisol_builtins::PartialDescriptor {
+            value,
+            get,
+            set,
+            writable: writable.map(is_truthy),
+            enumerable: enumerable.map(is_truthy),
+            configurable: configurable.map(is_truthy),
+        })
+    })
+}
+
+/// `CompletePropertyDescriptor` — absent attributes become `false`, absent values `undefined`.
+fn complete_descriptor(
+    descriptor: &crisol_builtins::PartialDescriptor,
+) -> crisol_builtins::Property {
+    if descriptor.is_accessor() {
+        return crisol_builtins::Property::Accessor {
+            get: descriptor.get.unwrap_or(Value::UNDEFINED),
+            set: descriptor.set.unwrap_or(Value::UNDEFINED),
+            enumerable: descriptor.enumerable.unwrap_or(false),
+            configurable: descriptor.configurable.unwrap_or(false),
+        };
+    }
+    crisol_builtins::Property::Data {
+        value: descriptor.value.unwrap_or(Value::UNDEFINED),
+        writable: descriptor.writable.unwrap_or(false),
+        enumerable: descriptor.enumerable.unwrap_or(false),
+        configurable: descriptor.configurable.unwrap_or(false),
+    }
+}
+
+/// A complete property as the partial descriptor that names every one of its fields.
+fn partial_of(property: &crisol_builtins::Property) -> crisol_builtins::PartialDescriptor {
+    match property {
+        crisol_builtins::Property::Data {
+            value,
+            writable,
+            enumerable,
+            configurable,
+        } => crisol_builtins::PartialDescriptor {
+            value: Some(*value),
+            writable: Some(*writable),
+            enumerable: Some(*enumerable),
+            configurable: Some(*configurable),
+            ..crisol_builtins::PartialDescriptor::default()
+        },
+        crisol_builtins::Property::Accessor {
+            get,
+            set,
+            enumerable,
+            configurable,
+        } => crisol_builtins::PartialDescriptor {
+            get: Some(*get),
+            set: Some(*set),
+            enumerable: Some(*enumerable),
+            configurable: Some(*configurable),
+            ..crisol_builtins::PartialDescriptor::default()
+        },
+    }
+}
+
+/// `ValidateAndApplyPropertyDescriptor`, with `SameValue` comparing strings by their text — two
+/// equal strings are different cells, and the shared table compares the cells.
+fn validate_descriptor(
+    current: Option<&crisol_builtins::Property>,
+    descriptor: &crisol_builtins::PartialDescriptor,
+    extensible: bool,
+) -> Option<crisol_builtins::Property> {
+    let mut descriptor = descriptor.clone();
+    match current {
+        Some(crisol_builtins::Property::Data { value, .. }) => {
+            if let Some(new) = descriptor.value
+                && same_value_exact(new, *value)
+            {
+                descriptor.value = Some(*value);
+            }
+        }
+        Some(crisol_builtins::Property::Accessor { get, set, .. }) => {
+            if descriptor
+                .get
+                .is_some_and(|new| new.to_bits() == get.to_bits())
+            {
+                descriptor.get = Some(*get);
+            }
+            if descriptor
+                .set
+                .is_some_and(|new| new.to_bits() == set.to_bits())
+            {
+                descriptor.set = Some(*set);
+            }
+        }
+        None => {}
+    }
+    crisol_builtins::validate_and_apply(current, &descriptor, extensible).ok()
+}
+
+/// `FromPropertyDescriptor` for a complete property. The values must already be rooted.
+fn from_property(property: &crisol_builtins::Property) -> u64 {
+    from_partial(&partial_of(property))
+}
+
+/// `FromPropertyDescriptor` for a partial descriptor — only the fields it has, in the
+/// specification's order. The values must already be rooted.
+fn from_partial(descriptor: &crisol_builtins::PartialDescriptor) -> u64 {
+    let object = crisol_create_object();
+    let Some(into) = handle_of(object) else {
+        return object;
+    };
+    with_runtime(|runtime| {
+        if let Some(value) = descriptor.value {
+            runtime.define(into, "value", value);
+        }
+        if let Some(writable) = descriptor.writable {
+            runtime.define(into, "writable", boolean(writable));
+        }
+        if let Some(get) = descriptor.get {
+            runtime.define(into, "get", get);
+        }
+        if let Some(set) = descriptor.set {
+            runtime.define(into, "set", set);
+        }
+        if let Some(enumerable) = descriptor.enumerable {
+            runtime.define(into, "enumerable", boolean(enumerable));
+        }
+        if let Some(configurable) = descriptor.configurable {
+            runtime.define(into, "configurable", boolean(configurable));
+        }
+    });
+    object
+}
+
+/// The exception a revoked proxy raises on any operation.
+fn revoked_proxy() -> u64 {
+    raise(
+        &crisol_builtins::ProxyError::Revoked.to_string(),
+        "TypeError",
+    )
+}
+
+/// A trap's invariant violation, as the `TypeError` it is.
+fn proxy_violation(trap: crisol_builtins::Trap, detail: &str) -> u64 {
+    raise(
+        &format!("'{}' on proxy: {detail}", trap.name()),
+        "TypeError",
+    )
+}
+
+/// `O.[[GetOwnProperty]](P)`. The values of the answer are kept alive in `holder`.
+fn get_own_property(
+    object: u64,
+    key: &PropertyKey,
+    holder: u64,
+) -> Result<Option<crisol_builtins::Property>, u64> {
+    if let Some((target, handler)) = proxy_parts(object) {
+        return proxy_get_own_property(target, handler, key, holder);
+    }
+    if handle_of(object).is_none() || (!key.is_symbol() && is_internal_property(key.as_str())) {
+        return Ok(None);
+    }
+    let found = crisol_builtins::Target::own_property(&HeapTarget(object), key);
+    match &found {
+        Some(crisol_builtins::Property::Data { value, .. }) => hold(holder, *value),
+        Some(crisol_builtins::Property::Accessor { get, set, .. }) => {
+            hold(holder, *get);
+            hold(holder, *set);
+        }
+        None => {}
+    }
+    Ok(found)
+}
+
+/// A proxy's `[[GetOwnProperty]]` (§10.5.5), every invariant checked.
+fn proxy_get_own_property(
+    target: u64,
+    handler: u64,
+    key: &PropertyKey,
+    holder: u64,
+) -> Result<Option<crisol_builtins::Property>, u64> {
+    use crisol_builtins::Trap::GetOwnPropertyDescriptor as TRAP;
+    if Value::from_bits(handler).is_null() {
+        return Err(revoked_proxy());
+    }
+    hold(holder, Value::from_bits(target));
+    hold(holder, Value::from_bits(handler));
+    let Some(trap) = proxy_trap(handler, TRAP)? else {
+        return get_own_property(target, key, holder);
+    };
+    hold(holder, Value::from_bits(trap));
+    let name = key_value(key);
+    hold(holder, Value::from_bits(name));
+    let reported = call_value(trap, handler, &[target, name]);
+    if Value::from_bits(reported).is_exception() {
+        return Err(reported);
+    }
+    let kind = Value::from_bits(reported).kind();
+    if kind != crisol_value::Kind::Object && kind != crisol_value::Kind::Undefined {
+        return Err(proxy_violation(
+            TRAP,
+            "the trap must answer an object or undefined",
+        ));
+    }
+    hold(holder, Value::from_bits(reported));
+    let target_desc = get_own_property(target, key, holder)?;
+    if kind == crisol_value::Kind::Undefined {
+        let Some(target_desc) = target_desc else {
+            return Ok(None);
+        };
+        if !target_desc.configurable() {
+            return Err(proxy_violation(
+                TRAP,
+                "cannot report a non-configurable property as absent",
+            ));
+        }
+        if !is_extensible_checked(target)? {
+            return Err(proxy_violation(
+                TRAP,
+                "cannot report an existing property of a non-extensible target as absent",
+            ));
+        }
+        return Ok(None);
+    }
+    let extensible = is_extensible_checked(target)?;
+    let partial = to_property_descriptor(reported, holder)?;
+    let result = complete_descriptor(&partial);
+    if validate_descriptor(target_desc.as_ref(), &partial_of(&result), extensible).is_none() {
+        return Err(proxy_violation(
+            TRAP,
+            "the reported descriptor is incompatible with the target's property",
+        ));
+    }
+    if !result.configurable() {
+        if target_desc
+            .as_ref()
+            .is_none_or(crisol_builtins::Property::configurable)
+        {
+            return Err(proxy_violation(
+                TRAP,
+                "cannot report a non-configurable descriptor the target does not back",
+            ));
+        }
+        if let crisol_builtins::Property::Data {
+            writable: false, ..
+        } = result
+            && let Some(crisol_builtins::Property::Data { writable: true, .. }) = target_desc
+        {
+            return Err(proxy_violation(
+                TRAP,
+                "cannot report a writable non-configurable property as non-writable",
+            ));
+        }
+    }
+    Ok(Some(result))
+}
+
+/// `O.[[IsExtensible]]()`.
+fn is_extensible_checked(object: u64) -> Result<bool, u64> {
+    use crisol_builtins::Trap::IsExtensible as TRAP;
+    let Some((target, handler)) = proxy_parts(object) else {
+        return Ok(handle_of(object).is_some() && is_extensible(object));
+    };
+    if Value::from_bits(handler).is_null() {
+        return Err(revoked_proxy());
+    }
+    let Some(trap) = proxy_trap(handler, TRAP)? else {
+        return with_rooted(&[target], || is_extensible_checked(target));
+    };
+    with_rooted(&[target, handler, trap], || {
+        let reported = call_value(trap, handler, &[target]);
+        if Value::from_bits(reported).is_exception() {
+            return Err(reported);
+        }
+        let claimed = is_truthy(Value::from_bits(reported));
+        if claimed != is_extensible_checked(target)? {
+            return Err(proxy_violation(
+                TRAP,
+                "the answer must match the target's extensibility",
+            ));
+        }
+        Ok(claimed)
+    })
+}
+
+/// `O.[[PreventExtensions]]()`.
+fn prevent_extensions_checked(object: u64) -> Result<bool, u64> {
+    use crisol_builtins::Trap::PreventExtensions as TRAP;
+    let Some((target, handler)) = proxy_parts(object) else {
+        prevent_extensions(object);
+        return Ok(true);
+    };
+    if Value::from_bits(handler).is_null() {
+        return Err(revoked_proxy());
+    }
+    let Some(trap) = proxy_trap(handler, TRAP)? else {
+        return with_rooted(&[target], || prevent_extensions_checked(target));
+    };
+    with_rooted(&[target, handler, trap], || {
+        let reported = call_value(trap, handler, &[target]);
+        if Value::from_bits(reported).is_exception() {
+            return Err(reported);
+        }
+        let claimed = is_truthy(Value::from_bits(reported));
+        // **A `true` answer must be true of the target** (D-338): reporting success while the
+        // target is still extensible would let a sealed-looking view sit over a growing object.
+        if claimed && is_extensible_checked(target)? {
+            return Err(proxy_violation(
+                TRAP,
+                "cannot report success while the target stays extensible",
+            ));
+        }
+        Ok(claimed)
+    })
+}
+
+/// `O.[[DefineOwnProperty]](P, Desc)`. The descriptor's values must already be rooted.
+fn define_own_property(
+    object: u64,
+    key: &PropertyKey,
+    descriptor: &crisol_builtins::PartialDescriptor,
+    holder: u64,
+) -> Result<bool, u64> {
+    if let Some((target, handler)) = proxy_parts(object) {
+        return proxy_define_own_property(target, handler, key, descriptor, holder);
+    }
+    ordinary_define_own_property(object, key, descriptor)
+}
+
+/// A proxy's `[[DefineOwnProperty]]` (§10.5.6), every invariant checked.
+fn proxy_define_own_property(
+    target: u64,
+    handler: u64,
+    key: &PropertyKey,
+    descriptor: &crisol_builtins::PartialDescriptor,
+    holder: u64,
+) -> Result<bool, u64> {
+    use crisol_builtins::Trap::DefineProperty as TRAP;
+    if Value::from_bits(handler).is_null() {
+        return Err(revoked_proxy());
+    }
+    hold(holder, Value::from_bits(target));
+    hold(holder, Value::from_bits(handler));
+    let Some(trap) = proxy_trap(handler, TRAP)? else {
+        return define_own_property(target, key, descriptor, holder);
+    };
+    hold(holder, Value::from_bits(trap));
+    let described = from_partial(descriptor);
+    hold(holder, Value::from_bits(described));
+    let name = key_value(key);
+    hold(holder, Value::from_bits(name));
+    let reported = call_value(trap, handler, &[target, name, described]);
+    if Value::from_bits(reported).is_exception() {
+        return Err(reported);
+    }
+    if !is_truthy(Value::from_bits(reported)) {
+        return Ok(false);
+    }
+    let target_desc = get_own_property(target, key, holder)?;
+    let extensible = is_extensible_checked(target)?;
+    let setting_nonconfigurable = descriptor.configurable == Some(false);
+    match target_desc {
+        None => {
+            if !extensible {
+                return Err(proxy_violation(
+                    TRAP,
+                    "cannot add a property to a non-extensible target",
+                ));
+            }
+            if setting_nonconfigurable {
+                return Err(proxy_violation(
+                    TRAP,
+                    "cannot report a new property as non-configurable",
+                ));
+            }
+        }
+        Some(current) => {
+            if validate_descriptor(Some(&current), descriptor, extensible).is_none() {
+                return Err(proxy_violation(
+                    TRAP,
+                    "cannot redefine a property incompatibly with the target",
+                ));
+            }
+            if setting_nonconfigurable && current.configurable() {
+                return Err(proxy_violation(
+                    TRAP,
+                    "cannot make a configurable target property non-configurable",
+                ));
+            }
+            if let crisol_builtins::Property::Data {
+                writable: true,
+                configurable: false,
+                ..
+            } = current
+                && descriptor.writable == Some(false)
+            {
+                return Err(proxy_violation(
+                    TRAP,
+                    "cannot make a writable non-configurable property non-writable",
+                ));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The symbol-keyed own properties of an ordinary object, in the order they were made.
+fn own_symbol_keys(object: u64) -> Vec<PropertyKey> {
+    let Some(handle) = handle_of(object) else {
+        return Vec::new();
+    };
+    with_runtime(|runtime| {
+        let Some(shape) = runtime.heap.shape_of(handle) else {
+            return Vec::new();
+        };
+        runtime
+            .shapes
+            .borrow()
+            .properties(shape)
+            .into_iter()
+            .filter(|(key, slot)| key.is_symbol() && !runtime.heap.is_deleted(handle, slot.index()))
+            .map(|(key, _)| key.clone())
+            .collect()
+    })
+}
+
+/// `O.[[OwnPropertyKeys]]()` — indices, then names, then symbols. Symbols a trap reported are
+/// kept alive in `holder`.
+fn own_property_keys(object: u64, holder: u64) -> Result<Vec<PropertyKey>, u64> {
+    if let Some((target, handler)) = proxy_parts(object) {
+        return proxy_own_property_keys(target, handler, holder);
+    }
+    let mut keys: Vec<PropertyKey> = own_keys(object)
+        .iter()
+        .map(|name| PropertyKey::new(name))
+        .collect();
+    keys.extend(own_symbol_keys(object));
+    Ok(keys)
+}
+
+/// A proxy's `[[OwnPropertyKeys]]` (§10.5.11), every invariant checked.
+fn proxy_own_property_keys(
+    target: u64,
+    handler: u64,
+    holder: u64,
+) -> Result<Vec<PropertyKey>, u64> {
+    use crisol_builtins::Trap::OwnKeys as TRAP;
+    if Value::from_bits(handler).is_null() {
+        return Err(revoked_proxy());
+    }
+    hold(holder, Value::from_bits(target));
+    hold(holder, Value::from_bits(handler));
+    let Some(trap) = proxy_trap(handler, TRAP)? else {
+        return own_property_keys(target, holder);
+    };
+    hold(holder, Value::from_bits(trap));
+    let reported = call_value(trap, handler, &[target]);
+    if Value::from_bits(reported).is_exception() {
+        return Err(reported);
+    }
+    // `CreateListFromArrayLike(trapResult, « String, Symbol »)`.
+    if Value::from_bits(reported).kind() != crisol_value::Kind::Object {
+        return Err(proxy_violation(TRAP, "the trap must answer an object"));
+    }
+    hold(holder, Value::from_bits(reported));
+    let length = indexed_length(reported)?;
+    let mut keys: Vec<PropertyKey> = Vec::with_capacity(length.min(1024));
+    for index in 0..length {
+        let entry = indexed_get(reported, index);
+        if Value::from_bits(entry).is_exception() {
+            return Err(entry);
+        }
+        let kind = Value::from_bits(entry).kind();
+        if kind != crisol_value::Kind::String && kind != crisol_value::Kind::Symbol {
+            return Err(proxy_violation(
+                TRAP,
+                "every key the trap reports must be a string or a symbol",
+            ));
+        }
+        hold(holder, Value::from_bits(entry));
+        let Some(key) = key_of(Value::from_bits(entry)) else {
+            continue;
+        };
+        if keys.contains(&key) {
+            return Err(proxy_violation(TRAP, "the trap reported a key twice"));
+        }
+        keys.push(key);
+    }
+    let extensible = is_extensible_checked(target)?;
+    let target_keys = own_property_keys(target, holder)?;
+    let mut configurable = Vec::new();
+    let mut nonconfigurable = Vec::new();
+    for key in target_keys {
+        match get_own_property(target, &key, holder)? {
+            Some(property) if !property.configurable() => nonconfigurable.push(key),
+            _ => configurable.push(key),
+        }
+    }
+    if extensible && nonconfigurable.is_empty() {
+        return Ok(keys);
+    }
+    let mut unchecked = keys.clone();
+    for key in &nonconfigurable {
+        let Some(at) = unchecked.iter().position(|seen| seen == key) else {
+            return Err(proxy_violation(
+                TRAP,
+                "a non-configurable key of the target must be reported",
+            ));
+        };
+        unchecked.remove(at);
+    }
+    if extensible {
+        return Ok(keys);
+    }
+    for key in &configurable {
+        let Some(at) = unchecked.iter().position(|seen| seen == key) else {
+            return Err(proxy_violation(
+                TRAP,
+                "every key of a non-extensible target must be reported",
+            ));
+        };
+        unchecked.remove(at);
+    }
+    if !unchecked.is_empty() {
+        return Err(proxy_violation(
+            TRAP,
+            "cannot report a new key on a non-extensible target",
+        ));
+    }
+    Ok(keys)
+}
+
+/// Pins a symbol key's cell for as long as a shape may name it (D-192).
+fn pin_key_symbol(key: &PropertyKey) {
+    if let Some(address) = key.symbol_address() {
+        KEY_SYMBOLS.with(|symbols| {
+            if let Ok(mut entries) = symbols.try_borrow_mut() {
+                entries.insert(Value::symbol(address).to_bits());
+            }
+        });
+    }
+}
+
+/// `OrdinaryDefineOwnProperty`, with an array's `length` and index rules (§10.4.2.1).
+///
+/// `Ok(false)` is a refusal (`DefinePropertyOrThrow` turns it into the `TypeError`);
+/// `Err` is an abrupt completion — only a length's `valueOf` can produce one.
+fn ordinary_define_own_property(
+    target: u64,
+    property: &PropertyKey,
+    descriptor: &crisol_builtins::PartialDescriptor,
+) -> Result<bool, u64> {
+    let Some(handle) = handle_of(target) else {
+        return Ok(false);
+    };
+    if Value::from_bits(target).kind() != crisol_value::Kind::Object {
+        return Ok(false);
+    }
+    let named = !property.is_symbol();
+    let name = if named {
+        property.as_str().to_owned()
+    } else {
+        String::new()
+    };
+    let count = with_runtime(|runtime| runtime.heap.element_count(handle));
+    // **An array's `length` is its element count, not a property**, so defining it has to
+    // resize rather than store (`ArraySetLength`).
+    if named
+        && name == "length"
+        && let Some(count) = count
+    {
+        return array_set_length(target, handle, count, descriptor);
+    }
+    // **An array index is an element, not a slot.** Past `DENSE_ELEMENT_LIMIT` an index is not
+    // an element (see `store_element`), so it takes the slot path.
+    let index = count.and(if named { canonical_index(&name) } else { None });
+    if let Some(index) = index
+        && index >= indexed_length(target).unwrap_or(0)
+        && own_flag(target, FIXED_LENGTH)
+    {
+        // An index at or past a non-writable `length` would have to grow it.
+        return Ok(false);
+    }
+    let current = crisol_builtins::Target::own_property(&HeapTarget(target), property);
+    let Some(new) = validate_descriptor(current.as_ref(), descriptor, is_extensible(target)) else {
+        return Ok(false);
+    };
+    let element = index.filter(|index| *index <= DENSE_ELEMENT_LIMIT);
+    match new {
+        crisol_builtins::Property::Data {
+            value,
+            writable,
+            enumerable,
+            configurable,
+        } => {
+            let wanted = crisol_value::Attributes {
+                writable,
+                enumerable,
+                configurable,
+                accessor: false,
+            };
+            if let Some(index) = element {
+                with_rooted(&[target, value.to_bits()], || {
+                    // An accessor this index held until now lives in a named slot; the element
+                    // replaces it, so that slot must stop answering.
+                    if let Some((slot, _)) = own_property_keyed(target, property) {
+                        with_runtime(|runtime| runtime.heap.set_deleted(handle, slot, true));
+                    }
+                    with_runtime(|runtime| runtime.heap.set_element(handle, index, value));
+                    set_element_rule(target, Some(index), wanted);
+                });
+                return Ok(true);
+            }
+            pin_key_symbol(property);
+            let outcome = define_keyed_ignoring_writability(handle, property, value.to_bits());
+            if Value::from_bits(outcome).is_exception() {
+                return Err(outcome);
+            }
+            if let Some((slot, _)) = own_property_keyed(target, property) {
+                with_runtime(|runtime| runtime.heap.set_attributes(handle, slot, wanted));
+            }
+        }
+        crisol_builtins::Property::Accessor {
+            get,
+            set,
+            enumerable,
+            configurable,
+        } => {
+            // The pair, in the slot the property occupies — traced like any other value.
+            let pair = with_rooted(&[target, get.to_bits(), set.to_bits()], || {
+                array_of_values(&[get.to_bits(), set.to_bits()])
+            });
+            // **An accessor on an array index leaves a hole in the elements** and lives in the
+            // named slot: a hole falls through to the named lookup on every read, so the getter
+            // runs. Writing the hole also grows the elements (and so `length`) past the end.
+            if let Some(index) = element {
+                with_runtime(|runtime| runtime.heap.set_element(handle, index, Value::EMPTY));
+            }
+            pin_key_symbol(property);
+            let outcome = with_rooted(&[target, pair], || {
+                define_keyed_ignoring_writability(handle, property, pair)
+            });
+            if Value::from_bits(outcome).is_exception() {
+                return Err(outcome);
+            }
+            if let Some((slot, _)) = own_property_keyed(target, property) {
+                with_runtime(|runtime| {
+                    runtime.heap.set_attributes(
+                        handle,
+                        slot,
+                        crisol_value::Attributes {
+                            writable: false,
+                            enumerable,
+                            configurable,
+                            accessor: true,
+                        },
+                    );
+                });
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// `ArraySetLength(A, Desc)` (§10.4.2.4).
+fn array_set_length(
+    target: u64,
+    handle: GcRef,
+    count: usize,
+    descriptor: &crisol_builtins::PartialDescriptor,
+) -> Result<bool, u64> {
+    let old_length = indexed_length(target).unwrap_or(count);
+    let writable_now = !own_flag(target, FIXED_LENGTH);
+    let current = crisol_builtins::Property::Data {
+        value: Value::number(index_as_f64(old_length)),
+        writable: writable_now,
+        enumerable: false,
+        configurable: false,
+    };
+    let fix_length = || {
+        with_runtime(|runtime| {
+            runtime.define_hidden(handle, FIXED_LENGTH, Value::number(1.0));
+        });
+    };
+    let Some(given) = descriptor.value else {
+        // No value: only the attributes, validated as for any non-configurable data property.
+        return Ok(
+            match validate_descriptor(Some(&current), descriptor, true) {
+                Some(crisol_builtins::Property::Data { writable, .. }) => {
+                    if !writable {
+                        fix_length();
+                    }
+                    true
+                }
+                _ => false,
+            },
+        );
+    };
+    // `ToUint32` and then `ToNumber` — two conversions, as the specification makes them, so a
+    // `valueOf` runs twice.
+    let new_length = to_uint32(coerce_number(given.to_bits())?);
+    let number_length = coerce_number(given.to_bits())?;
+    if f64::from(new_length) != number_length {
+        return Err(raise("invalid array length", "RangeError"));
+    }
+    let new_length = new_length as usize;
+    let mut wanted = descriptor.clone();
+    wanted.value = Some(Value::number(index_as_f64(new_length)));
+    if new_length >= old_length {
+        let Some(crisol_builtins::Property::Data { writable, .. }) =
+            validate_descriptor(Some(&current), &wanted, true)
+        else {
+            return Ok(false);
+        };
+        if new_length > old_length {
+            resize_array(target, handle, count, new_length);
+        }
+        if !writable {
+            fix_length();
+        }
+        return Ok(true);
+    }
+    if !writable_now {
+        return Ok(false);
+    }
+    // A shrink that is also to make the length non-writable deletes first and pins after, so a
+    // non-configurable element that stops the shrink still leaves the length writable to report.
+    let new_writable = wanted.writable != Some(false);
+    if !new_writable {
+        wanted.writable = Some(true);
+    }
+    if validate_descriptor(Some(&current), &wanted, true).is_none() {
+        return Ok(false);
+    }
+    let reached = resize_array(target, handle, count, new_length);
+    if !new_writable {
+        fix_length();
+    }
+    Ok(reached == new_length)
+}
+
+/// `DefinePropertyOrThrow`.
+fn define_property_or_throw(
+    object: u64,
+    key: &PropertyKey,
+    descriptor: &crisol_builtins::PartialDescriptor,
+    holder: u64,
+) -> Result<(), u64> {
+    if define_own_property(object, key, descriptor, holder)? {
+        Ok(())
+    } else {
+        Err(raise("cannot redefine property", "TypeError"))
     }
 }
 
 /// `Object.defineProperty(target, key, descriptor)`.
 ///
 /// **A defined property defaults to none of writable, enumerable or configurable**, which is
-/// the opposite of what assignment creates. That difference is the whole reason descriptors
-/// exist, and an implementation that reused the assignment default would pass every test that
-/// does not check it.
+/// the opposite of what assignment creates.
 extern "C" fn object_define_property(
     _closure: u64,
     this_value: u64,
@@ -16484,301 +17365,29 @@ extern "C" fn object_define_property(
         let key = unsafe { argument(argc, argv, 1) };
         // SAFETY: as above.
         let descriptor = unsafe { argument(argc, argv, 2) };
-
         // **A string and a symbol are cells too**, so a handle is not the test — the kind is.
-        // Without that, `Object.defineProperty("ab", …)` reached the string's own cell and
-        // defined a property on a primitive, which is a `TypeError` in the specification and
-        // a property nothing can read here.
-        let handle = match handle_of(target) {
-            Some(handle) if Value::from_bits(target).kind() == crisol_value::Kind::Object => handle,
-            _ => return raise("cannot define a property on a non-object", "TypeError"),
-        };
-        // **A symbol is a key too, and `to_text` refuses one.** `Object.defineProperty(o,
-        // Symbol.iterator, …)` was a `TypeError` — on the one property a program is most
-        // likely to define that way. The key goes through `key_of`, which knows both
-        // spellings, and the string is kept alongside only for the two questions that are
-        // genuinely about names: whether this is `length`, and whether it is an index.
+        if Value::from_bits(target).kind() != crisol_value::Kind::Object {
+            return raise("cannot define a property on a non-object", "TypeError");
+        }
         let property = match to_property_key(key) {
             Ok(Some(property)) => property,
             Ok(None) => return raise("a property key must be a name", "TypeError"),
             Err(thrown) => return thrown,
         };
-        let name = if property.is_symbol() {
-            String::new()
-        } else {
-            property.as_str().to_owned()
-        };
-        let named = !property.is_symbol();
-        if let Some((behind, handler)) = proxy_parts(target) {
-            return proxy_define(behind, handler, key, descriptor);
-        }
-        // **A descriptor has to be an object**, and a string is a cell without being one. A
-        // primitive has no `value` and no `writable`, so reading fields off it found nothing
-        // and the call quietly defined the property as `undefined` — a wrong answer where the
-        // specification has an error.
-        if Value::from_bits(descriptor).kind() != crisol_value::Kind::Object {
-            return raise("a property description must be an object", "TypeError");
-        }
-
-        // **An array's `length` is its element count, not a property**, so defining it has to
-        // resize rather than store. Storing left the array reporting two lengths at once — the
-        // descriptor said one and the elements said two — and every question after that got
-        // whichever answer its asker happened to consult.
-        if named
-            && name == "length"
-            && let Some(count) = with_runtime(|runtime| runtime.heap.element_count(handle))
-        {
-            let read_value = "value".to_owned();
-            // SAFETY: `read_value` is a live Rust string.
-            let given = unsafe {
-                crisol_property_load(descriptor, read_value.as_ptr(), read_value.len() as u64)
-            };
-            // Whether a non-configurable element stopped a shrink partway. Set below and thrown at
-            // the end rather than here, so the `writable: false` the same descriptor may carry is
-            // still applied first — `ArraySetLength` sets the writability before it returns false.
-            let mut blocked = false;
-            if Value::from_bits(given).kind() != crisol_value::Kind::Undefined {
-                // **`ToNumber`, which runs `valueOf`/`toString`** — a length given as an object
-                // that coerces to a number is coerced through them, not read as `NaN`. `to_number`
-                // skipped `ToPrimitive` and made `{length: {value: {toString: () => "2"}}}` a
-                // `RangeError` (D-236).
-                let wanted = match coerce_number(given) {
-                    Ok(wanted) => wanted,
-                    Err(thrown) => return thrown,
-                };
-                if !wanted.is_finite()
-                    || wanted < 0.0
-                    || wanted.fract() != 0.0
-                    || wanted > f64::from(u32::MAX)
-                {
-                    return raise("invalid array length", "RangeError");
-                }
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "range-checked immediately above"
-                )]
-                let wanted = wanted as usize;
-                // Grows with holes, shrinks respecting non-configurable elements, or records a length
-                // past the dense limit rather than materialising it (D-329). A shrink a non-configurable
-                // element stopped above `wanted` is a failed `[[DefineOwnProperty]]`, surfaced below.
-                blocked = resize_array(target, handle, count, wanted) != wanted;
-            }
-            // `writable: false` on a length is remembered separately, because there is no slot
-            // to hang an attribute on — the length is derived, so its permissions must be too.
-            if descriptor_flag(descriptor, "writable") == Some(false) {
-                with_runtime(|runtime| {
-                    runtime.define_hidden(handle, FIXED_LENGTH, Value::number(1.0));
-                });
-            }
-            // A blocked shrink is a failed `[[DefineOwnProperty]]`, which `Object.defineProperty`
-            // surfaces as a `TypeError` — after the length and writability it managed to apply.
-            if blocked {
-                return raise(
-                    "cannot delete a non-configurable array element",
-                    "TypeError",
-                );
-            }
-            return target;
-        }
-
-        // **An array index is an element, not a slot.** Defining one has to write the
-        // element, or the array ends up holding two answers for the same key — the element
-        // the reads use and the slot the descriptor questions use — which disagree from then
-        // on. Everything below this point is shared with the ordinary path: the current
-        // attributes come from `derived_own_property` and only the two *writes* differ.
-        //
-        // Past `DENSE_ELEMENT_LIMIT` an index is not an element (see `store_element`), so it
-        // takes the slot path — readable by the same key, but not counted by `length`.
-        let element = with_runtime(|runtime| runtime.heap.element_count(handle))
-            .filter(|_| named)
-            .and(canonical_index(&name))
-            .filter(|index| *index <= DENSE_ELEMENT_LIMIT);
-
-        let existing = own_property_keyed(target, &property);
-        let read_field = |field: &str| -> u64 { read_descriptor_field(descriptor, field) };
-        let given = read_field("value");
-        let has_value = Value::from_bits(given).kind() != crisol_value::Kind::Undefined
-            || own_property(descriptor, "value").is_some();
-
-        // **An accessor is a property whose value is computed**, so the slot holds the pair of
-        // functions rather than anything the program reads. `get` and `set` are looked for
-        // before `value`, because a descriptor carrying both is a `TypeError` and carrying
-        // either makes this an accessor whatever else is present.
-        let getter = read_field("get");
-        let setter = read_field("set");
-        // **Present and not callable is an error**, not "not an accessor". A descriptor
-        // carrying `get: "string"` describes nothing the engine can do, and treating it as a
-        // data descriptor defined the property as `undefined` instead of saying so.
-        for (field, value) in [("get", getter), ("set", setter)] {
-            if Value::from_bits(value).kind() != crisol_value::Kind::Undefined
-                && !is_callable(value)
-            {
-                return raise(
-                    if field == "get" {
-                        "a getter must be a function"
-                    } else {
-                        "a setter must be a function"
-                    },
-                    "TypeError",
-                );
-            }
-        }
-        // **Present and `undefined` is not absent.** `{get: undefined}` on an existing
-        // accessor clears the getter and keeps the property an accessor; omitting `get`
-        // leaves the one that is there. The two read the same through a plain field read, so
-        // the descriptor is asked whether it has the key at all — the same question `value`
-        // is already asked.
-        let has_getter = is_callable(getter) || own_property(descriptor, "get").is_some();
-        let has_setter = is_callable(setter) || own_property(descriptor, "set").is_some();
-        let is_accessor = has_getter || has_setter;
-        // **A data field is `value` *or* `writable`.** `ToPropertyDescriptor` rejects an accessor
-        // descriptor that also carries either — `{ set, writable }` and `{ get, writable }` are as
-        // invalid as `{ get, value }`, and checking only `value` let the first two through (D-297).
-        let has_writable = own_property(descriptor, "writable").is_some();
-        if is_accessor && (has_value || has_writable) {
-            return raise(
-                "a descriptor cannot have both a data field and an accessor",
-                "TypeError",
-            );
-        }
-
-        // **A non-configurable property is nearly immutable.** The specification allows exactly
-        // one change to one: a writable data property may be made non-writable, and its value
-        // may still be set. Everything else — turning enumerability on or off, making it
-        // configurable again, swapping a data property for an accessor, or changing the value
-        // of one already non-writable — is a `TypeError`.
-        //
-        // Without this, `Object.defineProperty` would undo its own guarantees: a property
-        // frozen by `Object.freeze` could be quietly thawed by redefining it.
-        //
-        // Read from the slot where there is one and from the derived answer where there is
-        // not — an element and a string's characters are own properties with no slot, so
-        // asking only the shape said "absent" and let every refusal through.
-        let current_state = match existing {
-            Some((slot, value)) => Some((
-                with_runtime(|runtime| runtime.heap.attributes_of(handle, slot)),
-                value,
-            )),
-            None if named => derived_own_property(target, &name)
-                .map(|(bits, attributes)| (attributes, Value::from_bits(bits))),
-            None => None,
-        };
-        // **A non-extensible object refuses a property it does not have**, which is the one
-        // refusal `defineProperty` never made — so `Object.preventExtensions(o)` stopped
-        // assignment and let a definition straight through, which is the hole it exists to
-        // close.
-        if current_state.is_none() && !is_extensible(target) {
-            return raise(
-                "cannot add a property to a non-extensible object",
-                "TypeError",
-            );
-        }
-
-        if let Some((current, current_value)) = current_state
-            && !current.configurable
-        {
-            let asked_configurable = descriptor_flag(descriptor, "configurable");
-            let asked_enumerable = descriptor_flag(descriptor, "enumerable");
-            let asked_writable = descriptor_flag(descriptor, "writable");
-            let changes_kind = is_accessor != current.accessor;
-            let unwritable_value_change = !current.writable
-                && has_value
-                && !same_value(Value::from_bits(given), current_value);
-            if asked_configurable == Some(true)
-                || asked_enumerable.is_some_and(|wanted| wanted != current.enumerable)
-                || asked_writable.is_some_and(|wanted| wanted && !current.writable)
-                || changes_kind
-                || unwritable_value_change
-            {
-                return raise("cannot redefine a non-configurable property", "TypeError");
-            }
-        }
-
-        // The write goes through the ordinary path so the shape transition happens there once.
-        let stored = if is_accessor {
-            // **A partial accessor descriptor merges with the one already there.**
-            // `{get x() {…}, set x(v) {…}}` is two definitions of *one* property, and
-            // rebuilding the pair from the descriptor alone made the second erase the first —
-            // so the literal's getter disappeared the moment its setter was defined.
-            let mut pair = [getter, setter];
-            if let Some((current, current_value)) = current_state
-                && current.accessor
-            {
-                let existing = current_value.to_bits();
-                if !has_getter {
-                    pair[0] = indexed_get(existing, 0);
-                }
-                if !has_setter {
-                    pair[1] = indexed_get(existing, 1);
-                }
-            }
-            // The pair, in the slot the property already occupies — so the collector traces
-            // them exactly as it traces any other property value, with nothing added to the
-            // heap's idea of what an object holds.
-            with_rooted(&pair, || array_of_values(&pair))
-        } else if has_value {
-            given
-        } else {
-            // From `current_state`, not from `existing`: an element has no slot, so keeping
-            // its value on a redefinition that names no value has to read the derived answer.
-            current_state.map_or(Value::UNDEFINED.to_bits(), |(_, value)| value.to_bits())
-        };
-        let base = current_state.map_or(crisol_value::Attributes::DEFINED, |(current, _)| current);
-        let wanted = crisol_value::Attributes {
-            writable: descriptor_flag(descriptor, "writable").unwrap_or(base.writable),
-            enumerable: descriptor_flag(descriptor, "enumerable").unwrap_or(base.enumerable),
-            configurable: descriptor_flag(descriptor, "configurable").unwrap_or(base.configurable),
-            accessor: is_accessor,
-        };
-
-        // An element, written as an element and recorded in the rules beside it.
-        //
-        // **Except an accessor**, which an element cannot be: the place the pair of functions
-        // would live *is* the element. That falls through to the slot path, which stores it
-        // beside the element rather than dropping it — wrong, and wrong where a test can see
-        // it rather than where the heap comes apart.
-        if let Some(index) = element
-            && !is_accessor
-        {
-            with_rooted(&[target, stored], || {
-                // An accessor this index held until now lives in a named slot; the element
-                // replaces it, so that slot must stop answering.
-                if let Some((slot, _)) = own_property_keyed(target, &property) {
-                    with_runtime(|runtime| runtime.heap.set_deleted(handle, slot, true));
-                }
-                with_runtime(|runtime| {
-                    runtime
-                        .heap
-                        .set_element(handle, index, Value::from_bits(stored));
-                });
-                set_element_rule(target, Some(index), wanted);
+        with_holder(|holder| {
+            let outcome = to_property_descriptor(descriptor, holder).and_then(|descriptor| {
+                define_property_or_throw(target, &property, &descriptor, holder)
             });
-            return target;
-        }
-        // **An accessor on an array index leaves a hole in the elements** and lives in the named slot
-        // below: a hole falls through to the named lookup on every read, so the getter runs —
-        // where the stale element used to win and `Object.defineProperty(a, "1", { get })` changed
-        // nothing a program could read. Writing the hole also grows the elements (and so `length`)
-        // when the index is past the end, as defining an index must.
-        if let Some(index) = element {
-            with_runtime(|runtime| runtime.heap.set_element(handle, index, Value::EMPTY));
-        }
-
-        let outcome = define_keyed_ignoring_writability(handle, &property, stored);
-        if Value::from_bits(outcome).is_exception() {
-            return outcome;
-        }
-
-        let Some((slot, _)) = own_property_keyed(target, &property) else {
-            return target;
-        };
-        with_runtime(|runtime| runtime.heap.set_attributes(handle, slot, wanted));
-        target
+            match outcome {
+                Ok(()) => target,
+                Err(thrown) => thrown,
+            }
+        })
     })
 }
 
-/// `Object.getOwnPropertyDescriptor(target, key)`.
+/// `Object.getOwnPropertyDescriptor(target, key)` — `ToObject`, then `ToPropertyKey`, then the
+/// object's own `[[GetOwnProperty]]` (through a proxy's trap), as a fresh descriptor object.
 extern "C" fn object_own_descriptor(
     _closure: u64,
     this_value: u64,
@@ -16793,79 +17402,24 @@ extern "C" fn object_own_descriptor(
         let target = unsafe { argument(argc, argv, 0) };
         // SAFETY: as above.
         let key = unsafe { argument(argc, argv, 1) };
-        if let Some(thrown) = reject_nullish(target, "cannot read a property descriptor") {
-            return thrown;
-        }
-        if let Some((behind, handler)) = proxy_parts(target) {
-            return proxy_descriptor(behind, handler, key);
-        }
-        // A symbol is a key here too — see `object_define_property`, which refused one for
-        // the same reason until it stopped asking `to_text`.
-        let property = match to_property_key(key) {
-            Ok(Some(property)) => property,
-            Ok(None) => return Value::UNDEFINED.to_bits(),
-            Err(thrown) => return thrown,
+        let Some(object) = to_object(target) else {
+            return raise(
+                "cannot read a property descriptor of null or undefined",
+                "TypeError",
+            );
         };
-        let named = !property.is_symbol();
-        let name = if named {
-            property.as_str().to_owned()
-        } else {
-            String::new()
-        };
-        let Some(handle) = handle_of(target) else {
-            return Value::UNDEFINED.to_bits();
-        };
-        // **The result object is allocated first**, before the value it will describe, because
-        // a derived value can be a string this call makes — `new String("ab")`'s characters
-        // are materialised on demand — and a value between its allocation and its first store
-        // is invisible to the collector. Made in the other order it was the descriptor's own
-        // allocation that could free it, which under GC stress is a descriptor whose `value`
-        // is garbage and without stress is nothing at all.
-        let descriptor = crisol_create_object();
-        // **`undefined` for an absent property**, which is how a caller tells "not there" from
-        // "there and not writable".
-        let found = with_rooted(&[descriptor], || {
-            match own_property_keyed(target, &property) {
-                Some((slot, value)) => Some((
-                    value,
-                    with_runtime(|runtime| runtime.heap.attributes_of(handle, slot)),
-                )),
-                None if named => derived_own_property(target, &name)
-                    .map(|(bits, attributes)| (Value::from_bits(bits), attributes)),
-                None => None,
-            }
-        });
-        let Some((value, attributes)) = found else {
-            return Value::UNDEFINED.to_bits();
-        };
-        with_rooted(&[descriptor, value.to_bits()], || {
-            let Some(into) = handle_of(descriptor) else {
-                return;
+        with_rooted(&[object], || {
+            let property = match to_property_key(key) {
+                Ok(Some(property)) => property,
+                Ok(None) => return Value::UNDEFINED.to_bits(),
+                Err(thrown) => return thrown,
             };
-            // **An accessor descriptor has `get` and `set` where a data one has `value` and
-            // `writable`** — four fields, never mixed, and a caller tells them apart by which
-            // pair is present.
-            if attributes.accessor {
-                let (getter, setter) = elements_of(value.to_bits()).map_or(
-                    (Value::UNDEFINED.to_bits(), Value::UNDEFINED.to_bits()),
-                    |(pair, _)| (element_at(pair, 0), element_at(pair, 1)),
-                );
-                with_runtime(|runtime| {
-                    runtime.define(into, "get", Value::from_bits(getter));
-                    runtime.define(into, "set", Value::from_bits(setter));
-                });
-            } else {
-                with_runtime(|runtime| {
-                    runtime.define(into, "value", value);
-                    runtime.define(into, "writable", boolean(attributes.writable));
-                });
-            }
-            with_runtime(|runtime| {
-                runtime.define(into, "enumerable", boolean(attributes.enumerable));
-                runtime.define(into, "configurable", boolean(attributes.configurable));
-            });
-        });
-        descriptor
+            with_holder(|holder| match get_own_property(object, &property, holder) {
+                Ok(Some(found)) => from_property(&found),
+                Ok(None) => Value::UNDEFINED.to_bits(),
+                Err(thrown) => thrown,
+            })
+        })
     })
 }
 
@@ -16951,13 +17505,9 @@ extern "C" fn map_group_by(
 /// `Object.groupBy(items, classify)` — the items, filed under what `classify` answers.
 ///
 /// The result has **no prototype**, which is the point of the method: the keys come from the
-/// data, so a group called `"toString"` must not collide with anything inherited.
-///
-/// **Walked by index, not by the iterator protocol.** The specification iterates, and this
-/// engine cannot yet iterate a user-defined iterable (D-149 — a symbol cannot be a property
-/// key, so `Symbol.iterator` cannot be looked up). Arrays, strings and array-likes are what
-/// the corpus passes it, and those this walks correctly; anything else groups nothing rather
-/// than grouping wrongly.
+/// data, so a group called `"toString"` must not collide with anything inherited. `items` is
+/// drained through the iterator protocol, and a callback or key coercion that throws closes the
+/// iterator before the throw propagates (`IfAbruptCloseIterator`).
 extern "C" fn object_group_by(
     _closure: u64,
     this_value: u64,
@@ -16978,57 +17528,70 @@ extern "C" fn object_group_by(
         if !is_callable(classify) {
             return raise("a grouping needs a function", "TypeError");
         }
-        let groups = crisol_create_object();
-        with_rooted(&[groups, items, classify], || {
-            if let Some(handle) = handle_of(groups) {
-                with_runtime(|runtime| runtime.heap.set_prototype(handle, None));
-            }
-            let length = match indexed_length(items) {
-                Ok(length) => length,
-                Err(thrown) => return thrown,
-            };
-            for index in 0..length {
-                let value = indexed_get(items, index);
-                let arguments = [value, Value::number(index_as_f64(index)).to_bits()];
-                let key = with_rooted(&arguments, || {
-                    call_value(classify, Value::UNDEFINED.to_bits(), &arguments)
-                });
-                if Value::from_bits(key).is_exception() {
-                    return key;
-                }
-                let Some(name) = with_rooted(&[value, key], || to_text(key)) else {
-                    continue;
-                };
-                // The group is read back and extended rather than rebuilt, so two items with
-                // the same key land in one array instead of the second replacing the first.
-                let existing = with_rooted(&[value], || {
-                    // SAFETY: `name` is a live Rust string.
-                    unsafe { crisol_property_load(groups, name.as_ptr(), name.len() as u64) }
-                });
-                let group = if elements_of(existing).is_some() {
-                    existing
-                } else {
-                    let made = with_rooted(&[value], || crisol_create_array(0));
-                    with_rooted(&[made, value], || {
-                        // SAFETY: `name` is a live Rust string.
-                        unsafe {
-                            crisol_property_store(groups, name.as_ptr(), name.len() as u64, made);
+        let iterator = match get_iterator_sync(items) {
+            Ok(iterator) => iterator,
+            Err(thrown) => return thrown,
+        };
+        with_rooted(&[iterator], || {
+            with_holder(|holder| {
+                let mut groups: Vec<(PropertyKey, u64)> = Vec::new();
+                let mut index = 0usize;
+                loop {
+                    let value = match iterator_step(iterator) {
+                        Ok(Some(value)) => value,
+                        Ok(None) => break,
+                        Err(thrown) => return thrown,
+                    };
+                    hold(holder, Value::from_bits(value));
+                    let arguments = [value, Value::number(index_as_f64(index)).to_bits()];
+                    let key = call_value(classify, Value::UNDEFINED.to_bits(), &arguments);
+                    let property = if Value::from_bits(key).is_exception() {
+                        Err(key)
+                    } else {
+                        hold(holder, Value::from_bits(key));
+                        to_property_key(key)
+                    };
+                    let property = match property {
+                        Ok(Some(property)) => property,
+                        Ok(None) => PropertyKey::new("undefined"),
+                        Err(thrown) => {
+                            let _ = iterator_close(iterator);
+                            return thrown;
                         }
-                    });
-                    made
-                };
-                // The group is an array this function made, so its length is its element
-                // count and cannot throw — but it is read through the same fallible path as
-                // every other length, because a second way to ask is a second answer.
-                let at = match indexed_length(group) {
-                    Ok(at) => at,
-                    Err(thrown) => return thrown,
-                };
-                with_rooted(&[group, value], || {
-                    store_element(group, at, value);
-                });
-            }
-            groups
+                    };
+                    let group = match groups.iter().find(|(seen, _)| *seen == property) {
+                        Some((_, group)) => *group,
+                        None => {
+                            let made = crisol_create_array(0);
+                            hold(holder, Value::from_bits(made));
+                            hold(holder, Value::from_bits(key_value(&property)));
+                            groups.push((property, made));
+                            made
+                        }
+                    };
+                    if let Some((array, count)) = elements_of(group) {
+                        with_runtime(|runtime| {
+                            runtime
+                                .heap
+                                .set_element(array, count, Value::from_bits(value));
+                        });
+                    }
+                    index += 1;
+                }
+                let result = crisol_create_object();
+                with_rooted(&[result], || {
+                    if let Some(handle) = handle_of(result) {
+                        with_runtime(|runtime| runtime.heap.set_prototype(handle, None));
+                    }
+                    for (key, group) in &groups {
+                        if let Err(thrown) = create_data_property_keyed(result, key, *group, holder)
+                        {
+                            return thrown;
+                        }
+                    }
+                    result
+                })
+            })
         })
     })
 }
@@ -17050,38 +17613,62 @@ extern "C" fn object_own_descriptors(
     with_rooted(&live, || {
         // SAFETY: as above.
         let target = unsafe { argument(argc, argv, 0) };
-        if Value::from_bits(target).is_nullish() {
+        let Some(object) = to_object(target) else {
             return raise(
                 "cannot read the properties of null or undefined",
                 "TypeError",
             );
-        }
-        let into = crisol_create_object();
-        with_rooted(&[into, target], || {
-            for name in own_keys(target) {
-                let key = new_string(&name);
-                let descriptor = with_rooted(&[key], || {
-                    let arguments = [target, key];
-                    object_own_descriptor(0, 0, 0, 2, arguments.as_ptr())
-                });
-                if Value::from_bits(descriptor).is_exception() {
-                    return descriptor;
-                }
-                // A key with no descriptor gets no entry, rather than an entry saying
-                // `undefined` — the two are how a caller tells absence from an empty answer.
-                if Value::from_bits(descriptor).kind() == crisol_value::Kind::Undefined {
-                    continue;
-                }
-                with_rooted(&[descriptor], || {
-                    // SAFETY: `name` is a live Rust string.
-                    unsafe {
-                        crisol_property_store(into, name.as_ptr(), name.len() as u64, descriptor)
+        };
+        with_rooted(&[object], || {
+            with_holder(|holder| {
+                let keys = match own_property_keys(object, holder) {
+                    Ok(keys) => keys,
+                    Err(thrown) => return thrown,
+                };
+                let into = crisol_create_object();
+                with_rooted(&[into], || {
+                    for key in &keys {
+                        let found = match get_own_property(object, key, holder) {
+                            Ok(found) => found,
+                            Err(thrown) => return thrown,
+                        };
+                        // A key with no descriptor gets no entry, rather than one saying
+                        // `undefined` — the two are how a caller tells absence from an answer.
+                        let Some(found) = found else {
+                            continue;
+                        };
+                        let descriptor = from_property(&found);
+                        hold(holder, Value::from_bits(descriptor));
+                        if let Err(thrown) =
+                            create_data_property_keyed(into, key, descriptor, holder)
+                        {
+                            return thrown;
+                        }
                     }
-                });
-            }
-            into
+                    into
+                })
+            })
         })
     })
+}
+
+/// `CreateDataPropertyOrThrow(object, key, value)` — an own, writable, enumerable, configurable
+/// data property, defined rather than assigned (so no setter runs and `__proto__` is just a name).
+/// `value` must already be rooted.
+fn create_data_property_keyed(
+    object: u64,
+    key: &PropertyKey,
+    value: u64,
+    holder: u64,
+) -> Result<(), u64> {
+    let descriptor = crisol_builtins::PartialDescriptor {
+        value: Some(Value::from_bits(value)),
+        writable: Some(true),
+        enumerable: Some(true),
+        configurable: Some(true),
+        ..crisol_builtins::PartialDescriptor::default()
+    };
+    define_property_or_throw(object, key, &descriptor, holder)
 }
 
 /// A boolean as a value.
@@ -17089,7 +17676,44 @@ const fn boolean(flag: bool) -> Value {
     if flag { Value::TRUE } else { Value::FALSE }
 }
 
-/// `Object.getOwnPropertyNames` — every own property, enumerable or not.
+/// `GetOwnPropertyKeys(O, type)` — `Object.getOwnPropertyNames` (`symbols == false`) and
+/// `Object.getOwnPropertySymbols` (`symbols == true`).
+fn own_property_keys_of_type(target: u64, symbols: bool) -> u64 {
+    let Some(object) = to_object(target) else {
+        return raise(
+            "cannot read the property keys of null or undefined",
+            "TypeError",
+        );
+    };
+    with_rooted(&[object], || {
+        with_holder(|holder| {
+            let keys = match own_property_keys(object, holder) {
+                Ok(keys) => keys,
+                Err(thrown) => return thrown,
+            };
+            let result = crisol_create_array(0);
+            with_rooted(&[result], || {
+                for (count, key) in keys
+                    .iter()
+                    .filter(|key| key.is_symbol() == symbols)
+                    .enumerate()
+                {
+                    let value = key_value(key);
+                    if let Some(array) = handle_of(result) {
+                        with_runtime(|runtime| {
+                            runtime
+                                .heap
+                                .set_element(array, count, Value::from_bits(value));
+                        });
+                    }
+                }
+                result
+            })
+        })
+    })
+}
+
+/// `Object.getOwnPropertyNames` — every own string key, enumerable or not.
 extern "C" fn object_own_names(
     _closure: u64,
     this_value: u64,
@@ -17101,11 +17725,7 @@ extern "C" fn object_own_names(
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
         // SAFETY: as above.
-        let target = unsafe { argument(argc, argv, 0) };
-        if let Some(thrown) = reject_nullish(target, "cannot read the property names") {
-            return thrown;
-        }
-        names_as_array(&own_keys(target))
+        own_property_keys_of_type(unsafe { argument(argc, argv, 0) }, false)
     })
 }
 
@@ -17192,13 +17812,21 @@ fn own_keys(object: u64) -> Vec<String> {
     let Some(handle) = handle_of(object) else {
         return Vec::new();
     };
-    if let Some((target, handler)) = proxy_parts(object) {
-        // A proxy with no `ownKeys` trap reports its target's keys, which is what `None`
-        // from here means.
-        if let Some(names) = proxy_own_keys(target, handler) {
-            return names;
-        }
-        return own_keys(target);
+    if proxy_parts(object).is_some() {
+        // Through the trap, invariants checked; a caller with no error channel sees no keys
+        // where the trap threw. The `Object` statics use `own_property_keys` directly.
+        return with_rooted(&[object], || {
+            with_holder(|holder| {
+                own_property_keys(object, holder)
+                    .map(|keys| {
+                        keys.into_iter()
+                            .filter(|key| !key.is_symbol())
+                            .map(|key| key.as_str().to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            })
+        });
     }
     // Read before the borrow below: a hidden property is read by a property load, and a
     // property load enters the runtime itself.
@@ -17232,20 +17860,15 @@ fn own_keys(object: u64) -> Vec<String> {
             }
             false
         };
-        let count_before_properties = names.len();
+        // **An integer-like key is an index, and every index comes before every name, in
+        // ascending order** — whatever order they were inserted in, and whether it is an element
+        // or a slot (an accessor at an index, or one past the dense limit, lives in a slot).
+        let mut indices: Vec<(usize, String)> = Vec::new();
+        let mut strings: Vec<String> = Vec::new();
         if let Some(shape) = runtime.heap.shape_of(handle) {
-            // **An integer-like key is an index, and every index comes before every name, in
-            // ascending order** — whatever order they were inserted in. That is the
-            // specification's ordering and it is observable: `Object.keys({b: 1, 2: 1, 1: 1})`
-            // is `["1", "2", "b"]`, not insertion order. Storing them in one list gave
-            // insertion order, which is right for the names and wrong for the rest.
-            let mut indices: Vec<(usize, String)> = Vec::new();
-            let mut strings: Vec<String> = Vec::new();
             for (key, slot) in runtime.shapes.borrow().properties(shape) {
-                // **A symbol-keyed property is not an own *name*.** `Object.keys`,
-                // `getOwnPropertyNames` and `for-in` report strings; symbols are reported
-                // only by `getOwnPropertySymbols`, and mixing them would put a description
-                // where a property name was expected.
+                // **A symbol-keyed property is not an own *name*** — `getOwnPropertySymbols`
+                // reports those.
                 if runtime.heap.is_deleted(handle, slot.index())
                     || key.is_symbol()
                     || is_internal_property(key.as_str())
@@ -17253,8 +17876,8 @@ fn own_keys(object: u64) -> Vec<String> {
                     continue;
                 }
                 let name = key.as_str().to_owned();
-                // The canonical spelling only: `"01"` parses as one and is not an index, so
-                // it stays where it was written.
+                // The canonical spelling only: `"01"` is not an index, so it stays where it was
+                // written.
                 match name.parse::<usize>() {
                     Ok(index) if number_text(index_as_f64(index)) == name => {
                         indices.push((index, name));
@@ -17262,37 +17885,26 @@ fn own_keys(object: u64) -> Vec<String> {
                     _ => strings.push(name),
                 }
             }
-            indices.sort_unstable_by_key(|(index, _)| *index);
-            names.extend(indices.into_iter().map(|(_, name)| name));
-            names.extend(strings);
         }
-        // Whether the shape contributed anything, which is the only way a name can repeat.
-        let stored_any = names.len() > count_before_properties;
-        // **An array owns `length`**, even though nothing stores it. `getOwnPropertyNames` has
-        // to say so, and it did not — an array reported its indices and nothing else. It is
-        // added last because the specification puts the indices first and the rest after, and
-        // it is not enumerable, so `Object.keys` and `for-in` still leave it out.
-        if is_array || (wrapped.is_some() && !names.iter().any(|name| name == "length")) {
+        if !indices.is_empty() {
+            // Merged with the elements already listed, once each, in one ascending run.
+            let mut all: Vec<(usize, String)> = names
+                .drain(..)
+                .map(|name| (name.parse::<usize>().unwrap_or(0), name))
+                .collect();
+            all.extend(indices);
+            all.sort_by_key(|(index, _)| *index);
+            all.dedup_by_key(|(index, _)| *index);
+            names = all.into_iter().map(|(_, name)| name).collect();
+        }
+        // **An array owns `length`**, even though nothing stores it — created with the array, so
+        // it precedes every named property added later.
+        if is_array {
             names.push("length".to_owned());
         }
-        // **Once each.** An index can reach this list twice — as an element and, if something
-        // defined it as an ordinary property, as a slot — and a key listed twice is visited
-        // twice by everything built on this.
-        //
-        // Only an array can produce that pair, and only if it also carries stored properties,
-        // so everything else skips the pass entirely: this runs on every `for-in` and every
-        // `Object.keys`, and a `HashSet` allocation per call is a poor trade for a case most
-        // objects cannot reach. The scan is quadratic and deliberately so — it runs only for
-        // an array with named properties, where the list is short.
-        if is_array && stored_any {
-            let mut at = 0;
-            while at < names.len() {
-                if names[..at].contains(&names[at]) {
-                    names.remove(at);
-                } else {
-                    at += 1;
-                }
-            }
+        names.extend(strings);
+        if !is_array && wrapped.is_some() && !names.iter().any(|name| name == "length") {
+            names.push("length".to_owned());
         }
         names
     })
@@ -17320,11 +17932,77 @@ fn array_of_values(values: &[u64]) -> u64 {
     })
 }
 
-/// `Object.keys` and `Object.getOwnPropertyNames`.
+/// What `EnumerableOwnProperties` collects.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Enumerate {
+    /// `Object.keys`.
+    Keys,
+    /// `Object.values`.
+    Values,
+    /// `Object.entries`.
+    Entries,
+}
+
+/// `EnumerableOwnProperties(O, kind)`, into a fresh array.
 ///
-/// The same function for both, which is **not** right in general — `getOwnPropertyNames`
-/// includes non-enumerable properties and `keys` does not — and is right here, because nothing
-/// can make a property non-enumerable yet. Recorded so the day descriptors land this splits.
+/// **Each key is asked about as it is reached**, interleaved with the reads: a getter that
+/// deletes a later property removes it from the answer, and a proxy sees `ownKeys`, then
+/// `getOwnPropertyDescriptor` and `get` per key, in that order.
+fn enumerable_own_properties(target: u64, kind: Enumerate) -> u64 {
+    let Some(object) = to_object(target) else {
+        return raise(
+            "cannot read the properties of null or undefined",
+            "TypeError",
+        );
+    };
+    with_rooted(&[object], || {
+        with_holder(|holder| {
+            let keys = match own_property_keys(object, holder) {
+                Ok(keys) => keys,
+                Err(thrown) => return thrown,
+            };
+            let result = crisol_create_array(0);
+            with_rooted(&[result], || {
+                let mut count = 0;
+                for key in keys.iter().filter(|key| !key.is_symbol()) {
+                    match get_own_property(object, key, holder) {
+                        Ok(Some(found)) if found.enumerable() => {}
+                        Ok(_) => continue,
+                        Err(thrown) => return thrown,
+                    }
+                    let entry = match kind {
+                        Enumerate::Keys => new_string(key.as_str()),
+                        Enumerate::Values | Enumerate::Entries => {
+                            let value = load_with_key(object, key);
+                            if Value::from_bits(value).is_exception() {
+                                return value;
+                            }
+                            if kind == Enumerate::Values {
+                                value
+                            } else {
+                                with_rooted(&[value], || {
+                                    let text = new_string(key.as_str());
+                                    with_rooted(&[text], || array_of_values(&[text, value]))
+                                })
+                            }
+                        }
+                    };
+                    if let Some(array) = handle_of(result) {
+                        with_runtime(|runtime| {
+                            runtime
+                                .heap
+                                .set_element(array, count, Value::from_bits(entry));
+                        });
+                    }
+                    count += 1;
+                }
+                result
+            })
+        })
+    })
+}
+
+/// `Object.keys`.
 extern "C" fn object_keys(
     _closure: u64,
     this_value: u64,
@@ -17336,16 +18014,7 @@ extern "C" fn object_keys(
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
         // SAFETY: as above.
-        let target = unsafe { argument(argc, argv, 0) };
-        if let Some(thrown) = reject_nullish(target, "cannot read the keys") {
-            return thrown;
-        }
-        // Each string is stored **before the next one is made**. Collecting them into a Rust
-        // vector first leaves every earlier string reachable from nothing the collector can
-        // see while the next allocates — which under stress returns an array of freed cells.
-        // **Only the enumerable ones**, which is the whole difference from
-        // `getOwnPropertyNames` — and the reason the two stopped being the same function.
-        names_as_array(&enumerable_keys(target))
+        enumerable_own_properties(unsafe { argument(argc, argv, 0) }, Enumerate::Keys)
     })
 }
 
@@ -17354,23 +18023,22 @@ fn enumerable_keys(object: u64) -> Vec<String> {
     let Some(handle) = handle_of(object) else {
         return Vec::new();
     };
-    // **A proxy is asked, key by key.** Its own shape holds nothing, so filtering by that
-    // dropped every name `ownKeys` reported — `Object.keys` on a proxy answered empty however
-    // many properties the target had. The specification says to ask
-    // `getOwnPropertyDescriptor` for each key, which is also the only way a trap can make a
-    // property enumerable that the target does not.
-    if let Some((target, handler)) = proxy_parts(object) {
-        return own_keys(object)
-            .into_iter()
-            .filter(|name| {
-                let key = new_string(name);
-                let descriptor =
-                    with_rooted(&[object, key], || proxy_descriptor(target, handler, key));
-                handle_of(descriptor).is_some_and(|_| {
-                    is_truthy(Value::from_bits(property_of(descriptor, "enumerable")))
-                })
+    // **A proxy is asked, key by key.** Its own shape holds nothing, so the specification's
+    // `getOwnPropertyDescriptor` per key is the only way to know which are enumerable.
+    if proxy_parts(object).is_some() {
+        return with_rooted(&[object], || {
+            with_holder(|holder| {
+                own_keys(object)
+                    .into_iter()
+                    .filter(|name| {
+                        get_own_property(object, &PropertyKey::new(name), holder)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|found| found.enumerable())
+                    })
+                    .collect()
             })
-            .collect();
+        });
     }
     own_keys(object)
         .into_iter()
@@ -17379,8 +18047,7 @@ fn enumerable_keys(object: u64) -> Vec<String> {
                 with_runtime(|runtime| runtime.heap.attributes_of(handle, slot).enumerable)
             }
             // **An array's `length` is not enumerable**, and it has no slot to say so — which
-            // is why the derived answer has to be asked for rather than assumed. Defaulting
-            // an unslotted key to enumerable put `length` in `Object.keys([1])`.
+            // is why the derived answer has to be asked for rather than assumed.
             None => derived_own_property(object, name)
                 .is_some_and(|(_, attributes)| attributes.enumerable),
         })
@@ -17399,25 +18066,7 @@ extern "C" fn object_values(
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
         // SAFETY: as above.
-        let target = unsafe { argument(argc, argv, 0) };
-        // As in `object_keys`: read and store one at a time rather than collecting first.
-        if let Some(thrown) = reject_nullish(target, "cannot read the values") {
-            return thrown;
-        }
-        let names = enumerable_keys(target);
-        with_new_array(names.len(), |array| {
-            for (index, name) in names.iter().enumerate() {
-                // SAFETY: `name` is a live Rust string.
-                let value =
-                    unsafe { crisol_property_load(target, name.as_ptr(), name.len() as u64) };
-                with_runtime(|runtime| {
-                    runtime
-                        .heap
-                        .set_element(array, index, Value::from_bits(value))
-                });
-            }
-            array.to_value().to_bits()
-        })
+        enumerable_own_properties(unsafe { argument(argc, argv, 0) }, Enumerate::Values)
     })
 }
 
@@ -17457,10 +18106,9 @@ extern "C" fn object_create(
         // Handed to `defineProperties` so the two agree by construction.
         // SAFETY: the convention guarantees `argc` readable values at `argv`.
         let descriptors = unsafe { argument(argc, argv, 1) };
-        if handle_of(descriptors).is_some() {
-            let arguments = [created, descriptors];
-            let outcome = with_rooted(&arguments, || {
-                object_define_properties(0, 0, 0, 2, arguments.as_ptr())
+        if !Value::from_bits(descriptors).is_undefined() {
+            let outcome = with_rooted(&[created, descriptors], || {
+                define_properties(created, descriptors)
             });
             if Value::from_bits(outcome).is_exception() {
                 return outcome;
@@ -17490,14 +18138,20 @@ extern "C" fn object_get_prototype(
     // **A primitive is coerced, not refused.** `Object.getPrototypeOf(1)` is
     // `Number.prototype`, because the specification wraps its argument first — and answering
     // `null` instead said the number had no prototype, which is a different claim entirely.
-    let Some(handle) = handle_of(target) else {
-        let prototype = match Value::from_bits(target).kind() {
-            crisol_value::Kind::Number => NUMBER_PROTOTYPE.with(std::cell::Cell::get),
-            crisol_value::Kind::Boolean => BOOLEAN_PROTOTYPE.with(std::cell::Cell::get),
-            crisol_value::Kind::BigInt => BIGINT_PROTOTYPE.with(std::cell::Cell::get),
-            _ => None,
-        };
+    let primitive = match Value::from_bits(target).kind() {
+        crisol_value::Kind::Object => None,
+        crisol_value::Kind::Number => Some(NUMBER_PROTOTYPE.with(std::cell::Cell::get)),
+        crisol_value::Kind::Boolean => Some(BOOLEAN_PROTOTYPE.with(std::cell::Cell::get)),
+        crisol_value::Kind::BigInt => Some(BIGINT_PROTOTYPE.with(std::cell::Cell::get)),
+        crisol_value::Kind::String => Some(STRING_PROTOTYPE.with(std::cell::Cell::get)),
+        crisol_value::Kind::Symbol => Some(SYMBOL_PROTOTYPE.with(std::cell::Cell::get)),
+        _ => Some(None),
+    };
+    if let Some(prototype) = primitive {
         return prototype.map_or_else(|| Value::NULL.to_bits(), |p| p.to_value().to_bits());
+    }
+    let Some(handle) = handle_of(target) else {
+        return Value::NULL.to_bits();
     };
     with_runtime(|runtime| {
         runtime
@@ -17569,6 +18223,13 @@ fn set_prototype_of(handle: GcRef, proto: u64) -> Result<bool, SetPrototypeError
         // a frozen object may be re-parented to where it already is.
         return Ok(true);
     }
+    // **`Object.prototype` is an immutable prototype exotic object** (§10.4.7): its
+    // prototype stays `null` whatever is asked.
+    if Some(handle) == OBJECT_PROTOTYPE.with(std::cell::Cell::get) {
+        return Err(SetPrototypeError::Refused(
+            "cannot change the prototype of Object.prototype",
+        ));
+    }
     // Asked outside the borrow below: extensibility is a hidden *property*, so reading it is
     // a property load, and a property load enters the runtime itself.
     if !is_extensible(target_value) {
@@ -17622,6 +18283,13 @@ extern "C" fn object_set_prototype(
     if Value::from_bits(target).is_nullish() {
         return raise("cannot set the prototype of null or undefined", "TypeError");
     }
+    let held = Value::from_bits(proto);
+    if held.kind() != crisol_value::Kind::Object && !held.is_null() {
+        return raise("a prototype must be an object or null", "TypeError");
+    }
+    if Value::from_bits(target).kind() != crisol_value::Kind::Object {
+        return target;
+    }
     let Some(handle) = handle_of(target) else {
         return target;
     };
@@ -17641,15 +18309,28 @@ extern "C" fn object_has_own(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let target = unsafe { argument(argc, argv, 0) };
-    if let Some(thrown) = reject_nullish(target, "cannot read a property") {
-        return thrown;
-    }
-    // SAFETY: as above.
-    let key = unsafe { argument(argc, argv, 1) };
-    // **Own**, so the prototype chain is not walked — the whole point of the method — and
-    // covering elements/`length`/characters through the shared `has_own_key` (D-237).
-    boolean(has_own_key(target, key)).to_bits()
+    let live = unsafe { live_values(_this, argc, argv) };
+    with_rooted(&live, || {
+        // SAFETY: as above.
+        let target = unsafe { argument(argc, argv, 0) };
+        // SAFETY: as above.
+        let key = unsafe { argument(argc, argv, 1) };
+        // `ToObject` first, then `ToPropertyKey`; **own**, so the chain is not walked.
+        let Some(object) = to_object(target) else {
+            return raise("cannot read a property of null or undefined", "TypeError");
+        };
+        with_rooted(&[object], || {
+            let property = match to_property_key(key) {
+                Ok(Some(property)) => property,
+                Ok(None) => return Value::FALSE.to_bits(),
+                Err(thrown) => return thrown,
+            };
+            match has_own_property(object, &property) {
+                Ok(found) => boolean(found).to_bits(),
+                Err(thrown) => thrown,
+            }
+        })
+    })
 }
 
 /// Whether writing `name` on `object` would be refused rather than performed.
@@ -17675,7 +18356,38 @@ fn refuses_assignment(object: u64, name: &str) -> bool {
     }
 }
 
-/// `Object.assign(target, …sources)`.
+/// `Set(object, key, value, true)` — an assignment whose refusal is a `TypeError`, as
+/// `Object.assign` makes it. `object` and `value` must be rooted.
+fn set_or_throw(object: u64, key: &PropertyKey, value: u64) -> Result<(), u64> {
+    if let Some((target, handler)) = proxy_parts(object) {
+        return match proxy_set_status(object, target, handler, key, value)? {
+            true => Ok(()),
+            false => Err(raise("'set' on proxy: trap returned falsish", "TypeError")),
+        };
+    }
+    let refused = if key.is_symbol() {
+        match (symbol_own_slot(object, key), handle_of(object)) {
+            (Some(slot), Some(handle)) => {
+                let attributes = with_runtime(|runtime| runtime.heap.attributes_of(handle, slot));
+                !attributes.writable && !attributes.accessor
+            }
+            _ => !is_extensible(object),
+        }
+    } else {
+        refuses_assignment(object, key.as_str())
+    };
+    if refused {
+        return Err(raise("cannot assign to a read-only property", "TypeError"));
+    }
+    let outcome = store_with_key(object, key, value);
+    if Value::from_bits(outcome).is_exception() {
+        return Err(outcome);
+    }
+    Ok(())
+}
+
+/// `Object.assign(target, …sources)` — each source's own enumerable keys, strings and symbols,
+/// read with `Get` and written with a throwing `Set`, in `[[OwnPropertyKeys]]` order.
 extern "C" fn object_assign(
     _closure: u64,
     this_value: u64,
@@ -17688,49 +18400,34 @@ extern "C" fn object_assign(
     with_rooted(&live, || {
         // SAFETY: as above.
         let target = unsafe { argument(argc, argv, 0) };
-        // **Coerced, like every other static's argument.** `Object.assign(true, …)` answers a
-        // `Boolean` wrapper carrying the assignments, not the primitive `true` — which cannot
-        // carry them and was handed straight back.
         let Some(target) = to_object(target) else {
             return raise("cannot assign to null or undefined", "TypeError");
         };
-        // Rooted for the copy: a coerced target is a wrapper this call just made, and every
-        // read and write below allocates.
         with_rooted(&[target], || {
             for position in 1..argc as usize {
                 // SAFETY: as above.
                 let source = unsafe { argument(argc, argv, position) };
-                // **Only the enumerable ones.** `own_keys` includes an array's `length` and a
-                // string wrapper's, so copying from either wrote a `length` the target had no
-                // business having.
-                for name in enumerable_keys(source) {
-                    // **The source is read first, and a throw from it is the answer** (D-322). A
-                    // getter on the source can throw, and `Object.assign` propagates that rather
-                    // than copying the exception across as if it were a value — the same
-                    // unchecked-load slip D-319 fixed in the iterator drain. Reading before the
-                    // refusal check is also the specification's order: `Get` precedes `Set`.
-                    // SAFETY: `name` is a live Rust string.
-                    let value =
-                        unsafe { crisol_property_load(source, name.as_ptr(), name.len() as u64) };
-                    if Value::from_bits(value).is_exception() {
-                        return value;
-                    }
-                    // **A read-only property on the target is a `TypeError` here**, not a write
-                    // that quietly does nothing: `Object.assign` uses the throwing form of `Set`.
-                    // It is one of the few places the difference is observable from source that
-                    // is not in strict mode — and a new property on a non-extensible target is
-                    // refused the same way (`refuses_assignment`).
-                    if refuses_assignment(target, &name) {
-                        return raise("cannot assign to a read-only property", "TypeError");
-                    }
-                    // Rooted across the store: a shape transition on the target allocates, and
-                    // `value` is a bare `u64` the collector cannot see on its own.
-                    with_rooted(&[value], || {
-                        // SAFETY: `name` is a live Rust string and `value` is rooted.
-                        unsafe {
-                            crisol_property_store(target, name.as_ptr(), name.len() as u64, value);
+                let Some(from) = to_object(source) else {
+                    continue;
+                };
+                let outcome = with_rooted(&[from], || {
+                    with_holder(|holder| {
+                        for key in &own_property_keys(from, holder)? {
+                            match get_own_property(from, key, holder)? {
+                                Some(found) if found.enumerable() => {}
+                                _ => continue,
+                            }
+                            let value = load_with_key(from, key);
+                            if Value::from_bits(value).is_exception() {
+                                return Err(value);
+                            }
+                            with_rooted(&[value], || set_or_throw(target, key, value))?;
                         }
-                    });
+                        Ok(())
+                    })
+                });
+                if let Err(thrown) = outcome {
+                    return thrown;
                 }
             }
             target
@@ -18339,10 +19036,18 @@ fn restrict_own_properties_rooted(object: u64, handle: GcRef, writable: bool) {
             });
         }
     }
-    for name in own_keys(object) {
-        let Some((slot, _)) = own_property(object, &name) else {
-            continue;
-        };
+    // Symbol-keyed properties are own properties too, and freezing leaves none writable.
+    let slots: Vec<u32> = own_keys(object)
+        .iter()
+        .filter_map(|name| own_property(object, name))
+        .chain(
+            own_symbol_keys(object)
+                .iter()
+                .filter_map(|key| own_property_keyed(object, key)),
+        )
+        .map(|(slot, _)| slot)
+        .collect();
+    for slot in slots {
         with_runtime(|runtime| {
             let current = runtime.heap.attributes_of(handle, slot);
             runtime.heap.set_attributes(
@@ -18364,7 +19069,82 @@ fn restrict_own_properties_rooted(object: u64, handle: GcRef, writable: bool) {
     }
 }
 
-/// `Object.freeze`.
+/// `SetIntegrityLevel(O, level)` — sealed when `frozen` is false. `object` must be rooted.
+///
+/// An ordinary object takes the bulk path (`restrict_own_properties`), which nothing can observe
+/// differently; a proxy goes key by key through its traps, as the specification spells it out.
+fn set_integrity_level(object: u64, frozen: bool) -> Result<bool, u64> {
+    if proxy_parts(object).is_none() {
+        prevent_extensions(object);
+        restrict_own_properties(object, !frozen);
+        return Ok(true);
+    }
+    with_holder(|holder| {
+        if !prevent_extensions_checked(object)? {
+            return Ok(false);
+        }
+        let keys = own_property_keys(object, holder)?;
+        for key in &keys {
+            let mut descriptor = crisol_builtins::PartialDescriptor {
+                configurable: Some(false),
+                ..crisol_builtins::PartialDescriptor::default()
+            };
+            if frozen {
+                match get_own_property(object, key, holder)? {
+                    None => continue,
+                    Some(found) if found.is_data() => descriptor.writable = Some(false),
+                    Some(_) => {}
+                }
+            }
+            define_property_or_throw(object, key, &descriptor, holder)?;
+        }
+        Ok(true)
+    })
+}
+
+/// `TestIntegrityLevel(O, level)` — sealed when `frozen` is false. `object` must be rooted.
+fn test_integrity_level(object: u64, frozen: bool) -> Result<bool, u64> {
+    if is_extensible_checked(object)? {
+        return Ok(false);
+    }
+    with_holder(|holder| {
+        for key in &own_property_keys(object, holder)? {
+            if let Some(found) = get_own_property(object, key, holder)? {
+                if found.configurable() {
+                    return Ok(false);
+                }
+                if frozen && let crisol_builtins::Property::Data { writable: true, .. } = found {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    })
+}
+
+/// `Object.freeze` and `Object.seal`: a primitive is answered unchanged, and a refusal (a proxy
+/// whose `preventExtensions` trap said no) is a `TypeError`.
+fn restrict_integrity(argc: u64, argv: *const u64, frozen: bool) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let target = unsafe { argument(argc, argv, 0) };
+    if Value::from_bits(target).kind() != crisol_value::Kind::Object {
+        return target;
+    }
+    with_rooted(&[target], || match set_integrity_level(target, frozen) {
+        Ok(true) => target,
+        Ok(false) => raise(
+            if frozen {
+                "cannot freeze the object"
+            } else {
+                "cannot seal the object"
+            },
+            "TypeError",
+        ),
+        Err(thrown) => thrown,
+    })
+}
+
+/// `Object.freeze`. **Answers its argument**, so `const o = Object.freeze({})` is the idiom it is.
 extern "C" fn object_freeze(
     _closure: u64,
     _this_value: u64,
@@ -18372,14 +19152,7 @@ extern "C" fn object_freeze(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let target = unsafe { argument(argc, argv, 0) };
-    if handle_of(target).is_some() {
-        restrict_own_properties(target, false);
-        prevent_extensions(target);
-    }
-    // **Answers its argument**, so `const o = Object.freeze({})` is the idiom it is.
-    target
+    restrict_integrity(argc, argv, true)
 }
 
 /// `Object.seal` — like freezing, but the values may still change.
@@ -18390,36 +19163,19 @@ extern "C" fn object_seal(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let target = unsafe { argument(argc, argv, 0) };
-    if handle_of(target).is_some() {
-        restrict_own_properties(target, true);
-        prevent_extensions(target);
-    }
-    target
+    restrict_integrity(argc, argv, false)
 }
 
-/// Whether every own property of `object` satisfies `ready`, and it is not extensible.
-fn all_properties_are(object: u64, ready: impl Fn(crisol_value::Attributes) -> bool) -> bool {
-    let Some(handle) = handle_of(object) else {
-        // **A primitive is frozen and sealed**, vacuously: it has no properties to change.
-        return true;
-    };
-    if is_extensible(object) {
-        return false;
+/// `Object.isFrozen` and `Object.isSealed`. **A primitive is both**, vacuously.
+fn query_integrity(argc: u64, argv: *const u64, frozen: bool) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let target = unsafe { argument(argc, argv, 0) };
+    if Value::from_bits(target).kind() != crisol_value::Kind::Object {
+        return Value::TRUE.to_bits();
     }
-    own_keys(object).into_iter().all(|name| {
-        match own_property(object, &name) {
-            Some((slot, _)) => ready(with_runtime(|runtime| {
-                runtime.heap.attributes_of(handle, slot)
-            })),
-            // Unslotted keys were passed over, which made every array vacuously frozen the
-            // moment it stopped being extensible — `Object.isFrozen([1])` said yes with the
-            // element still writable.
-            None => {
-                derived_own_property(object, &name).is_none_or(|(_, attributes)| ready(attributes))
-            }
-        }
+    with_rooted(&[target], || match test_integrity_level(target, frozen) {
+        Ok(answer) => boolean(answer).to_bits(),
+        Err(thrown) => thrown,
     })
 }
 
@@ -18431,15 +19187,7 @@ extern "C" fn object_is_frozen(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let target = unsafe { argument(argc, argv, 0) };
-    boolean(all_properties_are(target, |attributes| {
-        // **An accessor has no writability to freeze**, so being non-configurable is the
-        // whole of what frozen means for one. Asking about `writable` as well made every
-        // object with a getter unfreezable.
-        !attributes.configurable && (attributes.accessor || !attributes.writable)
-    }))
-    .to_bits()
+    query_integrity(argc, argv, true)
 }
 
 /// `Object.isSealed`.
@@ -18450,15 +19198,10 @@ extern "C" fn object_is_sealed(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let target = unsafe { argument(argc, argv, 0) };
-    boolean(all_properties_are(target, |attributes| {
-        !attributes.configurable
-    }))
-    .to_bits()
+    query_integrity(argc, argv, false)
 }
 
-/// `Object.preventExtensions`.
+/// `Object.preventExtensions` — a refusal (a proxy's trap answering `false`) is a `TypeError`.
 extern "C" fn object_prevent_extensions(
     _closure: u64,
     _this_value: u64,
@@ -18468,19 +19211,17 @@ extern "C" fn object_prevent_extensions(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let target = unsafe { argument(argc, argv, 0) };
-    if let Some((behind, handler)) = proxy_parts(target) {
-        let outcome = proxy_prevent_extensions(behind, handler);
-        return if Value::from_bits(outcome).is_exception() {
-            outcome
-        } else {
-            target
-        };
+    if Value::from_bits(target).kind() != crisol_value::Kind::Object {
+        return target;
     }
-    prevent_extensions(target);
-    target
+    with_rooted(&[target], || match prevent_extensions_checked(target) {
+        Ok(true) => target,
+        Ok(false) => raise("cannot prevent extensions of the object", "TypeError"),
+        Err(thrown) => thrown,
+    })
 }
 
-/// `Object.isExtensible`.
+/// `Object.isExtensible`. **A primitive is never extensible.**
 extern "C" fn object_is_extensible(
     _closure: u64,
     _this_value: u64,
@@ -18490,11 +19231,13 @@ extern "C" fn object_is_extensible(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let target = unsafe { argument(argc, argv, 0) };
-    if let Some((behind, handler)) = proxy_parts(target) {
-        return proxy_is_extensible(behind, handler);
+    if Value::from_bits(target).kind() != crisol_value::Kind::Object {
+        return Value::FALSE.to_bits();
     }
-    // **A primitive is never extensible**, which is the opposite of it being vacuously frozen.
-    boolean(handle_of(target).is_some() && is_extensible(target)).to_bits()
+    with_rooted(&[target], || match is_extensible_checked(target) {
+        Ok(answer) => boolean(answer).to_bits(),
+        Err(thrown) => thrown,
+    })
 }
 
 /// `Object.entries` — `[key, value]` pairs, enumerable own properties only.
@@ -18509,33 +19252,13 @@ extern "C" fn object_entries(
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
         // SAFETY: as above.
-        let target = unsafe { argument(argc, argv, 0) };
-        if let Some(thrown) = reject_nullish(target, "cannot read the entries") {
-            return thrown;
-        }
-        let names = enumerable_keys(target);
-        with_new_array(names.len(), |array| {
-            for (index, name) in names.iter().enumerate() {
-                // Built and stored one at a time: each pair allocates twice (D-127).
-                let key = name.clone();
-                // SAFETY: `key` is a live Rust string.
-                let value = unsafe { crisol_property_load(target, key.as_ptr(), key.len() as u64) };
-                let pair = with_rooted(&[value], || {
-                    let text = new_string(name);
-                    with_rooted(&[text], || array_of_values(&[text, value]))
-                });
-                with_runtime(|runtime| {
-                    runtime
-                        .heap
-                        .set_element(array, index, Value::from_bits(pair));
-                });
-            }
-            array.to_value().to_bits()
-        })
+        enumerable_own_properties(unsafe { argument(argc, argv, 0) }, Enumerate::Entries)
     })
 }
 
-/// `Object.fromEntries` — the inverse of `entries`.
+/// `Object.fromEntries` — the inverse of `entries`, drained through the iterator protocol one
+/// entry at a time; an entry that is not an object, or a read or key coercion that throws, closes
+/// the iterator before the throw propagates (`IfAbruptCloseIterator`).
 extern "C" fn object_from_entries(
     _closure: u64,
     this_value: u64,
@@ -18548,54 +19271,91 @@ extern "C" fn object_from_entries(
     with_rooted(&live, || {
         // SAFETY: as above.
         let source = unsafe { argument(argc, argv, 0) };
+        if let Some(thrown) = reject_nullish(source, "cannot read the entries") {
+            return thrown;
+        }
         let object = crisol_create_object();
-        with_rooted(&[object, source], || {
-            // **Drained through the iterator protocol, not read by index (D-301).** The inverse
-            // of `Object.entries` is most useful on things that are not arrays —
-            // `Object.fromEntries(aMap)` and `Object.fromEntries(url.searchParams)` are the point
-            // — and an entry is read with a general `Get` of `"0"`/`"1"`, so a non-array pair
-            // works too. A non-iterable source raises, as the specification's `GetIterator` does.
-            let entries = crisol_iterate(source);
-            if Value::from_bits(entries).is_exception() {
-                return entries;
-            }
-            with_rooted(&[object, entries], || {
-                let Some(handle) = handle_of(object) else {
-                    return object;
-                };
-                let length = match indexed_length(entries) {
-                    Ok(length) => length,
-                    Err(thrown) => return thrown,
-                };
-                for index in 0..length {
-                    let pair = indexed_get(entries, index);
-                    if Value::from_bits(pair).is_exception() {
-                        return pair;
+        with_rooted(&[object], || {
+            let iterator = match get_iterator_sync(source) {
+                Ok(iterator) => iterator,
+                Err(thrown) => return thrown,
+            };
+            with_rooted(&[iterator], || {
+                with_holder(|holder| {
+                    loop {
+                        let entry = match iterator_step(iterator) {
+                            Ok(Some(entry)) => entry,
+                            Ok(None) => return object,
+                            Err(thrown) => return thrown,
+                        };
+                        hold(holder, Value::from_bits(entry));
+                        let outcome = (|| {
+                            if Value::from_bits(entry).kind() != crisol_value::Kind::Object {
+                                return Err(raise("an entry must be an object", "TypeError"));
+                            }
+                            let key = load_with_key(entry, &PropertyKey::new("0"));
+                            if Value::from_bits(key).is_exception() {
+                                return Err(key);
+                            }
+                            hold(holder, Value::from_bits(key));
+                            let value = load_with_key(entry, &PropertyKey::new("1"));
+                            if Value::from_bits(value).is_exception() {
+                                return Err(value);
+                            }
+                            hold(holder, Value::from_bits(value));
+                            let property = to_property_key(key)?
+                                .unwrap_or_else(|| PropertyKey::new("undefined"));
+                            create_data_property_keyed(object, &property, value, holder)
+                        })();
+                        if let Err(thrown) = outcome {
+                            let _ = iterator_close(iterator);
+                            return thrown;
+                        }
                     }
-                    let outcome = with_rooted(&[object, entries, pair], || {
-                        let key = indexed_get(pair, 0);
-                        if Value::from_bits(key).is_exception() {
-                            return key;
-                        }
-                        let value = with_rooted(&[object, pair, key], || indexed_get(pair, 1));
-                        if Value::from_bits(value).is_exception() {
-                            return value;
-                        }
-                        if let Some(name) = to_text(key) {
-                            with_rooted(&[object, key, value], || {
-                                with_runtime(|runtime| {
-                                    runtime.define(handle, &name, Value::from_bits(value));
-                                });
-                            });
-                        }
-                        object
-                    });
-                    if Value::from_bits(outcome).is_exception() {
-                        return outcome;
-                    }
-                }
-                object
+                })
             })
+        })
+    })
+}
+
+/// `ObjectDefineProperties(O, Properties)` — **every descriptor is read and validated before any
+/// is applied**, so one bad descriptor defines nothing. `object` and `properties` must be rooted.
+fn define_properties(object: u64, properties: u64) -> u64 {
+    let Some(props) = to_object(properties) else {
+        return raise(
+            "cannot read the descriptors of null or undefined",
+            "TypeError",
+        );
+    };
+    with_rooted(&[props], || {
+        with_holder(|holder| {
+            let keys = match own_property_keys(props, holder) {
+                Ok(keys) => keys,
+                Err(thrown) => return thrown,
+            };
+            let mut descriptors = Vec::new();
+            for key in keys {
+                match get_own_property(props, &key, holder) {
+                    Ok(Some(found)) if found.enumerable() => {}
+                    Ok(_) => continue,
+                    Err(thrown) => return thrown,
+                }
+                let described = load_with_key(props, &key);
+                if Value::from_bits(described).is_exception() {
+                    return described;
+                }
+                hold(holder, Value::from_bits(described));
+                match to_property_descriptor(described, holder) {
+                    Ok(descriptor) => descriptors.push((key, descriptor)),
+                    Err(thrown) => return thrown,
+                }
+            }
+            for (key, descriptor) in &descriptors {
+                if let Err(thrown) = define_property_or_throw(object, key, descriptor, holder) {
+                    return thrown;
+                }
+            }
+            object
         })
     })
 }
@@ -18618,26 +19378,7 @@ extern "C" fn object_define_properties(
         if Value::from_bits(target).kind() != crisol_value::Kind::Object {
             return raise("cannot define properties on a non-object", "TypeError");
         }
-        // The map of descriptors is coerced like any other argument, so a primitive is
-        // wrapped and describes nothing — and a nullish one is the error.
-        if let Some(thrown) = reject_nullish(descriptors, "cannot read the descriptors") {
-            return thrown;
-        }
-        for name in enumerable_keys(descriptors) {
-            let key = name.clone();
-            // SAFETY: `key` is a live Rust string.
-            let descriptor =
-                unsafe { crisol_property_load(descriptors, key.as_ptr(), key.len() as u64) };
-            let text = new_string(&name);
-            let arguments = [target, text, descriptor];
-            let outcome = with_rooted(&arguments, || {
-                object_define_property(0, 0, 0, 3, arguments.as_ptr())
-            });
-            if Value::from_bits(outcome).is_exception() {
-                return outcome;
-            }
-        }
-        target
+        define_properties(target, descriptors)
     })
 }
 
@@ -18667,11 +19408,7 @@ extern "C" fn object_is(
     boolean(same).to_bits()
 }
 
-/// `Object.getOwnPropertySymbols`.
-///
-/// **Always empty**, and honestly so: a property key cannot be a symbol yet (D-149), so no
-/// object has a symbol-keyed property for this to find. It exists because a program that calls
-/// it should get an array rather than a `TypeError`.
+/// `Object.getOwnPropertySymbols` — every own symbol key, through a proxy's `ownKeys`.
 extern "C" fn object_own_symbols(
     _closure: u64,
     this_value: u64,
@@ -18683,31 +19420,7 @@ extern "C" fn object_own_symbols(
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
         // SAFETY: as above.
-        let target = unsafe { argument(argc, argv, 0) };
-        let Some(handle) = handle_of(target) else {
-            return array_of_values(&[]);
-        };
-        // The symbols the shape names, in the order it names them — the counterpart of
-        // `own_keys`, which reports every key that is *not* one of these.
-        let symbols = with_runtime(|runtime| {
-            let Some(shape) = runtime.heap.shape_of(handle) else {
-                return Vec::new();
-            };
-            runtime
-                .shapes
-                .borrow()
-                .properties(shape)
-                .into_iter()
-                .filter(|(key, slot)| {
-                    key.is_symbol() && !runtime.heap.is_deleted(handle, slot.index())
-                })
-                .filter_map(|(key, _)| {
-                    key.symbol_address()
-                        .map(|address| Value::symbol(address).to_bits())
-                })
-                .collect::<Vec<u64>>()
-        });
-        with_rooted(&symbols, || array_of_values(&symbols))
+        own_property_keys_of_type(unsafe { argument(argc, argv, 0) }, true)
     })
 }
 
@@ -19614,11 +20327,12 @@ impl Runtime {
             // A function's own name and arity. A namespace has neither: `Math.name` is
             // `undefined`, and a `length` on it would be a property the specification does
             // not give it.
-            let text = self.string(name);
-            self.define_named(object.handle(), "name", text);
+            // `length` before `name`: the own-key order the specification fixes.
             if let Some(arity) = arity_of("global", name) {
                 self.define_named(object.handle(), "length", Value::number(f64::from(arity)));
             }
+            let text = self.string(name);
+            self.define_named(object.handle(), "name", text);
         }
         self.define(globals, name, object.to_value());
         object.handle()
@@ -19645,21 +20359,23 @@ impl Runtime {
             // `define_hidden` gives the attribute set the specification names here: writable,
             // neither enumerable nor configurable.
             // A non-constructor (`parseInt`, `eval`, …) has no `prototype` at all.
+            // `Proxy` has none either: a proxy has no prototype of its own to inherit.
             if !matches!(
                 *name,
-                "eval" | "parseInt" | "parseFloat" | "isNaN" | "isFinite"
+                "eval" | "parseInt" | "parseFloat" | "isNaN" | "isFinite" | "Proxy"
             ) {
                 let prototype = scope.alloc(shape, 0);
+                self.inherit_from_object(prototype.handle());
                 self.define_hidden(function.handle(), "prototype", prototype.to_value());
                 self.define_linking(prototype.handle(), "constructor", function.to_value());
             }
-            // The constructor's own name. Not enumerable, for the same reason a method's
-            // name is not.
-            let text = self.string(name);
-            self.define_named(function.handle(), "name", text);
+            // The constructor's own `length` and then `name` — the own-key order the
+            // specification fixes. Not enumerable, for the same reason a method's name is not.
             if let Some(arity) = arity_of("global", name) {
                 self.define_named(function.handle(), "length", Value::number(f64::from(arity)));
             }
+            let text = self.string(name);
+            self.define_named(function.handle(), "name", text);
             self.define(globals.handle(), name, function.to_value());
         }
         // `Object` and `Array` are functions that also carry methods. Created here rather than
@@ -20193,15 +20909,16 @@ impl Runtime {
         // created the function and was simply never written down on it. Safe here: the
         // function is reachable from `object`, which the caller roots.
         if let Some(function) = value.as_address().map(GcRef::from_address) {
-            let text = self.string(name);
-            self.define_named(function, "name", text);
             // **And how many arguments it declares**, which carries the same attributes as
             // the name and is checked just as often. Only where [`ARITIES`] knows: a method
             // it does not list keeps having none, which is a missing answer rather than a
-            // wrong one.
+            // wrong one. Defined before the name: `length` precedes `name` in the own-key
+            // order the specification fixes.
             if let Some(arity) = arity_of(owner, name) {
                 self.define_named(function, "length", Value::number(f64::from(arity)));
             }
+            let text = self.string(name);
+            self.define_named(function, "name", text);
         }
     }
 
@@ -20377,9 +21094,33 @@ impl Runtime {
             + STRING_NATIVES.len()
             + REGEXP_NATIVES.len()
             + DATE_NATIVES.len();
+        let mut proto_halves = Vec::new();
         for (index, (name, _)) in OBJECT_NATIVES.iter().enumerate() {
+            if *name == PROTO_ACCESSOR {
+                proto_halves.push(base + index);
+                continue;
+            }
             let method = self.native_function(base + index);
             self.define_method(prototype, "Object.prototype", name, method.to_value());
+        }
+        // **`__proto__` is a real accessor property** (Annex B): non-enumerable, configurable,
+        // with a getter and a setter that `getOwnPropertyDescriptor` hands back and `delete` can
+        // remove.
+        if let [get_index, set_index] = proto_halves[..] {
+            let getter = self.native_function(get_index);
+            let scope = self.heap.scope();
+            let _held = scope.root(getter);
+            let setter = self.native_function(set_index);
+            let _held_setter = scope.root(setter);
+            self.install_accessor_pair(prototype, PROTO_ACCESSOR, getter, Some(setter));
+            for (function, name, length) in [
+                (getter, "get __proto__", 0.0),
+                (setter, "set __proto__", 1.0),
+            ] {
+                let named = self.string(name);
+                self.define_named(function, "name", named);
+                self.define_named(function, "length", Value::number(length));
+            }
         }
     }
 
@@ -20706,6 +21447,28 @@ impl Runtime {
 
     /// [`Runtime::install_accessor`] for a key that may be a symbol.
     fn install_accessor_keyed(&self, object: GcRef, key: &PropertyKey, getter: GcRef) {
+        self.install_accessor_pair_keyed(object, key, getter, None);
+    }
+
+    /// An accessor with a getter and, optionally, a setter.
+    fn install_accessor_pair(
+        &self,
+        object: GcRef,
+        name: &str,
+        getter: GcRef,
+        setter: Option<GcRef>,
+    ) {
+        self.install_accessor_pair_keyed(object, &PropertyKey::new(name), getter, setter);
+    }
+
+    /// [`Runtime::install_accessor_pair`] for a key that may be a symbol.
+    fn install_accessor_pair_keyed(
+        &self,
+        object: GcRef,
+        key: &PropertyKey,
+        getter: GcRef,
+        setter: Option<GcRef>,
+    ) {
         // **Built through `self`, not the free `array_of_values`.** This runs inside
         // `Runtime::new`, where `with_runtime` would re-enter the thread-local that is still
         // initialising — the crash every builder avoids by touching `self.heap` directly. The
@@ -20714,11 +21477,16 @@ impl Runtime {
         let pair = {
             let scope = self.heap.scope();
             let _held = scope.root(getter);
+            let _held_setter = setter.map(|setter| scope.root(setter));
             let shape = self.shapes.borrow().root();
             let pair = scope.alloc(shape, 0);
             self.heap.make_array(pair.handle(), 2);
             self.heap.set_element(pair.handle(), 0, getter.to_value());
-            self.heap.set_element(pair.handle(), 1, Value::UNDEFINED);
+            self.heap.set_element(
+                pair.handle(),
+                1,
+                setter.map_or(Value::UNDEFINED, GcRef::to_value),
+            );
             pair.handle()
         };
         self.define_keyed(object, key, pair.to_value());
@@ -21208,6 +21976,7 @@ pub unsafe extern "C" fn crisol_property_store(
     // so it read as absent and a non-extensible array refused a write to an element it
     // already had.
     if let Some(index) = canonical_index(&name)
+        && !index_store_intercepted(object, index)
         && store_element(object, index, value)
     {
         return Value::UNDEFINED.to_bits();
@@ -21234,13 +22003,6 @@ pub unsafe extern "C" fn crisol_property_store(
         }
     }
 
-    // **A non-extensible object refuses a property it does not already have.** Silently,
-    // outside strict mode — the same rule a non-writable property follows, and the reason
-    // `Object.freeze` is worth anything at all.
-    if own_property(object, &name).is_none() && !is_extensible(object) {
-        return Value::UNDEFINED.to_bits();
-    }
-
     // **A write to an accessor calls its setter**, and that is JavaScript — so the pair is
     // fetched and the call made outside any runtime borrow, for the same reason a getter is
     // (see `crisol_property_load`). Looked for up the chain, because a setter inherited from a
@@ -21249,16 +22011,19 @@ pub unsafe extern "C" fn crisol_property_store(
     enum Write {
         /// Call this accessor pair's setter.
         Accessor(u64),
-        /// Re-parent the receiver: the key was `__proto__` and nothing shadowed it.
-        Prototype,
         /// Nothing found; store it ordinarily.
         Store,
+        /// A proxy up the chain, asked through its `set` trap with this receiver.
+        Proxy(GcRef),
     }
 
     let action = with_runtime(|runtime| {
         let mut current = Some(handle);
         for _ in 0..PROTOTYPE_CHAIN_LIMIT {
             let Some(object) = current else { break };
+            if object != handle && runtime.heap.internal(object, 0) == Some(PROXY_MARKER) {
+                return Write::Proxy(object);
+            }
             let Some(shape) = runtime.heap.shape_of(object) else {
                 break;
             };
@@ -21273,12 +22038,6 @@ pub unsafe extern "C" fn crisol_property_store(
                     .then(|| runtime.heap.get(object, slot.index()))
                     .flatten()
                     .map_or(Write::Store, |pair| Write::Accessor(pair.to_bits()));
-            }
-            // The setter half of the `__proto__` accessor — found the same way its getter is,
-            // and for the same reasons. See `crisol_property_load`.
-            if name == PROTO_ACCESSOR && Some(object) == OBJECT_PROTOTYPE.with(std::cell::Cell::get)
-            {
-                return Write::Prototype;
             }
             current = runtime.heap.prototype_of(object);
         }
@@ -21296,14 +22055,23 @@ pub unsafe extern "C" fn crisol_property_store(
             // which is what makes a read-only computed property read-only.
             return Value::UNDEFINED.to_bits();
         }
-        Write::Prototype => {
-            return match set_prototype_of(handle, value) {
-                Ok(_) => Value::UNDEFINED.to_bits(),
-                Err(SetPrototypeError::Refused(message)) => raise(message, "TypeError"),
-                Err(SetPrototypeError::Thrown(bits)) => bits,
-            };
+        Write::Proxy(parent) => return proxy_parent_store(object, parent, &key, value),
+        Write::Store => {
+            // An index the chain had no say over is still an element of an array.
+            if let Some(index) = canonical_index(&name)
+                && store_element(object, index, value)
+            {
+                return Value::UNDEFINED.to_bits();
+            }
         }
-        Write::Store => {}
+    }
+
+    // **A non-extensible object refuses a property it does not already have.** Silently,
+    // outside strict mode — the same rule a non-writable property follows, and the reason
+    // `Object.freeze` is worth anything at all. Asked after the walk: an inherited setter (the
+    // `__proto__` one among them) still receives the write.
+    if own_property(object, &name).is_none() && !is_extensible(object) {
+        return Value::UNDEFINED.to_bits();
     }
 
     with_runtime(|runtime| {
@@ -21318,30 +22086,29 @@ pub unsafe extern "C" fn crisol_property_store(
             };
             (shape, slot, shapes.len(shape) as usize)
         };
+        let mut slot = slot.index();
         if shape != current {
             runtime.heap.transition(handle, shape, width);
-        } else if runtime.heap.is_deleted(handle, slot.index()) {
+        } else if runtime.heap.is_deleted(handle, slot) {
             // The shape still names the slot, so the tombstone is the only thing that made it
             // absent — clearing it is what brings the property back.
             //
-            // **As a new property, not as the one that was deleted.** The slot still carries
-            // whatever attributes that one had, and an assignment creates a writable,
-            // enumerable, configurable property whatever stood there before: a property made
-            // read-only, deleted, and then assigned to came back read-only, so the second
-            // write to it was silently dropped.
-            runtime.heap.set_deleted(handle, slot.index(), false);
+            // **As a new property, not as the one that was deleted** — created last, so listed
+            // last, and with the attributes an assignment creates whatever stood there before:
+            // a property made read-only, deleted, and then assigned to came back read-only, so
+            // the second write to it was silently dropped.
+            slot = revive_key_last(runtime, handle, &key).unwrap_or(slot);
+            runtime.heap.set_deleted(handle, slot, false);
             runtime
                 .heap
-                .set_attributes(handle, slot.index(), crisol_value::Attributes::DATA);
-        } else if !runtime.heap.attributes_of(handle, slot.index()).writable {
+                .set_attributes(handle, slot, crisol_value::Attributes::DATA);
+        } else if !runtime.heap.attributes_of(handle, slot).writable {
             // **A write to a non-writable property is silently ignored**, not an error —
             // outside strict mode, which is the only mode there is here. Only an existing
             // property can be non-writable, which is why this is on the no-transition path.
             return;
         }
-        runtime
-            .heap
-            .set(handle, slot.index(), Value::from_bits(value));
+        runtime.heap.set(handle, slot, Value::from_bits(value));
     });
     Value::UNDEFINED.to_bits()
 }
@@ -21375,6 +22142,8 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
     enum Found {
         Value(u64),
         Get(u64),
+        /// A proxy up the chain, asked through its `get` trap with this receiver.
+        Proxy(GcRef),
     }
 
     let Some(handle) = handle_of(object) else {
@@ -21409,17 +22178,32 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
                 _ => NUMBER_PROTOTYPE.with(std::cell::Cell::get),
             };
             let Some(prototype) = prototype else {
-                return Value::UNDEFINED.to_bits();
+                return Ok(Value::UNDEFINED.to_bits());
             };
             // The receiver stays the primitive, so a method reached this way still sees the
-            // number or boolean it was called on rather than the prototype.
+            // number or boolean it was called on rather than the prototype. The common case — a
+            // data property on the prototype itself — is answered here; anything else (a getter,
+            // or a property further up, `toLocaleString` on `Object.prototype`) takes the
+            // general walk below with the primitive as receiver.
             let found = runtime.heap.shape_of(prototype).and_then(|shape| {
                 let key = PropertyKey::new(&name);
                 runtime.shapes.borrow().lookup(shape, &key)
             });
-            found
-                .and_then(|slot| runtime.heap.get(prototype, slot.index()))
-                .map_or(Value::UNDEFINED.to_bits(), |value| value.to_bits())
+            match found {
+                Some(slot)
+                    if !runtime.heap.is_deleted(prototype, slot.index())
+                        && !runtime.heap.attributes_of(prototype, slot.index()).accessor =>
+                {
+                    Ok(runtime
+                        .heap
+                        .get(prototype, slot.index())
+                        .map_or(Value::UNDEFINED.to_bits(), |value| value.to_bits()))
+                }
+                _ => Err(prototype.to_value().to_bits()),
+            }
+        })
+        .unwrap_or_else(|prototype| {
+            get_with_receiver(prototype, &PropertyKey::new(&name), object)
         });
     };
     // SAFETY: as above.
@@ -21522,10 +22306,11 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
                 .or_else(|| runtime.heap.with_text(handle, ToOwned::to_owned));
             if let Some(text) = held {
                 let units: Vec<u16> = text.encode_utf16().collect();
-                return Found::Value(units.get(index).map_or_else(
-                    || Value::UNDEFINED.to_bits(),
-                    |unit| new_string(&String::from_utf16_lossy(&[*unit])),
-                ));
+                // Past the end is not a character: an own property defined there, or the
+                // prototype chain, answers it.
+                if let Some(unit) = units.get(index) {
+                    return Found::Value(new_string(&String::from_utf16_lossy(&[*unit])));
+                }
             }
         }
 
@@ -21540,6 +22325,9 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
         let mut current = Some(handle);
         for _ in 0..PROTOTYPE_CHAIN_LIMIT {
             let Some(object) = current else { break };
+            if object != handle && runtime.heap.internal(object, 0) == Some(PROXY_MARKER) {
+                return Found::Proxy(object);
+            }
             let Some(shape) = runtime.heap.shape_of(object) else {
                 break;
             };
@@ -21572,22 +22360,6 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
             {
                 return Found::Value(Value::number(index_as_f64(count)).to_bits());
             }
-            // **`__proto__` is an accessor on `Object.prototype`**, not a property anything
-            // stores — so it is answered here, at the point the walk arrives at the object
-            // that owns it, with the receiver the walk started from. Answering it at the top
-            // of the lookup instead would be shorter and wrong twice over: an own `__proto__`
-            // could no longer shadow it, and `Object.create(null)` would grow one, when the
-            // whole point of a null prototype is that the chain never reaches here.
-            if name == PROTO_ACCESSOR && Some(object) == OBJECT_PROTOTYPE.with(std::cell::Cell::get)
-            {
-                return Found::Value(
-                    runtime
-                        .heap
-                        .prototype_of(handle)
-                        .map_or(Value::NULL, GcRef::to_value)
-                        .to_bits(),
-                );
-            }
             current = runtime.heap.prototype_of(object);
         }
         Found::Value(Value::UNDEFINED.to_bits())
@@ -21595,6 +22367,7 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
 
     match found {
         Found::Value(value) => value,
+        Found::Proxy(parent) => proxy_parent_load(object, parent, &key),
         // Called outside the runtime borrow: a getter is JavaScript and will reach back in.
         Found::Get(pair) => match elements_of(pair) {
             Some((functions, _)) => {
@@ -21647,6 +22420,25 @@ pub extern "C" fn crisol_construct_this(callee: u64) -> u64 {
 /// That is wrong for a real constructor and right for the only way to reach it here — a
 /// `new` on something that is not a class — and it beats returning nothing at all.
 fn allocate_receiver(callee: u64) -> u64 {
+    // A proxy keeps no `prototype` of its own: `GetPrototypeFromConstructor` reads it with a
+    // `[[Get]]`, which asks the proxy's trap or its target.
+    if proxy_parts(callee).is_some() {
+        let key = "prototype".to_owned();
+        // SAFETY: `key` is a live Rust string.
+        let prototype = unsafe { crisol_property_load(callee, key.as_ptr(), key.len() as u64) };
+        if Value::from_bits(prototype).is_exception() {
+            return prototype;
+        }
+        return with_rooted(&[callee, prototype], || {
+            let object = crisol_create_object();
+            if let (Some(handle), Some(parent)) = (handle_of(object), handle_of(prototype))
+                && Value::from_bits(prototype).kind() == crisol_value::Kind::Object
+            {
+                with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(parent)));
+            }
+            object
+        });
+    }
     let prototype = {
         let key = PropertyKey::new("prototype");
         handle_of(callee).and_then(|handle| {
@@ -21751,6 +22543,9 @@ unsafe fn construct_with(callee: u64, new_target: u64, argc: u64, argv: *const u
         let _callee = handle_of(callee).map(|handle| scope.root(handle));
         let _target = handle_of(new_target).map(|handle| scope.root(handle));
         let this_value = allocate_receiver(new_target);
+        if Value::from_bits(this_value).is_exception() {
+            return this_value;
+        }
         let code = crisol_closure_code(callee);
         // SAFETY: `crisol_closure_code` answers either a compiled function or
         // `crisol_not_a_function`, and both have exactly this signature.
@@ -22702,6 +23497,7 @@ fn symbol_property_load(object: u64, key: &PropertyKey) -> u64 {
     enum Found {
         Value(u64),
         Get(u64),
+        Proxy(GcRef),
     }
 
     if let Some((target, handler)) = proxy_parts(object) {
@@ -22715,6 +23511,9 @@ fn symbol_property_load(object: u64, key: &PropertyKey) -> u64 {
         let mut current = Some(handle);
         for _ in 0..PROTOTYPE_CHAIN_LIMIT {
             let Some(step) = current else { break };
+            if step != handle && runtime.heap.internal(step, 0) == Some(PROXY_MARKER) {
+                return Found::Proxy(step);
+            }
             let Some(shape) = runtime.heap.shape_of(step) else {
                 break;
             };
@@ -22734,6 +23533,7 @@ fn symbol_property_load(object: u64, key: &PropertyKey) -> u64 {
     });
     match found {
         Found::Value(value) => value,
+        Found::Proxy(parent) => proxy_parent_load(object, parent, key),
         Found::Get(pair) => match elements_of(pair) {
             Some((functions, _)) => {
                 let getter = element_at(functions, 0);
@@ -22756,11 +23556,17 @@ fn symbol_property_store(object: u64, key: &PropertyKey, value: u64) -> u64 {
     let Some(handle) = handle_of(object) else {
         return Value::UNDEFINED.to_bits();
     };
-    // A setter anywhere up the chain receives the write, as it does for a named property.
+    // A setter anywhere up the chain receives the write, as it does for a named property; a
+    // proxy up the chain is asked through its `set` trap.
+    let mut proxy_parent = None;
     let accessor = with_runtime(|runtime| {
         let mut current = Some(handle);
         for _ in 0..PROTOTYPE_CHAIN_LIMIT {
             let step = current?;
+            if step != handle && runtime.heap.internal(step, 0) == Some(PROXY_MARKER) {
+                proxy_parent = Some(step);
+                return None;
+            }
             let shape = runtime.heap.shape_of(step)?;
             let slot = runtime.shapes.borrow().lookup(shape, key);
             if let Some(slot) = slot
@@ -22778,6 +23584,9 @@ fn symbol_property_store(object: u64, key: &PropertyKey, value: u64) -> u64 {
         }
         None
     });
+    if let Some(parent) = proxy_parent {
+        return proxy_parent_store(object, parent, key, value);
+    }
     if let Some(pair) = accessor {
         if let Some((functions, _)) = elements_of(pair) {
             let setter = element_at(functions, 1);
@@ -22813,19 +23622,19 @@ fn symbol_property_store(object: u64, key: &PropertyKey, value: u64) -> u64 {
             };
             (shape, slot, shapes.len(shape) as usize)
         };
+        let mut slot = slot.index();
         if shape != current {
             runtime.heap.transition(handle, shape, width);
-        } else if runtime.heap.is_deleted(handle, slot.index()) {
-            runtime.heap.set_deleted(handle, slot.index(), false);
+        } else if runtime.heap.is_deleted(handle, slot) {
+            slot = revive_key_last(runtime, handle, key).unwrap_or(slot);
+            runtime.heap.set_deleted(handle, slot, false);
             runtime
                 .heap
-                .set_attributes(handle, slot.index(), crisol_value::Attributes::DATA);
-        } else if !runtime.heap.attributes_of(handle, slot.index()).writable {
+                .set_attributes(handle, slot, crisol_value::Attributes::DATA);
+        } else if !runtime.heap.attributes_of(handle, slot).writable {
             return;
         }
-        runtime
-            .heap
-            .set(handle, slot.index(), Value::from_bits(value));
+        runtime.heap.set(handle, slot, Value::from_bits(value));
     });
     Value::UNDEFINED.to_bits()
 }
@@ -24331,6 +25140,11 @@ pub extern "C" fn crisol_closure_code(closure: u64) -> *const u8 {
     let index =
         with_runtime(|runtime| runtime.heap.internal(handle, 0).and_then(|v| v.as_number()));
     let Some(index) = index else {
+        // A callable proxy runs its `apply`/`construct` trap, or forwards to its target.
+        if is_callable(closure) && proxy_parts(closure).is_some() {
+            let call: Native = proxy_call;
+            return call as *const u8;
+        }
         return fallback;
     };
     // A negative index names a built-in. Encoded in the sign rather than in a second slot or
@@ -24675,6 +25489,7 @@ pub extern "C" fn crisol_computed_store(object: u64, key: u64, value: u64) -> u6
     let key = Value::from_bits(key);
 
     if let Some(index) = as_index(key)
+        && !index_store_intercepted(object, index)
         && store_element(object, index, value)
     {
         return Value::UNDEFINED.to_bits();
@@ -24808,16 +25623,35 @@ pub extern "C" fn crisol_instanceof(left: u64, right: u64) -> u64 {
         return Value::FALSE.to_bits();
     };
 
-    with_runtime(|runtime| {
-        let mut current = runtime.heap.prototype_of(object);
-        for _ in 0..PROTOTYPE_CHAIN_LIMIT {
-            let Some(link) = current else { break };
-            if link == prototype {
-                return Value::TRUE.to_bits();
+    // **A proxy on the chain answers its `getPrototypeOf` trap** — `OrdinaryHasInstance` asks
+    // each object's `[[GetPrototypeOf]]` — so the walk steps through `object_get_prototype` there.
+    let _ = object;
+    with_rooted(&[left, right], || {
+        with_holder(|holder| {
+            let mut current = left;
+            for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+                let parent = if proxy_parts(current).is_some() {
+                    let arguments = [current];
+                    let parent = object_get_prototype(0, 0, 0, 1, arguments.as_ptr());
+                    if Value::from_bits(parent).is_exception() {
+                        return parent;
+                    }
+                    hold(holder, Value::from_bits(parent));
+                    handle_of(parent)
+                } else {
+                    handle_of(current)
+                        .and_then(|link| with_runtime(|runtime| runtime.heap.prototype_of(link)))
+                };
+                let Some(link) = parent else {
+                    return Value::FALSE.to_bits();
+                };
+                if link == prototype {
+                    return Value::TRUE.to_bits();
+                }
+                current = link.to_value().to_bits();
             }
-            current = runtime.heap.prototype_of(link);
-        }
-        Value::FALSE.to_bits()
+            Value::FALSE.to_bits()
+        })
     })
 }
 
@@ -25659,20 +26493,6 @@ fn proxy_trap(handler: u64, trap: crisol_builtins::Trap) -> Result<Option<u64>, 
     Ok(Some(method))
 }
 
-/// Checks a trap's answer against the target, turning a violation into a thrown `TypeError`.
-fn proxy_checked<R>(
-    outcome: Result<R, crisol_builtins::ProxyError>,
-    ok: impl FnOnce(R) -> u64,
-) -> u64 {
-    match outcome {
-        Ok(value) => ok(value),
-        // **A violated invariant is the proxy's fault, not the program's**, and the message
-        // says which trap lied — without that a `TypeError` from deep inside a property read
-        // is unattributable.
-        Err(error) => raise(&error.to_string(), "TypeError"),
-    }
-}
-
 /// Builds the checker for `target`, honouring revocation.
 fn proxy_of(target: u64, handler: u64) -> crisol_builtins::Proxy<HeapTarget> {
     let mut proxy = crisol_builtins::Proxy::new(HeapTarget(target));
@@ -25710,21 +26530,264 @@ fn store_with_key(object: u64, key: &PropertyKey, value: u64) -> u64 {
     unsafe { crisol_property_store(object, text.as_ptr(), text.len() as u64, value) }
 }
 
-/// `proxy[key]`, through the `get` trap or straight to the target.
-fn proxy_load(receiver: u64, target: u64, handler: u64, key: &PropertyKey) -> u64 {
-    let proxy = proxy_of(target, handler);
-    if proxy.is_revoked() {
-        return raise(
-            &crisol_builtins::ProxyError::Revoked.to_string(),
-            "TypeError",
-        );
+/// `O.[[GetPrototypeOf]]()`, as a value (`null` at the end of the chain).
+fn get_prototype_checked(object: u64) -> Result<u64, u64> {
+    let arguments = [object];
+    let parent = with_rooted(&arguments, || {
+        object_get_prototype(0, 0, 0, 1, arguments.as_ptr())
+    });
+    if Value::from_bits(parent).is_exception() {
+        return Err(parent);
     }
-    let trap = match proxy_trap(handler, crisol_builtins::Trap::Get) {
+    Ok(parent)
+}
+
+/// `O.[[Get]](P, Receiver)` — the general form, for a receiver that is not the object itself
+/// (`Reflect.get`'s third argument, a proxy forwarding to its target). An ordinary object read
+/// through itself takes the fast walk.
+fn get_with_receiver(object: u64, key: &PropertyKey, receiver: u64) -> u64 {
+    if let Some((target, handler)) = proxy_parts(object) {
+        return with_rooted(&[object, receiver], || {
+            proxy_load(receiver, target, handler, key)
+        });
+    }
+    if receiver == object {
+        return with_rooted(&[object], || load_with_key(object, key));
+    }
+    with_rooted(&[object, receiver], || {
+        with_holder(|holder| {
+            let mut current = object;
+            for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+                if let Some((target, handler)) = proxy_parts(current) {
+                    return proxy_load(receiver, target, handler, key);
+                }
+                match get_own_property(current, key, holder) {
+                    Err(thrown) => return thrown,
+                    Ok(Some(crisol_builtins::Property::Data { value, .. })) => {
+                        return value.to_bits();
+                    }
+                    Ok(Some(crisol_builtins::Property::Accessor { get, .. })) => {
+                        if get.is_undefined() {
+                            return Value::UNDEFINED.to_bits();
+                        }
+                        return call_value(get.to_bits(), receiver, &[]);
+                    }
+                    Ok(None) => {}
+                }
+                let parent = match get_prototype_checked(current) {
+                    Ok(parent) => parent,
+                    Err(thrown) => return thrown,
+                };
+                if Value::from_bits(parent).is_null() {
+                    return Value::UNDEFINED.to_bits();
+                }
+                hold(holder, Value::from_bits(parent));
+                current = parent;
+            }
+            Value::UNDEFINED.to_bits()
+        })
+    })
+}
+
+/// `O.[[Set]](P, V, Receiver)` and its boolean status — `OrdinarySet` written over the generic
+/// internal methods, so a proxy receiver sees its `getOwnPropertyDescriptor` and
+/// `defineProperty` traps, and a proxy on the chain its `set` trap.
+fn set_with_receiver(
+    object: u64,
+    key: &PropertyKey,
+    value: u64,
+    receiver: u64,
+) -> Result<bool, u64> {
+    if let Some((target, handler)) = proxy_parts(object) {
+        return with_rooted(&[object, receiver, value], || {
+            proxy_set_status(receiver, target, handler, key, value)
+        });
+    }
+    with_rooted(&[object, receiver, value], || {
+        with_holder(|holder| {
+            let mut current = object;
+            let mut found = None;
+            for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+                if current != object
+                    && let Some((target, handler)) = proxy_parts(current)
+                {
+                    return proxy_set_status(receiver, target, handler, key, value);
+                }
+                if let Some(property) = get_own_property(current, key, holder)? {
+                    found = Some(property);
+                    break;
+                }
+                let parent = get_prototype_checked(current)?;
+                if Value::from_bits(parent).is_null() {
+                    break;
+                }
+                hold(holder, Value::from_bits(parent));
+                current = parent;
+            }
+            match found {
+                Some(crisol_builtins::Property::Accessor { set, .. }) => {
+                    if set.is_undefined() {
+                        return Ok(false);
+                    }
+                    let outcome = call_value(set.to_bits(), receiver, &[value]);
+                    if Value::from_bits(outcome).is_exception() {
+                        return Err(outcome);
+                    }
+                    Ok(true)
+                }
+                Some(crisol_builtins::Property::Data {
+                    writable: false, ..
+                }) => Ok(false),
+                _ => {
+                    if Value::from_bits(receiver).kind() != crisol_value::Kind::Object {
+                        return Ok(false);
+                    }
+                    match get_own_property(receiver, key, holder)? {
+                        Some(crisol_builtins::Property::Accessor { .. }) => Ok(false),
+                        Some(crisol_builtins::Property::Data {
+                            writable: false, ..
+                        }) => Ok(false),
+                        Some(_) => {
+                            let descriptor =
+                                crisol_builtins::PartialDescriptor::value(Value::from_bits(value));
+                            define_own_property(receiver, key, &descriptor, holder)
+                        }
+                        None => {
+                            let descriptor = crisol_builtins::PartialDescriptor {
+                                value: Some(Value::from_bits(value)),
+                                writable: Some(true),
+                                enumerable: Some(true),
+                                configurable: Some(true),
+                                ..crisol_builtins::PartialDescriptor::default()
+                            };
+                            define_own_property(receiver, key, &descriptor, holder)
+                        }
+                    }
+                }
+            }
+        })
+    })
+}
+
+/// `GetMethod(handler, name)` for a trap the shared [`crisol_builtins::Trap`] list does not
+/// name (`apply`, `construct`): absent is `Ok(None)`, present and not callable a `TypeError`.
+fn proxy_method(handler: u64, name: &str) -> Result<Option<u64>, u64> {
+    let method = property_of(handler, name);
+    let value = Value::from_bits(method);
+    if value.is_exception() {
+        return Err(method);
+    }
+    if value.is_nullish() {
+        return Ok(None);
+    }
+    if !is_callable(method) {
+        return Err(raise(
+            &format!("a proxy '{name}' trap is not callable"),
+            "TypeError",
+        ));
+    }
+    Ok(Some(method))
+}
+
+/// A proxy's `[[Call]]` and `[[Construct]]` (§10.5.12, §10.5.13), as the body
+/// `crisol_closure_code` hands out for a callable proxy: an undefined `new_target` is a call.
+extern "C" fn proxy_call(
+    closure: u64,
+    this_value: u64,
+    new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.push(closure);
+    live.push(new_target);
+    with_rooted(&live, || {
+        let Some((target, handler)) = proxy_parts(closure) else {
+            return raise("is not a function", "TypeError");
+        };
+        if Value::from_bits(handler).is_null() {
+            return revoked_proxy();
+        }
+        let constructing = !Value::from_bits(new_target).is_undefined();
+        let trap = match proxy_method(handler, if constructing { "construct" } else { "apply" }) {
+            Ok(trap) => trap,
+            Err(thrown) => return thrown,
+        };
+        // SAFETY: as above.
+        let arguments: Vec<u64> = (0..argc as usize)
+            .map(|index| unsafe { argument(argc, argv, index) })
+            .collect();
+        let Some(trap) = trap else {
+            if constructing {
+                let mut slots = arguments.clone();
+                if slots.is_empty() {
+                    slots.push(Value::UNDEFINED.to_bits());
+                }
+                // SAFETY: `slots` holds `argc` values and at least one.
+                return unsafe { construct_with(target, new_target, argc, slots.as_ptr()) };
+            }
+            return call_value(target, this_value, &arguments);
+        };
+        let list = array_of_values(&arguments);
+        with_rooted(&[list, trap], || {
+            if constructing {
+                let made = call_value(trap, handler, &[target, list, new_target]);
+                if Value::from_bits(made).is_exception() {
+                    return made;
+                }
+                if Value::from_bits(made).kind() != crisol_value::Kind::Object {
+                    return raise(
+                        "a proxy 'construct' trap must answer an object",
+                        "TypeError",
+                    );
+                }
+                return made;
+            }
+            call_value(trap, handler, &[target, this_value, list])
+        })
+    })
+}
+
+/// A read that reached a proxy on `receiver`'s prototype chain: the proxy's `[[Get]]`, with the
+/// original receiver.
+fn proxy_parent_load(receiver: u64, parent: GcRef, key: &PropertyKey) -> u64 {
+    let proxy = parent.to_value().to_bits();
+    let Some((target, handler)) = proxy_parts(proxy) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    with_rooted(&[receiver, proxy], || {
+        proxy_load(receiver, target, handler, key)
+    })
+}
+
+/// A write that reached a proxy on `receiver`'s prototype chain: the proxy's `[[Set]]`, with the
+/// original receiver. A refusal is silent, as any sloppy-mode assignment's is.
+fn proxy_parent_store(receiver: u64, parent: GcRef, key: &PropertyKey, value: u64) -> u64 {
+    let proxy = parent.to_value().to_bits();
+    let Some((target, handler)) = proxy_parts(proxy) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    with_rooted(&[receiver, proxy, value], || {
+        match proxy_set_status(receiver, target, handler, key, value) {
+            Ok(_) => Value::UNDEFINED.to_bits(),
+            Err(thrown) => thrown,
+        }
+    })
+}
+
+/// `proxy[key]`, through the `get` trap or straight to the target (§10.5.8).
+fn proxy_load(receiver: u64, target: u64, handler: u64, key: &PropertyKey) -> u64 {
+    use crisol_builtins::Trap::Get as TRAP;
+    if Value::from_bits(handler).is_null() {
+        return revoked_proxy();
+    }
+    let trap = match proxy_trap(handler, TRAP) {
         Ok(trap) => trap,
         Err(exception) => return exception,
     };
     let Some(trap) = trap else {
-        return load_with_key(target, key);
+        return get_with_receiver(target, key, receiver);
     };
     with_rooted(&[receiver, target, handler, trap], || {
         let name = key_value(key);
@@ -25734,28 +26797,60 @@ fn proxy_load(receiver: u64, target: u64, handler: u64, key: &PropertyKey) -> u6
         if Value::from_bits(reported).is_exception() {
             return reported;
         }
-        proxy_checked(
-            proxy.checked_get(key, Value::from_bits(reported)),
-            |value| value.to_bits(),
-        )
+        with_rooted(&[reported], || {
+            with_holder(|holder| match get_own_property(target, key, holder) {
+                Err(thrown) => thrown,
+                Ok(Some(crisol_builtins::Property::Data {
+                    value,
+                    writable: false,
+                    configurable: false,
+                    ..
+                })) if !same_value_exact(Value::from_bits(reported), value) => proxy_violation(
+                    TRAP,
+                    "must report the value of a non-writable, non-configurable property",
+                ),
+                Ok(Some(crisol_builtins::Property::Accessor {
+                    get,
+                    configurable: false,
+                    ..
+                })) if get.is_undefined() && !Value::from_bits(reported).is_undefined() => {
+                    proxy_violation(
+                        TRAP,
+                        "must report undefined for a non-configurable accessor without a getter",
+                    )
+                }
+                Ok(_) => reported,
+            })
+        })
     })
 }
 
-/// `proxy[key] = value`, through the `set` trap or straight to the target.
-fn proxy_store(receiver: u64, target: u64, handler: u64, key: &PropertyKey, value: u64) -> u64 {
-    let proxy = proxy_of(target, handler);
-    if proxy.is_revoked() {
-        return raise(
-            &crisol_builtins::ProxyError::Revoked.to_string(),
-            "TypeError",
-        );
+/// `proxy.[[Set]]`'s boolean status (§10.5.9): the trap's answer with its invariants checked, or
+/// the forwarded write. `Err` is a revoked proxy, a trap that threw or a violated invariant.
+fn proxy_set_status(
+    receiver: u64,
+    target: u64,
+    handler: u64,
+    key: &PropertyKey,
+    value: u64,
+) -> Result<bool, u64> {
+    use crisol_builtins::Trap::Set as TRAP;
+    if Value::from_bits(handler).is_null() {
+        return Err(revoked_proxy());
     }
-    let trap = match proxy_trap(handler, crisol_builtins::Trap::Set) {
-        Ok(trap) => trap,
-        Err(exception) => return exception,
-    };
-    let Some(trap) = trap else {
-        return store_with_key(target, key, value);
+    let Some(trap) = proxy_trap(handler, TRAP)? else {
+        // `target.[[Set]](P, V, Receiver)`. A typed array keeps its elements in a buffer the
+        // generic definition does not reach, so a write to one goes the ordinary way.
+        if is_typed_array(target) {
+            let outcome = with_rooted(&[receiver, target, value], || {
+                store_with_key(target, key, value)
+            });
+            if Value::from_bits(outcome).is_exception() {
+                return Err(outcome);
+            }
+            return Ok(true);
+        }
+        return set_with_receiver(target, key, value, receiver);
     };
     with_rooted(&[receiver, target, handler, trap, value], || {
         let name = key_value(key);
@@ -25763,26 +26858,51 @@ fn proxy_store(receiver: u64, target: u64, handler: u64, key: &PropertyKey, valu
             call_value(trap, handler, &[target, name, value, receiver])
         });
         if Value::from_bits(reported).is_exception() {
-            return reported;
+            return Err(reported);
         }
-        let accepted = is_truthy(Value::from_bits(reported));
-        proxy_checked(
-            proxy.checked_set(key, Value::from_bits(value), accepted),
-            |_| Value::UNDEFINED.to_bits(),
-        )
+        if !is_truthy(Value::from_bits(reported)) {
+            return Ok(false);
+        }
+        with_holder(|holder| match get_own_property(target, key, holder)? {
+            Some(crisol_builtins::Property::Data {
+                value: current,
+                writable: false,
+                configurable: false,
+                ..
+            }) if !same_value_exact(Value::from_bits(value), current) => Err(proxy_violation(
+                TRAP,
+                "cannot change a non-writable, non-configurable property",
+            )),
+            Some(crisol_builtins::Property::Accessor {
+                set,
+                configurable: false,
+                ..
+            }) if set.is_undefined() => Err(proxy_violation(
+                TRAP,
+                "cannot set a non-configurable accessor without a setter",
+            )),
+            _ => Ok(true),
+        })
     })
 }
 
-/// `key in proxy`, through the `has` trap or straight to the target.
-fn proxy_has(target: u64, handler: u64, key: &PropertyKey) -> u64 {
-    let proxy = proxy_of(target, handler);
-    if proxy.is_revoked() {
-        return raise(
-            &crisol_builtins::ProxyError::Revoked.to_string(),
-            "TypeError",
-        );
+/// `proxy[key] = value`, through the `set` trap or straight to the target.
+///
+/// A refusal is silent here, as every other refused assignment outside strict mode is.
+fn proxy_store(receiver: u64, target: u64, handler: u64, key: &PropertyKey, value: u64) -> u64 {
+    match proxy_set_status(receiver, target, handler, key, value) {
+        Ok(_) => Value::UNDEFINED.to_bits(),
+        Err(thrown) => thrown,
     }
-    let trap = match proxy_trap(handler, crisol_builtins::Trap::Has) {
+}
+
+/// `key in proxy`, through the `has` trap or straight to the target (§10.5.7).
+fn proxy_has(target: u64, handler: u64, key: &PropertyKey) -> u64 {
+    use crisol_builtins::Trap::Has as TRAP;
+    if Value::from_bits(handler).is_null() {
+        return revoked_proxy();
+    }
+    let trap = match proxy_trap(handler, TRAP) {
         Ok(trap) => trap,
         Err(exception) => return exception,
     };
@@ -25796,23 +26916,40 @@ fn proxy_has(target: u64, handler: u64, key: &PropertyKey) -> u64 {
         if Value::from_bits(reported).is_exception() {
             return reported;
         }
-        let present = is_truthy(Value::from_bits(reported));
-        proxy_checked(proxy.checked_has(key, present), |answer| {
-            boolean(answer).to_bits()
+        if is_truthy(Value::from_bits(reported)) {
+            return Value::TRUE.to_bits();
+        }
+        // **A property that cannot be removed cannot be hidden**, and nothing an object that
+        // cannot change has may be denied either.
+        with_holder(|holder| {
+            let found = match get_own_property(target, key, holder) {
+                Ok(found) => found,
+                Err(thrown) => return thrown,
+            };
+            let Some(found) = found else {
+                return Value::FALSE.to_bits();
+            };
+            if !found.configurable() {
+                return proxy_violation(TRAP, "cannot hide a non-configurable property");
+            }
+            match is_extensible_checked(target) {
+                Ok(true) => Value::FALSE.to_bits(),
+                Ok(false) => {
+                    proxy_violation(TRAP, "cannot hide a property of a non-extensible target")
+                }
+                Err(thrown) => thrown,
+            }
         })
     })
 }
 
-/// `delete proxy[key]`, through the `deleteProperty` trap or straight to the target.
+/// `delete proxy[key]`, through the `deleteProperty` trap or straight to the target (§10.5.10).
 fn proxy_delete(target: u64, handler: u64, key: &PropertyKey) -> u64 {
-    let proxy = proxy_of(target, handler);
-    if proxy.is_revoked() {
-        return raise(
-            &crisol_builtins::ProxyError::Revoked.to_string(),
-            "TypeError",
-        );
+    use crisol_builtins::Trap::DeleteProperty as TRAP;
+    if Value::from_bits(handler).is_null() {
+        return revoked_proxy();
     }
-    let trap = match proxy_trap(handler, crisol_builtins::Trap::DeleteProperty) {
+    let trap = match proxy_trap(handler, TRAP) {
         Ok(trap) => trap,
         Err(exception) => return exception,
     };
@@ -25826,230 +26963,53 @@ fn proxy_delete(target: u64, handler: u64, key: &PropertyKey) -> u64 {
         if Value::from_bits(reported).is_exception() {
             return reported;
         }
-        let removed = is_truthy(Value::from_bits(reported));
-        proxy_checked(proxy.checked_delete(key, removed), |answer| {
-            boolean(answer).to_bits()
+        if !is_truthy(Value::from_bits(reported)) {
+            return Value::FALSE.to_bits();
+        }
+        with_holder(|holder| {
+            let found = match get_own_property(target, key, holder) {
+                Ok(found) => found,
+                Err(thrown) => return thrown,
+            };
+            let Some(found) = found else {
+                return Value::TRUE.to_bits();
+            };
+            if !found.configurable() {
+                return proxy_violation(TRAP, "cannot delete a non-configurable property");
+            }
+            match is_extensible_checked(target) {
+                Ok(true) => Value::TRUE.to_bits(),
+                Ok(false) => {
+                    proxy_violation(TRAP, "cannot delete a property of a non-extensible target")
+                }
+                Err(thrown) => thrown,
+            }
         })
     })
 }
 
-/// `Object.keys(proxy)` and friends: the `ownKeys` trap, or the target's own keys.
-///
-/// Answers the **string** keys, which is what `own_keys` reports; a symbol the trap lists is
-/// dropped here and picked up by `getOwnPropertySymbols`, exactly as for an ordinary object.
-fn proxy_own_keys(target: u64, handler: u64) -> Option<Vec<String>> {
-    let proxy = proxy_of(target, handler);
-    if proxy.is_revoked() {
-        return Some(Vec::new());
-    }
-    // `ownKeys` keeps the old non-throwing lookup: it has no error channel back to `own_keys`'s
-    // many callers (the invariant is deferred), so a non-callable trap forwards rather than
-    // faulting — unlike the other traps, which now reject one through `proxy_trap` (D-343).
-    let method = property_of(handler, crisol_builtins::Trap::OwnKeys.name());
-    let trap = is_callable(method).then_some(method)?;
-    let reported = with_rooted(&[target, handler, trap], || {
-        call_value(trap, handler, &[target])
-    });
-    if Value::from_bits(reported).is_exception() {
-        return Some(Vec::new());
-    }
-    let length = indexed_length(reported).unwrap_or(0);
-    let mut names = Vec::with_capacity(length);
-    for index in 0..length {
-        let entry = indexed_get(reported, index);
-        if Value::from_bits(entry).kind() == crisol_value::Kind::String
-            && let Some(text) = text_of(entry)
-        {
-            names.push(text);
-        }
-    }
-    Some(names)
-}
-
-/// The `getOwnPropertyDescriptor` trap, or the target's descriptor.
-fn proxy_descriptor(target: u64, handler: u64, key: u64) -> u64 {
-    let proxy = proxy_of(target, handler);
-    if proxy.is_revoked() {
-        return raise(
-            &crisol_builtins::ProxyError::Revoked.to_string(),
-            "TypeError",
-        );
-    }
-    let trap = match proxy_trap(handler, crisol_builtins::Trap::GetOwnPropertyDescriptor) {
-        Ok(trap) => trap,
-        Err(exception) => return exception,
-    };
-    let Some(trap) = trap else {
-        let arguments = [target, key];
-        return with_rooted(&arguments, || {
-            object_own_descriptor(0, 0, 0, 2, arguments.as_ptr())
-        });
-    };
-    with_rooted(&[target, handler, trap, key], || {
-        let reported = call_value(trap, handler, &[target, key]);
-        if Value::from_bits(reported).is_exception() {
-            return reported;
-        }
-        let reported_kind = Value::from_bits(reported).kind();
-        if reported_kind != crisol_value::Kind::Object
-            && reported_kind != crisol_value::Kind::Undefined
-        {
-            return raise(
-                "a getOwnPropertyDescriptor trap must answer an object or undefined",
-                "TypeError",
-            );
-        }
-        // The target's own descriptor, to check the trap's answer against (D-339).
-        let arguments = [target, key];
-        let target_desc = with_rooted(&[target, handler, trap, key, reported], || {
-            object_own_descriptor(0, 0, 0, 2, arguments.as_ptr())
-        });
-        let target_has = Value::from_bits(target_desc).kind() == crisol_value::Kind::Object;
-        let target_configurable =
-            target_has && is_truthy(Value::from_bits(property_of(target_desc, "configurable")));
-        if reported_kind == crisol_value::Kind::Undefined {
-            // **A property that cannot be removed cannot be reported absent**, and nothing can be
-            // dropped from a non-extensible target either.
-            if target_has && !target_configurable {
-                return raise(
-                    "a getOwnPropertyDescriptor trap cannot report a non-configurable property as absent",
-                    "TypeError",
-                );
-            }
-            return reported;
-        }
-        // The trap reported a descriptor. A non-extensible target gains nothing, and a descriptor the
-        // trap marks non-configurable must answer to a target property that is itself non-configurable.
-        let reported_configurable =
-            is_truthy(Value::from_bits(property_of(reported, "configurable")));
-        if !target_has && !is_extensible(target) {
-            return raise(
-                "a getOwnPropertyDescriptor trap cannot report a new property on a non-extensible target",
-                "TypeError",
-            );
-        }
-        if !reported_configurable && (!target_has || target_configurable) {
-            return raise(
-                "a getOwnPropertyDescriptor trap cannot report a non-configurable descriptor the target does not back",
-                "TypeError",
-            );
-        }
-        // **A descriptor reported for a non-configurable property must be one it could become**
-        // (D-342) — the `IsCompatiblePropertyDescriptor` reconciliation D-339 deferred, run against
-        // the target's current property. A configurable property can become anything, so skip it.
-        if target_has && !target_configurable {
-            let extensible = is_extensible(target);
-            if let Some(property) = key_of(Value::from_bits(key))
-                && let Some(current) =
-                    crisol_builtins::Target::own_property(&HeapTarget(target), &property)
-            {
-                let partial = partial_descriptor_of(reported);
-                if crisol_builtins::validate_and_apply(Some(&current), &partial, extensible)
-                    .is_err()
-                {
-                    return raise(
-                        "a getOwnPropertyDescriptor trap cannot report a descriptor incompatible with a non-configurable property",
-                        "TypeError",
-                    );
-                }
-            }
-        }
-        reported
-    })
-}
-
-/// The `defineProperty` trap, or the target's definition.
+/// The `defineProperty` trap, or the target's definition — `Object.defineProperty`'s answer: the
+/// target on success, a `TypeError` on a refusal.
 fn proxy_define(target: u64, handler: u64, key: u64, descriptor: u64) -> u64 {
-    let proxy = proxy_of(target, handler);
-    if proxy.is_revoked() {
-        return raise(
-            &crisol_builtins::ProxyError::Revoked.to_string(),
-            "TypeError",
-        );
-    }
-    let trap = match proxy_trap(handler, crisol_builtins::Trap::DefineProperty) {
-        Ok(trap) => trap,
-        Err(exception) => return exception,
+    let property = match to_property_key(key) {
+        Ok(Some(property)) => property,
+        Ok(None) => return raise("a property key must be a name", "TypeError"),
+        Err(thrown) => return thrown,
     };
-    let Some(trap) = trap else {
-        let arguments = [target, key, descriptor];
-        return with_rooted(&arguments, || {
-            object_define_property(0, 0, 0, 3, arguments.as_ptr())
-        });
-    };
-    with_rooted(&[target, handler, trap, key, descriptor], || {
-        let reported = call_value(trap, handler, &[target, key, descriptor]);
-        if Value::from_bits(reported).is_exception() {
-            return reported;
-        }
-        // **A refusal is an error here**, unlike `Reflect.defineProperty` where it is the
-        // answer: `Object.defineProperty` throws when the definition does not take, and a
-        // proxy saying `false` is a definition that did not take.
-        if is_truthy(Value::from_bits(reported)) {
-            // **A successful definition must be one the target could accept** (D-341) — the mirror
-            // of `getOwnPropertyDescriptor` (D-339), read from the writing side. The target's own
-            // descriptor and extensibility bound what the trap may claim to have defined.
-            let arguments = [target, key];
-            let target_desc = with_rooted(&[target, handler, trap, key, descriptor], || {
-                object_own_descriptor(0, 0, 0, 2, arguments.as_ptr())
+    with_rooted(&[target, handler, key, descriptor], || {
+        with_holder(|holder| {
+            let outcome = to_property_descriptor(descriptor, holder).and_then(|descriptor| {
+                proxy_define_own_property(target, handler, &property, &descriptor, holder)
             });
-            // Read before any further allocation could move it (D-339): a fresh descriptor object
-            // from `object_own_descriptor` is not itself rooted.
-            let target_has = Value::from_bits(target_desc).kind() == crisol_value::Kind::Object;
-            let target_configurable =
-                target_has && is_truthy(Value::from_bits(property_of(target_desc, "configurable")));
-            // Whether the incoming descriptor pins the property as non-configurable.
-            let setting_nonconfigurable =
-                descriptor_flag(descriptor, "configurable") == Some(false);
-            if !target_has {
-                // Defining a property the target lacks is an addition: a non-extensible target
-                // refuses it, and a non-configurable one it could never afterwards remove.
-                if !is_extensible(target) {
-                    return raise(
-                        "a defineProperty trap cannot add a property to a non-extensible target",
-                        "TypeError",
-                    );
-                }
-                if setting_nonconfigurable {
-                    return raise(
-                        "a defineProperty trap cannot report a new property as non-configurable",
-                        "TypeError",
-                    );
-                }
-            } else if setting_nonconfigurable && target_configurable {
-                // The property exists and the target still allows it to be reconfigured, so
-                // pinning it non-configurable is a guarantee the target does not make.
-                return raise(
-                    "a defineProperty trap cannot make a configurable target property non-configurable",
+            match outcome {
+                Ok(true) => target,
+                Ok(false) => raise(
+                    "'defineProperty' on proxy: trap returned falsish",
                     "TypeError",
-                );
-            } else if !target_configurable {
-                // The property exists and is frozen in place: the redefinition must be one the
-                // target would itself accept — the full `IsCompatiblePropertyDescriptor`
-                // reconciliation (D-342), run against the target's current property. A still
-                // configurable property accepts anything, so only the non-configurable case checks.
-                let extensible = is_extensible(target);
-                if let Some(property) = key_of(Value::from_bits(key))
-                    && let Some(current) =
-                        crisol_builtins::Target::own_property(&HeapTarget(target), &property)
-                {
-                    let partial = partial_descriptor_of(descriptor);
-                    if crisol_builtins::validate_and_apply(Some(&current), &partial, extensible)
-                        .is_err()
-                    {
-                        return raise(
-                            "a defineProperty trap cannot redefine a non-configurable property incompatibly",
-                            "TypeError",
-                        );
-                    }
-                }
+                ),
+                Err(thrown) => thrown,
             }
-            return target;
-        }
-        raise(
-            "'defineProperty' on proxy: trap returned falsish",
-            "TypeError",
-        )
+        })
     })
 }
 
@@ -26086,11 +27046,18 @@ fn proxy_prototype(target: u64, handler: u64) -> u64 {
         }
         // **A non-extensible target's prototype is fixed** (D-338): the trap must report the real one,
         // since code uses `getPrototypeOf` to reason about a shape that can no longer change.
-        if !is_extensible(target) {
+        let extensible = match is_extensible_checked(target) {
+            Ok(extensible) => extensible,
+            Err(thrown) => return thrown,
+        };
+        if !extensible {
             let arguments = [target];
             let actual = with_rooted(&[target, handler, trap, reported], || {
                 object_get_prototype(0, 0, 0, 1, arguments.as_ptr())
             });
+            if Value::from_bits(actual).is_exception() {
+                return actual;
+            }
             if reported != actual {
                 return raise(
                     "a getPrototypeOf trap on a non-extensible target must report its real prototype",
@@ -26099,73 +27066,6 @@ fn proxy_prototype(target: u64, handler: u64) -> u64 {
             }
         }
         reported
-    })
-}
-
-/// The `isExtensible` trap, checked against the target.
-///
-/// **This one cannot lie at all.** A proxy must report exactly what its target reports, so
-/// the invariant is not a corner case but the whole rule — which is why the trap exists only
-/// to observe.
-fn proxy_is_extensible(target: u64, handler: u64) -> u64 {
-    let proxy = proxy_of(target, handler);
-    if proxy.is_revoked() {
-        return raise(
-            &crisol_builtins::ProxyError::Revoked.to_string(),
-            "TypeError",
-        );
-    }
-    let trap = match proxy_trap(handler, crisol_builtins::Trap::IsExtensible) {
-        Ok(trap) => trap,
-        Err(exception) => return exception,
-    };
-    let Some(trap) = trap else {
-        return boolean(is_extensible(target)).to_bits();
-    };
-    with_rooted(&[target, handler, trap], || {
-        let reported = call_value(trap, handler, &[target]);
-        if Value::from_bits(reported).is_exception() {
-            return reported;
-        }
-        let claimed = is_truthy(Value::from_bits(reported));
-        proxy_checked(proxy.checked_is_extensible(claimed), |answer| {
-            boolean(answer).to_bits()
-        })
-    })
-}
-
-/// The `preventExtensions` trap, or the target's.
-fn proxy_prevent_extensions(target: u64, handler: u64) -> u64 {
-    let proxy = proxy_of(target, handler);
-    if proxy.is_revoked() {
-        return raise(
-            &crisol_builtins::ProxyError::Revoked.to_string(),
-            "TypeError",
-        );
-    }
-    let trap = match proxy_trap(handler, crisol_builtins::Trap::PreventExtensions) {
-        Ok(trap) => trap,
-        Err(exception) => return exception,
-    };
-    let Some(trap) = trap else {
-        prevent_extensions(target);
-        return Value::TRUE.to_bits();
-    };
-    with_rooted(&[target, handler, trap], || {
-        let reported = call_value(trap, handler, &[target]);
-        if Value::from_bits(reported).is_exception() {
-            return reported;
-        }
-        let claimed = is_truthy(Value::from_bits(reported));
-        // **A `true` answer must be true of the target** (D-338): reporting success while the target is
-        // still extensible would let a sealed-looking view sit over an object that can still grow.
-        if claimed && is_extensible(target) {
-            return raise(
-                "a preventExtensions trap cannot report success while the target stays extensible",
-                "TypeError",
-            );
-        }
-        boolean(claimed).to_bits()
     })
 }
 
@@ -26211,11 +27111,18 @@ fn proxy_set_prototype(target: u64, handler: u64, proto: u64) -> u64 {
         }
         // A truthy answer must be true of a non-extensible target: its prototype is fixed, so the
         // one the trap claims to have installed has to be the one the target already has.
-        if !is_extensible(target) {
+        let extensible = match is_extensible_checked(target) {
+            Ok(extensible) => extensible,
+            Err(thrown) => return thrown,
+        };
+        if !extensible {
             let arguments = [target];
             let actual = with_rooted(&[target, handler, trap, proto], || {
                 object_get_prototype(0, 0, 0, 1, arguments.as_ptr())
             });
+            if Value::from_bits(actual).is_exception() {
+                return actual;
+            }
             if proto != actual {
                 return raise(
                     "a setPrototypeOf trap cannot change the prototype of a non-extensible target",
@@ -26231,10 +27138,15 @@ fn proxy_set_prototype(target: u64, handler: u64, proto: u64) -> u64 {
 extern "C" fn make_proxy(
     _closure: u64,
     this_value: u64,
-    _new_target: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // **Only through `new`**: `Proxy(target, handler)` called plainly is a `TypeError`.
+    // `Proxy.revocable` reaches here with the proxy constructor's own marker in `new_target`.
+    if Value::from_bits(new_target).is_undefined() {
+        return raise("Constructor Proxy requires 'new'", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
@@ -26285,7 +27197,7 @@ extern "C" fn proxy_revocable(
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
-        let proxy = make_proxy(0, this_value, 0, argc, argv);
+        let proxy = make_proxy(0, this_value, Value::NULL.to_bits(), argc, argv);
         if Value::from_bits(proxy).is_exception() {
             return proxy;
         }
@@ -26305,12 +27217,19 @@ extern "C" fn proxy_revocable(
                 });
                 with_rooted(&[revoke], || {
                     if let Some(handle) = handle_of(revoke) {
-                        with_runtime(|runtime| {
-                            runtime.define_hidden(
-                                handle,
-                                PROXY_REVOKE_TARGET,
-                                Value::from_bits(proxy),
-                            );
+                        // An anonymous built-in function: `length` 0 and `name` "", in that
+                        // order, before the hidden link to the proxy it revokes.
+                        let empty = new_string("");
+                        with_rooted(&[empty], || {
+                            with_runtime(|runtime| {
+                                runtime.define_named(handle, "length", Value::number(0.0));
+                                runtime.define_named(handle, "name", Value::from_bits(empty));
+                                runtime.define_hidden(
+                                    handle,
+                                    PROXY_REVOKE_TARGET,
+                                    Value::from_bits(proxy),
+                                );
+                            });
                         });
                     }
                 });
@@ -29796,6 +30715,9 @@ fn is_callable(value: u64) -> bool {
                     .is_some_and(|slot| slot.as_number().is_some())
             })
         })
+        // **A proxy is callable when its target is** (§10.5.12): it has `[[Call]]` exactly
+        // then, revoked or not.
+        || proxy_parts(value).is_some_and(|(target, _)| is_callable(target))
 }
 
 /// The globals that are functions and **not** constructors.
@@ -29841,6 +30763,9 @@ fn is_constructor(value: u64) -> bool {
     let Some(handle) = handle_of(value) else {
         return false;
     };
+    if let Some((target, _)) = proxy_parts(value) {
+        return is_constructor(target);
+    }
     let index = with_runtime(|runtime| {
         runtime
             .heap
@@ -30651,7 +31576,7 @@ fn to_primitive_text(value: u64) -> u64 {
         }
         let result = call_value(method, value, &[]);
         if handle_of(result).is_none()
-            || Value::from_bits(result).kind() == crisol_value::Kind::String
+            || Value::from_bits(result).kind() != crisol_value::Kind::Object
         {
             return result;
         }
@@ -30762,6 +31687,11 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
         };
         let mut current = object;
         for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+            // A proxy up the chain answers through its own `has` trap (`OrdinaryHasProperty`
+            // asks the parent's `[[HasProperty]]`).
+            if current != object && proxy_parts(current).is_some() {
+                return with_rooted(&[key, object, current], || crisol_in(key, current));
+            }
             if symbol_own_slot(current, &symbol).is_some() {
                 return Value::TRUE.to_bits();
             }
@@ -30781,7 +31711,13 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
 
     let mut current = object;
     for _ in 0..PROTOTYPE_CHAIN_LIMIT {
-        if own_property(current, &name).is_some() {
+        if current != object && proxy_parts(current).is_some() {
+            return with_rooted(&[key, object, current], || crisol_in(key, current));
+        }
+        // An element, an array's `length` or a string wrapper's character has no slot.
+        if own_property(current, &name).is_some()
+            || (!is_internal_property(&name) && derived_own_property(current, &name).is_some())
+        {
             return Value::TRUE.to_bits();
         }
         // An array further up the chain holds its indices as elements, not slots.
