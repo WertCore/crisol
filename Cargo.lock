@@ -706,6 +706,7 @@ dependencies = [
  "crisol-builtins",
  "crisol-gc",
  "crisol-value",
+ "icu_normalizer",
  "num-bigint",
  "num-traits",
 ]

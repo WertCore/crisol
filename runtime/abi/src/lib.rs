@@ -6522,7 +6522,7 @@ extern "C" fn make_aggregate_error(
 extern "C" fn to_string_global(
     _closure: u64,
     this_value: u64,
-    _new_target: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
@@ -6530,51 +6530,52 @@ extern "C" fn to_string_global(
     let value = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
     let live = unsafe { live_values(this_value, argc, argv) };
-    // **No argument is the empty string, not `"undefined"`.** An absent argument reads as
-    // `undefined` and `String(undefined)` really is `"undefined"`, so the two cases have to
-    // be told apart by the count — and they were not. `new String()` wrapped nine characters,
-    // which gave it nine own properties and made it an array-like of letters.
-    if argc == 0 {
-        return with_rooted(&live, || {
-            if let Some(handle) = handle_of(this_value) {
-                let empty = new_string("");
-                with_rooted(&[empty], || {
-                    with_runtime(|runtime| {
-                        runtime.define_hidden(handle, STRING_PRIMITIVE, Value::from_bits(empty));
-                        runtime.define_hidden(handle, "length", Value::number(0.0));
-                    });
-                });
+    // **Only `new String(…)` makes a wrapper** — a plain call (`String.call(o, "x")`) must not brand
+    // whatever `this` happened to be.
+    let receiver = if Value::from_bits(new_target).is_undefined() {
+        None
+    } else {
+        handle_of(this_value)
+    };
+    with_rooted(&live, || {
+        // **No argument is the empty string, not `"undefined"`.** An absent argument reads as
+        // `undefined` and `String(undefined)` really is `"undefined"`, so the two cases have to be
+        // told apart by the count.
+        let text = if argc == 0 {
+            String::new()
+        } else if receiver.is_none() && Value::from_bits(value).kind() == crisol_value::Kind::Symbol
+        {
+            // `String(sym)` is the one conversion of a symbol to text that succeeds:
+            // `SymbolDescriptiveString`. `new String(sym)` still throws, through `ToString`.
+            let description = property_text(value, SYMBOL_DESCRIPTION).unwrap_or_default();
+            format!("Symbol({description})")
+        } else {
+            // `ToString`, so a throwing `toString`/`valueOf` propagates and an object is asked.
+            match string_argument(value) {
+                Ok(text) => text,
+                Err(thrown) => return thrown,
             }
-            new_string("")
-        });
-    }
-    with_rooted(&live, || match to_text(value) {
-        Some(text) => {
-            // Called with `new`, the receiver is a fresh object that will be the result, so
-            // the text it wraps is recorded on it. Called plainly, the receiver is not an
-            // object and this does nothing.
-            if let Some(handle) = handle_of(this_value) {
-                let wrapped = new_string(&text);
-                with_runtime(|runtime| {
-                    runtime.define_hidden(handle, STRING_PRIMITIVE, Value::from_bits(wrapped));
-                });
-                // **`length` has to be a real property here.** On a primitive it is answered by
-                // the property load itself, which has a string cell to measure; a wrapper is an
-                // ordinary object, so nothing would find it. Fixed at construction because the
-                // text it wraps cannot change.
-                #[expect(
-                    clippy::cast_precision_loss,
-                    reason = "a string this long cannot be allocated"
-                )]
-                let units = text.encode_utf16().count() as f64;
-                with_runtime(|runtime| {
-                    runtime.define_hidden(handle, "length", Value::number(units));
-                });
-            }
-            new_string(&text)
+        };
+        // Called with `new`, the receiver is a fresh object that will be the result, so the text it
+        // wraps is recorded on it.
+        if let Some(handle) = receiver {
+            let wrapped = new_string(&text);
+            with_runtime(|runtime| {
+                runtime.define_hidden(handle, STRING_PRIMITIVE, Value::from_bits(wrapped));
+            });
+            // **`length` has to be a real property here**, and a fixed one: a wrapper's `length` is
+            // `{ writable: false, enumerable: false, configurable: false }` (§10.4.3), because the
+            // text it wraps cannot change.
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a string this long cannot be allocated"
+            )]
+            let units = text.encode_utf16().count() as f64;
+            with_runtime(|runtime| {
+                runtime.define_internal(handle, "length", Value::number(units));
+            });
         }
-        // An object needs `ToPrimitive`, which calls user code.
-        None => new_string("[object Object]"),
+        new_string(&text)
     })
 }
 
@@ -7166,6 +7167,10 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("String.prototype", "replaceAll", 2),
     ("String.prototype", "match", 1),
     ("String.prototype", "codePointAt", 1),
+    ("String.prototype", "matchAll", 1),
+    ("String.prototype", "normalize", 0),
+    ("String.prototype", "toLocaleLowerCase", 0),
+    ("String.prototype", "toLocaleUpperCase", 0),
     ("String.prototype", "localeCompare", 1),
     ("String.prototype", "substr", 2),
     ("String.prototype", "isWellFormed", 0),
@@ -7564,7 +7569,7 @@ fn to_object(value: u64) -> Option<u64> {
                 )]
                 let units = text.encode_utf16().count() as f64;
                 with_runtime(|runtime| {
-                    runtime.define_hidden(handle, "length", Value::number(units));
+                    runtime.define_internal(handle, "length", Value::number(units));
                 });
             }
         });
@@ -10600,22 +10605,19 @@ extern "C" fn string_raw(
                 if Value::from_bits(segment).is_exception() {
                     return segment;
                 }
-                let Some(text) = to_text(segment) else {
-                    return raise(
-                        "String.raw: a template segment is not a string",
-                        "TypeError",
-                    );
-                };
-                result.push_str(&text);
+                match string_argument(segment) {
+                    Ok(text) => result.push_str(&text),
+                    Err(thrown) => return thrown,
+                }
                 // A substitution sits between two segments; `substitutions[index]` is `argv[index
                 // + 1]`. One that was not passed contributes the empty string.
                 if index + 1 < length && (index as u64) + 1 < argc {
                     // SAFETY: bounds-checked against `argc` on the line above.
                     let substitution = unsafe { argument(argc, argv, index + 1) };
-                    let Some(text) = to_text(substitution) else {
-                        return raise("String.raw: a substitution is not a string", "TypeError");
-                    };
-                    result.push_str(&text);
+                    match string_argument(substitution) {
+                        Ok(text) => result.push_str(&text),
+                        Err(thrown) => return thrown,
+                    }
                 }
             }
             new_string(&result)
@@ -10631,19 +10633,27 @@ extern "C" fn string_from_char_code(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let units: Vec<u16> = (0..argc as usize)
-        .map(|position| {
-            // SAFETY: the convention guarantees `argc` readable values at `argv`.
-            let value = to_number(unsafe { argument(argc, argv, position) });
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "the specification truncates to a 16-bit code unit"
-            )]
-            let unit = (value as i64 as u64 & 0xFFFF) as u16;
-            unit
-        })
-        .collect();
+    let mut units: Vec<u16> = Vec::with_capacity(argc as usize);
+    for position in 0..argc as usize {
+        // `ToUint16(ToNumber(arg))` left to right — a symbol or a throwing `valueOf` stops the walk,
+        // and `NaN`/the infinities are `0` rather than a saturated cast.
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        let value = match coerce_number_strict(unsafe { argument(argc, argv, position) }) {
+            Ok(value) => value,
+            Err(thrown) => return thrown,
+        };
+        let value = if value.is_finite() {
+            value.trunc().rem_euclid(65_536.0)
+        } else {
+            0.0
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "reduced into 0..65536 just above"
+        )]
+        units.push(value as u16);
+    }
     new_string(&String::from_utf16_lossy(&units))
 }
 
@@ -10658,8 +10668,16 @@ extern "C" fn string_from_code_point(
     let mut out = String::new();
     for position in 0..argc as usize {
         // SAFETY: the convention guarantees `argc` readable values at `argv`.
-        let value = to_number(unsafe { argument(argc, argv, position) });
-        if !value.is_finite() || value < 0.0 || value > 0x0010_FFFF as f64 {
+        let value = match coerce_number_strict(unsafe { argument(argc, argv, position) }) {
+            Ok(value) => value,
+            Err(thrown) => return thrown,
+        };
+        // `IsIntegralNumber` as well as the range: `3.5` is a `RangeError`, not code point 3.
+        if !value.is_finite()
+            || value.fract() != 0.0
+            || value < 0.0
+            || value > f64::from(0x0010_FFFF)
+        {
             return raise("code point is out of range", "RangeError");
         }
         #[expect(
@@ -11223,6 +11241,7 @@ const STRING_NATIVES: &[(&str, Native)] = &[
     ("toWellFormed", string_to_well_formed),
     ("toLocaleUpperCase", string_to_upper),
     ("toLocaleLowerCase", string_to_lower),
+    ("normalize", string_normalize),
 ];
 
 /// `String.prototype.at`.
@@ -11269,7 +11288,7 @@ extern "C" fn string_trim_start(
     _argv: *const u64,
 ) -> u64 {
     match coercible_text(this_value) {
-        Ok(text) => new_string(text.trim_start()),
+        Ok(text) => new_string(text.trim_start_matches(is_js_whitespace)),
         Err(thrown) => thrown,
     }
 }
@@ -11283,7 +11302,7 @@ extern "C" fn string_trim_end(
     _argv: *const u64,
 ) -> u64 {
     match coercible_text(this_value) {
-        Ok(text) => new_string(text.trim_end()),
+        Ok(text) => new_string(text.trim_end_matches(is_js_whitespace)),
         Err(thrown) => thrown,
     }
 }
@@ -11369,6 +11388,61 @@ extern "C" fn string_pad_end(
     pad_with(this_value, argc, argv, false)
 }
 
+/// `GetMethod(value, @@name)` for the String methods that delegate to their argument (`split`,
+/// `replace`, `replaceAll`, `match`, `matchAll`, `search`).
+///
+/// `Ok(None)` when the argument is not an Object or has no such method; `Ok(Some(method))` to
+/// delegate; `Err` when reading the method throws or it is present but not callable (a `TypeError`).
+/// **Only an Object is asked** (ES2025): a string separator never consults a `Symbol.split` someone
+/// installed on `String.prototype`.
+fn delegate_method(value: u64, name: &str) -> Result<Option<u64>, u64> {
+    if Value::from_bits(value).kind() != crisol_value::Kind::Object {
+        return Ok(None);
+    }
+    let method = symbol_method(value, name);
+    if Value::from_bits(method).is_exception() {
+        return Err(method);
+    }
+    if Value::from_bits(method).is_nullish() {
+        return Ok(None);
+    }
+    if !is_callable(method) {
+        return Err(raise(
+            &format!("Symbol.{name} is not a function"),
+            "TypeError",
+        ));
+    }
+    Ok(Some(method))
+}
+
+/// `replaceAll`/`matchAll`'s guard: when `IsRegExp(pattern)`, its observable `flags` must be
+/// object-coercible and contain `g`, else a `TypeError`. `Some` carries the throw.
+fn require_global_pattern(pattern: u64, method: &str) -> Option<u64> {
+    match is_regexp(pattern) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(thrown) => return Some(thrown),
+    }
+    let flags = with_rooted(&[pattern], || property_of(pattern, "flags"));
+    if Value::from_bits(flags).is_exception() {
+        return Some(flags);
+    }
+    if Value::from_bits(flags).is_nullish() {
+        return Some(raise(
+            &format!("{method}: the pattern's flags are null or undefined"),
+            "TypeError",
+        ));
+    }
+    match with_rooted(&[pattern, flags], || string_argument(flags)) {
+        Ok(flags) if flags.contains('g') => None,
+        Ok(_) => Some(raise(
+            &format!("{method} must be called with a global RegExp"),
+            "TypeError",
+        )),
+        Err(thrown) => Some(thrown),
+    }
+}
+
 /// `replace` and `replaceAll`.
 ///
 /// **A string pattern replaces the first occurrence and a global regular expression replaces
@@ -11376,48 +11450,50 @@ extern "C" fn string_pad_end(
 /// why `replaceAll` with a non-global regular expression is a `TypeError` rather than quietly
 /// behaving like `replace`.
 fn replace_with(this_value: u64, argc: u64, argv: *const u64, all: bool) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
-        Err(thrown) => return thrown,
-    };
+    // The receiver and both arguments are rooted throughout: the `flags`/`@@replace` reads and the
+    // conversions run user code that allocates, and the receiver is handed on unconverted.
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || replace_rooted(this_value, argc, argv, all))
+}
+
+/// [`replace_with`] once its values are rooted.
+fn replace_rooted(this_value: u64, argc: u64, argv: *const u64, all: bool) -> u64 {
+    if let Some(thrown) = reject_nullish(this_value, "String.prototype.replace called on") {
+        return thrown;
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let pattern = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
     let replacement = unsafe { argument(argc, argv, 1) };
 
-    // **`replaceAll`'s one guard** (D-349): a regular-expression `searchValue` must be global. Keyed on
-    // `IsRegExp` (`@@match`) rather than `source`, so an abrupt read propagates and a `@@match`-only object
-    // is caught too; `replace` has no such guard, so this is gated on `all`.
-    if all {
-        match is_regexp(pattern) {
-            Ok(true) => {
-                let flags = original_flags(pattern).unwrap_or_default();
-                if !flags.contains('g') {
-                    return raise("replaceAll needs a global regular expression", "TypeError");
-                }
-            }
-            Ok(false) => {}
-            Err(thrown) => return thrown,
-        }
+    // **`replaceAll`'s one guard** (D-349): a regular-expression `searchValue` must be global — read
+    // through `IsRegExp` and the observable `flags` property, before `@@replace` is asked for.
+    if all && let Some(thrown) = require_global_pattern(pattern, "replaceAll") {
+        return thrown;
     }
 
-    // A regular expression pattern, recognised by its `source` rather than by a type tag.
-    if original_source(pattern).is_some() {
-        // Asked of the pattern, which is what the specification says — see `symbol_method`.
-        let replacer = symbol_method(pattern, "replace");
-        if is_callable(replacer) {
-            let subject = with_rooted(&[pattern, replacer, replacement], || new_string(&text));
-            return with_rooted(&[pattern, replacer, replacement, subject], || {
-                call_value(replacer, pattern, &[subject, replacement])
+    // **`GetMethod(searchValue, @@replace)` before anything is converted** (§22.1.3.19 step 2): the
+    // replacer is handed the receiver unconverted, and a RegExp is reached the same way.
+    match delegate_method(pattern, "replace") {
+        Err(thrown) => return thrown,
+        Ok(Some(replacer)) => {
+            return with_rooted(&[this_value, pattern, replacement, replacer], || {
+                call_value(replacer, pattern, &[this_value, replacement])
             });
         }
-        return with_rooted(&[this_value, pattern, replacement], || {
-            replace_using_pattern(&text, pattern, replacement)
-        });
+        Ok(None) => {}
     }
+    let text = match coercible_text(this_value) {
+        Ok(text) => text,
+        Err(thrown) => return thrown,
+    };
 
-    let Some(needle) = to_text(pattern) else {
-        return new_string(&text);
+    // No `@@replace` (even on a RegExp whose method was set to `undefined`): the pattern is searched
+    // for as its `ToString` text, `"/./g"`, exactly as the specification says.
+    let needle = match string_argument(pattern) {
+        Ok(needle) => needle,
+        Err(thrown) => return thrown,
     };
     // A plain string pattern has no groups, so the same splice serves it — found by
     // searching rather than matching, and once unless this is `replaceAll`.
@@ -11450,29 +11526,6 @@ fn replace_with(this_value: u64, argc: u64, argv: *const u64, all: bool) -> u64 
     })
 }
 
-/// Every match of `rx` in `text`, replaced by what `replacement` says.
-///
-/// Shared by `String.prototype.replace` and `RegExp.prototype[Symbol.replace]`, which are the
-/// same operation reached two ways — the string method is *defined* as asking the pattern.
-fn replace_using_pattern(text: &str, rx: u64, replacement: u64) -> u64 {
-    let Some(source) = original_source(rx) else {
-        return new_string(text);
-    };
-    let flags = original_flags(rx).unwrap_or_default();
-    let Ok(parsed) = crisol_builtins::Flags::parse(&flags) else {
-        return new_string(text);
-    };
-    let Ok(mut compiled) = crisol_builtins::JsRegExp::new(&source, parsed) else {
-        return new_string(text);
-    };
-    let found: Vec<crisol_builtins::Captured> = if flags.contains('g') {
-        compiled.all_matches(text)
-    } else {
-        compiled.exec(text).into_iter().collect()
-    };
-    splice_matches(text, &found, replacement)
-}
-
 /// Rebuilds `text` with each match replaced by what `replacement` says.
 ///
 /// **`replacement` may be a function**, and calling it is not an optimisation — a string
@@ -11484,9 +11537,9 @@ fn splice_matches(text: &str, found: &[crisol_builtins::Captured], replacement: 
     let template = if callable {
         String::new()
     } else {
-        match to_text(replacement) {
-            Some(template) => template,
-            None => return new_string(text),
+        match string_argument(replacement) {
+            Ok(template) => template,
+            Err(thrown) => return thrown,
         }
     };
     let mut out = String::new();
@@ -11559,7 +11612,7 @@ fn call_replacer(
     if Value::from_bits(produced).is_exception() {
         return Err(produced);
     }
-    Ok(to_text(produced).unwrap_or_default())
+    with_rooted(&[produced], || string_argument(produced))
 }
 
 /// `GetSubstitution` — the `$` patterns a string replacement may use.
@@ -11681,21 +11734,37 @@ extern "C" fn string_replace_all(
     replace_with(this_value, argc, argv, true)
 }
 
-/// A pattern argument compiled, whether it arrived as a regular expression or as text.
-///
-/// **A string is a pattern, not a literal.** `"a.c".match(".")` matches `"a"`, because the
-/// argument is given to the `RegExp` constructor rather than searched for — which is the one
-/// thing about `match` and `search` that a reader coming from `indexOf` gets wrong.
-fn pattern_argument(value: u64) -> Option<(crisol_builtins::JsRegExp, String)> {
-    let (source, flags_text) = match original_source(value) {
-        Some(source) => (source, original_flags(value).unwrap_or_default()),
-        // `"".match()` with nothing is the empty pattern, which matches at zero.
-        None if Value::from_bits(value).is_undefined() => (String::new(), String::new()),
-        None => (to_text(value)?, String::new()),
+/// The fall-through of `match`/`matchAll`/`search` when the argument has no method of its own:
+/// `RegExpCreate(pattern, flags)` — `undefined` is the empty pattern, anything else is `ToString`ed
+/// (a RegExp included, so one whose prototype lost the method is matched as its text) — then
+/// `Invoke(rx, @@name, «S»)`. Asking the new RegExp rather than matching privately is what lets a
+/// program that replaced `RegExp.prototype[Symbol.match]` see the call.
+fn regexp_create_invoke(text: &str, pattern: u64, flags: &str, name: &str) -> u64 {
+    let source = if Value::from_bits(pattern).is_undefined() {
+        String::new()
+    } else {
+        match string_argument(pattern) {
+            Ok(source) => source,
+            Err(thrown) => return thrown,
+        }
     };
-    let flags = crisol_builtins::Flags::parse(&flags_text).ok()?;
-    let compiled = crisol_builtins::JsRegExp::new(&source, flags).ok()?;
-    Some((compiled, flags_text))
+    let rx = initialize_regexp(None, source, flags.to_owned());
+    if Value::from_bits(rx).is_exception() {
+        return rx;
+    }
+    with_rooted(&[rx], || {
+        let method = symbol_method(rx, name);
+        if Value::from_bits(method).is_exception() {
+            return method;
+        }
+        if !is_callable(method) {
+            return raise(&format!("Symbol.{name} is not a function"), "TypeError");
+        }
+        with_rooted(&[method], || {
+            let subject = new_string(text);
+            with_rooted(&[subject], || call_value(method, rx, &[subject]))
+        })
+    })
 }
 
 /// `GetMethod(value, @@name)` — the symbol-keyed method a pattern answers to, if it has one.
@@ -12991,19 +13060,19 @@ extern "C" fn string_locale_compare(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = reject_nullish(this_value, "cannot compare") {
-        return thrown;
-    }
     let text = match coercible_text(this_value) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let other = unsafe { argument(argc, argv, 0) };
-    let Some(other) = to_text(other) else {
-        return Value::number(0.0).to_bits();
+    let other = match string_argument(unsafe { argument(argc, argv, 0) }) {
+        Ok(other) => other,
+        Err(thrown) => return thrown,
     };
-    let order = match code_units(&text).cmp(&code_units(&other)) {
+    // **Canonically equivalent strings compare equal** (§22.1.3.12): `"ö"` and `"ö"` are the
+    // same text, so both sides are compared in NFC.
+    let nfc = icu_normalizer::ComposingNormalizerBorrowed::new_nfc();
+    let order = match code_units(&nfc.normalize(&text)).cmp(&code_units(&nfc.normalize(&other))) {
         std::cmp::Ordering::Less => -1.0,
         std::cmp::Ordering::Equal => 0.0,
         std::cmp::Ordering::Greater => 1.0,
@@ -13072,10 +13141,49 @@ extern "C" fn string_is_well_formed(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = reject_nullish(this_value, "cannot inspect") {
-        return thrown;
+    match coercible_text(this_value) {
+        Ok(_) => boolean(true).to_bits(),
+        Err(thrown) => thrown,
     }
-    boolean(true).to_bits()
+}
+
+/// `String.prototype.normalize([form])` — one of the four Unicode normalization forms, NFC unless
+/// another is named; any other form is a `RangeError` (§22.1.3.15). The receiver is converted before
+/// the form, so a throwing receiver wins over a bad form.
+extern "C" fn string_normalize(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    let text = match coercible_text(this_value) {
+        Ok(text) => text,
+        Err(thrown) => return thrown,
+    };
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let given = unsafe { argument(argc, argv, 0) };
+    let form = if Value::from_bits(given).is_undefined() {
+        "NFC".to_owned()
+    } else {
+        match string_argument(given) {
+            Ok(form) => form,
+            Err(thrown) => return thrown,
+        }
+    };
+    let normalized = match form.as_str() {
+        "NFC" => icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&text),
+        "NFD" => icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(&text),
+        "NFKC" => icu_normalizer::ComposingNormalizerBorrowed::new_nfkc().normalize(&text),
+        "NFKD" => icu_normalizer::DecomposingNormalizerBorrowed::new_nfkd().normalize(&text),
+        _ => {
+            return raise(
+                "The normalization form should be one of NFC, NFD, NFKC, NFKD",
+                "RangeError",
+            );
+        }
+    };
+    new_string(&normalized)
 }
 
 /// `String.prototype.toWellFormed` — the identity, for the reason above.
@@ -13086,10 +13194,10 @@ extern "C" fn string_to_well_formed(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = reject_nullish(this_value, "cannot convert") {
-        return thrown;
+    match coercible_text(this_value) {
+        Ok(text) => new_string(&text),
+        Err(thrown) => thrown,
     }
-    this_text(this_value).map_or_else(|| new_string(""), |text| new_string(&text))
 }
 
 /// `String.prototype.match`.
@@ -13104,55 +13212,37 @@ extern "C" fn string_match(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || string_match_rooted(this_value, argc, argv))
+}
+
+/// [`string_match`] once the receiver and argument are rooted — the delegation step runs getters that
+/// allocate, and the receiver is handed on unconverted.
+fn string_match_rooted(this_value: u64, argc: u64, argv: *const u64) -> u64 {
+    if let Some(thrown) = reject_nullish(this_value, "String.prototype.match called on") {
+        return thrown;
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let pattern = unsafe { argument(argc, argv, 0) };
+    // **Asked of the pattern first** — before the receiver is converted — which is what the
+    // specification says and what lets a subclass or a plain object with a `Symbol.match` answer.
+    match delegate_method(pattern, "match") {
+        Err(thrown) => return thrown,
+        Ok(Some(matcher)) => {
+            return with_rooted(&[this_value, pattern, matcher], || {
+                call_value(matcher, pattern, &[this_value])
+            });
+        }
+        Ok(None) => {}
+    }
     let text = match coercible_text(this_value) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let pattern = unsafe { argument(argc, argv, 0) };
-    // **Asked of the pattern first**, which is what the specification says and what lets a
-    // subclass or a plain object with a `Symbol.match` answer instead.
-    let matcher = symbol_method(pattern, "match");
-    if is_callable(matcher) {
-        let subject = with_rooted(&[pattern, matcher], || new_string(&text));
-        return with_rooted(&[pattern, matcher, subject], || {
-            call_value(matcher, pattern, &[subject])
-        });
-    }
-    let Some((mut compiled, flags)) = pattern_argument(pattern) else {
-        return Value::NULL.to_bits();
-    };
-    if !flags.contains('g') {
-        let Some(found) = compiled.exec(&text) else {
-            return Value::NULL.to_bits();
-        };
-        return match_result(&text, &found, flags.contains('d'));
-    }
-    let matched: Vec<String> = compiled
-        .all_matches(&text)
-        .into_iter()
-        .map(|found| {
-            text.get(found.start..found.end)
-                .unwrap_or_default()
-                .to_owned()
-        })
-        .collect();
-    // **No matches at all is `null`, not an empty array** — `if (s.match(/x/g))` is how a
-    // program asks, and an empty array is truthy.
-    if matched.is_empty() {
-        return Value::NULL.to_bits();
-    }
-    with_new_array(matched.len(), |array| {
-        for (index, text) in matched.iter().enumerate() {
-            let value = new_string(text);
-            with_runtime(|runtime| {
-                runtime
-                    .heap
-                    .set_element(array, index, Value::from_bits(value));
-            });
-        }
-        array.to_value().to_bits()
-    })
+    // `RegExpCreate(regexp, undefined)` then `Invoke(rx, @@match, «S»)` — through the (possibly
+    // replaced) `RegExp.prototype[Symbol.match]`, not a private matcher.
+    regexp_create_invoke(&text, pattern, "", "match")
 }
 
 /// `String.prototype.matchAll(regexp)` — an iterator over every match, each shaped as
@@ -13170,51 +13260,42 @@ extern "C" fn string_match_all(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || string_match_all_rooted(this_value, argc, argv))
+}
+
+/// [`string_match_all`] once the receiver and argument are rooted — the delegation step runs getters that
+/// allocate, and the receiver is handed on unconverted.
+fn string_match_all_rooted(this_value: u64, argc: u64, argv: *const u64) -> u64 {
+    if let Some(thrown) = reject_nullish(this_value, "String.prototype.matchAll called on") {
+        return thrown;
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let pattern = unsafe { argument(argc, argv, 0) };
+    // **The global check comes before delegating** (spec 22.1.3.14 step 3.b): a non-global
+    // `RegExp` is a `TypeError` whether or not it carries a `Symbol.matchAll` — read through
+    // `IsRegExp` and the observable `flags`, so the check cannot be skipped by delegation.
+    if let Some(thrown) = require_global_pattern(pattern, "matchAll") {
+        return thrown;
+    }
+    // A pattern with its own `Symbol.matchAll` answers instead, exactly as `match` delegates — and
+    // with D-354 every `RegExp` has one, so the eager fall-through below is now a string pattern.
+    match delegate_method(pattern, "matchAll") {
+        Err(thrown) => return thrown,
+        Ok(Some(matcher)) => {
+            return with_rooted(&[this_value, pattern, matcher], || {
+                call_value(matcher, pattern, &[this_value])
+            });
+        }
+        Ok(None) => {}
+    }
     let text = match coercible_text(this_value) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let pattern = unsafe { argument(argc, argv, 0) };
-    // **The global check comes before delegating** (spec 22.1.3.14 step 3.b): a non-global
-    // `RegExp` is a `TypeError` whether or not it carries a `Symbol.matchAll`. The check cannot
-    // live past the delegation — now that `RegExp.prototype[Symbol.matchAll]` exists (D-354),
-    // every real pattern delegates, and a check placed after it would never run.
-    // A RegExp is one with `flags`; anything else is a string pattern, matched globally.
-    let is_regexp = handle_of(pattern).is_some() && original_flags(pattern).is_some();
-    if is_regexp && !original_flags(pattern).unwrap_or_default().contains('g') {
-        return raise("matchAll must be called with a global RegExp", "TypeError");
-    }
-    // A pattern with its own `Symbol.matchAll` answers instead, exactly as `match` delegates — and
-    // with D-354 every `RegExp` has one, so the eager fall-through below is now a string pattern.
-    let matcher = symbol_method(pattern, "matchAll");
-    if is_callable(matcher) {
-        let subject = with_rooted(&[pattern, matcher], || new_string(&text));
-        return with_rooted(&[pattern, matcher, subject], || {
-            call_value(matcher, pattern, &[subject])
-        });
-    }
-    let Some((mut compiled, flags)) = pattern_argument(pattern) else {
-        return new_array_iterator(array_of_values(&[]), 1.0);
-    };
-    let founds = compiled.all_matches(&text);
-    // The result arrays are stashed in a rooted holder as they are built, since each `match_result`
-    // allocates and would otherwise collect the ones before it under GC stress (D-255).
-    let holder = array_of_values(&[]);
-    with_rooted(&[holder], || {
-        let Some(handle) = handle_of(holder) else {
-            return Value::UNDEFINED.to_bits();
-        };
-        for (index, found) in founds.iter().enumerate() {
-            let result = match_result(&text, found, flags.contains('d'));
-            with_runtime(|runtime| {
-                runtime
-                    .heap
-                    .set_element(handle, index, Value::from_bits(result));
-            });
-        }
-        new_array_iterator(holder, 1.0)
-    })
+    // `RegExpCreate(regexp, "g")` then `Invoke(rx, @@matchAll, «S»)`.
+    regexp_create_invoke(&text, pattern, "g", "matchAll")
 }
 
 /// `String.prototype.search` — where the first match starts, or `-1`.
@@ -13229,31 +13310,34 @@ extern "C" fn string_search(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || string_search_rooted(this_value, argc, argv))
+}
+
+/// [`string_search`] once the receiver and argument are rooted — the delegation step runs getters that
+/// allocate, and the receiver is handed on unconverted.
+fn string_search_rooted(this_value: u64, argc: u64, argv: *const u64) -> u64 {
+    if let Some(thrown) = reject_nullish(this_value, "String.prototype.search called on") {
+        return thrown;
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let pattern = unsafe { argument(argc, argv, 0) };
+    match delegate_method(pattern, "search") {
+        Err(thrown) => return thrown,
+        Ok(Some(searcher)) => {
+            return with_rooted(&[this_value, pattern, searcher], || {
+                call_value(searcher, pattern, &[this_value])
+            });
+        }
+        Ok(None) => {}
+    }
     let text = match coercible_text(this_value) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let pattern = unsafe { argument(argc, argv, 0) };
-    let searcher = symbol_method(pattern, "search");
-    if is_callable(searcher) {
-        let subject = with_rooted(&[pattern, searcher], || new_string(&text));
-        return with_rooted(&[pattern, searcher, subject], || {
-            call_value(searcher, pattern, &[subject])
-        });
-    }
-    let Some((mut compiled, _)) = pattern_argument(pattern) else {
-        return Value::number(-1.0).to_bits();
-    };
-    let Some(found) = compiled.exec(&text) else {
-        return Value::number(-1.0).to_bits();
-    };
-    // Byte offsets become code-unit offsets, which is the space every other index is in
-    // (D-115).
-    let prefix = text.get(..found.start).unwrap_or_default();
-    #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
-    let index = prefix.encode_utf16().count() as f64;
-    Value::number(index).to_bits()
+    // `RegExpCreate(regexp, undefined)` then `Invoke(rx, @@search, «S»)`.
+    regexp_create_invoke(&text, pattern, "", "search")
 }
 
 /// A match's `groups` object — `{ name: capture-or-undefined, … }`, or `undefined` when the
@@ -13442,7 +13526,25 @@ fn coercible_text(this_value: u64) -> Result<String, u64> {
     if held.kind() == crisol_value::Kind::Symbol {
         return Err(raise("a symbol is not a string", "TypeError"));
     }
+    // **An object receiver is `ToString`ed, not read.** `String.prototype.charAt.call({toString() {
+    // return "ab"; }}, 1)` asks the object, and a throwing `toString` propagates. A `String` wrapper
+    // reaches `String.prototype.toString`, which reads its `[[StringData]]` directly, so there is no
+    // recursion back into here.
+    if held.kind() == crisol_value::Kind::Object {
+        return string_argument(this_value);
+    }
     Ok(this_text(this_value).unwrap_or_default())
+}
+
+/// The ECMAScript `WhiteSpace` and `LineTerminator` set `trim` strips (§7.2, §7.3).
+///
+/// **Not Rust's `char::is_whitespace`.** That follows Unicode `White_Space`, which includes U+0085
+/// (NEXT LINE) and excludes U+FEFF (the byte-order mark) — JavaScript is the other way round on both.
+fn is_js_whitespace(c: char) -> bool {
+    // TAB..CR and the U+2000 block of spaces; then SPACE, NBSP, OGHAM SPACE MARK, LS, PS, NNBSP,
+    // MMSP, IDEOGRAPHIC SPACE and the BOM.
+    matches!(c, '\u{9}'..='\u{D}' | '\u{2000}'..='\u{200A}')
+        || " \u{A0}\u{1680}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}".contains(c)
 }
 
 /// `ToString` of a method **argument**, which faults rather than reading a value it cannot convert as
@@ -13615,11 +13717,28 @@ extern "C" fn string_index_of(
         Ok(needle) => needle,
         Err(thrown) => return thrown,
     };
-    // Reported in code units, so the answer is an index into the same space `charAt` uses.
-    match text.find(&needle) {
-        Some(byte) => index_value(code_units(&text[..byte]).len()),
-        None => Value::number(-1.0).to_bits(),
+    // `ToIntegerOrInfinity(position)`, clamped into `0..=len` — coerced (and able to throw) even when
+    // the search could not succeed.
+    let from = match integer_argument(argc, argv, 1) {
+        Ok(from) => from,
+        Err(thrown) => return thrown,
+    };
+    // Searched and reported in code units, so the answer is an index into the same space `charAt`
+    // uses.
+    let units = code_units(&text);
+    let needle = code_units(&needle);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped into 0..=len below"
+    )]
+    let start = (from.max(0.0).min(index_as_f64(units.len())) as usize).min(units.len());
+    if needle.len() > units.len() {
+        return Value::number(-1.0).to_bits();
     }
+    (start..=units.len() - needle.len())
+        .find(|&at| units_match_at(&units, &needle, at))
+        .map_or_else(|| Value::number(-1.0).to_bits(), index_value)
 }
 
 /// `String.prototype.lastIndexOf`.
@@ -13639,10 +13758,30 @@ extern "C" fn string_last_index_of(
         Ok(needle) => needle,
         Err(thrown) => return thrown,
     };
-    match text.rfind(&needle) {
-        Some(byte) => index_value(code_units(&text[..byte]).len()),
-        None => Value::number(-1.0).to_bits(),
+    // `ToNumber(position)`, where `NaN` (and so `undefined`) means "from the end" rather than zero —
+    // the one place `lastIndexOf` departs from `ToIntegerOrInfinity`.
+    // SAFETY: as above.
+    let from = match coerce_number_strict(unsafe { argument(argc, argv, 1) }) {
+        Ok(from) if from.is_nan() => f64::INFINITY,
+        Ok(from) => from.trunc(),
+        Err(thrown) => return thrown,
+    };
+    let units = code_units(&text);
+    let needle = code_units(&needle);
+    if needle.len() > units.len() {
+        return Value::number(-1.0).to_bits();
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "clamped into 0..=len below"
+    )]
+    let start =
+        (from.max(0.0).min(index_as_f64(units.len())) as usize).min(units.len() - needle.len());
+    (0..=start)
+        .rev()
+        .find(|&at| units_match_at(&units, &needle, at))
+        .map_or_else(|| Value::number(-1.0).to_bits(), index_value)
 }
 
 /// `String.prototype.includes`.
@@ -13838,12 +13977,15 @@ extern "C" fn string_substring(
         Err(thrown) => return thrown,
     };
     let units = code_units(&text);
-    let clamp = |bits: u64, fallback: usize| -> usize {
-        let Some(number) = Value::from_bits(bits).as_number() else {
-            return fallback;
-        };
+    // `ToIntegerOrInfinity` of each argument (so a string, an object and a throwing `valueOf` are all
+    // coerced, in order), then clamped into `0..=len`; only `undefined` as the end takes the length.
+    let clamp = |bits: u64, fallback: usize| -> Result<usize, u64> {
+        if Value::from_bits(bits).is_undefined() {
+            return Ok(fallback);
+        }
+        let number = coerce_number_strict(bits)?;
         if number.is_nan() || number < 0.0 {
-            return 0;
+            return Ok(0);
         }
         #[expect(clippy::cast_precision_loss, reason = "lengths are far below 2^53")]
         let span = units.len() as f64;
@@ -13853,12 +13995,18 @@ extern "C" fn string_substring(
             reason = "clamped into 0..=len just above"
         )]
         let index = number.min(span) as usize;
-        index
+        Ok(index)
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let first = clamp(unsafe { argument(argc, argv, 0) }, 0);
+    let first = match clamp(unsafe { argument(argc, argv, 0) }, 0) {
+        Ok(first) => first,
+        Err(thrown) => return thrown,
+    };
     // SAFETY: as above.
-    let second = clamp(unsafe { argument(argc, argv, 1) }, units.len());
+    let second = match clamp(unsafe { argument(argc, argv, 1) }, units.len()) {
+        Ok(second) => second,
+        Err(thrown) => return thrown,
+    };
     units_between(&units, first.min(second), first.max(second))
 }
 
@@ -13899,7 +14047,7 @@ extern "C" fn string_trim(
     _argv: *const u64,
 ) -> u64 {
     match coercible_text(this_value) {
-        Ok(text) => new_string(text.trim()),
+        Ok(text) => new_string(text.trim_matches(is_js_whitespace)),
         Err(thrown) => thrown,
     }
 }
@@ -13919,7 +14067,11 @@ extern "C" fn string_concat(
     for position in 0..argc as usize {
         // SAFETY: the convention guarantees `argc` readable values at `argv`.
         let piece = unsafe { argument(argc, argv, position) };
-        out.push_str(&to_text(piece).unwrap_or_default());
+        // `ToString` per argument, left to right: a symbol or a throwing `toString` stops the walk.
+        match string_argument(piece) {
+            Ok(piece) => out.push_str(&piece),
+            Err(thrown) => return thrown,
+        }
     }
     new_string(&out)
 }
@@ -13954,7 +14106,11 @@ extern "C" fn string_repeat(
     // actually coerced this was unreachable from a string argument — `"a".repeat("1e9")`
     // read as zero — and coercing it turned a silent wrong answer into a real request for a
     // gigabyte. Every engine has this limit; the difference is whether it says so.
-    if count * index_as_f64(text.len().max(1)) > ceiling {
+    // An empty string repeats to the empty string however large the (finite) count.
+    if text.is_empty() {
+        return new_string("");
+    }
+    if count * index_as_f64(text.encode_utf16().count()) > ceiling {
         return raise("repeat count is out of range", "RangeError");
     }
     #[expect(
@@ -13974,113 +14130,66 @@ extern "C" fn string_split(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
-        Err(thrown) => return thrown,
-    };
+    if let Some(thrown) = reject_nullish(this_value, "String.prototype.split called on") {
+        return thrown;
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let given = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
     let limit = unsafe { argument(argc, argv, 1) };
-    let cap = match split_limit(limit) {
-        Ok(cap) => cap,
-        Err(thrown) => return thrown,
-    };
     // SAFETY: as above.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
+        // **`GetMethod(separator, @@split)` comes first** (§22.1.3.23 step 2), before the receiver is
+        // stringified or the limit coerced: an object separator with a `Symbol.split` method is handed
+        // the receiver *unconverted* and the limit untouched. A RegExp is reached the same way, through
+        // `RegExp.prototype[@@split]`.
+        match delegate_method(given, "split") {
+            Err(thrown) => return thrown,
+            Ok(Some(splitter)) => {
+                return with_rooted(&[splitter], || {
+                    call_value(splitter, given, &[this_value, limit])
+                });
+            }
+            Ok(None) => {}
+        }
+        let text = match coercible_text(this_value) {
+            Ok(text) => text,
+            Err(thrown) => return thrown,
+        };
+        let cap = match split_limit(limit) {
+            Ok(cap) => cap,
+            Err(thrown) => return thrown,
+        };
+        // `ToString(separator)` happens even when the limit is zero (so a throwing `toString` still
+        // throws), and an absent separator is the one value never converted.
+        let separator = if Value::from_bits(given).is_undefined() {
+            None
+        } else {
+            match string_argument(given) {
+                Ok(separator) => Some(separator),
+                Err(thrown) => return thrown,
+            }
+        };
         if cap == 0 {
             return with_new_array(0, |array| array.to_value().to_bits());
         }
-        // **A regular expression separator, recognised by its `source`.** Without this the
-        // pattern went through `ToString` and `"a1b".split(/[0-9]/)` looked for the literal
-        // text `/[0-9]/` — which is never there, so it answered the whole string and looked
-        // like a working call.
-        if original_source(given).is_some() {
-            let splitter = symbol_method(given, "split");
-            if is_callable(splitter) {
-                let subject = with_rooted(&[given, splitter], || new_string(&text));
-                return with_rooted(&[given, splitter, subject], || {
-                    call_value(splitter, given, &[subject, limit])
-                });
-            }
-            return split_using_pattern(&text, given, cap);
-        }
-
-        let pieces: Vec<Option<String>> = match to_text(given) {
-            // **An empty separator splits into characters**, and no separator at all gives a
-            // one-element array holding the whole string — not an empty one.
-            Some(separator) if separator.is_empty() => {
-                text.chars().map(|c| Some(c.to_string())).collect()
-            }
+        let mut pieces: Vec<Option<String>> = match separator {
+            // **An empty separator splits into code units**, not characters — an astral character is
+            // two pieces — and no separator at all gives a one-element array holding the whole string.
+            Some(separator) if separator.is_empty() => text
+                .encode_utf16()
+                .map(|unit| Some(String::from_utf16_lossy(&[unit])))
+                .collect(),
             Some(separator) => text
                 .split(&separator)
                 .map(|piece| Some(piece.to_owned()))
                 .collect(),
             None => vec![Some(text.clone())],
         };
-        let mut pieces = pieces;
         pieces.truncate(cap);
         pieces_array(&pieces)
     })
-}
-
-/// `text` split on every match of `rx`, at most `cap` pieces.
-///
-/// Shared by `String.prototype.split` and `RegExp.prototype[Symbol.split]`, which are the
-/// same operation reached two ways.
-fn split_using_pattern(text: &str, rx: u64, cap: usize) -> u64 {
-    let Some(source) = original_source(rx) else {
-        return one_piece_array(text);
-    };
-    let flags = original_flags(rx).unwrap_or_default();
-    let Ok(parsed) = crisol_builtins::Flags::parse(&flags) else {
-        return one_piece_array(text);
-    };
-    let Ok(mut compiled) = crisol_builtins::JsRegExp::new(&source, parsed) else {
-        return one_piece_array(text);
-    };
-    // **An empty subject is decided by whether the pattern matches it**, not by the walk:
-    // `"".split(/x/)` is `[""]` and `"".split(/(?:)/)` is `[]`, and the loop below cannot
-    // tell those apart because it never runs.
-    if text.is_empty() {
-        if compiled.exec("").is_some() {
-            return with_new_array(0, |array| array.to_value().to_bits());
-        }
-        return one_piece_array(text);
-    }
-    let mut pieces: Vec<Option<String>> = Vec::new();
-    let mut cursor = 0;
-    for found in compiled.all_matches(text) {
-        // A match starting at the end is past the last position the specification looks at,
-        // and a zero-width one where the cursor already is contributes nothing — without
-        // both, `"ab".split(/(?:)/)` gains a trailing `""`.
-        if found.start >= text.len() {
-            break;
-        }
-        if found.end == cursor {
-            continue;
-        }
-        pieces.push(Some(
-            text.get(cursor..found.start).unwrap_or_default().to_owned(),
-        ));
-        // **The captures go into the result too**, which is what makes
-        // `"a1b".split(/([0-9])/)` three elements rather than two.
-        for group in &found.groups {
-            pieces.push(
-                group.map(|(start, end)| text.get(start..end).unwrap_or_default().to_owned()),
-            );
-        }
-        cursor = found.end;
-        if pieces.len() >= cap {
-            break;
-        }
-    }
-    if pieces.len() < cap {
-        pieces.push(Some(text.get(cursor..).unwrap_or_default().to_owned()));
-    }
-    pieces.truncate(cap);
-    pieces_array(&pieces)
 }
 
 /// A one-element array holding `text`, which is what a separator that never matches gives.
@@ -14124,7 +14233,23 @@ extern "C" fn string_to_string(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    this_text(this_value).map_or_else(|| new_string(""), |text| new_string(&text))
+    // **`thisStringValue`**: a string primitive answers itself and a `String` wrapper its
+    // `[[StringData]]`; anything else — a plain object, a number, `undefined` — is a `TypeError`
+    // rather than being coerced, which is what separates these from the generic methods.
+    let held = Value::from_bits(this_value);
+    if held.kind() == crisol_value::Kind::String {
+        return this_value;
+    }
+    if held.kind() == crisol_value::Kind::Object
+        && let Some((_, data)) = own_property(this_value, STRING_PRIMITIVE)
+        && data.kind() == crisol_value::Kind::String
+    {
+        return data.to_bits();
+    }
+    raise(
+        "String.prototype.toString/valueOf requires that 'this' be a String",
+        "TypeError",
+    )
 }
 
 /// Methods on `Function.prototype`, which every function inherits.
@@ -17921,6 +18046,7 @@ impl Runtime {
             self.define_keyed(prototype, &key, function.to_value());
             let text = self.string("[Symbol.iterator]");
             self.define_named(function, "name", text);
+            self.define_named(function, "length", Value::number(0.0));
         }
 
         // **The regular-expression protocol.** `String.prototype.match` is *defined* as
@@ -18594,6 +18720,22 @@ impl Runtime {
         }
         if let Some(promise) = self.global_object(globals, "Promise") {
             PROMISE_CONSTRUCTOR.with(|cell| cell.set(Some(promise)));
+        }
+        // `String.prototype` is a String exotic object whose `[[StringData]]` is `""` (§22.1.4), so
+        // `Object.prototype.toString.call(String.prototype)` is `"[object String]"`,
+        // `String.prototype.toString()` is `""`, and its `length` is a fixed `0`.
+        if let Some(prototype) = STRING_PROTOTYPE.with(std::cell::Cell::get) {
+            // Built as `new_string` builds one, which cannot be called from here: the runtime is
+            // already borrowed. The cell is stored on the prototype at once, so it is reachable.
+            let shape = self.shapes.borrow().root();
+            let scope = self.heap.scope();
+            let cell = scope.alloc(shape, 0);
+            self.heap.make_string(cell.handle(), "");
+            self.heap.set_prototype(cell.handle(), Some(prototype));
+            if let Some(address) = cell.handle().to_value().as_address() {
+                self.define_hidden(prototype, STRING_PRIMITIVE, Value::string(address));
+            }
+            self.define_internal(prototype, "length", Value::number(0.0));
         }
         // **`Number.parseFloat`/`Number.parseInt` are the global functions themselves**
         // (`Number.parseFloat === parseFloat`), not look-alikes built from the same native.
@@ -20295,6 +20437,10 @@ pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
         // Eager, and that costs an allocation per closure that most never use. Creating it on
         // first read would avoid that, at the price of a property read that mutates the heap.
         let prototype = scope.alloc(shape, 0);
+        // An ordinary object, so it inherits `Object.prototype`: `new F().toString` resolves, and
+        // `String.prototype.charAt.call(new F)` reads `"[object Object]"` rather than failing to
+        // find any `toString` at all.
+        runtime.inherit_from_object(prototype.handle());
         let key = PropertyKey::new("prototype");
         let (target, slot, width) = {
             let mut shapes = runtime.shapes.borrow_mut();
@@ -20666,7 +20812,7 @@ fn relative_index(value: u64, length: usize, fallback: usize) -> Result<usize, u
     if Value::from_bits(value).is_undefined() {
         return Ok(fallback);
     }
-    let number = coerce_number(value)?;
+    let number = coerce_number_strict(value)?;
     if number.is_nan() {
         return Ok(0);
     }
@@ -20902,7 +21048,7 @@ fn symbol_own_slot(object: u64, key: &PropertyKey) -> Option<u32> {
 fn integer_argument(argc: u64, argv: *const u64, position: usize) -> Result<f64, u64> {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, position) };
-    let number = coerce_number(value)?;
+    let number = coerce_number_strict(value)?;
     if number.is_nan() {
         return Ok(0.0);
     }
@@ -20924,8 +21070,16 @@ fn symbol_to_primitive(value: u64, hint: &str) -> Option<u64> {
         return None;
     }
     let method = symbol_method(value, "toPrimitive");
+    // `GetMethod`: an abrupt read propagates, and a present but non-callable `@@toPrimitive` is a
+    // `TypeError` rather than a reason to fall back to `valueOf`/`toString`.
+    if Value::from_bits(method).is_exception() {
+        return Some(method);
+    }
     if !is_callable(method) {
-        return None;
+        if Value::from_bits(method).is_nullish() {
+            return None;
+        }
+        return Some(raise("Symbol.toPrimitive is not a function", "TypeError"));
     }
     // `method` is rooted across `new_string`, which allocates: without it the just-found
     // `@@toPrimitive` function was collected under GC stress and the call read "is not a function".
@@ -21002,6 +21156,23 @@ fn coerce_number(bits: u64) -> Result<f64, u64> {
             coerce_number(primitive)
         }
         _ => Ok(to_number(bits)),
+    }
+}
+
+/// The spec's `ToNumber` exactly: [`coerce_number`] plus the **BigInt `TypeError`** — `"a".charAt(1n)`
+/// throws rather than reading index 1, and so does a wrapper whose primitive is a BigInt.
+/// `coerce_number` stays lenient for the callers that read a BigInt as its value on purpose.
+fn coerce_number_strict(bits: u64) -> Result<f64, u64> {
+    match Value::from_bits(bits).kind() {
+        crisol_value::Kind::BigInt => Err(raise(
+            "a BigInt cannot be converted to a number",
+            "TypeError",
+        )),
+        crisol_value::Kind::Object => {
+            let primitive = coerce_primitive(bits, false)?;
+            coerce_number_strict(primitive)
+        }
+        _ => coerce_number(bits),
     }
 }
 
@@ -28666,6 +28837,10 @@ fn to_primitive_text(value: u64) -> u64 {
         let key = name.to_owned();
         // SAFETY: `key` is a live Rust string.
         let method = unsafe { crisol_property_load(value, key.as_ptr(), key.len() as u64) };
+        // `Get(O, name)` is abrupt when a getter throws, and that throw is the answer.
+        if Value::from_bits(method).is_exception() {
+            return method;
+        }
         if !is_callable(method) {
             continue;
         }

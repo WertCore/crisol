@@ -15430,6 +15430,126 @@ fn a_function_has_length_and_name() {
     );
 }
 
+/// `String` and `String.prototype` per the specification: receivers and arguments go through
+/// `ToString`/`ToIntegerOrInfinity` (and their throws propagate), the delegating methods ask their
+/// argument's `Symbol.*` method before converting anything, and `trim` uses ECMAScript's whitespace.
+#[test]
+fn string_methods_follow_the_specification() {
+    check(
+        "string-object-receiver-tostring",
+        "return String.prototype.charAt.call({toString() { return \"ab\"; }}, 1);",
+        "b",
+    );
+    check(
+        "string-receiver-tostring-throws",
+        "try { String.prototype.trim.call({toString() { throw new RangeError(\"x\"); }}); \
+         return \"no\"; } catch (e) { return e.name; }",
+        "RangeError",
+    );
+    check(
+        "string-trim-js-whitespace",
+        "return JSON.stringify(\"\\uFEFF a\\u0085 \\u3000\".trim());",
+        "\"a\u{85}\"",
+    );
+    check(
+        "string-index-of-position",
+        "return \"abcabc\".indexOf(\"a\", 1) + \",\" + \"abc\".indexOf(\"\", 9) + \",\" + \
+         \"abcabc\".lastIndexOf(\"a\", 2) + \",\" + \"abcabc\".lastIndexOf(\"c\");",
+        "3,3,0,5",
+    );
+    check(
+        "string-substring-coerces",
+        "return \"abcdef\".substring(\"1\", {valueOf() { return 3; }});",
+        "bc",
+    );
+    check(
+        "string-concat-tostring-throws",
+        "try { \"a\".concat({toString() { throw new RangeError(); }}); return \"no\"; } \
+         catch (e) { return e.name; }",
+        "RangeError",
+    );
+    check(
+        "string-repeat-empty-huge",
+        "return \"\".repeat(2 ** 40).length;",
+        "0",
+    );
+    check(
+        "string-split-delegates-first",
+        "var seen; var sep = {[Symbol.split](o, l) { seen = typeof o + l; return 1; }}; \
+         return String.prototype.split.call(5, sep, 7) + seen;",
+        "1number7",
+    );
+    check(
+        "string-split-empty-code-units",
+        "return \"a\\u{1F600}\".split(\"\").length;",
+        "3",
+    );
+    check(
+        "string-replace-delegates",
+        "var r = {[Symbol.replace](o, v) { return o + \"|\" + v; }}; return \"abc\".replace(r, 1);",
+        "abc|1",
+    );
+    check(
+        "string-replace-all-flags-guard",
+        "try { \"a\".replaceAll({[Symbol.match]: true, flags: \"i\"}, \"\"); return \"no\"; } \
+         catch (e) { return e.name; }",
+        "TypeError",
+    );
+    check(
+        "string-normalize-forms",
+        "return [\"\\u00C5\".normalize(\"NFD\").length, \"A\\u030A\".normalize().length, \
+         \"\\uFB01\".normalize(\"NFKC\")].join();",
+        "2,1,fi",
+    );
+    check(
+        "string-normalize-bad-form",
+        "try { \"a\".normalize(\"nfc\"); return \"no\"; } catch (e) { return e.name; }",
+        "RangeError",
+    );
+    check(
+        "string-locale-compare-canonical",
+        "return \"o\\u0308\".localeCompare(\"\\u00F6\") + \",\" + \"a\".localeCompare(\"b\");",
+        "0,-1",
+    );
+    check(
+        "string-from-code-point-fraction",
+        "try { String.fromCodePoint(3.5); return \"no\"; } catch (e) { return e.name; }",
+        "RangeError",
+    );
+    check(
+        "string-from-char-code-wraps",
+        "return String.fromCharCode(65 + 65536, Infinity).length + String.fromCharCode(65 + 65536);",
+        "2A",
+    );
+    check(
+        "string-constructor-symbol",
+        "var t; try { new String(Symbol()); t = \"no\"; } catch (e) { t = e.name; } \
+         return String(Symbol(\"d\")) + t;",
+        "Symbol(d)TypeError",
+    );
+    check(
+        "string-wrapper-length-fixed",
+        "var d = Object.getOwnPropertyDescriptor(new String(\"ab\"), \"length\"); \
+         return d.value + \",\" + d.writable + \",\" + d.configurable;",
+        "2,false,false",
+    );
+    check(
+        "string-prototype-is-string-object",
+        "return Object.prototype.toString.call(String.prototype) + String.prototype.length;",
+        "[object String]0",
+    );
+    check(
+        "string-to-string-requires-string",
+        "try { String.prototype.toString.call({}); return \"no\"; } catch (e) { return e.name; }",
+        "TypeError",
+    );
+    check(
+        "string-position-bigint-throws",
+        "try { \"abc\".charAt(1n); return \"no\"; } catch (e) { return e.name; }",
+        "TypeError",
+    );
+}
+
 /// **Every acceptance case has its own name.** The name is the scratch directory under the temp
 /// dir, and the cases run in parallel: two sharing one deleted each other's half-linked binary, which
 /// surfaced as an intermittent `ld: cannot open output file` on CI.

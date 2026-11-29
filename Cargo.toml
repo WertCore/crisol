@@ -116,6 +116,11 @@ regress = "0.12"
 num-bigint = "0.5"
 num-traits = "0.2"
 
+# Unicode normalization for `String.prototype.normalize` (NFC/NFD/NFKC/NFKD) and the canonical
+# equivalence `localeCompare` must honour. Already in the graph transitively (via `idna`), so it
+# adds no new download; the compiled data is the Unicode tables the spec requires.
+icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
+
 # §4 names Cranelift as the codegen backend, and §M13 needs stack maps at safepoints —
 # Cranelift emits them, which is the deciding feature rather than a convenience. LLVM would
 # mean a build dependency an embedder cannot vendor.
