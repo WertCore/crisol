@@ -1629,6 +1629,29 @@ fn array_mutators_on_array_likes_follow_the_specification() {
     );
 }
 
+/// `Reflect.set` with a receiver writes the receiver, `Reflect.ownKeys` lists symbols last,
+/// `Reflect.defineProperty` propagates a throwing descriptor read; `Symbol.prototype.description` and
+/// `thisSymbolValue`; the `Error.prototype.stack` accessor; `cause` through `HasProperty`; `Promise.try`.
+#[test]
+fn reflect_symbol_error_and_promise_try_details() {
+    check(
+        "reflect-symbol-error-details",
+        "var r = []; var o2 = { p: 43 }, rec = { p: 44 }; \
+         r.push(Reflect.set(o2, 'p', 42, rec), o2.p, rec.p); \
+         var o = {}; o.p1 = 1; var s1 = Symbol('1'); o[s1] = 2; o[2] = 3; o[0] = 4; \
+         r.push(Reflect.ownKeys(o).map(String).join('|')); \
+         try { Reflect.defineProperty({}, 'x', { get enumerable() { throw new RangeError('e'); } }); } \
+         catch (e) { r.push(e.constructor.name); } \
+         r.push(Symbol('q').description, Symbol.prototype.valueOf.call(Object(s1)) === s1); \
+         var e = new Error('m'); r.push(typeof e.stack, e.hasOwnProperty('stack')); \
+         try { e.stack = 0; } catch (x) { r.push(x.constructor.name); } \
+         r.push(new Error('m', Object.create({ cause: 7 })).cause); \
+         Promise.try(function (a) { return a * 2; }, 21).then(function (v) { print(r.join(',') + ';try' + v); }); \
+         return 0;",
+        "true,43,42,0|2|p1|Symbol(1),RangeError,q,true,string,false,TypeError,7;try42\n0",
+    );
+}
+
 /// `@@match` on a global pattern propagates a throwing `Get(result, "0")` instead of treating the
 /// exception as an empty match and looping for ever (`g-get-result-err`).
 #[test]

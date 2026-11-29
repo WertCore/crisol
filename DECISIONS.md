@@ -9687,3 +9687,24 @@ slots. `[Symbol.species]` getters now exist on `Promise`, `Array`, `Map` and `Se
 field: it makes every own property of the prototype and the constructor non-enumerable and locks `C.prototype`; the
 lowering also stores `prototype.constructor`. Static computed methods now install before static fields, as the
 specification orders class element evaluation.
+
+## D-378
+
+**Reflect, Symbol and Error details; `Promise.try`.**
+
+Status: Accepted
+
+`Reflect.set` with a receiver distinct from the target now runs `OrdinarySet` against it — the property found on the
+target's chain decides (an accessor's setter runs with the receiver as `this`; a writable data property makes the write
+land on the receiver, defining an existing data property's value or creating one, refusing an accessor or non-writable
+one) — where it wrote the target. `Reflect.ownKeys` appends symbol keys after the string keys (`[[OwnPropertyKeys]]`
+order), where it reported strings only. `Reflect.defineProperty` runs `ToPropertyDescriptor` once into a plain copy, so a
+throwing field getter or non-callable accessor propagates; the definition's refusal becomes `false`.
+
+`Symbol.prototype.valueOf`/`toString` use `thisSymbolValue` (a wrapper answers its symbol; another receiver is a
+`TypeError`), and `get Symbol.prototype.description` exists. `Error.prototype.stack` is the error-stack-accessor
+proposal's accessor pair: the getter answers a string for an object with `[[ErrorData]]` (crisol records no call sites, so it
+is the `name: message` header), `undefined` without it, and a `TypeError` for a non-object; the setter is
+`SetterThatIgnoresPrototypeProperties` (string values only, never on `Error.prototype` itself). `InstallErrorCause` uses
+`HasProperty` and `Get`, so an inherited `cause` counts and a throwing proxy `has` trap or getter propagates. `Promise.try`
+is added.

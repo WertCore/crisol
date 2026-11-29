@@ -800,6 +800,7 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         roots.extend(MAP_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(PROMISE_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(PROMISE_CONSTRUCTOR.with(std::cell::Cell::get));
+        roots.extend(ERROR_PROTOTYPE_HOME.with(std::cell::Cell::get));
         roots.extend(SET_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(SYMBOL_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
@@ -881,6 +882,9 @@ thread_local! {
     static OBJECT_PROTOTYPE: std::cell::Cell<Option<GcRef>> = const { std::cell::Cell::new(None) };
     /// The prototype every promise inherits from.
     static PROMISE_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    /// `%Error.prototype%`, the home object `set Error.prototype.stack` refuses to write.
+    static ERROR_PROTOTYPE_HOME: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
     /// `%Promise%` — the constructor `NewPromiseCapability` treats as the native fast path.
     static PROMISE_CONSTRUCTOR: std::cell::Cell<Option<GcRef>> =
@@ -2480,11 +2484,31 @@ extern "C" fn symbol_to_text(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    let description = property_text(this_value, SYMBOL_DESCRIPTION).unwrap_or_default();
+    let symbol = match this_symbol_value(this_value) {
+        Ok(symbol) => symbol,
+        Err(thrown) => return thrown,
+    };
+    let description = property_text(symbol, SYMBOL_DESCRIPTION).unwrap_or_default();
     new_string(&format!("Symbol({description})"))
 }
 
-/// `Symbol.prototype.valueOf`.
+/// `thisSymbolValue` — a symbol, or the symbol a `Symbol` wrapper holds; anything else (another
+/// primitive, a plain object, a proxy) is a `TypeError`.
+fn this_symbol_value(this_value: u64) -> Result<u64, u64> {
+    let held = Value::from_bits(this_value);
+    if held.kind() == crisol_value::Kind::Symbol {
+        return Ok(this_value);
+    }
+    if held.kind() == crisol_value::Kind::Object
+        && let Some((_, wrapped)) = own_property(this_value, STRING_PRIMITIVE)
+        && wrapped.kind() == crisol_value::Kind::Symbol
+    {
+        return Ok(wrapped.to_bits());
+    }
+    Err(raise("this is not a Symbol", "TypeError"))
+}
+
+/// `Symbol.prototype.valueOf` — `thisSymbolValue(this)`, so a wrapper answers its symbol.
 extern "C" fn symbol_value_of(
     _closure: u64,
     this_value: u64,
@@ -2492,7 +2516,120 @@ extern "C" fn symbol_value_of(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    this_value
+    match this_symbol_value(this_value) {
+        Ok(symbol) | Err(symbol) => symbol,
+    }
+}
+
+/// `get Symbol.prototype.description` — the symbol's description, or `undefined`.
+extern "C" fn symbol_description_get(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    let symbol = match this_symbol_value(this_value) {
+        Ok(symbol) => symbol,
+        Err(thrown) => return thrown,
+    };
+    own_property(symbol, SYMBOL_DESCRIPTION)
+        .map_or(Value::UNDEFINED.to_bits(), |(_, description)| {
+            description.to_bits()
+        })
+}
+
+/// `get Error.prototype.stack` (the error-stack-accessor proposal): a `TypeError` for a non-object
+/// receiver, `undefined` for one without `[[ErrorData]]`, and otherwise a string — this engine keeps
+/// no call-site record, so it is the error's own `name: message` header.
+extern "C" fn error_stack_get(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object {
+        return raise("Error.prototype.stack getter needs an object", "TypeError");
+    }
+    if own_property(this_value, ERROR_DATA).is_none() {
+        return Value::UNDEFINED.to_bits();
+    }
+    let message = own_property(this_value, "message")
+        .and_then(|(_, message)| text_of(message.to_bits()))
+        .unwrap_or_default();
+    new_string(&if message.is_empty() {
+        "Error".to_owned()
+    } else {
+        format!("Error: {message}")
+    })
+}
+
+/// `set Error.prototype.stack(value)`: `SetterThatIgnoresPrototypeProperties` — a non-object
+/// receiver, a missing or non-string value, or `Error.prototype` itself is a `TypeError`; otherwise an
+/// absent own `stack` is created as a data property and an existing one is written with `[[Set]]`.
+extern "C" fn error_stack_set(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object {
+        return raise("Error.prototype.stack setter needs an object", "TypeError");
+    }
+    if argc == 0 {
+        return raise("Error.prototype.stack setter needs a value", "TypeError");
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let value = unsafe { argument(argc, argv, 0) };
+    if Value::from_bits(value).kind() != crisol_value::Kind::String {
+        return raise("Error.prototype.stack must be a string", "TypeError");
+    }
+    let home = handle_of(this_value)
+        .zip(ERROR_PROTOTYPE_HOME.with(std::cell::Cell::get))
+        .is_some_and(|(this, home)| this == home);
+    if home {
+        return raise("cannot set stack on Error.prototype itself", "TypeError");
+    }
+    with_rooted(&[this_value, value], || {
+        let key = new_string("stack");
+        with_rooted(&[key], || {
+            let descriptor = object_own_descriptor(0, 0, 0, 2, [this_value, key].as_ptr());
+            if Value::from_bits(descriptor).is_exception() {
+                return descriptor;
+            }
+            if Value::from_bits(descriptor).is_undefined() {
+                // `CreateDataPropertyOrThrow`.
+                if !is_extensible(this_value) && proxy_parts(this_value).is_none() {
+                    return raise("cannot add stack to a non-extensible object", "TypeError");
+                }
+                let outcome = with_rooted(&[descriptor], || {
+                    let made = crisol_create_object();
+                    with_rooted(&[made], || {
+                        if let Some(handle) = handle_of(made) {
+                            with_runtime(|runtime| {
+                                runtime.define(handle, "value", Value::from_bits(value));
+                                runtime.define(handle, "writable", Value::TRUE);
+                                runtime.define(handle, "enumerable", Value::TRUE);
+                                runtime.define(handle, "configurable", Value::TRUE);
+                            });
+                        }
+                        object_define_property(0, 0, 0, 3, [this_value, key, made].as_ptr())
+                    })
+                });
+                if Value::from_bits(outcome).is_exception() {
+                    return outcome;
+                }
+                return Value::UNDEFINED.to_bits();
+            }
+            // `Set(this, "stack", value, true)`.
+            if let Some(thrown) = set_honoring(this_value, "stack", value) {
+                return thrown;
+            }
+            Value::UNDEFINED.to_bits()
+        })
+    })
 }
 
 /// Methods on `Number.prototype`.
@@ -6465,7 +6602,9 @@ extern "C" fn make_error(
     // bag held only in this frame was collected under GC stress before `install_error_cause` read it.
     with_rooted(&[this_value, message, options], || {
         let error = build_error_object(closure, this_value, message);
-        install_error_cause(error, options);
+        if let Some(thrown) = install_error_cause(error, options) {
+            return thrown;
+        }
         error
     })
 }
@@ -6473,19 +6612,34 @@ extern "C" fn make_error(
 /// `InstallErrorCause`: when the options bag is an object carrying `cause`, copy it onto the error as a
 /// non-enumerable `cause` (D-331). Set only when the property is present, so `new Error("x")` and
 /// `new Error("x", {})` leave `cause` absent while `new Error("x", { cause: undefined })` defines it.
-fn install_error_cause(error: u64, options: u64) {
+fn install_error_cause(error: u64, options: u64) -> Option<u64> {
     if Value::from_bits(options).kind() != crisol_value::Kind::Object {
-        return;
+        return None;
     }
+    // `InstallErrorCause`: `? HasProperty(options, "cause")` (a proxy's `has` trap runs, an inherited
+    // `cause` counts), then `? Get(options, "cause")` — either throwing is the constructor's answer.
     with_rooted(&[error, options], || {
-        if let Some((_, cause)) = own_property(options, "cause")
-            && let Some(target) = handle_of(error)
-        {
-            with_rooted(&[cause.to_bits()], || {
-                with_runtime(|runtime| runtime.define_hidden(target, "cause", cause));
+        let key = new_string("cause");
+        let present = with_rooted(&[key], || crisol_in(key, options));
+        if Value::from_bits(present).is_exception() {
+            return Some(present);
+        }
+        if !is_truthy(Value::from_bits(present)) {
+            return None;
+        }
+        let cause = property_of(options, "cause");
+        if Value::from_bits(cause).is_exception() {
+            return Some(cause);
+        }
+        if let Some(target) = handle_of(error) {
+            with_rooted(&[cause], || {
+                with_runtime(|runtime| {
+                    runtime.define_hidden(target, "cause", Value::from_bits(cause))
+                });
             });
         }
-    });
+        None
+    })
 }
 
 /// The shared body of every error constructor: makes or fills the receiver, brands it, links its
@@ -6560,7 +6714,9 @@ extern "C" fn make_aggregate_error(
     let options = unsafe { argument(argc, argv, 2) };
     with_rooted(&[this_value, errors, message, options], || {
         let error = build_error_object(closure, this_value, message);
-        install_error_cause(error, options);
+        if let Some(thrown) = install_error_cause(error, options) {
+            return thrown;
+        }
         with_rooted(&[error, errors], || {
             let Some(target) = handle_of(error) else {
                 return error;
@@ -7200,6 +7356,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Promise", "reject", 1),
     ("Promise", "resolve", 1),
     ("Promise", "withResolvers", 0),
+    ("Promise", "try", 1),
     ("Promise.prototype", "catch", 1),
     ("Promise.prototype", "finally", 1),
     ("Promise.prototype", "then", 2),
@@ -7352,7 +7509,17 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     promise_then_finally_call,
     promise_catch_finally_call,
     promise_thunk_call,
+    symbol_description_get,
+    error_stack_get,
+    error_stack_set,
 ];
+
+/// The index within [`ANONYMOUS_NATIVES`] of `get Symbol.prototype.description`.
+const SYMBOL_DESCRIPTION_GET: usize = 24;
+/// The index within [`ANONYMOUS_NATIVES`] of `get Error.prototype.stack`.
+const ERROR_STACK_GET: usize = 25;
+/// The index within [`ANONYMOUS_NATIVES`] of `set Error.prototype.stack`.
+const ERROR_STACK_SET: usize = 26;
 
 /// The index within [`ANONYMOUS_NATIVES`] of `GetCapabilitiesExecutor`'s body.
 const CAPABILITY_EXECUTOR_CALL: usize = 20;
@@ -8526,6 +8693,51 @@ extern "C" fn promise_resolve(
     }) {
         Ok(promise) | Err(promise) => promise,
     }
+}
+
+/// `Promise.try(callback, ...args)` — a capability of `this`, resolved with what `callback` returns or
+/// rejected with what it throws.
+extern "C" fn promise_try(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object {
+        return raise("Promise.try needs an object receiver", "TypeError");
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        let capability = match new_promise_capability(this_value) {
+            Ok(capability) => capability,
+            Err(thrown) => return thrown,
+        };
+        // SAFETY: as above.
+        let callback = unsafe { argument(argc, argv, 0) };
+        let rest: Vec<u64> = (1..argc as usize)
+            // SAFETY: as above.
+            .map(|position| unsafe { argument(argc, argv, position) })
+            .collect();
+        let status = with_rooted(&[capability], || {
+            call_value(callback, Value::UNDEFINED.to_bits(), &rest)
+        });
+        let outcome = if Value::from_bits(status).is_exception() {
+            let reason = crisol_pending_exception();
+            with_rooted(&[capability, reason], || {
+                capability_reject(capability, reason)
+            })
+        } else {
+            with_rooted(&[capability, status], || {
+                capability_resolve(capability, status)
+            })
+        };
+        if Value::from_bits(outcome).is_exception() {
+            return outcome;
+        }
+        capability_promise(capability)
+    })
 }
 
 /// `Promise.reject(r)` — a capability of `this`, rejected with `r`.
@@ -15208,6 +15420,7 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Promise", "resolve", promise_resolve),
     ("Promise", "reject", promise_reject),
     ("Promise", "withResolvers", promise_with_resolvers),
+    ("Promise", "try", promise_try),
     ("Reflect", "get", reflect_get),
     ("Reflect", "set", reflect_set),
     ("Reflect", "has", reflect_has),
@@ -15295,6 +15508,17 @@ extern "C" fn reflect_set(
     let key = unsafe { argument(argc, argv, 1) };
     // SAFETY: as above.
     let value = unsafe { argument(argc, argv, 2) };
+    let receiver = if argc >= 4 {
+        // SAFETY: as above, and `argc` covers index 3.
+        unsafe { argument(argc, argv, 3) }
+    } else {
+        target
+    };
+    if receiver != target && proxy_parts(target).is_none() {
+        return with_rooted(&[target, key, value, receiver], || {
+            ordinary_set_with_receiver(target, key, value, receiver)
+        });
+    }
     let Some(name) = to_text(key) else {
         return Value::FALSE.to_bits();
     };
@@ -15303,6 +15527,102 @@ extern "C" fn reflect_set(
     }
     let outcome = crisol_computed_store(target, key, value);
     boolean(!swallow_exception(outcome)).to_bits()
+}
+
+/// `OrdinarySet(O, P, V, Receiver)` with a distinct receiver (§10.1.9.2): the property is found on
+/// `O`'s chain; an accessor's setter runs with the receiver as `this`; a writable data property
+/// makes the write land on the *receiver* — defining the value on an existing receiver data property,
+/// creating one otherwise, and refusing an accessor or non-writable one there.
+fn ordinary_set_with_receiver(target: u64, key: u64, value: u64, receiver: u64) -> u64 {
+    let read = |descriptor: u64, field: &str| property_of(descriptor, field);
+    // Find the property along the chain.
+    let mut holder = target;
+    let mut found = Value::UNDEFINED.to_bits();
+    loop {
+        let descriptor = object_own_descriptor(0, 0, 0, 2, [holder, key].as_ptr());
+        if Value::from_bits(descriptor).is_exception() {
+            return descriptor;
+        }
+        if !Value::from_bits(descriptor).is_undefined() {
+            found = descriptor;
+            break;
+        }
+        let parent = object_get_prototype(0, 0, 0, 1, [holder].as_ptr());
+        if Value::from_bits(parent).is_exception() {
+            return parent;
+        }
+        if Value::from_bits(parent).kind() != crisol_value::Kind::Object {
+            break;
+        }
+        holder = parent;
+    }
+    with_rooted(&[found], || {
+        if !Value::from_bits(found).is_undefined() {
+            let getter = read(found, "get");
+            let setter = read(found, "set");
+            let is_accessor =
+                own_property(found, "get").is_some() || own_property(found, "set").is_some();
+            if is_accessor {
+                if !is_callable(setter) {
+                    return Value::FALSE.to_bits();
+                }
+                let _ = getter;
+                let outcome = call_value(setter, receiver, &[value]);
+                if Value::from_bits(outcome).is_exception() {
+                    return outcome;
+                }
+                return Value::TRUE.to_bits();
+            }
+            if !is_truthy(Value::from_bits(read(found, "writable"))) {
+                return Value::FALSE.to_bits();
+            }
+        }
+        if Value::from_bits(receiver).kind() != crisol_value::Kind::Object {
+            return Value::FALSE.to_bits();
+        }
+        let existing = object_own_descriptor(0, 0, 0, 2, [receiver, key].as_ptr());
+        if Value::from_bits(existing).is_exception() {
+            return existing;
+        }
+        with_rooted(&[existing], || {
+            let made = crisol_create_object();
+            with_rooted(&[made], || {
+                let Some(handle) = handle_of(made) else {
+                    return Value::FALSE.to_bits();
+                };
+                if Value::from_bits(existing).is_undefined() {
+                    with_runtime(|runtime| {
+                        runtime.define(handle, "value", Value::from_bits(value));
+                        runtime.define(handle, "writable", Value::TRUE);
+                        runtime.define(handle, "enumerable", Value::TRUE);
+                        runtime.define(handle, "configurable", Value::TRUE);
+                    });
+                } else {
+                    if own_property(existing, "get").is_some()
+                        || own_property(existing, "set").is_some()
+                    {
+                        return Value::FALSE.to_bits();
+                    }
+                    if !is_truthy(Value::from_bits(read(existing, "writable"))) {
+                        return Value::FALSE.to_bits();
+                    }
+                    with_runtime(|runtime| {
+                        runtime.define(handle, "value", Value::from_bits(value))
+                    });
+                }
+                let arguments = [receiver, key, made];
+                if let Some((behind, handler)) = proxy_parts(receiver) {
+                    let outcome = proxy_define(behind, handler, key, made);
+                    if Value::from_bits(outcome).is_exception() {
+                        return outcome;
+                    }
+                    return boolean(is_truthy(Value::from_bits(outcome))).to_bits();
+                }
+                let outcome = object_define_property(0, 0, 0, 3, arguments.as_ptr());
+                boolean(!swallow_exception(outcome)).to_bits()
+            })
+        })
+    })
 }
 
 /// `Reflect.has(target, key)` — the `in` operator as a function.
@@ -15357,7 +15677,27 @@ extern "C" fn reflect_own_keys(
             Ok(target) => target,
             Err(thrown) => return thrown,
         };
-        names_as_array(&own_keys(target))
+        // `[[OwnPropertyKeys]]`: integer indices, then strings, **then symbols**, in creation order.
+        let names = names_as_array(&own_keys(target));
+        let symbols = with_rooted(&[names], || {
+            object_own_symbols(0, 0, 0, 1, [target].as_ptr())
+        });
+        with_rooted(&[names, symbols], || {
+            if let (Some((_, count)), Some((source, extra))) =
+                (elements_of(names), elements_of(symbols))
+                && let Some(into) = handle_of(names)
+            {
+                for index in 0..extra {
+                    let symbol = element_at(source, index);
+                    with_runtime(|runtime| {
+                        runtime
+                            .heap
+                            .set_element(into, count + index, Value::from_bits(symbol));
+                    });
+                }
+            }
+            names
+        })
     })
 }
 
@@ -15427,11 +15767,81 @@ extern "C" fn reflect_define_property(
     if Value::from_bits(descriptor).kind() != crisol_value::Kind::Object {
         return raise("a property description must be an object", "TypeError");
     }
-    let arguments = [target, key, descriptor];
-    let outcome = with_rooted(&arguments, || {
-        object_define_property(0, this_value, 0, 3, arguments.as_ptr())
-    });
-    boolean(!swallow_exception(outcome)).to_bits()
+    // `ToPropertyDescriptor` runs once, up front, into a plain copy — so a throwing field getter (or a
+    // non-callable `get`/`set`) is the answer — and the definition's refusal becomes `false`.
+    let copy = match with_rooted(&[target, key, descriptor], || {
+        to_property_descriptor_copy(descriptor)
+    }) {
+        Ok(copy) => copy,
+        Err(thrown) => return thrown,
+    };
+    let arguments = [target, key, copy];
+    with_rooted(&arguments, || {
+        let outcome = object_define_property(0, this_value, 0, 3, arguments.as_ptr());
+        boolean(!swallow_exception(outcome)).to_bits()
+    })
+}
+
+/// `ToPropertyDescriptor(descriptor)` into a fresh plain object holding only the fields present
+/// (`HasProperty` then `Get` for each, in the specification's order), so the definition that follows
+/// reads plain data and runs no further user code. A non-callable `get`/`set`, or both a data and an
+/// accessor field, is a `TypeError`.
+fn to_property_descriptor_copy(descriptor: u64) -> Result<u64, u64> {
+    let copy = crisol_create_object();
+    with_rooted(&[descriptor, copy], || {
+        let mut has_data = false;
+        let mut has_accessor = false;
+        for field in [
+            "enumerable",
+            "configurable",
+            "value",
+            "writable",
+            "get",
+            "set",
+        ] {
+            let key = new_string(field);
+            let present = with_rooted(&[key], || crisol_in(key, descriptor));
+            if Value::from_bits(present).is_exception() {
+                return Err(present);
+            }
+            if !is_truthy(Value::from_bits(present)) {
+                continue;
+            }
+            let value = property_of(descriptor, field);
+            if Value::from_bits(value).is_exception() {
+                return Err(value);
+            }
+            let stored = match field {
+                "enumerable" | "configurable" | "writable" => {
+                    boolean(is_truthy(Value::from_bits(value))).to_bits()
+                }
+                "get" | "set" => {
+                    if !Value::from_bits(value).is_undefined() && !is_callable(value) {
+                        return Err(raise("a getter or setter must be a function", "TypeError"));
+                    }
+                    value
+                }
+                _ => value,
+            };
+            match field {
+                "value" | "writable" => has_data = true,
+                "get" | "set" => has_accessor = true,
+                _ => {}
+            }
+            if let Some(handle) = handle_of(copy) {
+                with_rooted(&[stored], || {
+                    with_runtime(|runtime| runtime.define(handle, field, Value::from_bits(stored)));
+                });
+            }
+        }
+        if has_data && has_accessor {
+            return Err(raise(
+                "a descriptor cannot have both a data field and an accessor",
+                "TypeError",
+            ));
+        }
+        Ok(copy)
+    })
 }
 
 /// `Reflect.getOwnPropertyDescriptor(target, key)`.
@@ -18763,6 +19173,50 @@ impl Runtime {
         }
     }
 
+    /// Installs `get Symbol.prototype.description` and the `Error.prototype.stack` accessor pair.
+    fn install_late_accessors(&self, globals: GcRef) {
+        let base = NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len();
+        if let Some(prototype) = SYMBOL_PROTOTYPE.with(std::cell::Cell::get) {
+            let getter = self.native_function(base + SYMBOL_DESCRIPTION_GET);
+            self.install_accessor(prototype, "description", getter);
+            let name = self.string("get description");
+            self.define_named(getter, "name", name);
+            self.define_named(getter, "length", Value::number(0.0));
+        }
+        let error_prototype = self.global_object(globals, "Error").and_then(|error| {
+            let key = PropertyKey::new("prototype");
+            self.heap
+                .shape_of(error)
+                .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
+                .and_then(|slot| self.heap.get(error, slot.index()))
+                .and_then(|value| value.as_address())
+                .map(GcRef::from_address)
+        });
+        if let Some(prototype) = error_prototype {
+            ERROR_PROTOTYPE_HOME.with(|cell| cell.set(Some(prototype)));
+            let getter = self.native_function(base + ERROR_STACK_GET);
+            self.install_accessor(prototype, "stack", getter);
+            let name = self.string("get stack");
+            self.define_named(getter, "name", name);
+            self.define_named(getter, "length", Value::number(0.0));
+            let setter = self.native_function(base + ERROR_STACK_SET);
+            let key = PropertyKey::new("stack");
+            if let Some(pair) = self
+                .heap
+                .shape_of(prototype)
+                .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
+                .and_then(|slot| self.heap.get(prototype, slot.index()))
+                .and_then(|value| value.as_address())
+                .map(GcRef::from_address)
+            {
+                self.heap.set_element(pair, 1, setter.to_value());
+            }
+            let name = self.string("set stack");
+            self.define_named(setter, "name", name);
+            self.define_named(setter, "length", Value::number(1.0));
+        }
+    }
+
     /// Writes `value` under a key that may name a symbol, with a method's attributes.
     ///
     /// The named `define` takes a `&str`, which a symbol has no identifying one of — see
@@ -19257,6 +19711,7 @@ impl Runtime {
         if let Some(prototype) = BOOLEAN_PROTOTYPE.with(std::cell::Cell::get) {
             self.define_hidden(prototype, STRING_PRIMITIVE, Value::FALSE);
         }
+        self.install_late_accessors(globals);
         if let Some(promise) = self.global_object(globals, "Promise") {
             PROMISE_CONSTRUCTOR.with(|cell| cell.set(Some(promise)));
         }
