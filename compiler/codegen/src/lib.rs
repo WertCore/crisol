@@ -209,6 +209,7 @@ const APPLY_SYMBOL: &str = "crisol_apply";
 const APPLY_NEW_TARGET_SYMBOL: &str = "crisol_apply_new_target";
 const SLOPPY_THIS_SYMBOL: &str = "crisol_sloppy_this";
 const SUPER_RESULT_SYMBOL: &str = "crisol_super_result";
+const HIDE_MEMBERS_SYMBOL: &str = "crisol_hide_members";
 const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
 const GLOBAL_LOAD_OPTIONAL_SYMBOL: &str = "crisol_global_load_optional";
 const RELATIONAL_SYMBOL: &str = "crisol_relational";
@@ -306,6 +307,8 @@ struct ObjectHelpers<T> {
     sloppy_this: T,
     /// `crisol_super_result(callee, receiver, result) -> this` — the `this` after `super(...)`
     super_result: T,
+    /// `crisol_hide_members(object, lock_prototype) -> undefined` — finishes a class body
+    hide_members: T,
     /// `crisol_create_arguments(argc, argv) -> array`
     create_arguments: T,
     /// `crisol_global_load_optional(name, length) -> value or undefined`
@@ -536,6 +539,11 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     }
     super_result.returns.push(AbiParam::new(types::I64));
 
+    let mut hide_members = module.make_signature();
+    hide_members.params.push(AbiParam::new(types::I64));
+    hide_members.params.push(AbiParam::new(types::I64));
+    hide_members.returns.push(AbiParam::new(types::I64));
+
     let mut create_regexp = module.make_signature();
     create_regexp.params.push(AbiParam::new(pointer));
     create_regexp.params.push(AbiParam::new(types::I64));
@@ -605,6 +613,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         apply_new_target: declare(APPLY_NEW_TARGET_SYMBOL, &apply_new_target)?,
         sloppy_this: declare(SLOPPY_THIS_SYMBOL, &sloppy_this)?,
         super_result: declare(SUPER_RESULT_SYMBOL, &super_result)?,
+        hide_members: declare(HIDE_MEMBERS_SYMBOL, &hide_members)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
         global_load_optional: declare(GLOBAL_LOAD_OPTIONAL_SYMBOL, &global_load_optional)?,
         relational: declare(RELATIONAL_SYMBOL, &relational)?,
@@ -1207,6 +1216,9 @@ impl Backend for Cranelift {
             super_result: self
                 .module
                 .declare_func_in_func(self.objects.super_result, &mut context.func),
+            hide_members: self
+                .module
+                .declare_func_in_func(self.objects.hide_members, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
@@ -2131,6 +2143,21 @@ impl Lowering<'_> {
                 let call = self.builder.ins().call(self.objects.create, &[]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::HideMembers {
+                object,
+                lock_prototype,
+            } => {
+                let object = self.value(*object);
+                let lock = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(u8::from(*lock_prototype)));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.hide_members, &[object, lock]);
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::PropertyStore { object, key, value } => {
                 let object = self.value(*object);
                 let value = self.value(*value);
@@ -2610,6 +2637,9 @@ impl Jit {
             super_result: self
                 .module
                 .declare_func_in_func(self.objects.super_result, &mut context.func),
+            hide_members: self
+                .module
+                .declare_func_in_func(self.objects.hide_members, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),

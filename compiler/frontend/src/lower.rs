@@ -6643,6 +6643,12 @@ impl Lowering {
             key: PropertyKey::new("prototype"),
             value: prototype,
         });
+        // `C.prototype.constructor === C` (made non-enumerable with the methods below).
+        self.emit_effect(Op::PropertyStore {
+            object: prototype,
+            key: PropertyKey::new("constructor"),
+            value: constructor,
+        });
         // A static call reaches the parent's statics through the constructor's own chain:
         // `B.[[Prototype]] = A`.
         if let Some(parent) = parent {
@@ -6685,32 +6691,6 @@ impl Lowering {
                 }
             }
         }
-        for (field_name, initialiser) in static_fields {
-            let value = match initialiser {
-                Some(expression) => self.value_expression(expression),
-                None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
-            };
-            match field_name {
-                FieldKey::Named(name) => {
-                    self.emit_effect(Op::PropertyStore {
-                        object: constructor,
-                        key: PropertyKey::new(&name),
-                        value,
-                    });
-                }
-                // The key, computed at definition and parked in a slot, read back here in the same
-                // scope that filled it (D-270).
-                FieldKey::Computed(slot_name) => {
-                    let slot = self.slot(&slot_name);
-                    let key = self.read(slot);
-                    self.emit_effect(Op::ComputedStore {
-                        object: constructor,
-                        key,
-                        value,
-                    });
-                }
-            }
-        }
         // Static computed members, their keys already evaluated at definition — installed on the
         // constructor now that it exists, an accessor through the computed accessor operation and a
         // method through the computed store (D-270).
@@ -6738,6 +6718,44 @@ impl Lowering {
                         object: constructor,
                         key,
                         value: closure,
+                    });
+                }
+            }
+        }
+        // **Every method is defined before any static field runs**, and a class's members are
+        // non-enumerable (unlike an object literal's) with `C.prototype` locked — done here, after
+        // the last method and before the first static field, which stays an ordinary enumerable
+        // property (D-377).
+        self.emit_effect(Op::HideMembers {
+            object: prototype,
+            lock_prototype: false,
+        });
+        self.emit_effect(Op::HideMembers {
+            object: constructor,
+            lock_prototype: true,
+        });
+        for (field_name, initialiser) in static_fields {
+            let value = match initialiser {
+                Some(expression) => self.value_expression(expression),
+                None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+            };
+            match field_name {
+                FieldKey::Named(name) => {
+                    self.emit_effect(Op::PropertyStore {
+                        object: constructor,
+                        key: PropertyKey::new(&name),
+                        value,
+                    });
+                }
+                // The key, computed at definition and parked in a slot, read back here in the same
+                // scope that filled it (D-270).
+                FieldKey::Computed(slot_name) => {
+                    let slot = self.slot(&slot_name);
+                    let key = self.read(slot);
+                    self.emit_effect(Op::ComputedStore {
+                        object: constructor,
+                        key,
+                        value,
                     });
                 }
             }

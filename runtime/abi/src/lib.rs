@@ -125,6 +125,28 @@ fn to_number(bits: u64) -> f64 {
     }
 }
 
+/// `eval(x)` — the global function exists (a non-constructor of length 1, so `typeof eval`,
+/// `Promise.race.call(eval)` and friends behave), and a non-string argument is returned unchanged as
+/// the specification says. **Source text cannot be evaluated**: this engine compiles ahead of time and
+/// has no compiler at run time, so a string is an `EvalError` that says so rather than a wrong answer.
+extern "C" fn global_eval(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let source = unsafe { argument(argc, argv, 0) };
+    if Value::from_bits(source).kind() != crisol_value::Kind::String {
+        return source;
+    }
+    raise(
+        "eval of source text is not supported: crisol compiles ahead of time",
+        "EvalError",
+    )
+}
+
 /// Whether `ch` is JavaScript `WhiteSpace` or `LineTerminator` — what `StringToNumber` trims.
 /// Unlike Rust's `char::is_whitespace`, this includes U+FEFF and excludes U+0085.
 const fn is_js_trim_space(ch: char) -> bool {
@@ -777,6 +799,7 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         roots.extend(OBJECT_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(MAP_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(PROMISE_PROTOTYPE.with(std::cell::Cell::get));
+        roots.extend(PROMISE_CONSTRUCTOR.with(std::cell::Cell::get));
         roots.extend(SET_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(SYMBOL_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
@@ -858,6 +881,9 @@ thread_local! {
     static OBJECT_PROTOTYPE: std::cell::Cell<Option<GcRef>> = const { std::cell::Cell::new(None) };
     /// The prototype every promise inherits from.
     static PROMISE_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    /// `%Promise%` — the constructor `NewPromiseCapability` treats as the native fast path.
+    static PROMISE_CONSTRUCTOR: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
     /// The prototype every `Map` inherits from.
     static MAP_PROTOTYPE: std::cell::Cell<Option<GcRef>> = const { std::cell::Cell::new(None) };
@@ -967,6 +993,13 @@ thread_local! {
     /// that property before each use and read back after. Keeping the `JsRegExp` as the owner
     /// of its cursor would mean two copies of a value the program can change, and they would
     /// disagree the first time it did.
+    /// `JSON.rawJSON` results and their validated text, keyed by the object's handle. **Not a
+    /// property**: a string-named brand is something a script can define on any object
+    /// (`Object.defineProperty(o, "[[IsRawJSON]]", …)`), and `JSON.stringify` writes a raw-JSON
+    /// object's text verbatim — a forged brand would inject unescaped output. A `GcRef` carries its
+    /// generation, so a collected object's slot reused by another never inherits the entry.
+    static RAW_JSON: RefCell<std::collections::HashMap<GcRef, String>> =
+        RefCell::new(std::collections::HashMap::new());
     static PATTERNS: RefCell<std::collections::HashMap<(String, String), crisol_builtins::JsRegExp>> =
         RefCell::new(std::collections::HashMap::new());
 }
@@ -1952,6 +1985,7 @@ const GLOBAL_NATIVES: &[(&str, Native)] = &[
     ("Function", unconstructable),
     ("parseInt", global_parse_int),
     ("parseFloat", global_parse_float),
+    ("eval", global_eval),
     ("isNaN", global_is_nan),
     ("isFinite", global_is_finite),
     ("print", global_print),
@@ -2329,8 +2363,6 @@ const SYMBOL_DESCRIPTION: &str = "description";
 /// them, mirroring how the iterator internals are held.
 const REGEXP_ORIGINAL_SOURCE: &str = "[[OriginalSource]]";
 const REGEXP_ORIGINAL_FLAGS: &str = "[[OriginalFlags]]";
-/// The `[[IsRawJSON]]` brand `JSON.rawJSON` puts on its result.
-const JSON_RAW_BRAND: &str = "[[IsRawJSON]]";
 
 /// `Symbol(description)`.
 ///
@@ -6892,6 +6924,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("global", "isFinite", 1),
     ("global", "isNaN", 1),
     ("global", "parseFloat", 1),
+    ("global", "eval", 1),
     ("global", "parseInt", 2),
     ("global", "print", 1),
     ("Array", "from", 1),
@@ -7219,7 +7252,20 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     async_gen_resume_call,
     regexp_symbol_match_all,
     regexp_string_iterator_next,
+    capability_executor_call,
+    promise_then_finally_call,
+    promise_catch_finally_call,
+    promise_thunk_call,
 ];
+
+/// The index within [`ANONYMOUS_NATIVES`] of `GetCapabilitiesExecutor`'s body.
+const CAPABILITY_EXECUTOR_CALL: usize = 20;
+/// The index within [`ANONYMOUS_NATIVES`] of `finally`'s `thenFinally` body.
+const THEN_FINALLY_CALL: usize = 21;
+/// The index within [`ANONYMOUS_NATIVES`] of `finally`'s `catchFinally` body.
+const CATCH_FINALLY_CALL: usize = 22;
+/// The index within [`ANONYMOUS_NATIVES`] of the value-thunk / thrower body `finally` chains on.
+const THUNK_CALL: usize = 23;
 
 /// Where a `resolve`/`reject` function keeps the promise it settles.
 const PROMISE_SETTLES: &str = "__settles";
@@ -7276,6 +7322,9 @@ struct PromiseJob {
     derived: u64,
     rejected: bool,
     passthrough: bool,
+    /// `NewPromiseResolveThenableJob`: `handler` is the thenable's `then`, `value` the thenable,
+    /// and `derived` the promise it resolves.
+    thenable: bool,
 }
 
 /// `Error.prototype.toString` — `"name: message"`, or whichever of the two is there.
@@ -8098,7 +8147,9 @@ const PROMISE_NATIVES: &[(&str, Native)] = &[
     ("finally", promise_finally),
 ];
 
-/// `Promise.prototype.then`.
+/// `Promise.prototype.then` (§27.2.5.4): `IsPromise(this)`, then `SpeciesConstructor(this,
+/// %Promise%)` — the default takes the native path, any other constructor a
+/// `NewPromiseCapability` whose `resolve`/`reject` the reactions call.
 extern "C" fn promise_then_method(
     _closure: u64,
     this_value: u64,
@@ -8126,11 +8177,39 @@ extern "C" fn promise_then_method(
         Value::UNDEFINED.to_bits()
     };
     with_rooted(&[this_value, on_fulfilled, on_rejected], || {
-        promise_then(this_value, on_fulfilled, on_rejected, false)
+        let constructor = match regexp_species(this_value) {
+            Ok(Some(constructor)) => constructor,
+            Ok(None) => promise_intrinsic(),
+            Err(thrown) => return thrown,
+        };
+        let capability = match with_rooted(&[constructor], || new_promise_capability(constructor)) {
+            Ok(capability) => capability,
+            Err(thrown) => return thrown,
+        };
+        with_rooted(&[capability], || {
+            perform_promise_then(this_value, on_fulfilled, on_rejected, false, capability);
+            capability_promise(capability)
+        })
     })
 }
 
-/// `Promise.prototype.catch` — `then(undefined, handler)` and nothing else.
+/// `Invoke(value, "then", arguments)`.
+fn invoke_then(value: u64, arguments: &[u64]) -> u64 {
+    let mut live = arguments.to_vec();
+    live.push(value);
+    let then = with_rooted(&live, || property_of(value, "then"));
+    if Value::from_bits(then).is_exception() {
+        return then;
+    }
+    if !is_callable(then) {
+        return raise("`then` is not a function", "TypeError");
+    }
+    live.push(then);
+    with_rooted(&live, || call_value(then, value, arguments))
+}
+
+/// `Promise.prototype.catch` — `Invoke(this, "then", « undefined, onRejected »)`, generic over any
+/// thenable receiver.
 extern "C" fn promise_catch(
     _closure: u64,
     this_value: u64,
@@ -8140,16 +8219,14 @@ extern "C" fn promise_catch(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let handler = unsafe { argument(argc, argv, 0) };
-    let arguments = [Value::UNDEFINED.to_bits(), handler];
-    with_rooted(&arguments, || {
-        promise_then_method(0, this_value, 0, 2, arguments.as_ptr())
+    with_rooted(&[this_value, handler], || {
+        invoke_then(this_value, &[Value::UNDEFINED.to_bits(), handler])
     })
 }
 
-/// `Promise.prototype.finally`.
-///
-/// **The same handler on both sides**, and the settlement passes through unchanged — which is
-/// the difference from `then(f, f)`, where the value a handler returns replaces it.
+/// `Promise.prototype.finally(onFinally)` (§27.2.5.3): the species constructor, then `then` invoked
+/// with `thenFinally`/`catchFinally` closures that run `onFinally`, resolve its result through
+/// `C.resolve`, and chain the original value (or reason) back on.
 extern "C" fn promise_finally(
     _closure: u64,
     this_value: u64,
@@ -8157,23 +8234,180 @@ extern "C" fn promise_finally(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !is_promise(this_value) {
-        return raise("`finally` needs a promise", "TypeError");
+    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object {
+        return raise("`finally` needs an object", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let handler = unsafe { argument(argc, argv, 0) };
-    // **Registered, not run.** The first version called the handler here, which is `finally`
-    // at the wrong time entirely: before the promise settles, and once rather than on
-    // whichever way it goes. The pass-through flag is what carries both halves — the handler
-    // runs for its effect and the original settlement survives it, which is the whole
-    // difference from `then(f, f)`, where what the handler returns replaces the value.
-    with_rooted(&[this_value, handler], || {
-        promise_then(this_value, handler, handler, true)
+    let on_finally = unsafe { argument(argc, argv, 0) };
+    with_rooted(&[this_value, on_finally], || {
+        let constructor = match regexp_species(this_value) {
+            Ok(Some(constructor)) => constructor,
+            Ok(None) => promise_intrinsic(),
+            Err(thrown) => return thrown,
+        };
+        if !is_callable(on_finally) {
+            return invoke_then(this_value, &[on_finally, on_finally]);
+        }
+        let slots = [(FINALLY_ON, on_finally), (FINALLY_CONSTRUCTOR, constructor)];
+        let then_finally = with_rooted(&[constructor], || {
+            promise_closure(THEN_FINALLY_CALL, 1, &slots)
+        });
+        let catch_finally = with_rooted(&[constructor, then_finally], || {
+            promise_closure(CATCH_FINALLY_CALL, 1, &slots)
+        });
+        with_rooted(&[then_finally, catch_finally], || {
+            invoke_then(this_value, &[then_finally, catch_finally])
+        })
     })
 }
 
-/// `new Promise(executor)`.
+/// `thenFinally`/`catchFinally`'s shared body: run `onFinally`, `PromiseResolve(C, result)`, and
+/// `then` a thunk that returns the value (or throws the reason) once that settles.
+fn finally_step(closure: u64, argc: u64, argv: *const u64, rejects: bool) -> u64 {
+    let read = |name: &str| own_property(closure, name).map(|(_, value)| value.to_bits());
+    let (Some(on_finally), Some(constructor)) = (read(FINALLY_ON), read(FINALLY_CONSTRUCTOR))
+    else {
+        return Value::UNDEFINED.to_bits();
+    };
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let value = unsafe { argument(argc, argv, 0) };
+    with_rooted(&[on_finally, constructor, value], || {
+        let result = call_value(on_finally, Value::UNDEFINED.to_bits(), &[]);
+        if Value::from_bits(result).is_exception() {
+            return result;
+        }
+        let promise = match with_rooted(&[result], || promise_resolve_with(constructor, result)) {
+            Ok(promise) => promise,
+            Err(thrown) => return thrown,
+        };
+        let thunk = with_rooted(&[promise], || {
+            promise_closure(
+                THUNK_CALL,
+                0,
+                &[
+                    (THUNK_VALUE, value),
+                    (PROMISE_REJECTS, boolean(rejects).to_bits()),
+                ],
+            )
+        });
+        with_rooted(&[promise, thunk], || invoke_then(promise, &[thunk]))
+    })
+}
+
+extern "C" fn promise_then_finally_call(
+    closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    finally_step(closure, argc, argv, false)
+}
+
+extern "C" fn promise_catch_finally_call(
+    closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    finally_step(closure, argc, argv, true)
+}
+
+/// A value thunk (`() => value`) or a thrower (`() => { throw reason; }`).
+extern "C" fn promise_thunk_call(
+    closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    let value =
+        own_property(closure, THUNK_VALUE).map_or(Value::UNDEFINED.to_bits(), |(_, v)| v.to_bits());
+    let throws = own_property(closure, PROMISE_REJECTS)
+        .and_then(|(_, flag)| flag.as_boolean())
+        .unwrap_or(false);
+    if throws {
+        return crisol_throw(value);
+    }
+    value
+}
+
+/// `new Promise(executor)` (§27.2.3.1): a `TypeError` without `new`, or with a non-callable
+/// executor; the promise takes `new.target.prototype`; a throwing executor rejects.
 extern "C" fn make_promise(
+    _closure: u64,
+    this_value: u64,
+    new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if Value::from_bits(new_target).is_undefined() {
+        return raise("Promise must be called with `new`", "TypeError");
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    // **Rooted before the first allocation**, which every other native does and this one did
+    // not. `new_promise_object` allocates, and under GC stress that collected the executor
+    // still sitting in the argument buffer.
+    with_rooted(&live, || {
+        // SAFETY: as above.
+        let executor = unsafe { argument(argc, argv, 0) };
+        if !is_callable(executor) {
+            return raise("a promise needs an executor function", "TypeError");
+        }
+        let promise = new_promise_object();
+        // `OrdinaryCreateFromConstructor(NewTarget, "%Promise.prototype%")`: the receiver `new`
+        // allocated carries `new.target.prototype`.
+        if let (Some(made), Some(receiver)) = (handle_of(promise), handle_of(this_value)) {
+            with_runtime(|runtime| {
+                if let Some(prototype) = runtime.heap.prototype_of(receiver) {
+                    runtime.heap.set_prototype(made, Some(prototype));
+                }
+            });
+        }
+        with_rooted(&[promise, executor], || {
+            let (resolve, reject) = new_resolving_functions(promise);
+            let outcome = with_rooted(&[resolve, reject], || {
+                call_value(executor, Value::UNDEFINED.to_bits(), &[resolve, reject])
+            });
+            if Value::from_bits(outcome).is_exception() {
+                let reason = crisol_pending_exception();
+                with_rooted(&[reject, reason], || {
+                    call_value(reject, Value::UNDEFINED.to_bits(), &[reason])
+                });
+            }
+        });
+        promise
+    })
+}
+
+/// `PromiseResolve(C, x)` (§27.2.4.7.1): a promise whose `constructor` is `C` is returned as is;
+/// anything else is resolved into a fresh capability of `C`.
+fn promise_resolve_with(constructor: u64, value: u64) -> Result<u64, u64> {
+    if is_promise(value) {
+        let its = with_rooted(&[constructor, value], || property_of(value, "constructor"));
+        if Value::from_bits(its).is_exception() {
+            return Err(its);
+        }
+        if same_value(Value::from_bits(its), Value::from_bits(constructor)) {
+            return Ok(value);
+        }
+    }
+    let capability = with_rooted(&[constructor, value], || {
+        new_promise_capability(constructor)
+    })?;
+    let outcome = with_rooted(&[capability, value], || {
+        capability_resolve(capability, value)
+    });
+    if Value::from_bits(outcome).is_exception() {
+        return Err(outcome);
+    }
+    Ok(capability_promise(capability))
+}
+
+/// `Promise.resolve(x)` — `PromiseResolve(this, x)`; `this` must be an object.
+extern "C" fn promise_resolve(
     _closure: u64,
     this_value: u64,
     _new_target: u64,
@@ -8181,71 +8415,51 @@ extern "C" fn make_promise(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    // **Rooted before the first allocation**, which every other native does and this one did
-    // not. `new_promise_object` allocates, and under GC stress that collected the executor
-    // still sitting in the argument buffer — so the closure never ran and the promise was
-    // born pending with nothing to settle it. Silent without stress, and wrong with it.
-    with_rooted(&live, || make_promise_rooted(argc, argv))
-}
-
-/// The body of [`make_promise`], with the arguments already rooted.
-fn make_promise_rooted(argc: u64, argv: *const u64) -> u64 {
-    // SAFETY: the caller guarantees `argc` readable values at `argv`.
-    let executor = unsafe { argument(argc, argv, 0) };
-    if !is_callable(executor) {
-        return raise("a promise needs an executor function", "TypeError");
-    }
-    let promise = new_promise_object();
-    with_rooted(&[promise, executor], || {
-        let resolve = new_settling_function(promise, false);
-        let reject = with_rooted(&[resolve], || new_settling_function(promise, true));
-        // **A throw from the executor rejects the promise**, which is what lets
-        // `new Promise(() => { throw x; })` be caught rather than escaping the constructor.
-        let outcome = with_rooted(&[resolve, reject], || {
-            call_value(executor, Value::UNDEFINED.to_bits(), &[resolve, reject])
-        });
-        if Value::from_bits(outcome).is_exception() {
-            let reason = crisol_pending_exception();
-            settle_promise(promise, reason, true);
-        }
-    });
-    promise
-}
-
-/// `Promise.resolve(value)` — the value already settled, or the promise unchanged.
-extern "C" fn promise_resolve(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    // **A promise is handed back as it is**, which is what makes `Promise.resolve` the way to
-    // normalise something that may or may not be one.
-    if is_promise(value) {
-        return value;
+    // Internal callers pass no receiver; they mean `%Promise%`.
+    let constructor = if this_value == 0 {
+        promise_intrinsic()
+    } else {
+        this_value
+    };
+    if Value::from_bits(constructor).kind() != crisol_value::Kind::Object {
+        return raise("Promise.resolve needs an object receiver", "TypeError");
     }
-    let promise = with_rooted(&[value], new_promise_object);
-    settle_promise(promise, value, false);
-    promise
+    match with_rooted(&[constructor, value], || {
+        promise_resolve_with(constructor, value)
+    }) {
+        Ok(promise) | Err(promise) => promise,
+    }
 }
 
-/// `Promise.reject(reason)`.
+/// `Promise.reject(r)` — a capability of `this`, rejected with `r`.
 extern "C" fn promise_reject(
     _closure: u64,
-    _this_value: u64,
+    this_value: u64,
     _new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let reason = unsafe { argument(argc, argv, 0) };
-    let promise = with_rooted(&[reason], new_promise_object);
-    settle_promise(promise, reason, true);
-    promise
+    let constructor = if this_value == 0 {
+        promise_intrinsic()
+    } else {
+        this_value
+    };
+    let capability = match with_rooted(&[constructor, reason], || {
+        new_promise_capability(constructor)
+    }) {
+        Ok(capability) => capability,
+        Err(thrown) => return thrown,
+    };
+    let outcome = with_rooted(&[capability, reason], || {
+        capability_reject(capability, reason)
+    });
+    if Value::from_bits(outcome).is_exception() {
+        return outcome;
+    }
+    capability_promise(capability)
 }
 
 /// `Promise.withResolvers()` — a pending promise and the two functions that settle it, returned
@@ -8259,15 +8473,18 @@ extern "C" fn promise_reject(
 /// constructor, so a subclass's `withResolvers` still answers a base promise.
 extern "C" fn promise_with_resolvers(
     _closure: u64,
-    _this_value: u64,
+    this_value: u64,
     _new_target: u64,
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    let promise = new_promise_object();
-    with_rooted(&[promise], || {
-        let resolve = new_settling_function(promise, false);
-        let reject = with_rooted(&[promise, resolve], || new_settling_function(promise, true));
+    let capability = match with_rooted(&[this_value], || new_promise_capability(this_value)) {
+        Ok(capability) => capability,
+        Err(thrown) => return thrown,
+    };
+    let promise = capability_promise(capability);
+    with_rooted(&[capability, promise], || {
+        let (resolve, reject) = capability_functions(capability);
         with_rooted(&[promise, resolve, reject], || {
             let result = crisol_create_object();
             with_rooted(&[result, promise, resolve, reject], || {
@@ -8297,174 +8514,270 @@ enum Combine {
     Any,
 }
 
-/// The shared body of `Promise.all`, `allSettled`, `race` and `any`.
+/// The shared body of `Promise.all`, `allSettled`, `race` and `any` (§27.2.4.1–.5).
 ///
-/// **One walk with four endings.** Each reads the same list, attaches the same pair of
-/// reactions to each entry, and differs only in what a settlement does to the shared counter
-/// — so writing them separately is the same bookkeeping four times with four chances to get
-/// the empty case wrong, which is exactly where they differ most.
-fn combine_promises(argc: u64, argv: *const u64, how: Combine) -> u64 {
+/// `C = this`; `NewPromiseCapability(C)` (a throw here is thrown); `Get(C, "resolve")` must be
+/// callable; then the iterator is stepped **one value at a time**, each value passed through
+/// `C.resolve` and its `then` invoked with the element functions — so a custom `resolve`, a patched
+/// `then`, or a throwing iterator is observed in the specified order. An abrupt completion after the
+/// iterator is open closes it (unless the iterator itself threw) and rejects the result.
+fn combine_promises(this_value: u64, argc: u64, argv: *const u64, how: Combine) -> u64 {
     // SAFETY: the caller guarantees `argc` readable values at `argv`.
-    let list = unsafe { argument(argc, argv, 0) };
-    let result = with_rooted(&[list], new_promise_object);
-    // **Accept any iterable, not only an array-like.** `Promise.all` and its siblings are
-    // specified over the iterator protocol, so a `Set`, a generator, a bare string, or a
-    // user-defined iterator are all valid inputs. Draining once up front keeps the rest of the
-    // combinator — which indexes — unchanged: `crisol_iterate` returns a real array for every
-    // iterable and the value itself for an array (so an array pays no copy). A non-iterable
-    // raises, and we propagate that exactly as the old array-like length check did (D-299).
-    let list = with_rooted(&[list, result], || crisol_iterate(list));
-    if Value::from_bits(list).is_exception() {
-        // **IfAbruptRejectPromise (D-307).** A non-iterable argument, or an iterator whose step
-        // throws while draining, rejects the returned promise rather than throwing out of the
-        // combinator — `Promise.all(5)` and `Promise.allSettled(throwingIterable)` answer a
-        // rejected promise, which is what a caller's `.catch` is there to receive.
-        let reason = crisol_pending_exception();
-        return with_rooted(&[result, reason], || {
-            settle_promise(result, reason, true);
+    let iterable = unsafe { argument(argc, argv, 0) };
+    let constructor = this_value;
+    let capability = match with_rooted(&[iterable, constructor], || {
+        new_promise_capability(constructor)
+    }) {
+        Ok(capability) => capability,
+        Err(thrown) => return thrown,
+    };
+    with_rooted(&[iterable, constructor, capability], || {
+        let result = capability_promise(capability);
+        let reject_now = |reason: u64| {
+            with_rooted(&[reason], || capability_reject(capability, reason));
             result
-        });
-    }
-    with_rooted(&[list, result], || {
-        let length = match indexed_length(list) {
-            Ok(length) => length,
-            Err(thrown) => return thrown,
         };
-        // **The empty case is where they disagree.** `all` and `allSettled` are immediately
-        // fulfilled with nothing, `any` is immediately rejected because no fulfilment can
-        // ever arrive, and `race` stays pending for ever because nothing will settle it.
-        if length == 0 {
-            match how {
-                Combine::All | Combine::AllSettled => {
-                    let empty = crisol_create_array(0);
-                    with_rooted(&[empty], || settle_promise(result, empty, false));
-                }
-                Combine::Any => {
-                    let reason = raise_value("no promise was fulfilled", "TypeError");
-                    with_rooted(&[reason], || settle_promise(result, reason, true));
-                }
-                Combine::Race => {}
-            }
-            return result;
+        let pending_reason = || crisol_pending_exception();
+        let promise_resolve = property_of(constructor, "resolve");
+        if Value::from_bits(promise_resolve).is_exception() {
+            return reject_now(pending_reason());
         }
-
-        // The collected values, and how many entries are still outstanding. Both live in
-        // heap arrays so the collector sees them while the handlers run.
-        let wanted = u64::try_from(length).unwrap_or(0);
-        let values = with_rooted(&[result], || crisol_create_array(wanted));
-        with_rooted(&[result, values, list], || {
-            let pending = with_runtime(|runtime| {
-                let scope = runtime.heap.scope();
-                let shape = runtime.shapes.borrow().root();
-                let cell = scope.alloc(shape, 0);
-                runtime.heap.make_array(cell.handle(), 1);
-                #[expect(clippy::cast_precision_loss, reason = "a list length")]
-                let count = length as f64;
-                runtime
-                    .heap
-                    .set_element(cell.handle(), 0, Value::number(count));
-                cell.to_value().to_bits()
-            });
-            with_rooted(&[pending], || {
-                for index in 0..length {
-                    let entry = indexed_get(list, index);
-                    let settled =
-                        with_rooted(&[entry], || promise_resolve(0, 0, 0, 1, [entry].as_ptr()));
-                    if Value::from_bits(settled).is_exception() {
-                        return settled;
-                    }
-                    let state = CombineState {
-                        result,
-                        values,
-                        pending,
-                        index,
-                        how,
-                    };
-                    with_rooted(
-                        &[settled, state.result, state.values, state.pending],
-                        || {
-                            attach_combiner(settled, state);
-                        },
-                    );
+        if !is_callable(promise_resolve) {
+            return reject_now(raise_value(
+                "the constructor's resolve is not a function",
+                "TypeError",
+            ));
+        }
+        // `GetIterator(iterable, sync)`.
+        let iterator = with_rooted(&[promise_resolve], || open_iterator(iterable));
+        let iterator = match iterator {
+            Ok(iterator) => iterator,
+            Err(_) => return reject_now(pending_reason()),
+        };
+        let (resolve_fn, reject_fn) = with_rooted(&[promise_resolve, iterator], || {
+            capability_functions(capability)
+        });
+        let values = with_rooted(&[promise_resolve, iterator, resolve_fn, reject_fn], || {
+            crisol_create_array(0)
+        });
+        let remaining = with_rooted(
+            &[promise_resolve, iterator, resolve_fn, reject_fn, values],
+            || array_of_values(&[Value::number(1.0).to_bits()]),
+        );
+        let live = [
+            promise_resolve,
+            iterator,
+            resolve_fn,
+            reject_fn,
+            values,
+            remaining,
+        ];
+        with_rooted(&live, || {
+            let mut index = 0usize;
+            loop {
+                let next = match iterator_step(iterator) {
+                    Ok(Some(next)) => next,
+                    Ok(None) => break,
+                    // The iterator itself threw: no close, just reject.
+                    Err(_) => return reject_now(pending_reason()),
+                };
+                if how != Combine::Race
+                    && let Some(array) = handle_of(values)
+                {
+                    with_runtime(|runtime| {
+                        runtime.heap.set_element(array, index, Value::UNDEFINED)
+                    });
                 }
-                result
-            })
+                let next_promise = with_rooted(&[next], || {
+                    call_value(promise_resolve, constructor, &[next])
+                });
+                let outcome = if Value::from_bits(next_promise).is_exception() {
+                    next_promise
+                } else {
+                    with_rooted(&[next_promise], || match how {
+                        Combine::Race => invoke_then(next_promise, &[resolve_fn, reject_fn]),
+                        _ => {
+                            let already = array_of_values(&[Value::FALSE.to_bits()]);
+                            let make = |rejects: bool| {
+                                new_combiner_function(
+                                    capability, values, remaining, already, index, how, rejects,
+                                )
+                            };
+                            with_rooted(&[already], || {
+                                adjust_pending(remaining, 1.0);
+                                match how {
+                                    Combine::All => {
+                                        let on_fulfilled = make(false);
+                                        with_rooted(&[on_fulfilled], || {
+                                            invoke_then(next_promise, &[on_fulfilled, reject_fn])
+                                        })
+                                    }
+                                    Combine::AllSettled => {
+                                        let on_fulfilled = make(false);
+                                        let on_rejected =
+                                            with_rooted(&[on_fulfilled], || make(true));
+                                        with_rooted(&[on_fulfilled, on_rejected], || {
+                                            invoke_then(next_promise, &[on_fulfilled, on_rejected])
+                                        })
+                                    }
+                                    _ => {
+                                        let on_rejected = make(true);
+                                        with_rooted(&[on_rejected], || {
+                                            invoke_then(next_promise, &[resolve_fn, on_rejected])
+                                        })
+                                    }
+                                }
+                            })
+                        }
+                    })
+                };
+                if Value::from_bits(outcome).is_exception() {
+                    // `IfAbruptRejectPromise` after the iterator is open: close it (its own throw
+                    // loses to the original), then reject.
+                    let reason = pending_reason();
+                    return with_rooted(&[reason], || {
+                        let _ = iterator_close(iterator);
+                        reject_now(reason)
+                    });
+                }
+                index += 1;
+            }
+            // The loop is done: drop the initial count; nothing outstanding settles now.
+            if how != Combine::Race && adjust_pending(remaining, -1.0) == 0 {
+                // `IfAbruptRejectPromise`: a capability `resolve` that throws here rejects.
+                let outcome = combine_finish(capability, values, how);
+                if Value::from_bits(outcome).is_exception() {
+                    return reject_now(pending_reason());
+                }
+            }
+            result
         })
     })
 }
 
-/// What one entry of a combinator needs to know when it settles.
-#[derive(Clone, Copy)]
-struct CombineState {
-    result: u64,
+/// `GetIterator(value, sync)`: `value[@@iterator]()`, which must be an object.
+fn open_iterator(value: u64) -> Result<u64, u64> {
+    let Some(key) = iterator_key() else {
+        return Err(raise("value is not iterable", "TypeError"));
+    };
+    let method = with_rooted(&[value], || symbol_property_load(value, &key));
+    if Value::from_bits(method).is_exception() {
+        return Err(method);
+    }
+    if !is_callable(method) {
+        return Err(raise("value is not iterable", "TypeError"));
+    }
+    let iterator = with_rooted(&[value, method], || call_value(method, value, &[]));
+    if Value::from_bits(iterator).is_exception() {
+        return Err(iterator);
+    }
+    if Value::from_bits(iterator).kind() != crisol_value::Kind::Object {
+        return Err(raise("an iterator must be an object", "TypeError"));
+    }
+    Ok(iterator)
+}
+
+/// Adds `by` to a combinator's `[[RemainingElements]]` cell and answers the new count.
+fn adjust_pending(pending: u64, by: f64) -> usize {
+    let Some(handle) = handle_of(pending) else {
+        return 0;
+    };
+    with_runtime(|runtime| {
+        let left = runtime
+            .heap
+            .element(handle, 0)
+            .and_then(|value| value.as_number())
+            .unwrap_or(0.0)
+            + by;
+        runtime
+            .heap
+            .set_element(handle, 0, Value::number(left.max(0.0)));
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a count this code wrote, clamped at zero"
+        )]
+        let left = left.max(0.0) as usize;
+        left
+    })
+}
+
+/// Settles a combinator once every element is in: `all`/`allSettled` resolve with the values,
+/// `any` rejects with an `AggregateError` carrying them as `errors`.
+fn combine_finish(capability: u64, values: u64, how: Combine) -> u64 {
+    match how {
+        Combine::Any => {
+            let error = raise_value("All promises were rejected", "AggregateError");
+            with_rooted(&[error, values], || {
+                if let Some(handle) = handle_of(error) {
+                    with_runtime(|runtime| {
+                        runtime.define(handle, "errors", Value::from_bits(values));
+                        let key = PropertyKey::new("errors");
+                        if let Some(slot) = runtime
+                            .heap
+                            .shape_of(handle)
+                            .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key))
+                        {
+                            runtime.heap.set_attributes(
+                                handle,
+                                slot.index(),
+                                crisol_value::Attributes {
+                                    writable: true,
+                                    enumerable: false,
+                                    configurable: true,
+                                    accessor: false,
+                                },
+                            );
+                        }
+                    });
+                }
+                capability_reject(capability, error)
+            })
+        }
+        _ => capability_resolve(capability, values),
+    }
+}
+
+/// One element function of a combinator (`Promise.all` resolve element, `allSettled`'s pair,
+/// `any`'s reject element): an anonymous built-in of length 1 carrying its state internally.
+fn new_combiner_function(
+    capability: u64,
     values: u64,
-    pending: u64,
+    remaining: u64,
+    already: u64,
     index: usize,
     how: Combine,
+    rejects: bool,
+) -> u64 {
+    #[expect(clippy::cast_precision_loss, reason = "an index into a list")]
+    let index = Value::number(index as f64).to_bits();
+    let shape = Value::number(f64::from(u8::from(rejects)) + 2.0 * f64::from(how as u8)).to_bits();
+    promise_closure(
+        COMBINE_CALL,
+        1,
+        &[
+            (COMBINE_RESULT, capability),
+            (COMBINE_VALUES, values),
+            (COMBINE_PENDING, remaining),
+            (COMBINE_ALREADY, already),
+            (COMBINE_INDEX, index),
+            (COMBINE_SHAPE, shape),
+        ],
+    )
 }
 
-/// Attaches the pair of reactions one entry of a combinator needs.
-fn attach_combiner(entry: u64, state: CombineState) {
-    let fulfil = new_combiner_function(state, false);
-    let reject = with_rooted(&[fulfil], || new_combiner_function(state, true));
-    with_rooted(&[entry, fulfil, reject], || {
-        promise_then(entry, fulfil, reject, false);
-    });
-}
-
-/// Where a combiner keeps the promise it is filling in.
-const COMBINE_RESULT: &str = "__combineResult";
-/// Where a combiner keeps the array of collected values.
-const COMBINE_VALUES: &str = "__combineValues";
+/// Where a combiner keeps the capability it is filling in.
+const COMBINE_RESULT: &str = "[[CombineCapability]]";
+/// Where a combiner keeps the array of collected values (or `any`'s errors).
+const COMBINE_VALUES: &str = "[[CombineValues]]";
 /// Where a combiner keeps the outstanding count.
-const COMBINE_PENDING: &str = "__combinePending";
-/// Where a combiner keeps its slot in the result, and which way it folds.
-const COMBINE_INDEX: &str = "__combineIndex";
+const COMBINE_PENDING: &str = "[[CombineRemaining]]";
+/// Where a combiner keeps its slot in the result.
+const COMBINE_INDEX: &str = "[[CombineIndex]]";
 /// Where a combiner keeps whether it runs on rejection, and which combinator made it.
-const COMBINE_SHAPE: &str = "__combineShape";
+const COMBINE_SHAPE: &str = "[[CombineShape]]";
 
-/// One reaction of a combinator, carrying everything it needs to fold a settlement in.
-fn new_combiner_function(state: CombineState, rejects: bool) -> u64 {
-    let function = with_runtime(|runtime| {
-        runtime
-            .native_function(
-                NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len() + COMBINE_CALL,
-            )
-            .to_value()
-            .to_bits()
-    });
-    with_rooted(
-        &[function, state.result, state.values, state.pending],
-        || {
-            let Some(handle) = handle_of(function) else {
-                return;
-            };
-            // Stored one at a time: each `define_hidden` can transition the shape, and a value
-            // held only in a Rust local while that happens is invisible (D-127).
-            with_runtime(|runtime| {
-                runtime.define_hidden(handle, COMBINE_RESULT, Value::from_bits(state.result));
-            });
-            with_runtime(|runtime| {
-                runtime.define_hidden(handle, COMBINE_VALUES, Value::from_bits(state.values));
-            });
-            with_runtime(|runtime| {
-                runtime.define_hidden(handle, COMBINE_PENDING, Value::from_bits(state.pending));
-            });
-            #[expect(clippy::cast_precision_loss, reason = "an index into a list")]
-            let index = state.index as f64;
-            with_runtime(|runtime| {
-                runtime.define_hidden(handle, COMBINE_INDEX, Value::number(index));
-            });
-            let shape = f64::from(u8::from(rejects)) + 2.0 * f64::from(state.how as u8);
-            with_runtime(|runtime| {
-                runtime.define_hidden(handle, COMBINE_SHAPE, Value::number(shape));
-            });
-        },
-    );
-    function
-}
-
-/// The body every combinator reaction runs.
+/// The body every combinator element function runs.
 extern "C" fn combine_call(
     closure: u64,
     _this_value: u64,
@@ -8473,13 +8786,21 @@ extern "C" fn combine_call(
     argv: *const u64,
 ) -> u64 {
     let read = |name: &str| own_property(closure, name).map(|(_, value)| value.to_bits());
-    let (Some(result), Some(values), Some(pending)) = (
+    let (Some(capability), Some(values), Some(remaining), Some(already)) = (
         read(COMBINE_RESULT),
         read(COMBINE_VALUES),
         read(COMBINE_PENDING),
+        read(COMBINE_ALREADY),
     ) else {
         return Value::UNDEFINED.to_bits();
     };
+    // `[[AlreadyCalled]]`: a second call (or the pair's other half) does nothing.
+    if is_truthy(Value::from_bits(indexed_get(already, 0))) {
+        return Value::UNDEFINED.to_bits();
+    }
+    if let Some(cell) = handle_of(already) {
+        with_runtime(|runtime| runtime.heap.set_element(cell, 0, Value::TRUE));
+    }
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -8501,46 +8822,27 @@ extern "C" fn combine_call(
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-
-    with_rooted(&[result, values, pending, value], || {
-        match (how, rejects) {
-            // The first settlement of either kind wins, and the rest are ignored because a
-            // settled promise never settles again.
-            (Combine::Race, _) => settle_promise(result, value, rejects),
-            (Combine::All, true) => settle_promise(result, value, true),
-            (Combine::Any, false) => settle_promise(result, value, false),
-            _ => {
-                let recorded = if how == Combine::AllSettled {
-                    combine_report(value, rejects)
-                } else {
-                    value
-                };
-                with_rooted(&[recorded], || {
-                    if let Some(array) = handle_of(values) {
-                        with_runtime(|runtime| {
-                            runtime
-                                .heap
-                                .set_element(array, index, Value::from_bits(recorded));
-                        });
-                    }
+    with_rooted(&[capability, values, remaining, value], || {
+        let recorded = if how == Combine::AllSettled {
+            combine_report(value, rejects)
+        } else {
+            value
+        };
+        with_rooted(&[recorded], || {
+            if let Some(array) = handle_of(values) {
+                with_runtime(|runtime| {
+                    runtime
+                        .heap
+                        .set_element(array, index, Value::from_bits(recorded));
                 });
-                // The last one in settles the result — a counter rather than a scan, so a
-                // list of a thousand promises costs one decrement each rather than a thousand
-                // checks each.
-                let left = decrement_pending(pending);
-                if left == 0 {
-                    match how {
-                        Combine::Any => {
-                            let reason = raise_value("no promise was fulfilled", "TypeError");
-                            with_rooted(&[reason], || settle_promise(result, reason, true));
-                        }
-                        _ => settle_promise(result, values, false),
-                    }
-                }
             }
+        });
+        if adjust_pending(remaining, -1.0) == 0 {
+            combine_finish(capability, values, how)
+        } else {
+            Value::UNDEFINED.to_bits()
         }
-    });
-    Value::UNDEFINED.to_bits()
+    })
 }
 
 /// One `allSettled` entry: `{status, value}` or `{status, reason}`.
@@ -8568,31 +8870,6 @@ fn combine_report(value: u64, rejected: bool) -> u64 {
     report
 }
 
-/// Takes one off the outstanding count and answers what is left.
-fn decrement_pending(pending: u64) -> usize {
-    let Some(handle) = handle_of(pending) else {
-        return 0;
-    };
-    with_runtime(|runtime| {
-        let left = runtime
-            .heap
-            .element(handle, 0)
-            .and_then(|value| value.as_number())
-            .unwrap_or(0.0)
-            - 1.0;
-        runtime
-            .heap
-            .set_element(handle, 0, Value::number(left.max(0.0)));
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a count this code wrote, clamped at zero"
-        )]
-        let left = left.max(0.0) as usize;
-        left
-    })
-}
-
 /// `Promise.all`.
 extern "C" fn promise_all(
     _closure: u64,
@@ -8603,7 +8880,9 @@ extern "C" fn promise_all(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || combine_promises(argc, argv, Combine::All))
+    with_rooted(&live, || {
+        combine_promises(this_value, argc, argv, Combine::All)
+    })
 }
 
 /// `Promise.allSettled`.
@@ -8616,7 +8895,9 @@ extern "C" fn promise_all_settled(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || combine_promises(argc, argv, Combine::AllSettled))
+    with_rooted(&live, || {
+        combine_promises(this_value, argc, argv, Combine::AllSettled)
+    })
 }
 
 /// `Promise.race`.
@@ -8629,7 +8910,9 @@ extern "C" fn promise_race(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || combine_promises(argc, argv, Combine::Race))
+    with_rooted(&live, || {
+        combine_promises(this_value, argc, argv, Combine::Race)
+    })
 }
 
 /// `Promise.any`.
@@ -8642,7 +8925,9 @@ extern "C" fn promise_any(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || combine_promises(argc, argv, Combine::Any))
+    with_rooted(&live, || {
+        combine_promises(this_value, argc, argv, Combine::Any)
+    })
 }
 
 /// Runs queued reactions until there are none.
@@ -8671,6 +8956,34 @@ fn drain_microtasks() {
         let Some(job) = PROMISE_JOBS.with(|jobs| jobs.borrow_mut().pop_front()) else {
             return;
         };
+        if job.thenable {
+            // `NewPromiseResolveThenableJob`: fresh resolving functions for the promise, handed to
+            // the thenable's `then`; a throw from `then` rejects (unless already resolved).
+            with_rooted(&[job.handler, job.value, job.derived], || {
+                let (resolve, reject) = new_resolving_functions(job.derived);
+                let outcome = with_rooted(&[resolve, reject], || {
+                    call_value(job.handler, job.value, &[resolve, reject])
+                });
+                if Value::from_bits(outcome).is_exception() {
+                    let reason = crisol_pending_exception();
+                    with_rooted(&[reject, reason], || {
+                        call_value(reject, Value::UNDEFINED.to_bits(), &[reason])
+                    });
+                }
+            });
+            continue;
+        }
+        if !is_callable(job.handler) && !is_promise(job.derived) {
+            // No handler, foreign capability: the settlement passes through to it as it was.
+            with_rooted(&[job.value, job.derived], || {
+                if job.rejected {
+                    capability_reject(job.derived, job.value);
+                } else {
+                    capability_resolve(job.derived, job.value);
+                }
+            });
+            continue;
+        }
         if !is_callable(job.handler) {
             // No handler: the settlement passes through **as it was**. Passing a rejection on
             // as a fulfilment is what makes `p.then(f).catch(g)` never reach `g`.
@@ -8688,23 +9001,22 @@ fn drain_microtasks() {
             }
         });
         if Value::from_bits(outcome).is_exception() {
-            // A throw from a `finally` handler *does* replace the settlement: that is the one
-            // way it can change the outcome, and the specification keeps it.
+            // A throwing handler rejects the derived capability.
             let reason = crisol_pending_exception();
-            settle_promise(job.derived, reason, true);
+            with_rooted(&[job.derived, reason], || {
+                capability_reject(job.derived, reason)
+            });
             continue;
         }
         if job.passthrough {
             settle_promise(job.derived, job.value, job.rejected);
             continue;
         }
-        // Returning a promise from a handler makes the derived one follow it, which costs an
-        // extra tick — the adoption is itself a job.
-        if is_promise(outcome) {
-            adopt_promise(job.derived, outcome);
-            continue;
-        }
-        settle_promise(job.derived, outcome, false);
+        // The handler's result resolves the derived capability — through the full resolve, so a
+        // returned thenable (a promise included) is adopted by a job that calls its `then`.
+        with_rooted(&[job.derived, outcome], || {
+            capability_resolve(job.derived, outcome)
+        });
     }
 }
 
@@ -14068,6 +14380,35 @@ pub extern "C" fn crisol_apply_new_target(
     })
 }
 
+/// Finishes a class body (`Op::HideMembers`, D-377): every own property of `object` becomes
+/// non-enumerable — class methods, accessors and `prototype.constructor` are not enumerable, where
+/// they had been stored as ordinary properties and `Object.keys(C.prototype)` listed them — and with
+/// `lock_prototype` the constructor's `prototype` becomes `{ !writable, !enumerable, !configurable }`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_hide_members(object: u64, lock_prototype: u64) -> u64 {
+    let Some(handle) = handle_of(object) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    with_runtime(|runtime| {
+        let Some(shape) = runtime.heap.shape_of(handle) else {
+            return;
+        };
+        for (key, slot) in runtime.shapes.borrow().properties(shape) {
+            let mut attributes = runtime.heap.attributes_of(handle, slot.index());
+            attributes.enumerable = false;
+            if lock_prototype != 0 && !key.is_symbol() && key.as_str() == "prototype" {
+                attributes.writable = false;
+                attributes.configurable = false;
+            }
+            runtime
+                .heap
+                .set_attributes(handle, slot.index(), attributes);
+        }
+    });
+    Value::UNDEFINED.to_bits()
+}
+
 /// Whether `callee` is a built-in (its code index is negative), as opposed to a compiled function.
 fn is_native_function(callee: u64) -> bool {
     handle_of(callee).is_some_and(|handle| {
@@ -15119,6 +15460,11 @@ extern "C" fn object_define_property(
             && !is_accessor
         {
             with_rooted(&[target, stored], || {
+                // An accessor this index held until now lives in a named slot; the element
+                // replaces it, so that slot must stop answering.
+                if let Some((slot, _)) = own_property_keyed(target, &property) {
+                    with_runtime(|runtime| runtime.heap.set_deleted(handle, slot, true));
+                }
                 with_runtime(|runtime| {
                     runtime
                         .heap
@@ -15128,6 +15474,15 @@ extern "C" fn object_define_property(
             });
             return target;
         }
+        // **An accessor on an array index leaves a hole in the elements** and lives in the named slot
+        // below: a hole falls through to the named lookup on every read, so the getter runs —
+        // where the stale element used to win and `Object.defineProperty(a, "1", { get })` changed
+        // nothing a program could read. Writing the hole also grows the elements (and so `length`)
+        // when the index is past the end, as defining an index must.
+        if let Some(index) = element {
+            with_runtime(|runtime| runtime.heap.set_element(handle, index, Value::EMPTY));
+        }
+
         let outcome = define_keyed_ignoring_writability(handle, &property, stored);
         if Value::from_bits(outcome).is_exception() {
             return outcome;
@@ -15515,7 +15870,6 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     // A RegExp's matcher slots: `Object.getOwnPropertyNames(/a/)` is `["lastIndex"]`.
     REGEXP_ORIGINAL_SOURCE,
     REGEXP_ORIGINAL_FLAGS,
-    JSON_RAW_BRAND,
 ];
 
 /// Whether `name` is one of this engine's stand-ins for an internal slot.
@@ -15560,8 +15914,17 @@ fn own_keys(object: u64) -> Vec<String> {
         // **Indices come first and in numeric order**, before the string-named properties, which
         // is the enumeration order the specification fixes rather than insertion order.
         let is_array = if let Some(count) = runtime.heap.element_count(handle) {
+            // **Present elements only** — a hole is not an own property, so
+            // `Object.getOwnPropertyNames([1, , 3])` is `["0", "2", "length"]`. An accessor at an
+            // index lives in a named slot and is listed from the shape below.
             for index in 0..count {
-                names.push(number_text(index_as_f64(index)));
+                if runtime
+                    .heap
+                    .element(handle, index)
+                    .is_some_and(|value| value.to_bits() != Value::EMPTY.to_bits())
+                {
+                    names.push(number_text(index_as_f64(index)));
+                }
             }
             true
         } else {
@@ -17649,30 +18012,37 @@ impl Runtime {
         // species-aware method finds the constructor to build its clone with. Reuses `iterator_self`
         // (it returns `this`), so no new native. Installed before it is named: `native_function`
         // hands back an unrooted handle reachable only once stored (the `Symbol.matchAll` hazard).
-        if let Some(globals) = GLOBALS.with(std::cell::Cell::get)
-            && let Some(constructor) = self.global_object(globals, "RegExp")
-        {
-            let named = PropertyKey::new("species");
-            let address = self
-                .heap
-                .shape_of(symbol)
-                .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
-                .and_then(|slot| self.heap.get(symbol, slot.index()))
-                .and_then(|value| value.as_address());
-            if let Some(address) = address {
-                KEY_SYMBOLS.with(|symbols| {
-                    if let Ok(mut entries) = symbols.try_borrow_mut() {
-                        entries.insert(Value::symbol(address).to_bits());
-                    }
-                });
-                let index =
-                    NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len() + ITERATOR_SELF;
-                let getter = self.native_function(index);
-                let key = PropertyKey::symbol(address, "Symbol.species");
-                self.install_accessor_keyed(constructor, &key, getter);
-                self.define_named(getter, "length", Value::number(0.0));
-                let name = self.string("get [Symbol.species]");
-                self.define_named(getter, "name", name);
+        // The same getter on every constructor the specification gives one (`Promise`, `Array`,
+        // `Map`, `Set`), each its own function object: `then` on a `Promise` subclass needs
+        // `Promise[@@species]` to find the subclass, and without it every derived promise was a base one.
+        for constructor_name in ["RegExp", "Promise", "Array", "Map", "Set"] {
+            if let Some(globals) = GLOBALS.with(std::cell::Cell::get)
+                && let Some(constructor) = self.global_object(globals, constructor_name)
+            {
+                let named = PropertyKey::new("species");
+                let address = self
+                    .heap
+                    .shape_of(symbol)
+                    .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
+                    .and_then(|slot| self.heap.get(symbol, slot.index()))
+                    .and_then(|value| value.as_address());
+                if let Some(address) = address {
+                    KEY_SYMBOLS.with(|symbols| {
+                        if let Ok(mut entries) = symbols.try_borrow_mut() {
+                            entries.insert(Value::symbol(address).to_bits());
+                        }
+                    });
+                    let index = NATIVES.len()
+                        + GLOBAL_NATIVES.len()
+                        + NAMESPACE_NATIVES.len()
+                        + ITERATOR_SELF;
+                    let getter = self.native_function(index);
+                    let key = PropertyKey::symbol(address, "Symbol.species");
+                    self.install_accessor_keyed(constructor, &key, getter);
+                    self.define_named(getter, "length", Value::number(0.0));
+                    let name = self.string("get [Symbol.species]");
+                    self.define_named(getter, "name", name);
+                }
             }
         }
 
@@ -17695,10 +18065,34 @@ impl Runtime {
                 }
             });
             let key = PropertyKey::symbol(tag, "Symbol.toStringTag");
-            for name in ["Math", "JSON", "Reflect"] {
-                if let Some(namespace) = self.global_object(globals, name) {
-                    let text = self.string(name);
-                    self.define_keyed(namespace, &key, text);
+            let promise_prototype = PROMISE_PROTOTYPE.with(std::cell::Cell::get);
+            let targets = ["Math", "JSON", "Reflect"]
+                .into_iter()
+                .filter_map(|name| {
+                    self.global_object(globals, name)
+                        .map(|object| (object, name))
+                })
+                .chain(promise_prototype.map(|prototype| (prototype, "Promise")));
+            for (object, name) in targets {
+                let text = self.string(name);
+                self.define_keyed(object, &key, text);
+                // `@@toStringTag` is `{ !writable, !enumerable, configurable }`, not a method's
+                // writable attributes.
+                if let Some(slot) = self
+                    .heap
+                    .shape_of(object)
+                    .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
+                {
+                    self.heap.set_attributes(
+                        object,
+                        slot.index(),
+                        crisol_value::Attributes {
+                            writable: false,
+                            enumerable: false,
+                            configurable: true,
+                            accessor: false,
+                        },
+                    );
                 }
             }
         }
@@ -17876,9 +18270,15 @@ impl Runtime {
             // function does — and not enumerable, exactly as a compiled function's is not.
             // `define_hidden` gives the attribute set the specification names here: writable,
             // neither enumerable nor configurable.
-            let prototype = scope.alloc(shape, 0);
-            self.define_hidden(function.handle(), "prototype", prototype.to_value());
-            self.define_linking(prototype.handle(), "constructor", function.to_value());
+            // A non-constructor (`parseInt`, `eval`, …) has no `prototype` at all.
+            if !matches!(
+                *name,
+                "eval" | "parseInt" | "parseFloat" | "isNaN" | "isFinite"
+            ) {
+                let prototype = scope.alloc(shape, 0);
+                self.define_hidden(function.handle(), "prototype", prototype.to_value());
+                self.define_linking(prototype.handle(), "constructor", function.to_value());
+            }
             // The constructor's own name. Not enumerable, for the same reason a method's
             // name is not.
             let text = self.string(name);
@@ -18191,6 +18591,9 @@ impl Runtime {
         }
         if let Some(prototype) = BOOLEAN_PROTOTYPE.with(std::cell::Cell::get) {
             self.define_hidden(prototype, STRING_PRIMITIVE, Value::FALSE);
+        }
+        if let Some(promise) = self.global_object(globals, "Promise") {
+            PROMISE_CONSTRUCTOR.with(|cell| cell.set(Some(promise)));
         }
         // **`Number.parseFloat`/`Number.parseInt` are the global functions themselves**
         // (`Number.parseFloat === parseFloat`), not look-alikes built from the same native.
@@ -20211,7 +20614,11 @@ fn element_present(array: GcRef, index: usize) -> bool {
 /// A non-array array-like keeps its indices in slots, where there are no holes, so it is never one.
 fn element_is_hole(object: u64, index: usize) -> bool {
     match elements_of(object) {
-        Some((array, _)) => !element_present(array, index),
+        // **A dense hole is only a hole if nothing answers `HasProperty` for it** — an inherited
+        // `Array.prototype[1]` or `Object.prototype[0]`, or an accessor stored as a named property,
+        // is present to every hole-skipping method (`map`, `forEach`, `indexOf`, `reduce`, …), and the
+        // read that follows is a real `Get` that finds it.
+        Some((array, _)) => !element_present(array, index) && !indexed_has(object, index),
         // A typed array has no holes — every index below its length is present — and its elements live
         // in a byte buffer, not the `Value` vector `elements_of` reads, so it reaches this arm too.
         None if is_typed_array(object) => false,
@@ -20613,11 +21020,14 @@ fn indexed_length_is_valid(value: u64) -> bool {
 
 /// The element at `index` of an array-like.
 fn indexed_get(value: u64, index: usize) -> u64 {
-    if let Some((array, length)) = elements_of(value) {
-        if index < length {
-            return element_at(array, index);
-        }
-        return Value::UNDEFINED.to_bits();
+    // The fast path is a present dense element. A hole — or an index past the dense part — is a
+    // full `Get`: an accessor stored by name, or an index inherited from `Array.prototype` /
+    // `Object.prototype`, answers it, where reading the hole straight gave `undefined`.
+    if let Some((array, length)) = elements_of(value)
+        && index < length
+        && element_present(array, index)
+    {
+        return element_at(array, index);
     }
     #[expect(
         clippy::cast_precision_loss,
@@ -21838,11 +22248,15 @@ extern "C" fn array_fill(
 /// index 0. A dense array is present exactly in range; anything else asks the `in` operator,
 /// which walks the prototype chain as `HasProperty` does.
 fn indexed_has(value: u64, index: usize) -> bool {
-    if let Some((array, length)) = elements_of(value) {
-        // A hole is absent — `HasProperty` is false for it, which is what makes `indexOf` and
-        // `lastIndexOf` skip it rather than match a hole against `undefined` (D-282).
-        return index < length && element_present(array, index);
+    if let Some((array, length)) = elements_of(value)
+        && index < length
+        && element_present(array, index)
+    {
+        return true;
     }
+    // A dense hole (or an index past the dense part) is present only if `HasProperty` finds it —
+    // an accessor stored by name, or an index inherited from the prototype chain. A true hole is
+    // absent, which is what makes `indexOf` skip it rather than match it against `undefined` (D-282).
     if handle_of(value).is_none() {
         return false;
     }
@@ -24132,8 +24546,254 @@ fn enqueue_reaction(handler: u64, value: u64, derived: u64, rejected: bool, pass
             derived,
             rejected,
             passthrough,
+            thenable: false,
         });
     });
+}
+
+/// Queues `NewPromiseResolveThenableJob(promise, thenable, then)`.
+fn enqueue_thenable_job(promise: u64, thenable: u64, then: u64) {
+    PROMISE_JOBS.with(|jobs| {
+        jobs.borrow_mut().push_back(PromiseJob {
+            handler: then,
+            value: thenable,
+            derived: promise,
+            rejected: false,
+            passthrough: false,
+            thenable: true,
+        });
+    });
+}
+
+/// The promise-resolve function's body (§27.2.1.3.2) for a promise nothing else can resolve:
+/// itself is a `TypeError`; a non-object fulfils; otherwise `then` is read **once** (a throwing read
+/// rejects) and, when callable, adoption is a queued job that calls it — for a native promise too, so
+/// a patched `then` is observed and the extra tick the specification requires is taken.
+fn resolve_promise(promise: u64, resolution: u64) {
+    if resolution == promise {
+        let reason = raise_value("a promise cannot resolve to itself", "TypeError");
+        with_rooted(&[promise, reason], || settle_promise(promise, reason, true));
+        return;
+    }
+    if Value::from_bits(resolution).kind() != crisol_value::Kind::Object {
+        settle_promise(promise, resolution, false);
+        return;
+    }
+    let then = with_rooted(&[promise, resolution], || property_of(resolution, "then"));
+    if Value::from_bits(then).is_exception() {
+        let reason = crisol_pending_exception();
+        with_rooted(&[promise, reason], || settle_promise(promise, reason, true));
+        return;
+    }
+    if !is_callable(then) {
+        settle_promise(promise, resolution, false);
+        return;
+    }
+    enqueue_thenable_job(promise, resolution, then);
+}
+
+/// A capability: a native promise (the `%Promise%` fast path, resolved directly), or the array
+/// `[promise, resolve, reject]` `NewPromiseCapability` produced for any other constructor.
+fn capability_promise(capability: u64) -> u64 {
+    if is_promise(capability) {
+        return capability;
+    }
+    indexed_get(capability, 0)
+}
+
+/// `Call(capability.[[Resolve]], undefined, « value »)`. A throw from a foreign resolve is
+/// reported nowhere, as the specification's reaction job discards it.
+fn capability_resolve(capability: u64, value: u64) -> u64 {
+    if is_promise(capability) {
+        with_rooted(&[capability, value], || resolve_promise(capability, value));
+        return Value::UNDEFINED.to_bits();
+    }
+    let resolve = indexed_get(capability, 1);
+    with_rooted(&[capability, value, resolve], || {
+        call_value(resolve, Value::UNDEFINED.to_bits(), &[value])
+    })
+}
+
+/// `Call(capability.[[Reject]], undefined, « reason »)`.
+fn capability_reject(capability: u64, reason: u64) -> u64 {
+    if is_promise(capability) {
+        with_rooted(&[capability, reason], || {
+            settle_promise(capability, reason, true);
+        });
+        return Value::UNDEFINED.to_bits();
+    }
+    let reject = indexed_get(capability, 2);
+    with_rooted(&[capability, reason, reject], || {
+        call_value(reject, Value::UNDEFINED.to_bits(), &[reason])
+    })
+}
+
+/// The capability's `resolve`/`reject` as callable functions — made on demand for a native one.
+fn capability_functions(capability: u64) -> (u64, u64) {
+    if is_promise(capability) {
+        return new_resolving_functions(capability);
+    }
+    (indexed_get(capability, 1), indexed_get(capability, 2))
+}
+
+/// The `%Promise%` intrinsic — the constructor the realm started with, whatever the global now says.
+fn promise_intrinsic() -> u64 {
+    PROMISE_CONSTRUCTOR
+        .with(std::cell::Cell::get)
+        .map_or(Value::UNDEFINED.to_bits(), |handle| {
+            handle.to_value().to_bits()
+        })
+}
+
+/// `NewPromiseCapability(C)` (§27.2.1.5). `%Promise%` itself takes the native fast path (a bare
+/// promise, which is unobservable); any other constructor is `Construct`ed with a
+/// `GetCapabilitiesExecutor`, which refuses to be called twice with a settled pair, and both
+/// functions it captured must be callable.
+fn new_promise_capability(constructor: u64) -> Result<u64, u64> {
+    if !is_constructor(constructor) {
+        return Err(raise(
+            "a promise capability needs a constructor",
+            "TypeError",
+        ));
+    }
+    if constructor == promise_intrinsic() {
+        return Ok(new_promise_object());
+    }
+    let cell = with_rooted(&[constructor], || {
+        array_of_values(&[Value::UNDEFINED.to_bits(), Value::UNDEFINED.to_bits()])
+    });
+    let executor = with_rooted(&[constructor, cell], || {
+        promise_closure(CAPABILITY_EXECUTOR_CALL, 2, &[(CAPABILITY_SLOTS, cell)])
+    });
+    let promise = with_rooted(&[constructor, cell, executor], || {
+        // SAFETY: one readable argument.
+        unsafe { construct_with(constructor, constructor, 1, [executor].as_ptr()) }
+    });
+    if Value::from_bits(promise).is_exception() {
+        return Err(promise);
+    }
+    let resolve = indexed_get(cell, 0);
+    let reject = indexed_get(cell, 1);
+    if !is_callable(resolve) || !is_callable(reject) {
+        return Err(raise(
+            "a promise capability's resolve and reject must be functions",
+            "TypeError",
+        ));
+    }
+    Ok(with_rooted(&[promise, resolve, reject], || {
+        array_of_values(&[promise, resolve, reject])
+    }))
+}
+
+/// A built-in closure for the promise machinery: one of the `ANONYMOUS_NATIVES` bodies, with
+/// `length` and an empty `name` (as the specification's anonymous built-ins have), carrying its
+/// state in internal slots a script cannot overwrite.
+fn promise_closure(native: usize, length: u32, slots: &[(&str, u64)]) -> u64 {
+    let held: Vec<u64> = slots.iter().map(|(_, value)| *value).collect();
+    let function = with_rooted(&held, || {
+        with_runtime(|runtime| {
+            runtime
+                .native_function(
+                    NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len() + native,
+                )
+                .to_value()
+                .to_bits()
+        })
+    });
+    let mut live = held.clone();
+    live.push(function);
+    with_rooted(&live, || {
+        let Some(handle) = handle_of(function) else {
+            return;
+        };
+        let empty = new_string("");
+        with_runtime(|runtime| {
+            runtime.define_named(handle, "length", Value::number(f64::from(length)));
+            runtime.define_named(handle, "name", Value::from_bits(empty));
+        });
+        for (name, value) in slots {
+            with_runtime(|runtime| runtime.define_internal(handle, name, Value::from_bits(*value)));
+        }
+    });
+    function
+}
+
+/// Where a capability executor keeps the `[resolve, reject]` it was handed.
+const CAPABILITY_SLOTS: &str = "[[CapabilitySlots]]";
+/// Where a resolving-function pair keeps its shared `[[AlreadyResolved]]` cell.
+const PROMISE_ALREADY: &str = "[[AlreadyResolved]]";
+/// A `finally` closure's `onFinally`.
+const FINALLY_ON: &str = "[[OnFinally]]";
+/// A `finally` closure's species constructor.
+const FINALLY_CONSTRUCTOR: &str = "[[FinallyConstructor]]";
+/// A value thunk's value, or a thrower's reason.
+const THUNK_VALUE: &str = "[[ThunkValue]]";
+/// A combinator element function's `[[AlreadyCalled]]` cell.
+const COMBINE_ALREADY: &str = "[[CombineAlreadyCalled]]";
+
+/// `GetCapabilitiesExecutor` — stores the `resolve`/`reject` the constructor hands it, once.
+extern "C" fn capability_executor_call(
+    closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    let Some((_, cell)) = own_property(closure, CAPABILITY_SLOTS) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let cell = cell.to_bits();
+    if !Value::from_bits(indexed_get(cell, 0)).is_undefined()
+        || !Value::from_bits(indexed_get(cell, 1)).is_undefined()
+    {
+        return raise(
+            "a promise capability executor was called twice",
+            "TypeError",
+        );
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let resolve = unsafe { argument(argc, argv, 0) };
+    // SAFETY: as above.
+    let reject = unsafe { argument(argc, argv, 1) };
+    if let Some(array) = handle_of(cell) {
+        with_runtime(|runtime| {
+            runtime
+                .heap
+                .set_element(array, 0, Value::from_bits(resolve));
+            runtime.heap.set_element(array, 1, Value::from_bits(reject));
+        });
+    }
+    Value::UNDEFINED.to_bits()
+}
+
+/// `CreateResolvingFunctions(promise)` — a `resolve`/`reject` pair sharing one
+/// `[[AlreadyResolved]]` cell, so whichever is called first wins and the other (and a second call
+/// of either) does nothing, even while a thenable adoption is still pending.
+fn new_resolving_functions(promise: u64) -> (u64, u64) {
+    let cell = with_rooted(&[promise], || array_of_values(&[Value::FALSE.to_bits()]));
+    let resolve = with_rooted(&[promise, cell], || {
+        promise_closure(
+            PROMISE_SETTLE_CALL,
+            1,
+            &[
+                (PROMISE_SETTLES, promise),
+                (PROMISE_REJECTS, Value::FALSE.to_bits()),
+                (PROMISE_ALREADY, cell),
+            ],
+        )
+    });
+    let reject = with_rooted(&[promise, cell, resolve], || {
+        promise_closure(
+            PROMISE_SETTLE_CALL,
+            1,
+            &[
+                (PROMISE_SETTLES, promise),
+                (PROMISE_REJECTS, Value::TRUE.to_bits()),
+                (PROMISE_ALREADY, cell),
+            ],
+        )
+    });
+    (resolve, reject)
 }
 
 /// `promise.then(onFulfilled, onRejected)`, answering the derived promise.
@@ -24144,6 +24804,19 @@ fn enqueue_reaction(handler: u64, value: u64, derived: u64, rejected: bool, pass
 /// the intermittent failure worth never allowing.
 fn promise_then(promise: u64, on_fulfilled: u64, on_rejected: u64, passthrough: bool) -> u64 {
     let derived = with_rooted(&[promise, on_fulfilled, on_rejected], new_promise_object);
+    perform_promise_then(promise, on_fulfilled, on_rejected, passthrough, derived);
+    derived
+}
+
+/// `PerformPromiseThen(promise, onFulfilled, onRejected, capability)` — `derived` is the
+/// capability the reactions resolve (a native promise or a `[promise, resolve, reject]` array).
+fn perform_promise_then(
+    promise: u64,
+    on_fulfilled: u64,
+    on_rejected: u64,
+    passthrough: bool,
+    derived: u64,
+) {
     let extra = if passthrough { REACTION_PASSTHROUGH } else { 0 };
     with_rooted(
         &[promise, derived, on_fulfilled, on_rejected],
@@ -24168,33 +24841,6 @@ fn promise_then(promise: u64, on_fulfilled: u64, on_rejected: u64, passthrough: 
             None => {}
         },
     );
-    derived
-}
-
-/// One `resolve` or `reject` function, carrying the promise it settles.
-fn new_settling_function(promise: u64, rejects: bool) -> u64 {
-    let function = with_rooted(&[promise], || {
-        with_runtime(|runtime| {
-            runtime
-                .native_function(
-                    NATIVES.len()
-                        + GLOBAL_NATIVES.len()
-                        + NAMESPACE_NATIVES.len()
-                        + PROMISE_SETTLE_CALL,
-                )
-                .to_value()
-                .to_bits()
-        })
-    });
-    with_rooted(&[function, promise], || {
-        if let Some(handle) = handle_of(function) {
-            with_runtime(|runtime| {
-                runtime.define_hidden(handle, PROMISE_SETTLES, Value::from_bits(promise));
-                runtime.define_hidden(handle, PROMISE_REJECTS, boolean(rejects));
-            });
-        }
-    });
-    function
 }
 
 /// The body every `resolve` and `reject` runs: settle the promise named on the function.
@@ -24214,39 +24860,26 @@ extern "C" fn promise_settle_call(
         .unwrap_or(false);
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    // **Resolving with a promise adopts it**, which is what makes a chain of `then`s flatten
-    // rather than nest. Rejecting never adopts: a reason is a value even when it is a
-    // promise.
-    if !rejects && is_promise(value) {
-        with_rooted(&[promise, value], || adopt_promise(promise, value));
-        return Value::UNDEFINED.to_bits();
+    // `[[AlreadyResolved]]`, shared with the pair's other half: the first call wins.
+    if let Some((_, cell)) = own_property(closure, PROMISE_ALREADY) {
+        let cell = cell.to_bits();
+        if is_truthy(Value::from_bits(indexed_get(cell, 0))) {
+            return Value::UNDEFINED.to_bits();
+        }
+        if let Some(array) = handle_of(cell) {
+            with_runtime(|runtime| runtime.heap.set_element(array, 0, Value::TRUE));
+        }
     }
     with_rooted(&[promise, value], || {
-        settle_promise(promise, value, rejects)
+        if rejects {
+            settle_promise(promise, value, true);
+        } else {
+            // Resolving runs the full resolve: a thenable is adopted through a job that calls its
+            // `then`; a rejection never adopts (a reason is a value even when it is a promise).
+            resolve_promise(promise, value);
+        }
     });
     Value::UNDEFINED.to_bits()
-}
-
-/// Makes `derived` follow `other`, which is what returning a promise from a handler does.
-fn adopt_promise(derived: u64, other: u64) {
-    if derived == other {
-        // Resolving a promise with itself can never settle, which is worse than an error
-        // because it is indistinguishable from a call that has not come back.
-        let reason = raise_value("a promise cannot resolve to itself", "TypeError");
-        settle_promise(derived, reason, true);
-        return;
-    }
-    // A pass-through pair: no handler, so the settlement arrives at `derived` unchanged.
-    let pass = Value::UNDEFINED.to_bits();
-    with_rooted(&[derived, other], || match promise_state(other) {
-        Some((Settled::Pending, _)) => {
-            promise_add_reaction(other, pass, derived, 0);
-            promise_add_reaction(other, pass, derived, REACTION_ON_REJECTION);
-        }
-        Some((Settled::Fulfilled, value)) => enqueue_reaction(pass, value, derived, false, false),
-        Some((Settled::Rejected, reason)) => enqueue_reaction(pass, reason, derived, true, false),
-        None => {}
-    });
 }
 
 /// Builds an error value **without throwing it**, for the places that carry a reason.
@@ -27196,6 +27829,7 @@ fn is_callable(value: u64) -> bool {
 /// `Symbol` is here because `new Symbol()` is a `TypeError` — a symbol exists to be unequal to
 /// everything, and a wrapper for one would have an identity of its own.
 const NOT_CONSTRUCTORS: &[&str] = &[
+    "eval",
     "parseInt",
     "parseFloat",
     "isNaN",
@@ -27684,8 +28318,8 @@ extern "C" fn json_raw_json(
         with_runtime(|runtime| {
             runtime.heap.set_prototype(handle, None);
             runtime.define(handle, "rawJSON", Value::from_bits(raw));
-            runtime.define_internal(handle, JSON_RAW_BRAND, Value::TRUE);
         });
+        RAW_JSON.with(|table| table.borrow_mut().insert(handle, text.clone()));
         restrict_own_properties(object, false);
         prevent_extensions(object);
     });
@@ -27702,17 +28336,15 @@ extern "C" fn json_is_raw_json(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    boolean(
-        Value::from_bits(value).kind() == crisol_value::Kind::Object
-            && own_property(value, JSON_RAW_BRAND).is_some(),
-    )
-    .to_bits()
+    boolean(raw_json_text(value).is_some()).to_bits()
 }
 
 /// The text a `JSON.rawJSON` object carries, if `value` is one.
 fn raw_json_text(value: u64) -> Option<String> {
-    own_property(value, JSON_RAW_BRAND)?;
-    property_text(value, "rawJSON")
+    // The text validated at creation, from the side table — never the (frozen, but still a
+    // property) `rawJSON` read back.
+    let handle = handle_of(value)?;
+    RAW_JSON.with(|table| table.borrow().get(&handle).cloned())
 }
 
 /// `JSON.stringify(value, replacer, space)` (§25.5.2), emitting text directly as the specification's

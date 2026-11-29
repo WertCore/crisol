@@ -1543,6 +1543,76 @@ fn number_conversion_follows_the_specification() {
     );
 }
 
+/// A `JSON.rawJSON` brand cannot be forged with a string-named property: the forged object's
+/// `rawJSON` is escaped like any other string, never written verbatim.
+#[test]
+fn json_raw_brand_cannot_be_forged() {
+    check(
+        "json-raw-forged",
+        "var o = Object.create(null); Object.defineProperty(o, '[[IsRawJSON]]', { value: true }); \
+         o.rawJSON = '1}'; \
+         return JSON.stringify({ a: o }) + ',' + JSON.isRawJSON(o) + ',' + JSON.stringify(JSON.rawJSON('12'));",
+        "{\"a\":{\"rawJSON\":\"1}\"}},false,12",
+    );
+}
+
+/// Array holes are absent only if nothing answers `HasProperty`: an index inherited from
+/// `Array.prototype`, or an accessor defined on an index, is seen by every method; a getter on an
+/// index runs; and a hole is not an own property.
+#[test]
+fn array_holes_inherit_and_index_accessors_run() {
+    check(
+        "array-hole-inherited",
+        "Array.prototype[1] = 'x'; var a = [0, , 2]; \
+         var r = [a.indexOf('x'), a.map(function (v) { return v; }).join('|')]; \
+         delete Array.prototype[1]; \
+         var b = [0, 0]; Object.defineProperty(b, '1', { get: function () { return 7; }, configurable: true }); \
+         var c = []; Object.defineProperty(c, '0', { get: function () { return 5; } }); \
+         r.push(b.join('-'), JSON.stringify(b), c.length, c[0], Object.getOwnPropertyNames([1, , 3]).join()); \
+         return r.join(' ');",
+        "1 0|x|2 0-7 [0,7] 1 5 0,2,length",
+    );
+}
+
+/// A class's methods and accessors are non-enumerable, `C.prototype.constructor === C`, `C.prototype`
+/// is non-writable, and static fields stay enumerable (they run after every method is defined).
+#[test]
+fn class_members_follow_the_specification() {
+    check(
+        "class-members-spec",
+        "class C { m() {} static s() {} get g() { return 1; } static x = 5; static ['k' + 1]() {} } \
+         var d = Object.getOwnPropertyDescriptor(C, 'prototype'); \
+         return [Object.keys(C.prototype).join('|'), Object.keys(C).join('|'), d.writable, \
+                 C.prototype.constructor === C, new C().constructor === C, typeof C.k1].join(';');",
+        ";x;false;true;true;function",
+    );
+}
+
+/// The Promise protocol: a returned thenable is adopted through its `then`, `then` on a subclass
+/// builds the subclass through `@@species`, the combinators go through `C.resolve` and `then`, and
+/// `finally` passes the value through.
+#[test]
+fn promise_protocol_follows_the_specification() {
+    check(
+        "promise-protocol-spec",
+        "var log = []; \
+         Promise.resolve(1).then(function (v) { log.push('a' + v); return { then: function (r) { r(2); } }; }) \
+           .then(function (v) { log.push('b' + v); }); \
+         class P extends Promise {} var p = P.resolve(3); \
+         log.push(p instanceof P, p.then(function () {}) instanceof P); \
+         Promise.all([1, Promise.resolve(2), { then: function (r) { r(3); } }]).then(function (v) { log.push('all' + v.join('')); }); \
+         Promise.allSettled([Promise.reject(1), 2]).then(function (v) { log.push(v[0].status + v[1].value); }); \
+         Promise.any([Promise.reject(1), Promise.reject(2)]).catch(function (e) { log.push(e.constructor.name + e.errors.join('')); }); \
+         Promise.race([new Promise(function () {}), Promise.resolve(9)]).then(function (v) { log.push('race' + v); }); \
+         Promise.resolve(5).finally(function () { log.push('fin'); }).then(function (v) { log.push('after' + v); }); \
+         try { Promise(function () {}); } catch (e) { log.push(e.constructor.name); } \
+         var q = Promise.resolve(); for (var i = 0; i < 7; i++) q = q.then(function () {}); \
+         q.then(function () { print(log.join(',')); }); \
+         return 0;",
+        "true,true,TypeError,a1,fin,rejected2,AggregateError12,race9,b2,all123,after5\n0",
+    );
+}
+
 /// `@@match` on a global pattern propagates a throwing `Get(result, "0")` instead of treating the
 /// exception as an empty match and looping for ever (`g-get-result-err`).
 #[test]

@@ -129,6 +129,13 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         // Quoted, because a property name is an arbitrary string: `obj[""]` and
         // `obj["a b"]` are both legal, and an unquoted dump of either is ambiguous exactly
         // where someone is squinting at it to work out what went wrong.
+        Op::HideMembers {
+            object,
+            lock_prototype,
+        } => write!(
+            f,
+            "hide-members {object} (lock prototype: {lock_prototype})"
+        ),
         Op::PropertyLoad { object, key } => write!(f, "get {object}.{key:?}"),
         Op::PropertyStore { object, key, value } => write!(f, "set {object}.{key:?} = {value}"),
         Op::DefineAccessor {

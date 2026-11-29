@@ -396,6 +396,15 @@ pub enum Op {
         /// An array whose elements are the arguments.
         arguments: ValueId,
     },
+    /// Finishes a class body (D-377): every own property of `object` becomes non-enumerable — a
+    /// class's methods, accessors and `prototype.constructor` are, unlike an object literal's — and,
+    /// with `lock_prototype`, its `prototype` becomes non-writable and non-configurable.
+    HideMembers {
+        /// The prototype object or the constructor.
+        object: ValueId,
+        /// Whether to lock `object.prototype` (the constructor's case).
+        lock_prototype: bool,
+    },
     /// Reads a property.
     PropertyLoad {
         /// The receiver.
@@ -745,6 +754,7 @@ impl Op {
                 new_target,
                 arguments,
             } => vec![*callee, *this_value, *new_target, *arguments],
+            Self::HideMembers { object, .. } => vec![*object],
             Self::PropertyLoad { object, .. }
             | Self::Enumerate { object }
             | Self::Iterate { object } => vec![*object],

@@ -9652,3 +9652,38 @@ the double's exact expansion** (Rust rounds half-even), render `-0` as `0`, and 
 Eleven acceptance cases shared a scratch-directory name with another, so parallel runs deleted each other's half-linked
 binary (an intermittent `ld: cannot open output file` on CI); they are renamed and `acceptance_case_names_are_unique`
 guards it.
+
+## D-377
+
+**Array holes see the prototype chain; index accessors run; Promise follows the specification's protocol; class members are non-enumerable.**
+
+Status: Accepted
+
+*Arrays.* A dense hole was absent to every method and read straight as `undefined`, so an index inherited from
+`Array.prototype`/`Object.prototype` was invisible to `indexOf`/`map`/`forEach`/`reduce`/…. `indexed_has` and
+`element_is_hole` now fall back to `HasProperty` for a hole, and `indexed_get` to a full `Get`. `defineProperty` with an
+accessor on an array index leaves a hole in the elements (growing them, so `length`, when the index is past the end) and
+stores the accessor in the named slot every hole read falls through to; a later data definition deletes that slot.
+`own_keys` lists present elements only, so a hole is not an own property.
+
+*`JSON.rawJSON` brand.* The raw-JSON brand was a string-named own property a script could define on any object, making
+`JSON.stringify` emit that object's `rawJSON` text unescaped. Raw-JSON objects and their validated text now live in a
+thread-local side table keyed by `GcRef` (which carries the generation, so a reused heap slot inherits nothing).
+
+*Promise.* The engine settled derived promises directly, adopted only native promises, ignored `this`/`new.target`, and
+implemented `finally` as a pass-through flag. It now follows §27.2: `CreateResolvingFunctions` shares an
+`[[AlreadyResolved]]` cell; resolving reads `then` once (a throw rejects) and adopts any callable-`then` object through a
+queued `NewPromiseResolveThenableJob`; `NewPromiseCapability(C)` constructs non-intrinsic constructors with a
+`GetCapabilitiesExecutor` (the `%Promise%` intrinsic keeps a native fast path); reactions resolve or reject their capability;
+`then` uses `SpeciesConstructor`; `catch` is `Invoke(this, "then")`; `finally` builds `thenFinally`/`catchFinally` closures
+that resolve through `C.resolve`; `Promise.resolve`/`reject`/`withResolvers` use `this`; the constructor requires `new` and
+takes `new.target.prototype`; and the combinators step the iterator one value at a time through `C.resolve` and
+`Invoke(next, "then")` with real element functions (`[[AlreadyCalled]]`, remaining-elements count, `AggregateError` with
+non-enumerable `errors`), closing the iterator on an abrupt completion. Closure state lives in internal (non-writable)
+slots. `[Symbol.species]` getters now exist on `Promise`, `Array`, `Map` and `Set`, not only `RegExp`.
+
+*Classes.* A class's prototype had no `constructor` property, its methods and accessors were enumerable, and
+`C.prototype` was writable. A new `Op::HideMembers` runs after the last method is defined and before the first static
+field: it makes every own property of the prototype and the constructor non-enumerable and locks `C.prototype`; the
+lowering also stores `prototype.constructor`. Static computed methods now install before static fields, as the
+specification orders class element evaluation.

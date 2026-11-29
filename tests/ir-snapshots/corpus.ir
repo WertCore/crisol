@@ -1779,6 +1779,9 @@ bb0:  ; entry
     v3: number = const 1.0
     name-closure v1 name=v2 length=v3  ; safepoint []
     set v1."prototype" = v0  ; safepoint []
+    set v0."constructor" = v1  ; safepoint []
+    hide-members v0 (lock prototype: false)
+    hide-members v1 (lock prototype: true)
     store $1, v1
     return
 }
@@ -1812,6 +1815,9 @@ bb0:  ; entry
     v6: number = const 0.0
     name-closure v4 name=v5 length=v6  ; safepoint []
     set v4."prototype" = v0  ; safepoint []
+    set v0."constructor" = v4  ; safepoint []
+    hide-members v0 (lock prototype: false)
+    hide-members v4 (lock prototype: true)
     store $1, v4
     return
 }
@@ -1842,6 +1848,9 @@ bb0:  ; entry
     v6: number = const 1.0
     name-closure v4 name=v5 length=v6  ; safepoint []
     set v4."prototype" = v0  ; safepoint []
+    set v0."constructor" = v4  ; safepoint []
+    hide-members v0 (lock prototype: false)
+    hide-members v4 (lock prototype: true)
     store $1, v4
     return
 }
@@ -1881,6 +1890,9 @@ bb0:  ; entry
     v3: number = const 0.0
     name-closure v1 name=v2 length=v3  ; safepoint []
     set v1."prototype" = v0  ; safepoint []
+    set v0."constructor" = v1  ; safepoint []
+    hide-members v0 (lock prototype: false)
+    hide-members v1 (lock prototype: true)
     store $1, v1
     return
 }
@@ -1901,6 +1913,9 @@ bb0:  ; entry
     v3: number = const 0.0
     name-closure v1 name=v2 length=v3  ; safepoint []
     set v1."prototype" = v0  ; safepoint []
+    set v0."constructor" = v1  ; safepoint []
+    hide-members v0 (lock prototype: false)
+    hide-members v1 (lock prototype: true)
     store $2, v1
     v4: unknown = load $2
     v5: object = new v4()  ; safepoint []
@@ -1929,6 +1944,9 @@ bb0:  ; entry
     v3: number = const 1.0
     name-closure v1 name=v2 length=v3  ; safepoint []
     set v1."prototype" = v0  ; safepoint []
+    set v0."constructor" = v1  ; safepoint []
+    hide-members v0 (lock prototype: false)
+    hide-members v1 (lock prototype: true)
     store $2, v1
     v4: unknown = load $2
     v5: number = const 1.0
