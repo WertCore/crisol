@@ -8716,13 +8716,22 @@ fn arguments_holds_what_the_caller_passed() {
     );
 }
 
-/// **An array, not the specification's array-*like*.** That buys everything array-shaped
-/// working at once, and costs the aliasing and the `Array.isArray` answer.
+/// **An ordinary object, not an array** (§10.4.4.6): it inherits from `Object.prototype`, is
+/// tagged `Arguments`, and iterates through its own `Symbol.iterator` (`%Array.prototype.values%`)
+/// — so spread and `for-of` work, but `arguments.join` does not exist.
 #[test]
-fn arguments_behaves_as_an_array_here() {
+fn arguments_is_an_ordinary_array_like_object() {
     check(
-        "arguments-join",
-        "let f = function () { return arguments.join(\"-\"); }; return f(1, 2);",
+        "arguments-not-array",
+        "let f = function () { return Array.isArray(arguments) + \":\" + \
+         (Object.getPrototypeOf(arguments) === Object.prototype) + \":\" + \
+         typeof arguments.join + \":\" + Object.prototype.toString.call(arguments); }; \
+         return f(1, 2);",
+        "false:true:undefined:[object Arguments]",
+    );
+    check(
+        "arguments-generic-join",
+        "let f = function () { return Array.prototype.join.call(arguments, \"-\"); }; return f(1, 2);",
         "1-2",
     );
     check(
@@ -8735,6 +8744,86 @@ fn arguments_behaves_as_an_array_here() {
         "let f = function () { let t = 0; for (let x of arguments) { t = t + x; } return t; }; \
          return f(1, 2, 3);",
         "6",
+    );
+    check(
+        "arguments-iterator-intrinsic",
+        "let f = function () { return arguments[Symbol.iterator] === Array.prototype.values; }; \
+         return f();",
+        "true",
+    );
+    // `apply` and spread calls accept it as an array-like.
+    check(
+        "arguments-apply",
+        "let f = function () { return Math.max.apply(null, arguments) + Math.min(...arguments); }; \
+         return f(4, 9, 2);",
+        "11",
+    );
+}
+
+/// **`length` is an own data property that does not track index writes**, and the indices are
+/// ordinary enumerable properties; `length` and `callee` are not enumerable.
+#[test]
+fn arguments_length_is_a_snapshot() {
+    check(
+        "arguments-length-fixed",
+        "let f = function (a) { arguments[5] = 1; return arguments.length + \":\" + \
+         Object.keys(arguments).join(\",\"); }; return f(7, 8);",
+        "2:0,1,5",
+    );
+    check(
+        "arguments-length-descriptor",
+        "let f = function () { let d = Object.getOwnPropertyDescriptor(arguments, \"length\"); \
+         let i = Object.getOwnPropertyDescriptor(arguments, \"0\"); \
+         return [d.writable, d.enumerable, d.configurable, i.writable, i.enumerable, \
+         i.configurable].join(); }; return f(1);",
+        "true,false,true,true,true,true",
+    );
+}
+
+/// **`callee` is the function in sloppy code with simple parameters, and a throwing accessor
+/// otherwise** (strict, or a default/rest/pattern parameter).
+#[test]
+fn arguments_callee_depends_on_strictness() {
+    check(
+        "arguments-callee-sloppy",
+        "function f() { return arguments.callee === f; } return f();",
+        "true",
+    );
+    check(
+        "arguments-callee-strict",
+        "function f() { \"use strict\"; try { return arguments.callee; } catch (e) { \
+         return e instanceof TypeError; } } return f();",
+        "true",
+    );
+    check(
+        "arguments-callee-non-simple",
+        "function f(a = 1) { let d = Object.getOwnPropertyDescriptor(arguments, \"callee\"); \
+         return typeof d.get + \":\" + (d.get === d.set) + \":\" + d.configurable; } return f();",
+        "function:true:false",
+    );
+}
+
+/// **A rest parameter is gathered from the call, not from `arguments`** — a real `Array` that
+/// replacing `Array.prototype.slice` cannot reach — and an arrow's rest works the same way.
+#[test]
+fn rest_parameters_do_not_go_through_arguments() {
+    check(
+        "rest-independent-of-slice",
+        "Array.prototype.slice = function () { return [\"hijacked\"]; }; \
+         function f(a, ...r) { return Array.isArray(r) + \":\" + r.join(\",\") + \":\" + \
+         arguments.length; } return f(1, 2, 3);",
+        "true:2,3:3",
+    );
+    check(
+        "rest-arrow-empty",
+        "let g = (a, b, ...r) => r.length; return g(1);",
+        "0",
+    );
+    check(
+        "rest-implicit-derived-ctor",
+        "Array.prototype.slice = null; class A { constructor(...xs) { this.s = xs.join(\"+\"); } } \
+         class B extends A {} return new B(1, 2, 3).s;",
+        "1+2+3",
     );
 }
 

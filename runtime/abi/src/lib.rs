@@ -89,6 +89,7 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_apply",
     "crisol_object_spread",
     "crisol_create_arguments",
+    "crisol_rest_from",
     "crisol_global_load_optional",
     "crisol_relational",
     "crisol_name_computed",
@@ -803,6 +804,8 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         roots.extend(ERROR_PROTOTYPE_HOME.with(std::cell::Cell::get));
         roots.extend(SET_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(SYMBOL_PROTOTYPE.with(std::cell::Cell::get));
+        roots.extend(ARRAY_VALUES_INTRINSIC.with(std::cell::Cell::get));
+        roots.extend(THROW_TYPE_ERROR.with(std::cell::Cell::get));
         roots.extend(ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(ITERATOR_HELPER_PROTOTYPE.with(std::cell::Cell::get));
@@ -895,6 +898,13 @@ thread_local! {
     static SET_PROTOTYPE: std::cell::Cell<Option<GcRef>> = const { std::cell::Cell::new(None) };
     /// The prototype every symbol inherits from.
     static SYMBOL_PROTOTYPE: std::cell::Cell<Option<GcRef>> = const { std::cell::Cell::new(None) };
+    /// `%Array.prototype.values%`, the `Symbol.iterator` every `arguments` object carries — the
+    /// intrinsic, not whatever `Array.prototype.values` holds when the object is made.
+    static ARRAY_VALUES_INTRINSIC: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    /// `%ThrowTypeError%`, the getter and setter of a strict `arguments.callee`.
+    static THROW_TYPE_ERROR: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
     /// The prototype every array iterator inherits from.
     static ARRAY_ITERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
@@ -2648,6 +2658,20 @@ extern "C" fn error_stack_get(
     } else {
         format!("Error: {message}")
     })
+}
+
+/// `%ThrowTypeError%` (§10.2.4.1) — the getter and setter of a strict `arguments.callee`.
+extern "C" fn throw_type_error_call(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    raise(
+        "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
+        "TypeError",
+    )
 }
 
 /// `set Error.prototype.stack(value)`: `SetterThatIgnoresPrototypeProperties` — a non-object
@@ -7599,6 +7623,7 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     symbol_description_get,
     error_stack_get,
     error_stack_set,
+    throw_type_error_call,
 ];
 
 /// The index within [`ANONYMOUS_NATIVES`] of `get Symbol.prototype.description`.
@@ -7607,6 +7632,8 @@ const SYMBOL_DESCRIPTION_GET: usize = 24;
 const ERROR_STACK_GET: usize = 25;
 /// The index within [`ANONYMOUS_NATIVES`] of `set Error.prototype.stack`.
 const ERROR_STACK_SET: usize = 26;
+/// The index within [`ANONYMOUS_NATIVES`] of `%ThrowTypeError%`.
+const THROW_TYPE_ERROR_CALL: usize = 27;
 
 /// The index within [`ANONYMOUS_NATIVES`] of `GetCapabilitiesExecutor`'s body.
 const CAPABILITY_EXECUTOR_CALL: usize = 20;
@@ -7951,6 +7978,10 @@ fn to_object(value: u64) -> Option<u64> {
 /// is `[object Object]` — inheritance is not the test, and using it would have been right
 /// about every error and wrong about the one case that distinguishes the two.
 const ERROR_DATA: &str = "__errorData";
+
+/// Marks an `arguments` object — the `[[ParameterMap]]` slot's stand-in, which is what makes
+/// `Object.prototype.toString` answer `[object Arguments]`.
+const ARGUMENTS_BRAND: &str = "__arguments";
 
 /// Where a date keeps its time value.
 ///
@@ -11528,6 +11559,8 @@ extern "C" fn object_to_text(
                     "Date"
                 } else if own_flag(this_value, ERROR_DATA) {
                     "Error"
+                } else if own_flag(this_value, ARGUMENTS_BRAND) {
+                    "Arguments"
                 } else if own_property(this_value, REGEXP_ORIGINAL_FLAGS).is_some() {
                     // A RegExp instance (its immutable `[[OriginalFlags]]` slot, D-370) stands in for
                     // the specification's `[[RegExpMatcher]]`, so `Object.prototype.toString` answers
@@ -15726,9 +15759,29 @@ extern "C" fn function_apply(
         let rest: Vec<u64> = match elements_of(given) {
             Some((array, length)) => (0..length).map(|index| element_at(array, index)).collect(),
             // `null` or `undefined` means no arguments, which is not an error.
-            None => Vec::new(),
+            None if Value::from_bits(given).is_nullish() => Vec::new(),
+            // Any other object is array-like — `f.apply(this, arguments)` is the common case
+            // (`CreateListFromArrayLike`).
+            None => {
+                if handle_of(given).is_none() {
+                    return raise("an argument list must be an object", "TypeError");
+                }
+                let length = match indexed_length(given) {
+                    Ok(length) => length,
+                    Err(thrown) => return thrown,
+                };
+                let mut list = Vec::with_capacity(length);
+                for index in 0..length {
+                    let element = with_rooted(&list, || indexed_get_checked(given, index));
+                    match element {
+                        Ok(element) => list.push(element),
+                        Err(thrown) => return thrown,
+                    }
+                }
+                list
+            }
         };
-        call_value(this_value, receiver, &rest)
+        with_rooted(&rest, || call_value(this_value, receiver, &rest))
     })
 }
 
@@ -18039,6 +18092,7 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     ELEMENT_RULES,
     TA_CTOR_KIND,
     ERROR_DATA,
+    ARGUMENTS_BRAND,
     PROMISE_SETTLES,
     PROMISE_REJECTS,
     COMBINE_RESULT,
@@ -19908,6 +19962,11 @@ impl Runtime {
             let Some(method) = existing else {
                 continue;
             };
+            if std::ptr::eq(cell, &ARRAY_PROTOTYPE) {
+                ARRAY_VALUES_INTRINSIC.with(|intrinsic| {
+                    intrinsic.set(method.as_address().map(GcRef::from_address));
+                });
+            }
             self.define_keyed(prototype, &key, method);
         }
 
@@ -20424,6 +20483,13 @@ impl Runtime {
     /// Installs `get Symbol.prototype.description` and the `Error.prototype.stack` accessor pair.
     fn install_late_accessors(&self, globals: GcRef) {
         let base = NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len();
+        // `%ThrowTypeError%` (§10.2.4.1): rooted through its cell before anything else allocates.
+        let thrower = self.native_function(base + THROW_TYPE_ERROR_CALL);
+        THROW_TYPE_ERROR.with(|cell| cell.set(Some(thrower)));
+        let empty = self.string("");
+        self.define_frozen(thrower, "length", Value::number(0.0));
+        self.define_frozen(thrower, "name", empty);
+        self.define_hidden(thrower, NOT_EXTENSIBLE, Value::number(1.0));
         if let Some(prototype) = SYMBOL_PROTOTYPE.with(std::cell::Cell::get) {
             let getter = self.native_function(base + SYMBOL_DESCRIPTION_GET);
             self.install_accessor(prototype, "description", getter);
@@ -32377,33 +32443,111 @@ pub extern "C" fn crisol_array_extend(array: u64, value: u64, spread: u64) -> u6
     })
 }
 
-/// The `arguments` object for a call, as an array.
+/// The `arguments` object for a call (§10.4.4.6, `CreateUnmappedArgumentsObject`).
 ///
-/// **An array rather than the specification's array-*like*.** A real `arguments` is a plain
-/// object with a `length`, `Symbol.iterator`, and — outside strict mode — aliasing between its
-/// elements and the named parameters, so `arguments[0] = 1` changes `a`. None of that is here:
-/// this is a genuine array holding a *copy* of what the caller passed.
+/// **An ordinary object, not an array**: it inherits from `Object.prototype`, so
+/// `Array.isArray(arguments)` is `false` and `Object.prototype.toString` reads
+/// `[object Arguments]` (from the [`ARGUMENTS_BRAND`] stand-in for `[[ParameterMap]]`). Its own
+/// properties are each argument under its index (writable, enumerable, configurable), a
+/// `length` that does not follow later index writes (writable, configurable, not enumerable),
+/// `Symbol.iterator` = `%Array.prototype.values%`, and `callee`: the function itself for a
+/// sloppy function with simple parameters, or the `%ThrowTypeError%` accessor pair otherwise
+/// (`strict` non-zero).
 ///
-/// What that buys is everything array-shaped working immediately — `length`, indexing,
-/// `for-of`, spread. What it costs is the aliasing, and `Array.isArray(arguments)` answering
-/// `true` where a real engine says `false`. Recorded rather than left to be discovered, because
-/// both differences read as correct until a test looks straight at them.
+/// **Always the unmapped kind.** A sloppy function's mapped object would alias its indices to
+/// the named parameters (`arguments[0] = 1` changing `a`); this engine does not, and each index
+/// holds a *copy* of what the caller passed.
 ///
 /// # Safety
 ///
 /// `argv` must point to `argc` readable values.
 #[unsafe(no_mangle)]
 #[must_use]
-pub unsafe extern "C" fn crisol_create_arguments(argc: u64, argv: *const u64) -> u64 {
+pub unsafe extern "C" fn crisol_create_arguments(
+    argc: u64,
+    argv: *const u64,
+    callee: u64,
+    strict: u64,
+) -> u64 {
     let given: Vec<u64> = (0..argc as usize)
         // SAFETY: the caller guarantees `argc` readable values at `argv`.
         .map(|position| unsafe { argument(argc, argv, position) })
         .collect();
-    // **Rooted across the allocation.** This runs in the callee's prologue, before any of its
-    // slots exist, so the only thing describing these values is the caller's frame — and a
-    // collection during the array's own allocation would free an argument the array is about
-    // to hold. It reads back as an element that is there and unreadable.
-    with_rooted(&given, || array_of_values(&given))
+    // **Rooted across every allocation.** This runs in the callee's prologue, before any of its
+    // slots exist, so the only thing describing these values is the caller's frame.
+    let mut live = given.clone();
+    live.push(callee);
+    with_rooted(&live, || {
+        let object = crisol_create_object();
+        with_rooted(&[object], || {
+            let define = |key: &PropertyKey, descriptor: crisol_builtins::PartialDescriptor| {
+                let _ = ordinary_define_own_property(object, key, &descriptor);
+            };
+            let data = |value: u64, enumerable: bool| crisol_builtins::PartialDescriptor {
+                value: Some(Value::from_bits(value)),
+                writable: Some(true),
+                enumerable: Some(enumerable),
+                configurable: Some(true),
+                ..crisol_builtins::PartialDescriptor::default()
+            };
+            #[expect(clippy::cast_precision_loss, reason = "an argument count is small")]
+            let length = Value::number(argc as f64).to_bits();
+            define(&PropertyKey::new("length"), data(length, false));
+            for (index, value) in given.iter().enumerate() {
+                define(&PropertyKey::new(&index.to_string()), data(*value, true));
+            }
+            if let Some(values) = ARRAY_VALUES_INTRINSIC.with(std::cell::Cell::get)
+                && let Some(key) = iterator_key()
+            {
+                define(&key, data(values.to_value().to_bits(), false));
+            }
+            let callee_key = PropertyKey::new("callee");
+            if strict == 0 {
+                define(&callee_key, data(callee, false));
+            } else if let Some(thrower) = THROW_TYPE_ERROR.with(std::cell::Cell::get) {
+                define(
+                    &callee_key,
+                    crisol_builtins::PartialDescriptor {
+                        get: Some(thrower.to_value()),
+                        set: Some(thrower.to_value()),
+                        enumerable: Some(false),
+                        configurable: Some(false),
+                        ..crisol_builtins::PartialDescriptor::default()
+                    },
+                );
+            }
+            if let Some(handle) = handle_of(object) {
+                with_runtime(|runtime| {
+                    runtime.define_hidden(handle, ARGUMENTS_BRAND, Value::number(1.0));
+                });
+            }
+            object
+        })
+    })
+}
+
+/// A rest parameter: a fresh `Array` of the arguments from `start` on — empty when fewer
+/// arrived. Also an implicit derived constructor's forwarded argument list (`start` = 0).
+///
+/// Built from `argv` rather than from the `arguments` object, which is an ordinary object a
+/// program can change (and whose `slice` it could replace).
+///
+/// # Safety
+///
+/// `argv` must point to `argc` readable values.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_rest_from(argc: u64, argv: *const u64, start: u64) -> u64 {
+    let all: Vec<u64> = (0..argc as usize)
+        // SAFETY: the caller guarantees `argc` readable values at `argv`.
+        .map(|position| unsafe { argument(argc, argv, position) })
+        .collect();
+    // **Every argument rooted across the allocation, not only the gathered ones.** This runs in
+    // the prologue, before the fixed parameters reach their (stack-mapped) slots, so a collection
+    // here would otherwise free an object passed to `a` in `f(a, ...r)` — the caller need not
+    // keep it alive past the call.
+    let gathered = &all[(start.min(argc) as usize)..];
+    with_rooted(&all, || array_of_values(gathered))
 }
 
 /// Reads a global, answering `undefined` when it is absent rather than raising.

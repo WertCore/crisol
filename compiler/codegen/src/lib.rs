@@ -213,6 +213,7 @@ const HIDE_MEMBERS_SYMBOL: &str = "crisol_hide_members";
 const PROPERTY_DEFINE_SYMBOL: &str = "crisol_property_define";
 const COMPUTED_DEFINE_SYMBOL: &str = "crisol_computed_define";
 const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
+const REST_FROM_SYMBOL: &str = "crisol_rest_from";
 const GLOBAL_LOAD_OPTIONAL_SYMBOL: &str = "crisol_global_load_optional";
 const RELATIONAL_SYMBOL: &str = "crisol_relational";
 
@@ -315,8 +316,10 @@ struct ObjectHelpers<T> {
     property_define: T,
     /// `crisol_computed_define(object, key, value)` — an object literal's `{ [k]: v }`
     computed_define: T,
-    /// `crisol_create_arguments(argc, argv) -> array`
+    /// `crisol_create_arguments(argc, argv, callee, strict) -> arguments object`
     create_arguments: T,
+    /// `crisol_rest_from(argc, argv, start) -> array` — a rest parameter
+    rest_from: T,
     /// `crisol_global_load_optional(name, length) -> value or undefined`
     global_load_optional: T,
     /// `crisol_relational(left, right, which) -> boolean`
@@ -503,7 +506,15 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     let mut create_arguments = module.make_signature();
     create_arguments.params.push(AbiParam::new(types::I64));
     create_arguments.params.push(AbiParam::new(pointer));
+    create_arguments.params.push(AbiParam::new(types::I64));
+    create_arguments.params.push(AbiParam::new(types::I64));
     create_arguments.returns.push(AbiParam::new(types::I64));
+
+    let mut rest_from = module.make_signature();
+    rest_from.params.push(AbiParam::new(types::I64));
+    rest_from.params.push(AbiParam::new(pointer));
+    rest_from.params.push(AbiParam::new(types::I64));
+    rest_from.returns.push(AbiParam::new(types::I64));
 
     let mut array_extend = module.make_signature();
     array_extend.params.push(AbiParam::new(types::I64));
@@ -624,6 +635,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         property_define: declare(PROPERTY_DEFINE_SYMBOL, &store)?,
         computed_define: declare(COMPUTED_DEFINE_SYMBOL, &computed_store)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
+        rest_from: declare(REST_FROM_SYMBOL, &rest_from)?,
         global_load_optional: declare(GLOBAL_LOAD_OPTIONAL_SYMBOL, &global_load_optional)?,
         relational: declare(RELATIONAL_SYMBOL, &relational)?,
         unary,
@@ -1238,6 +1250,9 @@ impl Backend for Cranelift {
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
+            rest_from: self
+                .module
+                .declare_func_in_func(self.objects.rest_from, &mut context.func),
             global_load_optional: self
                 .module
                 .declare_func_in_func(self.objects.global_load_optional, &mut context.func),
@@ -1409,13 +1424,33 @@ impl Lowering<'_> {
         // `arguments`, built here because this is where `argc` and `argv` are. Only for a
         // function whose body actually named it — the frontend leaves the slot unset otherwise,
         // so nothing else pays an allocation in its prologue.
+        //
+        // An ordinary object, not an array (§10.4.4.6): its own indices, `length`,
+        // `Symbol.iterator`, and `callee` — the closure itself, or a thrower for a strict
+        // function or a non-simple parameter list.
         if let Some(slot) = function.arguments_slot {
+            let strict = self
+                .builder
+                .ins()
+                .iconst(types::I64, i64::from(function.strict_arguments));
+            let call = self.builder.ins().call(
+                self.objects.create_arguments,
+                &[argc, argv, closure, strict],
+            );
+            let built = self.builder.inst_results(call)[0];
+            let variable = self.variable(slot);
+            self.builder.def_var(variable, built);
+        }
+        // A rest parameter — or an implicit derived constructor's forwarded arguments — gathered
+        // straight from `argv` into a fresh `Array`, independent of the `arguments` object.
+        if let Some(rest) = function.rest {
+            let start = self.builder.ins().iconst(types::I64, i64::from(rest.start));
             let call = self
                 .builder
                 .ins()
-                .call(self.objects.create_arguments, &[argc, argv]);
+                .call(self.objects.rest_from, &[argc, argv, start]);
             let built = self.builder.inst_results(call)[0];
-            let variable = self.variable(slot);
+            let variable = self.variable(rest.slot);
             self.builder.def_var(variable, built);
         }
 
@@ -2685,6 +2720,9 @@ impl Jit {
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
+            rest_from: self
+                .module
+                .declare_func_in_func(self.objects.rest_from, &mut context.func),
             global_load_optional: self
                 .module
                 .declare_func_in_func(self.objects.global_load_optional, &mut context.func),

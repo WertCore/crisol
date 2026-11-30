@@ -28,7 +28,7 @@ use std::collections::HashMap;
 
 use crisol_ir::{
     BinaryOp, Block, BlockId, CompareOp, Constant, Function, FunctionId, Instruction, Op,
-    Safepoint, Terminator, Type, UnaryOp, ValueId,
+    RestParameter, Safepoint, Terminator, Type, UnaryOp, ValueId,
 };
 use crisol_value::PropertyKey;
 use oxc_allocator::Allocator;
@@ -3280,6 +3280,17 @@ impl Lowering {
         Some(self.slot("arguments"))
     }
 
+    /// The rest parameter of function `index`: a fresh `Array` of the arguments from `start` on,
+    /// which the prologue builds into a temporary slot (`crisol_rest_from`).
+    fn rest_parameter(&mut self, index: usize, start: usize) -> ValueId {
+        let slot = self.temporary();
+        self.functions[index].rest = Some(RestParameter {
+            slot,
+            start: u32::try_from(start).unwrap_or(u32::MAX),
+        });
+        self.emit(Type::Object(None), Op::Load { slot })
+    }
+
     /// The slot holding `new.target`, declared lazily the first time a body reads it — the same
     /// deal `arguments` gets, so a function that never mentions it keeps its old slot numbering
     /// (D-279). `None` at the top level, where there is no function to own it. An arrow finds the
@@ -5413,41 +5424,7 @@ impl Lowering {
             }
         }
         if let Some(rest) = &params.rest {
-            let arguments_slot = match self.functions[index].arguments_slot {
-                Some(slot) => slot,
-                None => {
-                    let slot = self.temporary();
-                    self.functions[index].arguments_slot = Some(slot);
-                    slot
-                }
-            };
-            let arguments = self.emit(
-                Type::Unknown,
-                Op::Load {
-                    slot: arguments_slot,
-                },
-            );
-            let slice = self.emit(
-                Type::Unknown,
-                Op::PropertyLoad {
-                    object: arguments,
-                    key: PropertyKey::new("slice"),
-                },
-            );
-            #[expect(clippy::cast_precision_loss, reason = "a parameter count is tiny")]
-            let from = self.emit(
-                Type::Number,
-                Op::Const(Constant::Number(params.items.len() as f64)),
-            );
-            let gathered = self.emit(
-                Type::Object(None),
-                Op::Call {
-                    callee: slice,
-                    this_value: arguments,
-                    args: vec![from],
-                },
-            );
-            let gathered = self.propagate(gathered);
+            let gathered = self.rest_parameter(index, params.items.len());
             self.bind_pattern(&rest.rest.argument, gathered, false, rest.rest.span.start);
             self.collect_binding_names(&rest.rest.argument, &mut parameter_names);
         }
@@ -6174,6 +6151,18 @@ impl Lowering {
             // parameter down by one in every function, which broke closures in a way that only
             // showed under GC stress.
             self.binds_arguments.push(index);
+            // A strict function, or one whose parameter list is not simple, gets the unmapped
+            // `arguments` object whose `callee` throws (§10.4.4.6); a sloppy simple one gets
+            // `callee` = itself.
+            let simple = params.rest.is_none()
+                && params.items.iter().all(|param| {
+                    param.initializer.is_none()
+                        && matches!(
+                            param.pattern,
+                            oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                        )
+                });
+            self.functions[index].strict_arguments = self.strict || !simple;
             // Same ownership for `new.target`: this non-arrow function is where one reached from
             // here binds, and an arrow lowered inside it walks out to this (D-279).
             self.binds_new_target.push(index);
@@ -6209,51 +6198,12 @@ impl Lowering {
                 }
             }
         }
-        // A rest parameter (`...rest`) gathers the arguments past the fixed ones into an `Array`.
-        // That is `arguments.slice(fixed)`: the arguments array already exists and `slice` already
-        // builds a real `Array`, so only the binding is new. An ordinary function shares the body's
-        // `arguments`; an arrow has none, so its own argument array is materialised into a fresh
-        // slot (the collector fills it the same way, from the arrow's own `argv`).
+        // A rest parameter (`...rest`) gathers the arguments past the fixed ones into a fresh
+        // `Array`, built by the prologue from the function's own `argc`/`argv` — **not** from the
+        // `arguments` object, which is an ordinary object the program can change (and an arrow
+        // has none of its own).
         if let Some(rest) = &params.rest {
-            let arguments_slot = if binds_this {
-                self.slot("arguments")
-            } else {
-                match self.functions[index].arguments_slot {
-                    Some(slot) => slot,
-                    None => {
-                        let slot = self.temporary();
-                        self.functions[index].arguments_slot = Some(slot);
-                        slot
-                    }
-                }
-            };
-            let arguments = self.emit(
-                Type::Unknown,
-                Op::Load {
-                    slot: arguments_slot,
-                },
-            );
-            let slice = self.emit(
-                Type::Unknown,
-                Op::PropertyLoad {
-                    object: arguments,
-                    key: PropertyKey::new("slice"),
-                },
-            );
-            #[expect(clippy::cast_precision_loss, reason = "a parameter count is tiny")]
-            let from = self.emit(
-                Type::Number,
-                Op::Const(Constant::Number(params.items.len() as f64)),
-            );
-            let gathered = self.emit(
-                Type::Object(None),
-                Op::Call {
-                    callee: slice,
-                    this_value: arguments,
-                    args: vec![from],
-                },
-            );
-            let gathered = self.propagate(gathered);
+            let gathered = self.rest_parameter(index, params.items.len());
             self.bind_pattern(&rest.rest.argument, gathered, false, rest.rest.span.start);
         }
 
@@ -6950,8 +6900,13 @@ impl Lowering {
         self.functions[index].new_target_slot = Some(new_target_slot);
         // The incoming arguments, as the array the prologue builds for any function that names
         // `arguments` — this one does, implicitly.
+        // Gathered by the prologue into a plain internal `Array` — not the `arguments` object,
+        // which the program could observe — exactly as a rest parameter from index 0 would be.
         let arguments_slot = self.declare(" arguments");
-        self.functions[index].arguments_slot = Some(arguments_slot);
+        self.functions[index].rest = Some(RestParameter {
+            slot: arguments_slot,
+            start: 0,
+        });
         // `super(...arguments)`: call the captured parent constructor with the `this` being built,
         // passing on this frame's `new.target` and every argument.
         let super_slot = self.slot(" super");

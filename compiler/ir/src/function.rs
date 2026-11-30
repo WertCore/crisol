@@ -975,6 +975,19 @@ pub struct Function {
     /// the backend has to know which slot to fill, and guessing would bind a plausible wrong
     /// value rather than fail.
     pub arguments_slot: Option<u32>,
+    /// Whether the `arguments` object is the specification's **unmapped** kind with a throwing
+    /// `callee` — a strict function, or one whose parameters are not simple. A sloppy function
+    /// with simple parameters gets `callee` set to itself. (Neither kind aliases the named
+    /// parameters: this engine always builds the unmapped object.)
+    pub strict_arguments: bool,
+    /// A slot filled in the prologue with a fresh `Array` of the arguments from `start` on —
+    /// a rest parameter (`...rest`, `start` = the fixed parameter count), or an implicit derived
+    /// constructor forwarding everything (`start` = 0).
+    ///
+    /// Separate from [`Function::arguments_slot`]: the `arguments` object is an ordinary object
+    /// a program can observe and change, so gathering a rest parameter from it (by calling its
+    /// `slice`) would read whatever the program put there.
+    pub rest: Option<RestParameter>,
     /// The slot holding `new.target`, for a non-arrow function whose body reads it. The backend
     /// fills it from the third incoming argument, exactly as `this_slot` is filled from the
     /// second — `None` when the body never mentions it, so no call pays to bind what it will not
@@ -1000,6 +1013,15 @@ pub struct Function {
     pub values: u32,
 }
 
+/// Where a function's prologue gathers trailing arguments into an `Array` — see [`Function::rest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestParameter {
+    /// The slot that receives the array.
+    pub slot: u32,
+    /// The index of the first argument gathered.
+    pub start: u32,
+}
+
 impl Function {
     /// An empty function with one block that returns `undefined`.
     #[must_use]
@@ -1013,6 +1035,8 @@ impl Function {
             this_slot: None,
             sloppy_this: false,
             arguments_slot: None,
+            strict_arguments: false,
+            rest: None,
             new_target_slot: None,
             captures: Vec::new(),
             entry: BlockId(0),
