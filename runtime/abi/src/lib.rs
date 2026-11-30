@@ -7681,6 +7681,9 @@ extern "C" fn make_error(
     // bag held only in this frame was collected under GC stress before `install_error_cause` read it.
     with_rooted(&[this_value, message, options], || {
         let error = build_error_object(closure, this_value, message);
+        if Value::from_bits(error).is_exception() {
+            return error;
+        }
         if let Some(thrown) = install_error_cause(error, options) {
             return thrown;
         }
@@ -7761,13 +7764,18 @@ fn build_error_object(closure: u64, this_value: u64, message: u64) -> u64 {
                 }
             }
             // **`message` is not enumerable**, which `Object.keys(new Error("x"))` reports and
-            // `JSON.stringify` copies.
+            // `JSON.stringify` copies — but writable and configurable, as `CreateNonEnumerable-
+            // DataPropertyOrThrow` makes it. `? ToString(message)`: a symbol, or a throwing
+            // `toString`, is the constructor's answer.
             if Value::from_bits(message).kind() != crisol_value::Kind::Undefined {
-                let text = to_text(message).unwrap_or_default();
-                let held = new_string(&text);
+                let text = match argument_contents(message) {
+                    Ok(text) => text,
+                    Err(thrown) => return thrown,
+                };
+                let held = text.into_value();
                 with_rooted(&[held], || {
                     with_runtime(|runtime| {
-                        runtime.define_hidden(target, "message", Value::from_bits(held));
+                        runtime.define_linking(target, "message", Value::from_bits(held));
                     });
                 });
             }
@@ -7793,6 +7801,9 @@ extern "C" fn make_aggregate_error(
     let options = unsafe { argument(argc, argv, 2) };
     with_rooted(&[this_value, errors, message, options], || {
         let error = build_error_object(closure, this_value, message);
+        if Value::from_bits(error).is_exception() {
+            return error;
+        }
         if let Some(thrown) = install_error_cause(error, options) {
             return thrown;
         }
@@ -8712,8 +8723,23 @@ extern "C" fn error_to_text(
     if Value::from_bits(this_value).kind() != crisol_value::Kind::Object {
         return raise("Error.prototype.toString requires an object", "TypeError");
     }
-    let name = property_text(this_value, "name").unwrap_or_else(|| "Error".to_owned());
-    let message = property_text(this_value, "message").unwrap_or_default();
+    // `? Get` then `? ToString` for each, `undefined` taking the default: a throwing getter, a
+    // throwing `toString` or a symbol is the answer rather than being read as absent.
+    let read = |key: &str, default: &str| -> Result<String, u64> {
+        let value = with_rooted(&[this_value], || property_of(this_value, key));
+        if Value::from_bits(value).is_undefined() {
+            return Ok(default.to_owned());
+        }
+        with_rooted(&[this_value], || string_argument(value))
+    };
+    let name = match read("name", "Error") {
+        Ok(name) => name,
+        Err(thrown) => return thrown,
+    };
+    let message = match read("message", "") {
+        Ok(message) => message,
+        Err(thrown) => return thrown,
+    };
     // Either being empty takes the separator with it, which is what makes `new Error()`
     // describe itself as `"Error"` rather than as `"Error: "`.
     new_string(&if name.is_empty() {
@@ -28990,7 +29016,8 @@ fn raise(message: &str, kind: &str) -> u64 {
         // only from a Rust local while the second allocates — and under stress that allocation
         // collects it, which is how the message came back unreadable.
         let text = new_string(message);
-        with_runtime(|runtime| runtime.define_hidden(handle, "message", Value::from_bits(text)));
+        // Writable, non-enumerable and configurable, as the error constructors define it.
+        with_runtime(|runtime| runtime.define_linking(handle, "message", Value::from_bits(text)));
     });
     crisol_throw(error)
 }

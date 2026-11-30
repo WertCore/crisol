@@ -17403,6 +17403,24 @@ fn object_statics_follow_the_internal_methods() {
     );
 }
 
+#[test]
+fn error_messages_follow_the_specification() {
+    check(
+        "error-message-coercion-and-descriptor",
+        "var r = []; function c(f) { try { r.push(String(f())); } catch (e) { r.push(e.constructor.name); } } \
+         c(function () { return Error(Symbol()); }); \
+         c(function () { return new RangeError({ toString: function () { throw new SyntaxError(); } }); }); \
+         c(function () { return Error.prototype.toString.call({ message: Symbol() }); }); \
+         c(function () { return Error.prototype.toString.call({ name: Symbol() }); }); \
+         c(function () { return Error.prototype.toString.call({ name: 'N', message: 7 }); }); \
+         var d = Object.getOwnPropertyDescriptor(new Error('m'), 'message'); \
+         r.push([d.writable, d.enumerable, d.configurable].join('/')); \
+         try { null.x; } catch (e) { r.push(Object.getOwnPropertyDescriptor(e, 'message').configurable); } \
+         return r.join();",
+        "TypeError,SyntaxError,TypeError,TypeError,N: 7,true/false/true,true",
+    );
+}
+
 /// **Every acceptance case has its own name.** The name is the scratch directory under the temp
 /// dir, and the cases run in parallel: two sharing one deleted each other's half-linked binary, which
 /// surfaced as an intermittent `ld: cannot open output file` on CI.
