@@ -22,6 +22,7 @@ mod regexp;
 mod statics;
 mod string;
 mod symbol;
+pub mod wtf8;
 
 pub use array::{JsArray, MAX_LENGTH, array_index};
 pub use collections::{JsMap, JsSet};
@@ -37,7 +38,9 @@ pub use date::{
 pub use descriptor::{Entry, PartialDescriptor, Property, Rejected, validate_and_apply};
 pub use error::{ErrorKind, JsError};
 pub use iterator::{AsyncStepIterator, Step, StepIterator, collect, read_step, take};
-pub use json::{Json, ParseError, Source, parse, quote_json_string, sources, stringify};
+pub use json::{
+    Json, ParseError, Source, parse, quote_json_string, quote_json_wtf8, sources, stringify,
+};
 pub use object::{Got, ObjectId, OrdinaryObject, Realm, Setting};
 pub use promise::{Agent, Outcome, PromiseId, Reaction, State};
 pub use proxy::{Proxy, ProxyError, Target, Trap};

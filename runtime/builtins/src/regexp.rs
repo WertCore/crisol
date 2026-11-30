@@ -292,6 +292,65 @@ impl JsRegExp {
         })
     }
 
+    /// Whether a subject must be matched in UTF-16 code units — [`JsRegExp::exec_units`] — rather
+    /// than as `str` by [`JsRegExp::exec`] (D-395).
+    ///
+    /// Two cases: the subject holds a lone surrogate, which a `str` cannot; or the pattern is not
+    /// in Unicode mode and the subject has a supplementary character, which such a pattern sees as
+    /// two units (`/./.exec("𝌆")` matches only the leading surrogate). Every other subject matches
+    /// the same either way, so ASCII and BMP text keep the byte path at the cost of one scan.
+    #[must_use]
+    pub fn wants_units(&self, bytes: &[u8], well_formed: bool) -> bool {
+        !well_formed
+            || (!(self.flags.unicode || self.flags.unicode_sets)
+                && bytes.iter().any(|&byte| byte >= 0xF0))
+    }
+
+    /// [`JsRegExp::exec`] over UTF-16 code units: a Unicode-mode pattern reads them as code points
+    /// (a lone surrogate is one of its own), any other pattern one unit at a time, as the
+    /// specification's two matchers do. **Every offset in the result is a code-unit index.**
+    pub fn exec_units(&mut self, units: &[u16]) -> Option<Captured> {
+        let start = if self.flags.uses_last_index() {
+            self.last_index
+        } else {
+            0
+        };
+        if start > units.len() {
+            if self.flags.uses_last_index() {
+                self.last_index = 0;
+            }
+            return None;
+        }
+        let found = if self.flags.unicode || self.flags.unicode_sets {
+            self.regex.find_from_utf16(units, start).next()
+        } else {
+            self.regex.find_from_ucs2(units, start).next()
+        };
+        let Some(found) = found else {
+            if self.flags.uses_last_index() {
+                self.last_index = 0;
+            }
+            return None;
+        };
+        if self.flags.sticky && found.range.start != start {
+            self.last_index = 0;
+            return None;
+        }
+        if self.flags.uses_last_index() {
+            self.last_index = found.range.end;
+        }
+        Some(Captured {
+            start: found.range.start,
+            end: found.range.end,
+            groups: found
+                .captures
+                .iter()
+                .map(|capture| capture.as_ref().map(|range| (range.start, range.end)))
+                .collect(),
+            named: self.named_of(&found),
+        })
+    }
+
     /// `regexp.test(text)`.
     ///
     /// **`exec` with the result discarded**, so it mutates `lastIndex` exactly as much.

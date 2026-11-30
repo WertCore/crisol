@@ -500,6 +500,79 @@ impl Heap {
         }
     }
 
+    /// Turns `handle` into a string holding WTF-8 `bytes` that encode a lone surrogate (D-395).
+    ///
+    /// **Kept in the byte store, with `text` left empty**, so a well-formed string — every string
+    /// but these — is laid out and read exactly as before, and no cell grows a flag: a string cell
+    /// with no `text` is one of these. The caller guarantees the bytes are canonical WTF-8 that is
+    /// not UTF-8; a well-formed string belongs in [`Heap::make_string`].
+    pub fn make_wtf8_string(&self, handle: GcRef, bytes: &[u8]) -> bool {
+        let mut cells = self.cells.borrow_mut();
+        let Some(cell) = cells.get_mut(handle.slot() as usize) else {
+            return false;
+        };
+        if cell.generation != handle.generation() {
+            return false;
+        }
+        match &mut cell.state {
+            State::Live { object, .. } => {
+                object.text = None;
+                object.bytes = Some(bytes.into());
+                true
+            }
+            State::Free => false,
+        }
+    }
+
+    /// A string cell's contents as WTF-8, and whether they are well-formed (so also UTF-8).
+    ///
+    /// The faithful read: a lone surrogate comes back as itself, where [`Heap::with_text`] has no
+    /// `str` to give. Only meaningful on a cell the value tags call a string — a BigInt keeps its
+    /// digits in the same byte store.
+    pub fn with_wtf8<R>(&self, handle: GcRef, body: impl FnOnce(&[u8], bool) -> R) -> Option<R> {
+        let cells = self.cells.borrow();
+        let cell = cells.get(handle.slot() as usize)?;
+        if cell.generation != handle.generation() {
+            return None;
+        }
+        match &cell.state {
+            State::Live { object, .. } => match (&object.text, &object.bytes) {
+                (Some(text), _) => Some(body(text.as_bytes(), true)),
+                (None, Some(bytes)) => Some(body(bytes, false)),
+                (None, None) => None,
+            },
+            State::Free => None,
+        }
+    }
+
+    /// Whether two string cells hold the same code units, compared where they lie.
+    ///
+    /// Canonical storage (D-395) makes this a byte comparison: a well-formed string never equals
+    /// one with a lone surrogate, and two of either kind are equal exactly when their bytes are.
+    #[must_use]
+    pub fn same_string(&self, left: GcRef, right: GcRef) -> Option<bool> {
+        if left == right {
+            return Some(true);
+        }
+        let cells = self.cells.borrow();
+        let read = |handle: GcRef| -> Option<(&[u8], bool)> {
+            let cell = cells.get(handle.slot() as usize)?;
+            if cell.generation != handle.generation() {
+                return None;
+            }
+            match &cell.state {
+                State::Live { object, .. } => match (&object.text, &object.bytes) {
+                    (Some(text), _) => Some((text.as_bytes(), true)),
+                    (None, Some(bytes)) => Some((bytes, false)),
+                    (None, None) => None,
+                },
+                State::Free => None,
+            }
+        };
+        let (a, b) = (read(left)?, read(right)?);
+        Some(a == b)
+    }
+
     /// The whole byte store of `handle`, if it has one, without copying it out.
     ///
     /// The counterpart of [`Heap::with_text`] for the byte store, and for the same reason: a

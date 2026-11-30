@@ -547,6 +547,34 @@ pub fn quote_json_string(text: &str) -> String {
     out
 }
 
+/// `QuoteJSONString` over WTF-8 (D-395): as [`quote_json_string`], and a lone surrogate — which
+/// well-formed JSON cannot carry raw — written as its `\uXXXX` escape in lowercase hex, which is
+/// what `JSON.stringify("\uD834")` must produce. The output is ASCII-safe there, so plain text.
+#[must_use]
+pub fn quote_json_wtf8(bytes: &[u8]) -> String {
+    if let Some(text) = crate::wtf8::as_utf8(bytes) {
+        return quote_json_string(text);
+    }
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('"');
+    let mut run = String::new();
+    for point in crate::wtf8::code_points(bytes) {
+        match char::from_u32(point) {
+            Some(character) => run.push(character),
+            None => {
+                let quoted = quote_json_string(&run);
+                out.push_str(&quoted[1..quoted.len() - 1]);
+                run.clear();
+                let _ = write!(out, "\\u{point:04x}");
+            }
+        }
+    }
+    let quoted = quote_json_string(&run);
+    out.push_str(&quoted[1..quoted.len() - 1]);
+    out.push('"');
+    out
+}
+
 /// Escapes a string the way `JSON.stringify` does.
 fn write_string(out: &mut String, text: &str) {
     out.push('"');
