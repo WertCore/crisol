@@ -1942,18 +1942,6 @@ fn for_of_is_lazy_and_closes_its_iterator() {
     );
 }
 
-/// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
-/// `[object Iterator]`.
-#[test]
-fn the_iterator_prototype_is_tagged() {
-    check(
-        "iterator-tag",
-        "return [Object.prototype.toString.call(Iterator.prototype), \
-                 Object.prototype.toString.call(Object.create(Iterator.prototype))].join();",
-        "[object Iterator],[object Iterator]",
-    );
-}
-
 /// Array destructuring steps its iterator once per element and closes it when it is left unfinished
 /// (D-393); `for-of` over a Map or Set sees the entries the body adds and deletes.
 #[test]
@@ -2000,6 +1988,24 @@ fn yield_star_delegates_lazily() {
          var it = outer(); it.next(); it.next(); log = []; r.push(JSON.stringify(it.return(7)), log.join()); \
          return r.join(' | ');",
         "start+0+1+2 | inner-fin,outer-fin | 1+2+a+b+3 | {\"value\":7,\"done\":true} | inner-fin,outer-fin",
+    );
+}
+
+/// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
+/// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
+/// the array iterator's own tag uncovers the inherited one.
+#[test]
+fn the_iterator_prototype_is_tagged() {
+    check(
+        "iterator-tag",
+        "var t = Object.prototype.toString; function* g() {} async function* ag() {} \
+         var it = [][Symbol.iterator](); var p = Object.getPrototypeOf(it); \
+         var r = [t.call(Iterator.prototype), t.call(Object.create(Iterator.prototype)), t.call(it), \
+                  t.call(g()), t.call(ag())]; \
+         delete p[Symbol.toStringTag]; r.push(t.call(it)); \
+         return r.join();",
+        "[object Iterator],[object Iterator],[object Array Iterator],[object Generator],\
+         [object AsyncGenerator],[object Iterator]",
     );
 }
 

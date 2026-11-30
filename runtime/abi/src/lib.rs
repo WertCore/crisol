@@ -21636,6 +21636,23 @@ impl Runtime {
                     ITERATOR_PROTOTYPE
                         .with(std::cell::Cell::get)
                         .map(|prototype| (prototype, "Iterator")),
+                )
+                // Each built-in iterator prototype names itself, so the `"Iterator"` inherited above
+                // shows only once an own tag is deleted.
+                .chain(
+                    ARRAY_ITERATOR_PROTOTYPE
+                        .with(std::cell::Cell::get)
+                        .map(|prototype| (prototype, "Array Iterator")),
+                )
+                .chain(
+                    GENERATOR_PROTOTYPE
+                        .with(std::cell::Cell::get)
+                        .map(|prototype| (prototype, "Generator")),
+                )
+                .chain(
+                    ASYNC_GENERATOR_PROTOTYPE
+                        .with(std::cell::Cell::get)
+                        .map(|prototype| (prototype, "AsyncGenerator")),
                 );
             for (object, name) in targets {
                 let text = self.string(name);
@@ -27352,11 +27369,13 @@ fn computed_store<const STRICT: bool>(object: u64, key: u64, value: u64) -> u64 
         if Value::from_bits(object).is_nullish() {
             return nullish_access(object);
         }
-        return match to_property_key(key) {
+        // Rooted across `ToPropertyKey`, which can run user code that allocates: the receiver may be
+        // a heap string and the value any object, both held only in registers here.
+        return with_rooted(&[object, key, value], || match to_property_key(key) {
             Ok(Some(name)) => primitive_store_strict(object, &name, value),
             Ok(None) => Value::UNDEFINED.to_bits(),
             Err(thrown) => thrown,
-        };
+        });
     }
     if handle_of(object).is_none() {
         return nullish_access(object);
