@@ -212,6 +212,7 @@ const SUPER_RESULT_SYMBOL: &str = "crisol_super_result";
 const HIDE_MEMBERS_SYMBOL: &str = "crisol_hide_members";
 const PROPERTY_DEFINE_SYMBOL: &str = "crisol_property_define";
 const PRECOMPILED_DYNAMIC_SYMBOL: &str = "crisol_precompiled_dynamic";
+const ARRAY_INITIALIZE_SYMBOL: &str = "crisol_array_initialize";
 const COMPUTED_DEFINE_SYMBOL: &str = "crisol_computed_define";
 const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
 const REST_FROM_SYMBOL: &str = "crisol_rest_from";
@@ -317,6 +318,8 @@ struct ObjectHelpers<T> {
     property_define: T,
     /// `crisol_precompiled_dynamic(kind, entry, arguments)` — build-time-compiled `Function`/`eval`
     precompiled_dynamic: T,
+    /// `crisol_array_initialize(array, index, value)` — an array literal's element, defined (D-388).
+    array_initialize: T,
     /// `crisol_computed_define(object, key, value)` — an object literal's `{ [k]: v }`
     computed_define: T,
     /// `crisol_create_arguments(argc, argv, callee, strict) -> arguments object`
@@ -638,6 +641,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         property_define: declare(PROPERTY_DEFINE_SYMBOL, &store)?,
         // (kind, entry, arguments) -> value: the computed-store shape.
         precompiled_dynamic: declare(PRECOMPILED_DYNAMIC_SYMBOL, &computed_store)?,
+        array_initialize: declare(ARRAY_INITIALIZE_SYMBOL, &computed_store)?,
         computed_define: declare(COMPUTED_DEFINE_SYMBOL, &computed_store)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
         rest_from: declare(REST_FROM_SYMBOL, &rest_from)?,
@@ -895,6 +899,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         PROPERTY_DEFINE_SYMBOL,
         COMPUTED_DEFINE_SYMBOL,
         PRECOMPILED_DYNAMIC_SYMBOL,
+        ARRAY_INITIALIZE_SYMBOL,
         CREATE_ARGUMENTS_SYMBOL,
         GLOBAL_LOAD_OPTIONAL_SYMBOL,
         RELATIONAL_SYMBOL,
@@ -1310,6 +1315,9 @@ impl Backend for Cranelift {
             precompiled_dynamic: self
                 .module
                 .declare_func_in_func(self.objects.precompiled_dynamic, &mut context.func),
+            array_initialize: self
+                .module
+                .declare_func_in_func(self.objects.array_initialize, &mut context.func),
             computed_define: self
                 .module
                 .declare_func_in_func(self.objects.computed_define, &mut context.func),
@@ -2086,18 +2094,15 @@ impl Lowering<'_> {
                 for (position, element) in elements.iter().enumerate() {
                     let value = self.value(*element);
                     let position = i64::try_from(position).unwrap_or(i64::MAX);
-                    #[expect(
-                        clippy::cast_precision_loss,
-                        reason = "an index this large cannot be reached"
-                    )]
-                    let index = crisol_value::Value::number(position as f64).to_bits();
-                    let index = self.builder.ins().iconst(types::I64, index as i64);
-                    // The result is the exception signal or `undefined`; an element store on a
-                    // freshly made array cannot throw, so it is discarded here rather than
-                    // checked at every element.
+                    let index = self.builder.ins().iconst(types::I64, position);
+                    // **Defined, not assigned** (`CreateDataProperty`, D-388): a literal's element
+                    // is the array's own, whatever accessor `Array.prototype` has at that index —
+                    // the `[[Set]]` this was let an inherited getter swallow the element. A direct
+                    // element write, so it is also cheaper than the store's lookups; it cannot
+                    // throw, and returns nothing to check.
                     self.builder
                         .ins()
-                        .call(self.objects.computed_store, &[array, index, value]);
+                        .call(self.objects.array_initialize, &[array, index, value]);
                 }
                 Some(array)
             }
@@ -2882,6 +2887,9 @@ impl Jit {
             precompiled_dynamic: self
                 .module
                 .declare_func_in_func(self.objects.precompiled_dynamic, &mut context.func),
+            array_initialize: self
+                .module
+                .declare_func_in_func(self.objects.array_initialize, &mut context.func),
             computed_define: self
                 .module
                 .declare_func_in_func(self.objects.computed_define, &mut context.func),

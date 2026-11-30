@@ -1806,18 +1806,6 @@ fn block_declarations_shadow_rather_than_overwrite() {
     );
 }
 
-/// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
-/// `[object Iterator]`.
-#[test]
-fn the_iterator_prototype_is_tagged() {
-    check(
-        "iterator-tag",
-        "return [Object.prototype.toString.call(Iterator.prototype), \
-                 Object.prototype.toString.call(Object.create(Iterator.prototype))].join();",
-        "[object Iterator],[object Iterator]",
-    );
-}
-
 /// A direct `eval` of a literal runs in its caller's scope (D-387): it reads and writes locals,
 /// `arguments` and `this`, a sloppy one's `var`s join the function, a strict one's do not, its
 /// throws reach the caller's handlers, and a replaced `eval` gets the original string.
@@ -1845,6 +1833,34 @@ fn direct_eval_sees_the_callers_scope() {
            try { return eval('1'); } finally { globalThis.eval = real; } }); \
          return r.join();",
         "2,6,5,9,undefined,object,7,2,5,caught 7,SyntaxError,1,3,2,replaced:1",
+    );
+}
+
+/// An array literal defines its elements (D-388): a getter-only accessor `Array.prototype` holds at
+/// an index neither swallows the literal's element nor answers in its place.
+#[test]
+fn array_literals_define_their_elements() {
+    check(
+        "array-literal-defines",
+        "Object.defineProperty(Array.prototype, '0', { get: function () { return false; }, configurable: true }); \
+         var s = [[true].indexOf(true), [true][0], [true].lastIndexOf(true), [true].includes(true), \
+                  [, 1].indexOf(false), [true].at(0)].join(); \
+         delete Array.prototype[0]; \
+         var a = [1, , 3]; \
+         return s + ' ' + [a.length, 1 in a, a[2]].join();",
+        "0,true,0,true,0,true 3,false,3",
+    );
+}
+
+/// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
+/// `[object Iterator]`.
+#[test]
+fn the_iterator_prototype_is_tagged() {
+    check(
+        "iterator-tag",
+        "return [Object.prototype.toString.call(Iterator.prototype), \
+                 Object.prototype.toString.call(Object.create(Iterator.prototype))].join();",
+        "[object Iterator],[object Iterator]",
     );
 }
 

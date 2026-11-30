@@ -26563,6 +26563,27 @@ pub extern "C" fn crisol_create_array(length: u64) -> u64 {
     })
 }
 
+/// Element `index` (a plain integer, not a value) of an array literal `crisol_create_array` just
+/// made — **defined, not assigned** (`CreateDataPropertyOrThrow`, D-388).
+///
+/// A literal's elements are the array's own whatever `Array.prototype` holds at those indices: the
+/// `[[Set]]` this used to be let an inherited getter-only accessor refuse `[true]`'s element, so
+/// `[true][0]` read the getter. A direct write to the element store, with none of a store's lookups
+/// (typed arrays, proxies, setters up the chain), which also makes every literal cheaper to build.
+/// The hole marker writes a hole, as `[1, , 3]` needs.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_array_initialize(array: u64, index: u64, value: u64) -> u64 {
+    if let (Some(handle), Ok(index)) = (handle_of(array), usize::try_from(index)) {
+        with_runtime(|runtime| {
+            runtime
+                .heap
+                .set_element(handle, index, Value::from_bits(value));
+        });
+    }
+    Value::UNDEFINED.to_bits()
+}
+
 /// `object[key]`.
 ///
 /// An index on an array reads an element; anything else is a property, including on an array —

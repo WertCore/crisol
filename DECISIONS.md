@@ -9894,3 +9894,15 @@ build time, but as a separate global-scope unit, so `function f() { var x = 1; r
   back to the run-time compiler.
 - **Cost.** One runtime call and a compare at the call site; no run-time compiler is linked (a literal-only program is
   6.3 MB, as in D-383) and no parse happens at run time.
+
+## D-388
+
+**An array literal defines its elements.** `CreateArray` filled each element with `crisol_computed_store` — a
+`[[Set]]` — so an accessor up the chain took part: with a getter-only `Array.prototype[0]`, `[true]` lost its element
+to the refused write and `[true][0]` answered the getter's `false` (test262's `indexOf`/`lastIndexOf` `-9-b-i-*` cases).
+The specification's `ArrayLiteral` is `CreateDataPropertyOrThrow`.
+
+- Elements are now written by `crisol_array_initialize(array, index, value)`: a direct write into the element store of
+  the array `crisol_create_array` just made, with the index a plain integer. No property lookup, no prototype walk, no
+  typed-array or proxy check — every literal is cheaper to build than before, as well as correct.
+- The hole marker still writes a hole, so `[1, , 3]` keeps its gap (D-282).
