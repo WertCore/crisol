@@ -17421,6 +17421,30 @@ fn error_messages_follow_the_specification() {
     );
 }
 
+#[test]
+fn promise_and_reflect_propagate_abrupt_completions() {
+    check(
+        "promise-reflect-abrupt-and-unwrapped",
+        "var r = []; function c(f) { try { r.push(String(f())); } catch (e) { r.push(e.constructor.name); } } \
+         var bound = function () {}.bind(); \
+         Object.defineProperty(bound, 'prototype', { get: function () { throw new RangeError(); } }); \
+         c(function () { return Reflect.construct(Promise, [function () {}], bound); }); \
+         c(function () { return Reflect.construct(Promise, [], bound); }); \
+         var sentinel = Promise.resolve(); \
+         c(function () { return Promise.try(function () { return sentinel; }) === sentinel; }); \
+         c(function () { return Promise.try(function () { throw 1; }) instanceof Promise; }); \
+         var bad = { toString: function () { throw new SyntaxError(); } }; \
+         c(function () { return Reflect.deleteProperty({}, bad); }); \
+         c(function () { return Reflect.set({}, bad); }); \
+         var o = { k: 1 }, key = { toString: function () { return 'k'; } }; \
+         c(function () { return Reflect.set(o, key, 2) + ':' + o.k; }); \
+         c(function () { return Reflect.deleteProperty(o, key) + ':' + ('k' in o); }); \
+         c(function () { return Reflect.set(Object.freeze({ k: 1 }), 'k', 2); }); \
+         return r.join();",
+        "RangeError,TypeError,true,true,SyntaxError,SyntaxError,true:2,true:false,false",
+    );
+}
+
 /// **Every acceptance case has its own name.** The name is the scratch directory under the temp
 /// dir, and the cases run in parallel: two sharing one deleted each other's half-linked binary, which
 /// surfaced as an intermittent `ld: cannot open output file` on CI.

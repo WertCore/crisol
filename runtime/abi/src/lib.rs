@@ -9966,12 +9966,29 @@ extern "C" fn make_promise(
         if !is_callable(executor) {
             return raise("a promise needs an executor function", "TypeError");
         }
-        let promise = new_promise_object();
+        // An accessor `new_target.prototype` was left unread by the allocation (see
+        // `construct_with`): its getter runs now, after the executor check, and may throw.
+        let read = if own_prototype_slot(new_target).is_some_and(|(_, accessor)| accessor) {
+            let prototype = property_of(new_target, "prototype");
+            if Value::from_bits(prototype).is_exception() {
+                return prototype;
+            }
+            Some(prototype)
+        } else {
+            None
+        };
+        let read = read.unwrap_or(Value::UNDEFINED.to_bits());
+        let promise = with_rooted(&[read], new_promise_object);
         // `OrdinaryCreateFromConstructor(NewTarget, "%Promise.prototype%")`: the receiver `new`
         // allocated carries `new.target.prototype`.
         if let (Some(made), Some(receiver)) = (handle_of(promise), handle_of(this_value)) {
             with_runtime(|runtime| {
-                if let Some(prototype) = runtime.heap.prototype_of(receiver) {
+                let prototype = if Value::from_bits(read).kind() == crisol_value::Kind::Object {
+                    handle_of(read)
+                } else {
+                    runtime.heap.prototype_of(receiver)
+                };
+                if let Some(prototype) = prototype {
                     runtime.heap.set_prototype(made, Some(prototype));
                 }
             });
@@ -10042,8 +10059,9 @@ extern "C" fn promise_resolve(
     }
 }
 
-/// `Promise.try(callback, ...args)` — a capability of `this`, resolved with what `callback` returns or
-/// rejected with what it throws.
+/// `Promise.try(callback, ...args)` — calls `callback`, then `PromiseResolve(this, result)`, so a
+/// promise of `this` it returns comes back as it is rather than wrapped; a throw is rejected into a
+/// fresh capability of `this`.
 extern "C" fn promise_try(
     _closure: u64,
     this_value: u64,
@@ -10057,33 +10075,30 @@ extern "C" fn promise_try(
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
-        let capability = match new_promise_capability(this_value) {
-            Ok(capability) => capability,
-            Err(thrown) => return thrown,
-        };
         // SAFETY: as above.
         let callback = unsafe { argument(argc, argv, 0) };
         let rest: Vec<u64> = (1..argc as usize)
             // SAFETY: as above.
             .map(|position| unsafe { argument(argc, argv, position) })
             .collect();
-        let status = with_rooted(&[capability], || {
-            call_value(callback, Value::UNDEFINED.to_bits(), &rest)
-        });
-        let outcome = if Value::from_bits(status).is_exception() {
-            let reason = crisol_pending_exception();
-            with_rooted(&[capability, reason], || {
-                capability_reject(capability, reason)
-            })
-        } else {
-            with_rooted(&[capability, status], || {
-                capability_resolve(capability, status)
-            })
-        };
-        if Value::from_bits(outcome).is_exception() {
-            return outcome;
+        let status = call_value(callback, Value::UNDEFINED.to_bits(), &rest);
+        if !Value::from_bits(status).is_exception() {
+            return match with_rooted(&[status], || promise_resolve_with(this_value, status)) {
+                Ok(promise) | Err(promise) => promise,
+            };
         }
-        capability_promise(capability)
+        let reason = crisol_pending_exception();
+        with_rooted(&[reason], || {
+            let capability = match new_promise_capability(this_value) {
+                Ok(capability) => capability,
+                Err(thrown) => return thrown,
+            };
+            let outcome = with_rooted(&[capability], || capability_reject(capability, reason));
+            if Value::from_bits(outcome).is_exception() {
+                return outcome;
+            }
+            capability_promise(capability)
+        })
     })
 }
 
@@ -17809,14 +17824,30 @@ extern "C" fn reflect_set(
                 Err(thrown) => thrown,
             };
         }
-        let Some(name) = key_name(key) else {
-            return Value::FALSE.to_bits();
+        // `ToPropertyKey` first, and an abrupt one propagates: the plain path below takes a
+        // primitive key, so an object key is converted here — once — into the key it names.
+        let key = if Value::from_bits(key).kind() == crisol_value::Kind::Object {
+            match to_property_key(key) {
+                Ok(Some(property)) => key_value(&property),
+                Ok(None) => return Value::FALSE.to_bits(),
+                Err(thrown) => return thrown,
+            }
+        } else {
+            key
         };
-        if refuses_assignment(target, &name) {
-            return Value::FALSE.to_bits();
-        }
-        let outcome = crisol_computed_store(target, key, value);
-        boolean(!swallow_exception(outcome)).to_bits()
+        with_rooted(&[key], || {
+            let Some(name) = key_name(key) else {
+                return Value::FALSE.to_bits();
+            };
+            if refuses_assignment(target, &name) {
+                return Value::FALSE.to_bits();
+            }
+            // **The strict store**, so a write refused only once the value is converted — an
+            // array's `length` frozen by the length's own `valueOf` — is reported (as a throw this
+            // turns into `false`) rather than ignored the way a sloppy assignment ignores it.
+            let outcome = crisol_computed_store_strict(target, key, value);
+            boolean(!swallow_exception(outcome)).to_bits()
+        })
     })
 }
 
@@ -17851,7 +17882,18 @@ extern "C" fn reflect_delete_property(
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let key = unsafe { argument(argc, argv, 1) };
-    crisol_delete(target, key)
+    if Value::from_bits(key).kind() != crisol_value::Kind::Object {
+        return crisol_delete(target, key);
+    }
+    // `? ToPropertyKey(key)`: an object key is converted first, and a throw from it propagates.
+    with_rooted(&[target, key], || match to_property_key(key) {
+        Ok(Some(property)) => {
+            let key = key_value(&property);
+            with_rooted(&[key], || crisol_delete(target, key))
+        }
+        Ok(None) => Value::TRUE.to_bits(),
+        Err(thrown) => thrown,
+    })
 }
 
 /// `Reflect.ownKeys(target)` — every own key, strings and symbols, through a proxy's trap.
@@ -24834,9 +24876,33 @@ pub extern "C" fn crisol_construct_this(callee: u64) -> u64 {
 /// That is wrong for a real constructor and right for the only way to reach it here — a
 /// `new` on something that is not a class — and it beats returning nothing at all.
 fn allocate_receiver(callee: u64) -> u64 {
+    allocate_receiver_reading(callee, true)
+}
+
+/// The own `prototype` slot of `callee` — its value and whether it is an accessor — read directly.
+fn own_prototype_slot(callee: u64) -> Option<(Option<Value>, bool)> {
+    let key = PropertyKey::new("prototype");
+    handle_of(callee).and_then(|handle| {
+        with_runtime(|runtime| {
+            let shape = runtime.heap.shape_of(handle)?;
+            let slot = runtime.shapes.borrow().lookup(shape, &key)?;
+            let accessor = runtime.heap.attributes_of(handle, slot.index()).accessor;
+            Some((runtime.heap.get(handle, slot.index()), accessor))
+        })
+    })
+}
+
+/// [`allocate_receiver`], with the choice of whether an accessor `prototype`'s getter runs here.
+/// A built-in that validates its arguments *before* `OrdinaryCreateFromConstructor` (`Promise`
+/// checks its executor first) passes `false` and makes that `[[Get]]` itself, in its own order.
+fn allocate_receiver_reading(callee: u64, run_getter: bool) -> u64 {
+    // The ordinary case, a data property, needs no `[[Get]]`.
+    let own = own_prototype_slot(callee);
+    let accessor = own.is_some_and(|(_, accessor)| accessor);
     // A proxy keeps no `prototype` of its own: `GetPrototypeFromConstructor` reads it with a
-    // `[[Get]]`, which asks the proxy's trap or its target.
-    if proxy_parts(callee).is_some() {
+    // `[[Get]]`, which asks the proxy's trap or its target. So does an accessor `prototype` (a
+    // bound function given one by `defineProperty`), whose getter runs — and may throw.
+    if proxy_parts(callee).is_some() || (accessor && run_getter) {
         let key = "prototype".to_owned();
         // SAFETY: `key` is a live Rust string.
         let prototype = unsafe { crisol_property_load(callee, key.as_ptr(), key.len() as u64) };
@@ -24853,16 +24919,8 @@ fn allocate_receiver(callee: u64) -> u64 {
             object
         });
     }
-    let prototype = {
-        let key = PropertyKey::new("prototype");
-        handle_of(callee).and_then(|handle| {
-            with_runtime(|runtime| {
-                let shape = runtime.heap.shape_of(handle)?;
-                let slot = runtime.shapes.borrow().lookup(shape, &key)?;
-                runtime.heap.get(handle, slot.index())
-            })
-        })
-    };
+    // A deferred accessor leaves the object unlinked: its accessor pair is not a prototype.
+    let prototype = own.and_then(|(value, accessor)| value.filter(|_| !accessor));
 
     with_runtime(|runtime| {
         let shape = runtime.shapes.borrow().root();
@@ -24956,7 +25014,9 @@ unsafe fn construct_with(callee: u64, new_target: u64, argc: u64, argv: *const u
         // time rather than through `with_rooted`, which collects a `Vec` of its own.
         let _callee = handle_of(callee).map(|handle| scope.root(handle));
         let _target = handle_of(new_target).map(|handle| scope.root(handle));
-        let this_value = allocate_receiver(new_target);
+        // `Promise` checks its executor before reading `new_target.prototype`, so an accessor
+        // there is read by `make_promise`, not here.
+        let this_value = allocate_receiver_reading(new_target, callee != promise_intrinsic());
         if Value::from_bits(this_value).is_exception() {
             return this_value;
         }
