@@ -156,6 +156,10 @@ pub struct JsRegExp {
     duplicate_names: Option<GroupNames>,
     /// `regexp.lastIndex` — mutable, and public in JavaScript, so a program may set it.
     last_index: usize,
+    /// A non-Unicode pattern naming a supplementary character (`/𠮷/`, `/\uD842\uDFB7/`). The
+    /// engine reads it as one code point, which a one-unit-at-a-time matcher can never meet, so such
+    /// a pattern keeps code-point matching (D-395).
+    astral: bool,
 }
 
 impl JsRegExp {
@@ -182,6 +186,7 @@ impl JsRegExp {
             flags,
             duplicate_names,
             last_index: 0,
+            astral: !(flags.unicode || flags.unicode_sets) && names_astral(pattern),
         })
     }
 
@@ -302,7 +307,7 @@ impl JsRegExp {
     #[must_use]
     pub fn wants_units(&self, bytes: &[u8], well_formed: bool) -> bool {
         !well_formed
-            || (!(self.flags.unicode || self.flags.unicode_sets)
+            || (!(self.flags.unicode || self.flags.unicode_sets || self.astral)
                 && bytes.iter().any(|&byte| byte >= 0xF0))
     }
 
@@ -321,7 +326,7 @@ impl JsRegExp {
             }
             return None;
         }
-        let found = if self.flags.unicode || self.flags.unicode_sets {
+        let found = if self.flags.unicode || self.flags.unicode_sets || self.astral {
             self.regex.find_from_utf16(units, start).next()
         } else {
             self.regex.find_from_ucs2(units, start).next()
@@ -485,6 +490,23 @@ fn rewrite_duplicate_backreferences(pattern: &str, flags: Flags) -> (String, Opt
         i += 1;
     }
     (out, Some(names))
+}
+
+/// Whether `pattern` names a supplementary character, literally or as a `\uHHHH\uHHHH` pair.
+fn names_astral(pattern: &str) -> bool {
+    if pattern.chars().any(|ch| u32::from(ch) >= 0x1_0000) {
+        return true;
+    }
+    let hex = |at: usize| {
+        pattern
+            .get(at..at + 6)
+            .and_then(|escape| escape.strip_prefix("\\u"))
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+    };
+    pattern.match_indices("\\u").any(|(at, _)| {
+        hex(at).is_some_and(|unit| (0xD800..0xDC00).contains(&unit))
+            && hex(at + 6).is_some_and(|unit| (0xDC00..0xE000).contains(&unit))
+    })
 }
 
 /// The next character boundary at or after `from`, so advancing never splits a code point.
