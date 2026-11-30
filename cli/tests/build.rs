@@ -11660,10 +11660,8 @@ fn the_array_methods_accept_an_array_like() {
     );
 }
 
-/// **A lone surrogate is legal in `fromCodePoint` and cannot be represented here.** JavaScript
-/// strings are UTF-16 and may hold an unpaired surrogate; these are UTF-8. Raising was wrong —
-/// the specification says this succeeds — so it stands in a replacement character, which is a
-/// visible wrong answer rather than an error a program cannot expect.
+/// **A lone surrogate is legal in `fromCodePoint`**, and is kept as one (D-395): it is a string of
+/// one code unit, not a replacement character and not an error.
 #[test]
 fn a_lone_surrogate_does_not_raise() {
     check(
@@ -11681,6 +11679,96 @@ fn a_lone_surrogate_does_not_raise() {
         "code-point-too-big",
         "let r = \"\"; try { String.fromCodePoint(0x110000); } catch (e) { r = e.name; } return r;",
         "RangeError",
+    );
+}
+
+/// **A string can hold a lone surrogate** (D-395): one code unit long, read back by `charCodeAt`
+/// and `codePointAt` as itself, and a leading surrogate meeting a trailing one — by
+/// `fromCharCode`, by `+`, or by `join` — is the one supplementary character they spell, so equal
+/// code units are one string.
+#[test]
+fn a_lone_surrogate_is_a_code_unit_of_its_own() {
+    check(
+        "lone-surrogate-units",
+        "var s = \"\\uD834\"; \
+         return [s.length, s.charCodeAt(0), s.codePointAt(0), \
+                 \"a\\uD800b\".charCodeAt(1), \"a\\uD800b\"[1] === \"\\uD800\", \
+                 `x\\uD800y`.length, new String(\"\\uDC00\").length].join();",
+        "1,55348,55348,55296,true,3,1",
+    );
+    check(
+        "lone-surrogate-pairs-merge",
+        "var p = \"\\uD83D\", q = \"\\uDE00\"; \
+         return [String.fromCharCode(0xD83D, 0xDE00) === \"😀\", p + q === \"😀\", \
+                 (p + q).length, [p, q].join(\"\") === \"😀\", p.concat(q) === \"😀\", \
+                 String.fromCodePoint(0xD83D, 0xDE00) === \"😀\", \"\\uDE00\\uD83D\".repeat(2).length, \
+                 \"😀\".slice(0, 1).charCodeAt(0), \"😀\".slice(0, 1) + \"😀\".slice(1) === \"😀\"].join();",
+        "true,true,2,true,true,true,4,55357,true",
+    );
+    check(
+        "lone-surrogate-iterate-and-split",
+        "var cps = [...\"a\\uD800b\"]; var parts = \"😀\".split(\"\"); \
+         return [cps.length, cps[1].charCodeAt(0), parts.length, parts[0].charCodeAt(0), \
+                 parts[1].charCodeAt(0), \"x\\uD800y\\uD800z\".split(\"\\uD800\").join(\"|\"), \
+                 \"a\\uD800b\".indexOf(\"\\uD800\"), \" \\uD800 \".trim().length, \
+                 \"a\\uD800\".toUpperCase().charCodeAt(1), \"x\".padStart(3, \"😀\").charCodeAt(0)].join();",
+        "3,55296,2,55357,56832,x|y|z,1,1,55296,55357",
+    );
+}
+
+/// **Equality, order and keys see a lone surrogate as itself** (D-395), not as the U+FFFD a
+/// lossy copy would make of it: `"\uD800"` equals only itself, sorts by code unit before
+/// `"\uDC00"`, and is a distinct `Map` key and property key from `"\uD801"` and `"\uFFFD"`.
+#[test]
+fn a_lone_surrogate_compares_and_keys_by_code_unit() {
+    check(
+        "lone-surrogate-compare",
+        "return [\"\\uD800\" === \"\\uD800\", \"\\uD800\" === \"\\uD801\", \"\\uD800\" == \"\\uFFFD\", \
+                 \"\\uD800\" < \"\\uDC00\", \"\\uFF61\" > \"😀\", [\"\\uDC00\", \"\\uD800\"].sort()[0] === \"\\uD800\"].join();",
+        "true,false,false,true,true,true",
+    );
+    check(
+        "lone-surrogate-keys",
+        "var m = new Map(); m.set(\"\\uD800\", 1); m.set(\"\\uD801\", 2); m.set(\"\\uFFFD\", 3); \
+         var o = {}; o[\"\\uD800\"] = \"a\"; o[\"\\uFFFD\"] = \"b\"; var lit = {\"\\uDC00\": \"c\"}; \
+         var keys = Object.keys(o); \
+         return [m.get(\"\\uD800\"), m.get(\"\\uD801\"), m.size, o[\"\\uD800\"], o[\"\\uFFFD\"], keys.length, \
+                 keys[0] === \"\\uD800\", \"\\uD800\" in o, \"\\uD801\" in o, lit[\"\\uDC00\"], \
+                 JSON.stringify(o)].join();",
+        "1,2,3,a,b,2,true,true,false,c,{\"\\ud800\":\"a\",\"�\":\"b\"}",
+    );
+}
+
+/// **The well-formedness methods, JSON and the URI functions see a lone surrogate** (D-395):
+/// `isWellFormed` is false and `toWellFormed` replaces it, `JSON.stringify` escapes it as
+/// `\uXXXX`, and `encodeURIComponent` refuses it with a `URIError` — it has no UTF-8 encoding.
+#[test]
+fn a_lone_surrogate_is_ill_formed_text() {
+    check(
+        "lone-surrogate-well-formed",
+        "var r = \"\"; try { encodeURIComponent(\"\\uD800\"); r = \"no\"; } catch (e) { r = e instanceof URIError; } \
+         return [\"\\uD800\".isWellFormed(), \"a😀\".isWellFormed(), \"a\\uDC00\".toWellFormed() === \"a\\uFFFD\", \
+                 JSON.stringify(\"\\uD800\"), JSON.stringify(\"😀\"), r, encodeURIComponent(\"a b😀\"), \
+                 decodeURIComponent(\"%F0%9F%98%80\") === \"😀\", encodeURI(\"/a?b=c d\")].join();",
+        "false,true,true,\"\\ud800\",\"😀\",true,a%20b%F0%9F%98%80,true,/a?b=c%20d",
+    );
+}
+
+/// **A pattern sees a lone surrogate, and a non-Unicode pattern sees a pair as two units**
+/// (D-395): `/./.exec("𝌆")` matches only the leading surrogate, `/./u` the whole character, and a
+/// `u`-flag `.` matches a lone surrogate on its own. A non-Unicode pattern that itself names a
+/// supplementary character (`/𠮷/`) still finds it.
+#[test]
+fn a_pattern_matches_code_units_where_the_specification_says() {
+    check(
+        "lone-surrogate-regexp",
+        "var u = /./u.exec(\"𝌆\")[0], b = /./.exec(\"𝌆\")[0]; \
+         return [u.length, b.length, b.charCodeAt(0), /\\udf06/.test(\"\\ud834\\udf06\"), \
+                 /\\udf06/u.test(\"\\ud834\\udf06\"), /^.$/su.test(\"\\uD800\"), /^.$/s.test(\"\\u{10300}\"), \
+                 /\\uD800/.exec(\"a\\uD800\").index, /b(c)/.exec(\"abcd\")[1], \
+                 /𠮷/.exec(\"a𠮷\").index, \"𠮷a𠮷\".search(/\\uD842\\uDFB7/), \
+                 \"𠮷a𠮷b\".replace(/𠮷/g, \"-\")].join();",
+        "2,1,55348,true,false,true,false,1,c,1,0,-a-b",
     );
 }
 

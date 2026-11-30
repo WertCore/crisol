@@ -10087,3 +10087,66 @@ closed.
 × 10⁶ as a BigInt, throwing a `TypeError` for a non-date and a `RangeError` for an invalid one, as `toISOString` does.
 Temporal itself is not provided: no `Temporal` global and no `Temporal.Instant` prototype, so code that feature-tests
 `globalThis.Temporal` finds it absent rather than half-present. The method costs one native entry.
+## D-395
+
+**A string can hold a lone UTF-16 surrogate: stored as WTF-8 in the cell's byte store, only when it has one.**
+
+Status: Accepted
+
+A string was Rust UTF-8 text, so `"\uD834"` became U+FFFD at the parser and every builder (`fromCharCode`, `slice` at a
+pair's midpoint, `fromCodePoint`), `"\uD83D" + "\uDE00"` was two replacement characters, `JSON.stringify("\uD834")` printed
+one instead of `"\ud834"`, `isWellFormed` was always true, and a non-Unicode pattern could not match half of a pair.
+
+- **Representation: WTF-8, and only for the strings that need it.** A well-formed string is stored exactly as before, a
+  `str` in the cell's `text`. A string with a lone surrogate keeps WTF-8 bytes (a surrogate is the three bytes `ED A0..BF
+  xx`) in the cell's existing `bytes` field with `text` empty — no new field, no flag, no cell grows; "string cell with no
+  `text`" *is* the flag. `Heap::with_wtf8` reads either kind; `with_text` still hands out `&str`.
+- **Why not an escape into private-use code points.** Mapping U+D800+k to U+10F800+k would keep Rust `String`
+  everywhere, but it collides with real text in that range, and the corpus has 454 String/RegExp/JSON files that use
+  U+10F800–U+10FFFF — the generated property-escape tests build one string holding both the surrogates and that range,
+  so `\p{Co}` and `\P{Script=Common}` would read the two as one character. WTF-8 has no collision at all.
+- **Canonical form.** A surrogate pair is never two three-byte surrogates: every builder (`wtf8::push_code_point`,
+  `wtf8::push` for concatenation, `from_utf16`) merges a trailing surrogate onto a leading one at the join, so WTF-8
+  without a surrogate is UTF-8 and is stored as `text`. Equal code units are equal bytes: `===` (`Heap::same_string`,
+  in place, no copies), `Map`/`Set` keys (`find_entry` compares stored bytes) and `SameValue` stay byte comparisons.
+- **Helpers** (`crisol_builtins::wtf8`): `utf16_len`, `utf16_units`/`extend_units`, `from_utf16`, `push_code_point`,
+  `push`, `cmp_utf16` (code-unit order: a byte compare of the common prefix, then one code point decoded), `to_lossy`,
+  and the parser's escape (`to_escaped`/`from_escaped`). In the runtime, `Contents` (`Text(String)` | `Wtf8(Vec<u8>)`)
+  is the faithful read; `contents_of`, `to_contents`, `argument_contents`/`argument_units`, `coercible_contents`/
+  `coercible_units`, `string_units`, `new_string_units` and `new_string_wtf8` replace the ad-hoc `encode_utf16` /
+  `from_utf16_lossy` pairs. `text_of` stays, documented as lossy (U+FFFD), for the paths that only need text.
+- **Literals.** oxc escapes a literal with a lone surrogate (`lone_surrogates`: U+FFFD + four hex digits). The lowering
+  emits `Constant::EscapedString`; codegen calls the same `crisol_create_string` with the length's top bit set, and the
+  runtime decodes the escape. No new entry point for codegen or the JIT, one bit test for every other literal.
+- **What is faithful.** `+`, template literals, `concat`, `join`, `repeat`, `length`, indexing, `charAt`/`charCodeAt`/
+  `codePointAt`/`at`, `slice`/`substring`/`substr`, `indexOf`/`lastIndexOf`/`includes`/`startsWith`/`endsWith`,
+  `padStart`/`padEnd`, `split` with a string separator, `trim*`, case mapping and `normalize` (per well-formed run),
+  iteration and spread, `String()`/`new String()`, `fromCharCode`/`fromCodePoint`, `isWellFormed`/`toWellFormed`,
+  `JSON.stringify` (`\uXXXX` lowercase), relational comparison and sort, `Map`/`Set` keys, and property keys.
+  `encodeURI`/`encodeURIComponent`/`decodeURI`/`decodeURIComponent` are new, and a lone surrogate is a `URIError`.
+- **Property keys.** Names are `str` through the shape tree and the `(pointer, length)` ABI, so a key with a lone
+  surrogate is spelled U+FDD0 (a noncharacter reserved for internal use) followed by its escape, and `name_value` turns
+  it back into the string wherever a name becomes a value (`Object.keys`, `for-in`, traps, `JSON`). Canonical, so equal
+  strings name one property; it can be confused only with a real name beginning U+FDD0 that also contains U+FFFD
+  followed by a surrogate's hex digits.
+- **RegExp.** `JsRegExp::wants_units` sends a subject to `exec_units` (regress's `utf16` feature) when it holds a lone
+  surrogate, or when the pattern is not Unicode-mode and the subject has a supplementary character — `/./.exec("𝌆")`
+  is the leading surrogate alone, `find_from_ucs2`; Unicode mode uses `find_from_utf16`. Offsets are then code units and
+  `Subject` builds the result from the units. Every other subject keeps the byte path. A non-Unicode pattern that itself
+  names a supplementary character (`/𠮷/`, `/\uD842\uDFB7/`) keeps code-point matching (`find_from_utf16`, or the byte
+  path): regress compiles it to one code point, which a unit-at-a-time matcher never meets.
+- **Cost model.** Memory: none for well-formed strings (same cell, same `Box<str>`); an ill-formed string's bytes are
+  the same length as the U+FFFD text it used to be. Speed: well-formed paths do what they did — concatenation is still
+  `String + &str`, and `===` and `<` got cheaper (compared in place instead of copying both sides out). The checks added
+  to hot paths are a `match` on `Contents` and, for `exec`, one byte scan for `>= 0xF0` on non-Unicode patterns. Only
+  strings that hold a lone surrogate pay the WTF-8 path (a `has_surrogate` scan when one is built).
+- **Deferred.** `replace`/`replaceAll` and `RegExp.prototype[Symbol.replace]`/`[Symbol.split]` still read their subject
+  lossily (U+FFFD), as do `localeCompare`, `String.raw`'s substitutions and number/date formatting inputs; a class
+  member or destructuring key spelled with a lone surrogate in source is not yet routed through the computed path.
+
+Measured (macOS arm64, the default profile, best of five, same machine): a string micro-benchmark over ASCII text —
+20 000 `s + "ab"` plus 200 000 `base + i` 224 → 218 ms; `charAt` every 7th unit of a 1 760-unit string ×200 538 → 340
+ms; 100 000 `indexOf("lazy dog", k)` 726 → 698 ms; 3 000 `split(" ")` 137 → 135 ms; 300 000 `===` on fresh equal
+strings 332 → 249 ms. test262 (local corpus, scripts built and run one by one): `built-ins/String` 1200 → 1208 of 1223,
+`built-ins/JSON/stringify` 63 → 64 of 66, `built-ins/RegExp` outside `property-escapes/generated` 1211 → 1224 of 1410,
+and a 39-file sample of `property-escapes/generated` 34 → 36; no case that passed before fails now.
