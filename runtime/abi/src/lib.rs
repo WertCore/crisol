@@ -21161,7 +21161,14 @@ impl Runtime {
                     self.global_object(globals, name)
                         .map(|object| (object, name))
                 })
-                .chain(promise_prototype.map(|prototype| (prototype, "Promise")));
+                .chain(promise_prototype.map(|prototype| (prototype, "Promise")))
+                // `%Iterator.prototype%[@@toStringTag]` is "Iterator", so an iterator whose own
+                // prototype's tag was removed still reads `[object Iterator]`.
+                .chain(
+                    ITERATOR_PROTOTYPE
+                        .with(std::cell::Cell::get)
+                        .map(|prototype| (prototype, "Iterator")),
+                );
             for (object, name) in targets {
                 let text = self.string(name);
                 self.define_keyed(object, &key, text);

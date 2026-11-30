@@ -1806,6 +1806,18 @@ fn block_declarations_shadow_rather_than_overwrite() {
     );
 }
 
+/// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
+/// `[object Iterator]`.
+#[test]
+fn the_iterator_prototype_is_tagged() {
+    check(
+        "iterator-tag",
+        "return [Object.prototype.toString.call(Iterator.prototype), \
+                 Object.prototype.toString.call(Object.create(Iterator.prototype))].join();",
+        "[object Iterator],[object Iterator]",
+    );
+}
+
 /// `Promise.allKeyed`/`allSettledKeyed` settle to a null-prototype object over the input's own
 /// enumerable keys (symbols included), and reject for a non-object.
 #[test]
