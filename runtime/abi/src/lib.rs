@@ -19218,6 +19218,21 @@ fn array_set_length(
     count: usize,
     descriptor: &crisol_builtins::PartialDescriptor,
 ) -> Result<bool, u64> {
+    // The value is converted **before** the current length is read, as `ArraySetLength` orders it:
+    // `ToUint32` and then `ToNumber` — two conversions, so a `valueOf` runs twice — and a
+    // conversion that froze or resized the array is then seen (D-397).
+    let converted = match descriptor.value {
+        Some(given) => {
+            let new_length = to_uint32(coerce_number(given.to_bits())?);
+            let number_length = coerce_number(given.to_bits())?;
+            if f64::from(new_length) != number_length {
+                return Err(raise("invalid array length", "RangeError"));
+            }
+            Some(new_length)
+        }
+        None => None,
+    };
+    let count = with_runtime(|runtime| runtime.heap.element_count(handle)).unwrap_or(count);
     let old_length = indexed_length(target).unwrap_or(count);
     let writable_now = !own_flag(target, FIXED_LENGTH);
     let current = crisol_builtins::Property::Data {
@@ -19231,7 +19246,7 @@ fn array_set_length(
             runtime.define_hidden(handle, FIXED_LENGTH, Value::number(1.0));
         });
     };
-    let Some(given) = descriptor.value else {
+    let Some(new_length) = converted else {
         // No value: only the attributes, validated as for any non-configurable data property.
         return Ok(
             match validate_descriptor(Some(&current), descriptor, true) {
@@ -19245,13 +19260,6 @@ fn array_set_length(
             },
         );
     };
-    // `ToUint32` and then `ToNumber` — two conversions, as the specification makes them, so a
-    // `valueOf` runs twice.
-    let new_length = to_uint32(coerce_number(given.to_bits())?);
-    let number_length = coerce_number(given.to_bits())?;
-    if f64::from(new_length) != number_length {
-        return Err(raise("invalid array length", "RangeError"));
-    }
     let new_length = new_length as usize;
     let mut wanted = descriptor.clone();
     wanted.value = Some(Value::number(index_as_f64(new_length)));
@@ -24136,7 +24144,24 @@ unsafe fn property_store<const STRICT: bool>(
                 "cannot assign to the read-only length of an array".into()
             });
         }
-        let wanted = to_number(value);
+        // `ArraySetLength`: `ToUint32` and then `ToNumber` of the value — two conversions, so an
+        // object's `valueOf` runs twice (D-397); a number converts without calling anything.
+        let wanted = if let Some(number) = Value::from_bits(value).as_number() {
+            number
+        } else {
+            let first = match with_rooted(&[object, value], || coerce_number(value)) {
+                Ok(number) => number,
+                Err(thrown) => return thrown,
+            };
+            let second = match with_rooted(&[object, value], || coerce_number(value)) {
+                Ok(number) => number,
+                Err(thrown) => return thrown,
+            };
+            if f64::from(to_uint32(first)) != second {
+                return raise("invalid array length", "RangeError");
+            }
+            second
+        };
         // **Above 2^32-1 is a `RangeError`**, which is the specification's rule and also the
         // only thing standing between `[].length = 4294967297` and an attempt to materialise
         // four billion elements. That attempt was a crash, not an error a test could report.
@@ -24146,6 +24171,12 @@ unsafe fn property_store<const STRICT: bool>(
             || wanted.fract() != 0.0
         {
             return raise("invalid array length", "RangeError");
+        }
+        // A conversion can run code that froze the length meanwhile.
+        if own_flag(object, FIXED_LENGTH) {
+            return refused::<STRICT>(|| {
+                "cannot assign to the read-only length of an array".into()
+            });
         }
         {
             #[expect(
@@ -24196,7 +24227,7 @@ unsafe fn property_store<const STRICT: bool>(
         /// A proxy up the chain, asked through its `set` trap with this receiver.
         Proxy(GcRef),
         /// A non-writable data property on a prototype, which an assignment may not shadow
-        /// (`OrdinarySet` step 2.a). Only strict code asks; sloppy code keeps its old walk.
+        /// (`OrdinarySet` step 2.a) — refused in sloppy code too, silently (D-397).
         ReadOnly,
     }
 
@@ -24215,7 +24246,7 @@ unsafe fn property_store<const STRICT: bool>(
                 && !runtime.heap.is_deleted(object, slot.index())
             {
                 let attributes = runtime.heap.attributes_of(object, slot.index());
-                if STRICT && object != handle && !attributes.accessor && !attributes.writable {
+                if object != handle && !attributes.accessor && !attributes.writable {
                     return Write::ReadOnly;
                 }
                 return attributes
@@ -25923,7 +25954,7 @@ fn symbol_property_store_with<const STRICT: bool>(
                 && !runtime.heap.is_deleted(step, slot.index())
             {
                 let attributes = runtime.heap.attributes_of(step, slot.index());
-                if STRICT && step != handle && !attributes.accessor && !attributes.writable {
+                if step != handle && !attributes.accessor && !attributes.writable {
                     inherited_read_only = true;
                     return None;
                 }

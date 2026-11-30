@@ -10156,3 +10156,16 @@ with the marker (`well_formed_key_name`, in `key_of` and `key_name`), and every 
 alias one holding a lone surrogate. A string-literal key beginning with U+FDD0 takes the computed path in the frontend
 (as one with a lone surrogate already did), so literal, computed and destructured access spell it the same way. Raw
 paths that never meet such a key from source (JSON member names, built-in names) are unchanged.
+
+## D-397
+
+**Array `length` converts like `ArraySetLength`, and an inherited non-writable property refuses sloppy assignment.**
+
+- `a.length = v` and `Object.defineProperty(a, "length", { value: v })` convert `v` with `ToUint32` and then `ToNumber`
+  — two conversions, so an object's `valueOf` runs twice — and read the current length and its writability only
+  after converting, so a conversion that froze the array is seen. The assignment converted with a non-coercing
+  `ToNumber` (an object became `NaN`, a `RangeError`); a number still converts with no call.
+- `OrdinarySet` step 2.a — a non-writable data property found up the chain refuses the write — now applies in sloppy
+  code too, silently (D-385 had kept sloppy code shadowing it). Assigning `toString` on an object whose prototype
+  froze it no longer creates an own property, as the specification's "override mistake" requires.
+

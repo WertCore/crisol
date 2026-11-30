@@ -2067,6 +2067,29 @@ fn ill_formed_key_spelling_is_injective() {
     );
 }
 
+/// An array's `length` converts an object value twice (`ToUint32`, `ToNumber`) and sees a
+/// conversion that froze it; an inherited non-writable property refuses an assignment in sloppy
+/// code too, silently (D-397).
+#[test]
+fn length_conversion_and_inherited_read_only() {
+    check(
+        "length-conversion-inherited-read-only",
+        "var r = []; \
+         var x = []; x.length = { valueOf: function () { return 2; } }; r.push(x.length); \
+         var calls = 0, arr = [1, 2]; \
+         var len = { valueOf: function () { calls++; \
+           if (calls !== 1) Object.defineProperty(arr, 'length', { writable: false }); return arr.length; } }; \
+         try { Object.defineProperty(arr, 'length', { value: len, writable: true }); r.push('no'); } \
+         catch (e) { r.push(e.constructor.name, calls); } \
+         Object.defineProperty(Object.prototype, 'prop', { value: 1001, writable: false, configurable: true }); \
+         var j = {}; j.prop = 5; r.push(j.prop, j.hasOwnProperty('prop')); \
+         (function () { 'use strict'; try { j.prop = 6; r.push('no'); } catch (e) { r.push(e.constructor.name); } })(); \
+         delete Object.prototype.prop; \
+         return r.join();",
+        "2,TypeError,2,1001,false,TypeError",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.
