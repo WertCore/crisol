@@ -628,6 +628,27 @@ pub enum Op {
         /// The setter, or `undefined` when there is none.
         setter: ValueId,
     },
+    /// Reads parameter `index` of a function whose `arguments` object is **mapped** (D-399): the
+    /// object's own index property while the index is still mapped, the object's private parameter
+    /// store once it is not (or when the argument never arrived). Only a function
+    /// [`Function::mapped_parameters`] marks reads its parameters this way; every other function
+    /// keeps them in slots.
+    ParamGet {
+        /// The function's own mapped `arguments` object.
+        arguments: ValueId,
+        /// Which parameter, by position.
+        index: u32,
+    },
+    /// Writes parameter `index` of a mapped-`arguments` function — see [`Op::ParamGet`]. A write
+    /// while the index is mapped is seen as `arguments[index]`.
+    ParamSet {
+        /// The function's own mapped `arguments` object.
+        arguments: ValueId,
+        /// Which parameter, by position.
+        index: u32,
+        /// What to write.
+        value: ValueId,
+    },
     /// Sets `object`'s `[[Prototype]]`. `class B extends A` links `B.prototype` to `A.prototype`
     /// and `B` to `A`, which is what makes an instance inherit the parent's methods and a static
     /// call reach the parent's statics.
@@ -857,6 +878,10 @@ impl Op {
             } => vec![*entry, *arguments],
             Self::ComputedDefine { object, key, value } => vec![*object, *key, *value],
             Self::SetPrototype { object, prototype } => vec![*object, *prototype],
+            Self::ParamGet { arguments, .. } => vec![*arguments],
+            Self::ParamSet {
+                arguments, value, ..
+            } => vec![*arguments, *value],
             Self::NameClosure {
                 closure,
                 name,
@@ -1052,9 +1077,15 @@ pub struct Function {
     pub arguments_slot: Option<u32>,
     /// Whether the `arguments` object is the specification's **unmapped** kind with a throwing
     /// `callee` — a strict function, or one whose parameters are not simple. A sloppy function
-    /// with simple parameters gets `callee` set to itself. (Neither kind aliases the named
-    /// parameters: this engine always builds the unmapped object.)
+    /// with simple parameters gets `callee` set to itself.
     pub strict_arguments: bool,
+    /// How many parameters the `arguments` object **maps** (D-399) — non-zero only for a sloppy,
+    /// plain function with a simple parameter list whose body names `arguments` and holds no nested
+    /// function. Such a function reads and writes its parameters through [`Op::ParamGet`] and
+    /// [`Op::ParamSet`], so `arguments[0] = 1` changes `a` and `a = 1` changes `arguments[0]`.
+    /// Zero everywhere else: those functions keep their parameters in slots and get the unmapped
+    /// object, exactly as before.
+    pub mapped_parameters: u32,
     /// A slot filled in the prologue with a fresh `Array` of the arguments from `start` on —
     /// a rest parameter (`...rest`, `start` = the fixed parameter count), or an implicit derived
     /// constructor forwarding everything (`start` = 0).
@@ -1111,6 +1142,7 @@ impl Function {
             sloppy_this: false,
             arguments_slot: None,
             strict_arguments: false,
+            mapped_parameters: 0,
             rest: None,
             new_target_slot: None,
             captures: Vec::new(),

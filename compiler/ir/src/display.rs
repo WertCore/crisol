@@ -27,6 +27,10 @@ impl fmt::Display for Function {
             let slots: Vec<String> = self.captures.iter().map(|s| format!("${s}")).collect();
             write!(f, " captures [{}]", slots.join(", "))?;
         }
+        if self.mapped_parameters != 0 {
+            // A mapped `arguments` object (D-399): the parameters live on it, not in their slots.
+            write!(f, " mapped-arguments {}", self.mapped_parameters)?;
+        }
         writeln!(f, " {{")?;
         for (raw, block) in self.blocks.iter().enumerate() {
             let id = BlockId(u32::try_from(raw).unwrap_or(u32::MAX));
@@ -201,6 +205,12 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         Op::SetPrototype { object, prototype } => {
             write!(f, "set-prototype {object} <- {prototype}")
         }
+        Op::ParamGet { arguments, index } => write!(f, "param-get {arguments}#{index}"),
+        Op::ParamSet {
+            arguments,
+            index,
+            value,
+        } => write!(f, "param-set {arguments}#{index} = {value}"),
         Op::NameClosure {
             closure,
             name,

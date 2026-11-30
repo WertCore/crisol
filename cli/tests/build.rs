@@ -9772,6 +9772,65 @@ fn arguments_callee_depends_on_strictness() {
     );
 }
 
+/// **A sloppy function's `arguments` is mapped to its parameters** (D-399): a write to either is
+/// seen through the other until `delete`, an accessor or `writable: false` ends the mapping, which
+/// leaves the parameter holding its last value. A parameter past the arguments passed is never
+/// mapped, and none of it moves `length`. Strict functions, and (conservatively) functions holding a
+/// nested function or arrow, keep the unmapped object.
+#[test]
+fn sloppy_arguments_are_mapped_to_the_parameters() {
+    check(
+        "arguments-mapped-define",
+        "function f(a, b) { arguments[0] = 5; var r1 = a; a = 7; var r2 = arguments[0]; \
+         Object.defineProperty(arguments, \"1\", { value: 10 }); var r3 = b; \
+         Object.defineProperty(arguments, \"1\", { value: 11, writable: false }); var r4 = b; \
+         b = 12; var r5 = arguments[1]; return [r1, r2, r3, r4, r5].join(); } \
+         var getter = function () { return 9; }; \
+         function g(a) { Object.defineProperty(arguments, \"0\", { get: getter }); \
+         var r1 = arguments[0]; var r2 = a; a = 5; return [r1, r2, arguments[0], a].join(); } \
+         function h(a) { a = 2; Object.defineProperty(arguments, \"0\", { writable: false }); \
+         var r1 = arguments[0]; a = 3; return [r1, arguments[0], a].join(); } \
+         function r(a) { Reflect.defineProperty(arguments, \"0\", { value: 4 }); var r1 = a; \
+         a++; a += 10; return [r1, arguments[0], typeof a].join(); } \
+         return [f(1, 2), g(1), h(1), r(1)].join(\"|\");",
+        "5,7,10,11,11|9,1,9,5|2,2,3|4,15,number",
+    );
+    check(
+        "arguments-mapped-delete-and-beyond",
+        "function d(a) { delete arguments[0]; a = 3; var r1 = String(arguments[0]); \
+         arguments[0] = 4; return [r1, a, arguments[0]].join(); } \
+         function b2(a, b) { b = 3; var r1 = String(arguments[1]); arguments[1] = 9; \
+         return [r1, arguments.length, b, arguments[1]].join(); } \
+         function n(a, b) { a = 1; b = 2; arguments[0] = 3; return arguments.length + \":\" + a; } \
+         function fz(a) { Object.freeze(arguments); a = 2; return [arguments[0], a].join(); } \
+         function sl(a) { Object.seal(arguments); a = 2; return [arguments[0], a].join(); } \
+         return [d(1), b2(1), n(), n(5), fz(1), sl(1)].join(\"|\");",
+        "undefined,3,4|undefined,1,3,9|0:1|1:3|1,2|2,2",
+    );
+    check(
+        "arguments-mapped-shapes-and-rebinding",
+        "function v(a) { var a; arguments[0] = 2; var r1 = a; var a = 4; \
+         return [r1, arguments[0]].join(); } \
+         function s(a, b) { arguments.x = 1; delete arguments.callee; arguments.callee = 0; \
+         delete arguments.length; arguments.length = 2; arguments[1] = 8; a = 6; \
+         return [a, b, arguments[0], Object.keys(arguments).join(\"\")].join(); } \
+         function o(a) { var kept = arguments; arguments = 0; a = 3; \
+         return [kept[0], arguments].join(); } \
+         return [v(1), s(1, 2), o(1)].join(\"|\");",
+        "2,4|6,8,6,01xcalleelength|3,0",
+    );
+    check(
+        "arguments-unmapped-strict-and-closures",
+        "function st(a) { \"use strict\"; arguments[0] = 2; return a; } \
+         function ar(a) { var g = () => { arguments[0] = 9; }; g(); return a; } \
+         function cl(a) { function inner() { return 0; } arguments[0] = 9; return a + inner(); } \
+         function df(a = 0) { arguments[0] = 9; return a; } \
+         function up(a) { a = 4; return arguments[0]; } \
+         return [st(1), ar(1), cl(1), df(1), up(1)].join();",
+        "1,1,1,1,4",
+    );
+}
+
 /// **A rest parameter is gathered from the call, not from `arguments`** — a real `Array` that
 /// replacing `Array.prototype.slice` cannot reach — and an arrow's rest works the same way.
 #[test]
@@ -9796,14 +9855,16 @@ fn rest_parameters_do_not_go_through_arguments() {
     );
 }
 
-/// A copy, so writing to `arguments` does not reach the named parameter. A real engine aliases
-/// them outside strict mode; this does not, and the difference is asserted rather than assumed.
+/// **Outside strict mode `arguments` aliases the named parameters** (D-399); in strict code it is a
+/// copy, so writing to it does not reach them. (See `sloppy_arguments_are_mapped_to_the_parameters`.)
 #[test]
-fn arguments_does_not_alias_its_parameters() {
+fn arguments_aliases_its_parameters_only_in_sloppy_code() {
     check(
         "arguments-no-alias",
-        "let f = function (a) { arguments[0] = 9; return a; }; return f(1);",
-        "1",
+        "let f = function (a) { arguments[0] = 9; return a; }; \
+         let s = function (a) { \"use strict\"; arguments[0] = 9; return a; }; \
+         return f(1) + \":\" + s(1);",
+        "9:1",
     );
 }
 

@@ -608,6 +608,86 @@ fn arity_of(params: &oxc_ast::ast::FormalParameters<'_>) -> u32 {
     u32::try_from(count).unwrap_or(0)
 }
 
+/// Whether a sloppy plain function with these parameters and this body gets a **mapped** `arguments`
+/// object (D-399) — the caller has already checked it is sloppy and not an arrow, generator, async
+/// function or class member.
+///
+/// Conservative on purpose. The parameter list must be simple (identifiers only, no defaults, no
+/// rest), non-empty and free of duplicates, and must not name `arguments`; the body must name
+/// `arguments`, must not declare it, and must hold **no nested function, arrow or class** and no
+/// direct `eval` call — so no closure can capture a parameter's slot, which a mapped function no
+/// longer keeps its parameters in. A function failing any of these keeps the unmapped object and its
+/// parameters in slots, exactly as before.
+fn maps_arguments(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    body: &oxc_ast::ast::FunctionBody<'_>,
+) -> bool {
+    use oxc_ast_visit::Visit;
+
+    #[derive(Default)]
+    struct Scan {
+        mentions: bool,
+        refuses: bool,
+    }
+    impl<'a> Visit<'a> for Scan {
+        fn visit_identifier_reference(
+            &mut self,
+            identifier: &oxc_ast::ast::IdentifierReference<'a>,
+        ) {
+            if identifier.name == "arguments" {
+                self.mentions = true;
+            }
+        }
+        fn visit_binding_identifier(&mut self, identifier: &oxc_ast::ast::BindingIdentifier<'a>) {
+            if identifier.name == "arguments" {
+                self.refuses = true;
+            }
+        }
+        fn visit_function(
+            &mut self,
+            _function: &oxc_ast::ast::Function<'a>,
+            _flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+            self.refuses = true;
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            self.refuses = true;
+        }
+        fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {
+            self.refuses = true;
+        }
+        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+            if matches!(&call.callee, Expression::Identifier(callee) if callee.name == "eval") {
+                self.refuses = true;
+            }
+            oxc_ast_visit::walk::walk_call_expression(self, call);
+        }
+    }
+
+    if params.rest.is_some() || params.items.is_empty() {
+        return false;
+    }
+    let mut names: Vec<&str> = Vec::with_capacity(params.items.len());
+    for param in &params.items {
+        let (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) =
+            (&param.pattern, &param.initializer)
+        else {
+            return false;
+        };
+        let name = identifier.name.as_str();
+        if name == "arguments" || names.contains(&name) {
+            return false;
+        }
+        names.push(name);
+    }
+    let mut scan = Scan::default();
+    scan.visit_function_body(body);
+    scan.mentions && !scan.refuses
+}
+
 /// If `expression` is an anonymous function or an arrow — the values ECMAScript NamedEvaluation names
 /// from the binding or property they are assigned to — its `.length`, so the inferred name can be
 /// stamped onto it (D-298). A *named* function expression keeps its own name, so it is not one.
@@ -879,6 +959,20 @@ struct Lowering {
     /// (not per-scope) so a nested function in the module sees the same imports; cleared between
     /// modules.
     module_imports: HashMap<String, ModuleImport>,
+    /// The functions whose `arguments` object is **mapped** (D-399), by index into `functions`:
+    /// their parameters are read and written through it ([`Op::ParamGet`]/[`Op::ParamSet`]) rather
+    /// than through their slots. Absent for every other function, which is almost all of them.
+    mapped: HashMap<usize, MappedParameters>,
+}
+
+/// Where a mapped-`arguments` function's parameters live (D-399).
+struct MappedParameters {
+    /// A private slot holding the function's own `arguments` object — a copy, so a sloppy
+    /// `arguments = …` cannot redirect the parameters, which stay bound to the original object.
+    arguments: u32,
+    /// The parameter slots, by position. A read or write of one of these becomes a
+    /// [`Op::ParamGet`]/[`Op::ParamSet`] at that position.
+    slots: Vec<u32>,
 }
 
 /// What a local name bound by an `import` refers to in another module (D-294).
@@ -968,6 +1062,7 @@ impl Lowering {
             unsupported: Vec::new(),
             module_index: None,
             module_imports: HashMap::new(),
+            mapped: HashMap::new(),
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
         // global object in a script. Binding it here means a top-level arrow captures it
@@ -3904,6 +3999,17 @@ impl Lowering {
     /// Every read of a local goes through here, so a shared variable cannot be read directly by
     /// some path that forgot — which would produce a stale value rather than a failure.
     fn read(&mut self, slot: u32) -> ValueId {
+        // A parameter of a mapped-`arguments` function lives on the `arguments` object (D-399).
+        if let Some((arguments, index)) = self.mapped_parameter(slot) {
+            let object = self.emit(Type::Object(None), Op::Load { slot: arguments });
+            return self.emit(
+                Type::Unknown,
+                Op::ParamGet {
+                    arguments: object,
+                    index,
+                },
+            );
+        }
         // A generator local is a property of the generator object (`this`), read fresh each time so
         // a value stored before a suspension is seen after it.
         if let Some(key) = self.gen_local_key(slot) {
@@ -3946,6 +4052,15 @@ impl Lowering {
     /// Writes a variable, through its cell when it has one, or onto the generator object when it is
     /// a generator local.
     fn write(&mut self, slot: u32, value: ValueId) {
+        if let Some((arguments, index)) = self.mapped_parameter(slot) {
+            let object = self.emit(Type::Object(None), Op::Load { slot: arguments });
+            self.emit_effect(Op::ParamSet {
+                arguments: object,
+                index,
+                value,
+            });
+            return;
+        }
         if let Some(key) = self.gen_local_key(slot) {
             let this_slot = self.this_slot();
             let this = self.emit(Type::Unknown, Op::Load { slot: this_slot });
@@ -3987,6 +4102,15 @@ impl Lowering {
             return;
         }
         self.emit_effect(Op::Store { slot, value });
+    }
+
+    /// When `slot` is a parameter of the current function and that function's `arguments` object is
+    /// mapped (D-399): the slot holding the object, and the parameter's position. `None` otherwise —
+    /// one map lookup that misses for every function but the mapped few.
+    fn mapped_parameter(&self, slot: u32) -> Option<(u32, u32)> {
+        let mapped = self.mapped.get(&self.scope().function)?;
+        let index = mapped.slots.iter().position(|known| *known == slot)?;
+        Some((mapped.arguments, u32::try_from(index).ok()?))
     }
 
     /// The hidden key a slot's value lives under on the generator object, or `None` when the slot is
@@ -7346,16 +7470,24 @@ impl Lowering {
             self.binds_new_target.push(index);
         }
 
+        // Whether this function gets the **mapped** `arguments` object (D-399): a sloppy plain
+        // function (not a class constructor) whose simple parameters and body pass `maps_arguments`.
+        let maps = binds_this
+            && !self.strict
+            && constructor_fields.is_empty()
+            && !returns_this
+            && body.is_some_and(|body| maps_arguments(params, body));
         let mut parameter_slots = Vec::with_capacity(params.items.len());
         let mut shared_parameters = Vec::new();
         for param in &params.items {
             match (&param.pattern, &param.initializer) {
                 // A plain parameter with no default: its slot *is* the binding, and the incoming
                 // argument lands there directly. `declare`, not `slot`: a parameter shadows an
-                // outer binding.
+                // outer binding. A mapped function's parameter never needs a cell — it holds no
+                // closure that could share it, whatever the by-name escape pass guessed.
                 (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) => {
                     let slot = self.declare(identifier.name.as_str());
-                    if self.shared.contains(identifier.name.as_str()) {
+                    if self.shared.contains(identifier.name.as_str()) && !maps {
                         shared_parameters.push(slot);
                     }
                     parameter_slots.push(slot);
@@ -7392,6 +7524,33 @@ impl Lowering {
             let arrived = self.emit(Type::Unknown, Op::Load { slot });
             self.make_cell(slot);
             self.write(slot, arrived);
+        }
+
+        // A sloppy plain function with simple parameters whose body names `arguments` gets the
+        // **mapped** object (D-399): its parameters live on it from here on. Bound now rather than
+        // at the first mention, so the object exists before any parameter is read, and copied into
+        // a private slot so a sloppy `arguments = …` cannot move the parameters with it.
+        if maps && let Some(arguments_slot) = self.bind_arguments() {
+            let object = self.emit(
+                Type::Object(None),
+                Op::Load {
+                    slot: arguments_slot,
+                },
+            );
+            let arguments = self.temporary();
+            self.emit_effect(Op::Store {
+                slot: arguments,
+                value: object,
+            });
+            self.functions[index].mapped_parameters =
+                u32::try_from(parameter_slots.len()).unwrap_or(u32::MAX);
+            self.mapped.insert(
+                index,
+                MappedParameters {
+                    arguments,
+                    slots: parameter_slots.clone(),
+                },
+            );
         }
 
         // A constructor's instance-field initialisers run before the user's body in a base class

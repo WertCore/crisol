@@ -150,6 +150,8 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_apply",
     "crisol_object_spread",
     "crisol_create_arguments",
+    "crisol_param_get",
+    "crisol_param_set",
     "crisol_rest_from",
     "crisol_global_load_optional",
     "crisol_relational",
@@ -19099,7 +19101,24 @@ fn pin_key_symbol(key: &PropertyKey) {
 ///
 /// `Ok(false)` is a refusal (`DefinePropertyOrThrow` turns it into the `TypeError`);
 /// `Err` is an abrupt completion — only a length's `valueOf` can produce one.
+///
+/// **Every ordinary define of a still-mapped index of a mapped `arguments` object** — by
+/// `Object.defineProperty`, `Reflect.defineProperty`, `Object.defineProperties` or any internal
+/// `DefinePropertyOrThrow` — takes the arguments exotic object's path here (D-399); every other
+/// object pays one internal-slot read to find out it is not one.
 fn ordinary_define_own_property(
+    target: u64,
+    property: &PropertyKey,
+    descriptor: &crisol_builtins::PartialDescriptor,
+) -> Result<bool, u64> {
+    if let Some(index) = mapped_argument_index(target, property) {
+        return define_mapped_argument(target, property, descriptor, index);
+    }
+    ordinary_define_own_property_unmapped(target, property, descriptor)
+}
+
+/// [`ordinary_define_own_property`] with no arguments-object mapping to consider.
+fn ordinary_define_own_property_unmapped(
     target: u64,
     property: &PropertyKey,
     descriptor: &crisol_builtins::PartialDescriptor,
@@ -21116,6 +21135,11 @@ fn set_integrity_level(object: u64, frozen: bool) -> Result<bool, u64> {
         }
     }
     if proxy_parts(object).is_none() {
+        if frozen {
+            // The bulk path bypasses `[[DefineOwnProperty]]`, so a mapped `arguments` object's
+            // indices are unmapped here, as making each non-writable would (D-399).
+            unmap_all_arguments(object);
+        }
         prevent_extensions(object);
         restrict_own_properties(object, !frozen);
         return Ok(true);
@@ -29059,6 +29083,26 @@ pub extern "C" fn crisol_delete(object: u64, key: u64) -> u64 {
             proxy_delete(target, handler, &name)
         });
     }
+    // The arguments exotic object's `[[Delete]]` (§10.4.4.5, D-399): deleting a still-mapped index
+    // ends its mapping, and the parameter keeps the value it had.
+    if is_mapped_arguments(handle)
+        && let Some(name) = key_of(Value::from_bits(key))
+        && let Some(index) = mapped_argument_index(object, &name)
+    {
+        let current = mapped_argument_value(object, index);
+        let removed = with_rooted(&[object, key, current.to_bits()], || {
+            ordinary_delete(object, handle, key)
+        });
+        if removed == Value::TRUE.to_bits() {
+            unmap_argument(object, index, current);
+        }
+        return removed;
+    }
+    ordinary_delete(object, handle, key)
+}
+
+/// [`crisol_delete`] on an object that is not a proxy, with no arguments-object mapping to consider.
+fn ordinary_delete(object: u64, handle: GcRef, key: u64) -> u64 {
     let key_value = Value::from_bits(key);
 
     // An element is removed by leaving a hole in its place. An index reaches here spelled as text too — `delete o["0"]`, which is
@@ -35275,11 +35319,13 @@ pub extern "C" fn crisol_array_extend(array: u64, value: u64, spread: u64) -> u6
 /// `length` that does not follow later index writes (writable, configurable, not enumerable),
 /// `Symbol.iterator` = `%Array.prototype.values%`, and `callee`: the function itself for a
 /// sloppy function with simple parameters, or the `%ThrowTypeError%` accessor pair otherwise
-/// (`strict` non-zero).
+/// (`mode` 1).
 ///
-/// **Always the unmapped kind.** A sloppy function's mapped object would alias its indices to
-/// the named parameters (`arguments[0] = 1` changing `a`); this engine does not, and each index
-/// holds a *copy* of what the caller passed.
+/// **`mode` `2 + n` builds the mapped kind** (§10.4.4.7, `CreateMappedArgumentsObject`, D-399) for
+/// a function whose `n` parameters the frontend reads through [`crisol_param_get`] and writes
+/// through [`crisol_param_set`]. It is the same object with a parameter store in its internal
+/// slots — see `MAPPED_ARGUMENTS_MARKER`. Mode 0 is the sloppy unmapped object, whose indices
+/// hold copies of what the caller passed.
 ///
 /// # Safety
 ///
@@ -35290,8 +35336,10 @@ pub unsafe extern "C" fn crisol_create_arguments(
     argc: u64,
     argv: *const u64,
     callee: u64,
-    strict: u64,
+    mode: u64,
 ) -> u64 {
+    let strict = mode == 1;
+    let mapped = mode.saturating_sub(2);
     let given: Vec<u64> = (0..argc as usize)
         // SAFETY: the caller guarantees `argc` readable values at `argv`.
         .map(|position| unsafe { argument(argc, argv, position) })
@@ -35301,7 +35349,11 @@ pub unsafe extern "C" fn crisol_create_arguments(
     let mut live = given.clone();
     live.push(callee);
     with_rooted(&live, || {
-        let object = crisol_create_object();
+        let object = if mode >= 2 {
+            create_mapped_arguments_object(mapped)
+        } else {
+            crisol_create_object()
+        };
         with_rooted(&[object], || {
             let define = |key: &PropertyKey, descriptor: crisol_builtins::PartialDescriptor| {
                 let _ = ordinary_define_own_property(object, key, &descriptor);
@@ -35325,7 +35377,7 @@ pub unsafe extern "C" fn crisol_create_arguments(
                 define(&key, data(values.to_value().to_bits(), false));
             }
             let callee_key = PropertyKey::new("callee");
-            if strict == 0 {
+            if !strict {
                 define(&callee_key, data(callee, false));
             } else if let Some(thrower) = THROW_TYPE_ERROR.with(std::cell::Cell::get) {
                 define(
@@ -35343,10 +35395,263 @@ pub unsafe extern "C" fn crisol_create_arguments(
                 with_runtime(|runtime| {
                     runtime.define_hidden(handle, ARGUMENTS_BRAND, Value::number(1.0));
                 });
+                if mode >= 2 {
+                    start_mapping(handle, mapped, argc);
+                }
             }
             object
         })
     })
+}
+
+/// What internal slot zero holds on a **mapped** `arguments` object (D-399).
+///
+/// `EMPTY` because no other occupant of that slot is: a function's index is a number, a proxy's
+/// marker `null`, a promise's `true`, a collection iterator's `false`, a backing array's forward
+/// link `undefined` or an object. So asking whether an object is a mapped `arguments` object — which
+/// every ordinary `[[DefineOwnProperty]]` and `[[Delete]]` does — is one slot read and one compare.
+///
+/// The rest of the internal slots are the `[[ParameterMap]]` and the parameters' own storage:
+/// [`MAPPED_SHAPE_SLOT`], then a pair per parameter `i` from [`MAPPED_FIRST_SLOT`] — its value
+/// (`EMPTY` while the index is mapped, when the object's own property `"i"` *is* the parameter) and
+/// the property slot `"i"` occupies under the cached shape.
+const MAPPED_ARGUMENTS_MARKER: Value = Value::EMPTY;
+/// The index of the shape the cached property slots were read under, or `undefined` before the
+/// first read. A different shape (a property added, one revived after a `delete`) re-reads them.
+const MAPPED_SHAPE_SLOT: u32 = 1;
+/// Parameter `i`'s value is internal slot `MAPPED_FIRST_SLOT + 2i`; its cached property slot the next.
+const MAPPED_FIRST_SLOT: u32 = 2;
+
+/// The internal slot holding parameter `index`'s value (or `EMPTY` while it is mapped).
+fn mapped_value_slot(index: u32) -> u32 {
+    MAPPED_FIRST_SLOT.saturating_add(index.saturating_mul(2))
+}
+
+/// An empty ordinary object with room for a mapped `arguments` object's `n` parameters, its
+/// internal slots not yet marked — the indices are defined first, as on the unmapped object, and
+/// [`start_mapping`] marks it after, so those defines take the ordinary path.
+fn create_mapped_arguments_object(parameters: u64) -> u64 {
+    let parameters = usize::try_from(parameters).unwrap_or(0);
+    with_runtime(|runtime| {
+        let shape = runtime.shapes.borrow().root();
+        let scope = runtime.heap.scope();
+        let object = scope.alloc_with_internals(shape, 0, 2 + 2 * parameters);
+        runtime.inherit_from_object(object.handle());
+        object.to_value().to_bits()
+    })
+}
+
+/// Marks `handle` as a mapped `arguments` object over `parameters` parameters, `argc` of which
+/// arrived: those are mapped, and the rest (never mapped, §10.4.4.7 step 17) start `undefined`.
+fn start_mapping(handle: GcRef, parameters: u64, argc: u64) {
+    let Ok(parameters) = u32::try_from(parameters) else {
+        return;
+    };
+    with_runtime(|runtime| {
+        for index in 0..parameters {
+            let value = if u64::from(index) < argc {
+                Value::EMPTY
+            } else {
+                Value::UNDEFINED
+            };
+            runtime
+                .heap
+                .set_internal(handle, mapped_value_slot(index), value);
+        }
+        runtime
+            .heap
+            .set_internal(handle, 0, MAPPED_ARGUMENTS_MARKER);
+    });
+}
+
+/// Whether `handle` is a mapped `arguments` object.
+fn is_mapped_arguments(handle: GcRef) -> bool {
+    with_runtime(|runtime| runtime.heap.internal(handle, 0) == Some(MAPPED_ARGUMENTS_MARKER))
+}
+
+/// The property slot index `index` (still mapped) occupies on `handle`, read from the cache when the
+/// object's shape is the one it was read under and re-read for every mapped index when it is not.
+fn mapped_property_slot(runtime: &Runtime, handle: GcRef, index: u32) -> Option<u32> {
+    let shape = runtime.heap.shape_of(handle)?;
+    let current = Value::number(f64::from(shape.index()));
+    let cached = mapped_value_slot(index) + 1;
+    if runtime.heap.internal(handle, MAPPED_SHAPE_SLOT) == Some(current)
+        && let Some(slot) = runtime
+            .heap
+            .internal(handle, cached)
+            .and_then(Value::as_number)
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "written below from a u32 slot index"
+        )]
+        return Some(slot as u32);
+    }
+    let shapes = runtime.shapes.borrow();
+    let mut position = 0_u32;
+    while let Some(stored) = runtime.heap.internal(handle, mapped_value_slot(position)) {
+        let slot = if stored.is_empty() {
+            shapes
+                .lookup(shape, &PropertyKey::new(&position.to_string()))
+                .map_or(Value::UNDEFINED, |slot| {
+                    Value::number(f64::from(slot.index()))
+                })
+        } else {
+            Value::UNDEFINED
+        };
+        runtime
+            .heap
+            .set_internal(handle, mapped_value_slot(position) + 1, slot);
+        position += 1;
+    }
+    runtime
+        .heap
+        .set_internal(handle, MAPPED_SHAPE_SLOT, current);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "written just above from a u32 slot index"
+    )]
+    runtime
+        .heap
+        .internal(handle, cached)
+        .and_then(Value::as_number)
+        .map(|slot| slot as u32)
+}
+
+/// Reads parameter `index` of a mapped-`arguments` function (`Op::ParamGet`, D-399): the object's
+/// own property `"index"` while the index is mapped — which is what makes `arguments[0] = 1` visible
+/// as `a` — and the parameter's own storage once it is not. Allocates nothing, so it cannot collect.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_param_get(arguments: u64, index: u64) -> u64 {
+    let Some(handle) = handle_of(arguments) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let Ok(index) = u32::try_from(index) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    with_runtime(|runtime| {
+        let stored = runtime.heap.internal(handle, mapped_value_slot(index))?;
+        if !stored.is_empty() {
+            return Some(stored);
+        }
+        let slot = mapped_property_slot(runtime, handle, index)?;
+        runtime.heap.get(handle, slot)
+    })
+    .unwrap_or(Value::UNDEFINED)
+    .to_bits()
+}
+
+/// Writes parameter `index` of a mapped-`arguments` function (`Op::ParamSet`, D-399) — through to
+/// `arguments[index]` while the index is mapped (a mapped index is always a writable data property:
+/// anything else unmaps it), into the parameter's own storage once it is not.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_param_set(arguments: u64, index: u64, value: u64) -> u64 {
+    let (Some(handle), Ok(index)) = (handle_of(arguments), u32::try_from(index)) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let value = Value::from_bits(value);
+    with_runtime(|runtime| {
+        let Some(stored) = runtime.heap.internal(handle, mapped_value_slot(index)) else {
+            return;
+        };
+        if !stored.is_empty() {
+            runtime
+                .heap
+                .set_internal(handle, mapped_value_slot(index), value);
+        } else if let Some(slot) = mapped_property_slot(runtime, handle, index) {
+            runtime.heap.set(handle, slot, value);
+        }
+    });
+    Value::UNDEFINED.to_bits()
+}
+
+/// The parameter position `key` names on `object` when `object` is a mapped `arguments` object and
+/// that index is **still mapped** (D-399); `None` for every other object after one internal-slot
+/// read.
+fn mapped_argument_index(object: u64, key: &PropertyKey) -> Option<u32> {
+    let handle = handle_of(object)?;
+    if key.is_symbol() || !is_mapped_arguments(handle) {
+        return None;
+    }
+    let index = u32::try_from(canonical_index(key.as_str())?).ok()?;
+    let stored = with_runtime(|runtime| runtime.heap.internal(handle, mapped_value_slot(index)))?;
+    stored.is_empty().then_some(index)
+}
+
+/// Ends the mapping of `index`: the parameter keeps `value` in its own storage from now on.
+fn unmap_argument(object: u64, index: u32, value: Value) {
+    if let Some(handle) = handle_of(object) {
+        with_runtime(|runtime| {
+            runtime
+                .heap
+                .set_internal(handle, mapped_value_slot(index), value);
+        });
+    }
+}
+
+/// The current value of a still-mapped index — the parameter's value.
+fn mapped_argument_value(object: u64, index: u32) -> Value {
+    Value::from_bits(crisol_param_get(object, u64::from(index)))
+}
+
+/// The arguments exotic object's `[[DefineOwnProperty]]` for an index that is still mapped
+/// (§10.4.4.2, D-399). The ordinary define runs on the object's own property — which is the
+/// parameter's storage while mapped, so a data descriptor's `value` reaches the parameter with no copy
+/// — and then an accessor, or a `writable: false`, ends the mapping with the parameter keeping the
+/// value it had (the accessor's case) or the one just defined.
+fn define_mapped_argument(
+    target: u64,
+    property: &PropertyKey,
+    descriptor: &crisol_builtins::PartialDescriptor,
+    index: u32,
+) -> Result<bool, u64> {
+    let current = mapped_argument_value(target, index);
+    let accessor = descriptor.get.is_some() || descriptor.set.is_some();
+    let mut wanted = descriptor.clone();
+    // Step 3: a data descriptor freezing the index without a value keeps the mapped value — which the
+    // ordinary define would keep anyway, since that value is the property's; spelled out as the
+    // specification does.
+    if !accessor && wanted.value.is_none() && wanted.writable == Some(false) {
+        wanted.value = Some(current);
+    }
+    let allowed = with_rooted(&[target, current.to_bits()], || {
+        ordinary_define_own_property_unmapped(target, property, &wanted)
+    })?;
+    if !allowed {
+        return Ok(false);
+    }
+    if accessor {
+        unmap_argument(target, index, current);
+    } else if wanted.writable == Some(false) {
+        let now = own_property_keyed(target, property).map_or(current, |(_, value)| value);
+        unmap_argument(target, index, now);
+    }
+    Ok(true)
+}
+
+/// `SetIntegrityLevel(frozen)` on a mapped `arguments` object makes every index non-writable, which
+/// ends every mapping (§10.4.4.2 step 5.b.ii, D-399): each parameter keeps its current value.
+fn unmap_all_arguments(object: u64) {
+    let Some(handle) = handle_of(object) else {
+        return;
+    };
+    if !is_mapped_arguments(handle) {
+        return;
+    }
+    let mut index = 0_u32;
+    while let Some(stored) =
+        with_runtime(|runtime| runtime.heap.internal(handle, mapped_value_slot(index)))
+    {
+        if stored.is_empty() {
+            let value = mapped_argument_value(object, index);
+            unmap_argument(object, index, value);
+        }
+        index += 1;
+    }
 }
 
 /// A rest parameter: a fresh `Array` of the arguments from `start` on — empty when fewer

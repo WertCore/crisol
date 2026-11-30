@@ -10169,3 +10169,45 @@ paths that never meet such a key from source (JSON member names, built-in names)
   code too, silently (D-385 had kept sloppy code shadowing it). Assigning `toString` on an object whose prototype
   froze it no longer creates an own property, as the specification's "override mistake" requires.
 
+## D-399
+
+**A sloppy function's `arguments` is mapped to its parameters (`CreateMappedArgumentsObject`), for the functions that can be mapped cheaply.**
+
+- **Eligibility, decided in lowering** (`maps_arguments`). A function is mapped only if it is sloppy, a plain function
+  (not an arrow, generator, async function, class member or class constructor), has a simple parameter list (identifiers
+  only, no defaults, rest or patterns) of at least one parameter with no duplicate names and none named `arguments`, and
+  its body names `arguments`, does not declare it, and holds no nested function, arrow or class and no direct `eval`
+  call — so nothing can capture a parameter's slot. Every other function lowers exactly as before. Conservative on
+  purpose: a sloppy function holding a closure, or one with duplicate parameter names, keeps the unmapped object.
+- **Storage.** While index `i` is mapped, parameter `i`'s value *is* the `arguments` object's own data property `"i"` —
+  the ordinary `[[Get]]`, `[[Set]]`, `[[GetOwnProperty]]` and enumeration need nothing new. The object is allocated
+  with internal slots: slot 0 holds `EMPTY` (the mark — no other object kind puts it there), slot 1 the shape index the
+  cached property slots were read under, and a pair per parameter: its value (`EMPTY` while mapped) and the property
+  slot `"i"` occupies. An unmapped index, and every index at or past `argc` (never mapped), keeps its value in its pair.
+  A changed shape (a property added, one revived after `delete`) re-reads the cached slots once.
+- **Ops.** `Op::ParamGet { arguments, index }` and `Op::ParamSet { arguments, index, value }` (`crisol_param_get` /
+  `crisol_param_set`); `index` is a constant. The frontend routes every `read`/`write` of a mapped function's parameter
+  slot through them, against a private copy of the `arguments` object taken right after the prologue (so a sloppy
+  `arguments = …` does not move the parameters). `Function::mapped_parameters` widens `crisol_create_arguments`'s last
+  operand into a mode: 0 sloppy unmapped, 1 strict, `2 + n` mapped over `n` parameters. Neither op allocates, so
+  neither is a safepoint.
+- **Hooks** (§10.4.4.2/§10.4.4.5), taken only for an object carrying the mark: `ordinary_define_own_property` of a
+  still-mapped index (every `defineProperty`/`Reflect.defineProperty`/`defineProperties`/`DefinePropertyOrThrow`
+  route) runs the ordinary define, then an accessor descriptor unmaps with the value the parameter had and
+  `writable: false` unmaps with the value now defined (a `writable: false` with no `value` keeps the mapped value);
+  `crisol_delete` of a still-mapped index unmaps it with its last value when the delete succeeds; `Object.freeze`'s
+  bulk path unmaps every index first (seal keeps the mapping, as it changes no writability). `[[Set]]` needs nothing.
+- **Cost model.** An unmapped function's IR, prologue and code are unchanged (same `crisol_create_arguments` call with
+  a constant). A mapped function pays one runtime call per parameter access — an internal-slot read, and while mapped a
+  cached-slot read under one shape compare; no allocation, no key formatting. Every other object pays one internal-slot
+  compare per ordinary define or (non-proxy) delete — the mark is checked before any key parsing.
+- **Deferred.** Mapping for sloppy functions holding closures (their parameters would need cells that alias the
+  object) and for duplicate parameter names (only the last occurrence maps). `eval` in such a function keeps it unmapped.
+
+Measured: test262 (local corpus, scripts built and run one by one) — the 172 `built-ins` cases that write, delete or
+define on `arguments` or are `Object/defineProperty|defineProperties|getOwnPropertyDescriptor` cases naming it: 166 →
+172; all of `built-ins/Object/defineProperty`: 1123 → 1129 of 1131 (the two left
+are not about `arguments`); no case that passed before fails now. A 3 000 000-iteration loop reading and writing a
+parameter (default profile, three runs each, noisy machine): mapped 3.3–3.4 s against 4.0–4.1 s for the same function
+unmapped before this change, and an unmapped twin 3.6–4.8 s against 4.0–4.2 s — the per-iteration `+` runtime calls
+dominate, and the parameter call does not show.

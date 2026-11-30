@@ -218,6 +218,9 @@ const PRECOMPILED_DYNAMIC_SYMBOL: &str = "crisol_precompiled_dynamic";
 const ARRAY_INITIALIZE_SYMBOL: &str = "crisol_array_initialize";
 const COMPUTED_DEFINE_SYMBOL: &str = "crisol_computed_define";
 const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
+// A mapped-`arguments` function's parameter reads and writes (D-399).
+const PARAM_GET_SYMBOL: &str = "crisol_param_get";
+const PARAM_SET_SYMBOL: &str = "crisol_param_set";
 const REST_FROM_SYMBOL: &str = "crisol_rest_from";
 const GLOBAL_LOAD_OPTIONAL_SYMBOL: &str = "crisol_global_load_optional";
 const RELATIONAL_SYMBOL: &str = "crisol_relational";
@@ -337,8 +340,13 @@ struct ObjectHelpers<T> {
     array_initialize: T,
     /// `crisol_computed_define(object, key, value)` — an object literal's `{ [k]: v }`
     computed_define: T,
-    /// `crisol_create_arguments(argc, argv, callee, strict) -> arguments object`
+    /// `crisol_create_arguments(argc, argv, callee, mode) -> arguments object` — `mode` 0 sloppy
+    /// unmapped, 1 strict (throwing `callee`), `2 + n` mapped over `n` parameters (D-399)
     create_arguments: T,
+    /// `crisol_param_get(arguments, index) -> value` — a mapped function's parameter read
+    param_get: T,
+    /// `crisol_param_set(arguments, index, value)` — a mapped function's parameter write
+    param_set: T,
     /// `crisol_rest_from(argc, argv, start) -> array` — a rest parameter
     rest_from: T,
     /// `crisol_global_load_optional(name, length) -> value or undefined`
@@ -676,6 +684,9 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         array_initialize: declare(ARRAY_INITIALIZE_SYMBOL, &computed_store)?,
         computed_define: declare(COMPUTED_DEFINE_SYMBOL, &computed_store)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
+        // (arguments, index) -> value and (arguments, index, value): the computed load/store shapes.
+        param_get: declare(PARAM_GET_SYMBOL, &computed_load)?,
+        param_set: declare(PARAM_SET_SYMBOL, &computed_store)?,
         rest_from: declare(REST_FROM_SYMBOL, &rest_from)?,
         global_load_optional: declare(GLOBAL_LOAD_OPTIONAL_SYMBOL, &global_load_optional)?,
         relational: declare(RELATIONAL_SYMBOL, &relational)?,
@@ -942,6 +953,8 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         ARRAY_INITIALIZE_SYMBOL,
         REST_FROM_SYMBOL,
         CREATE_ARGUMENTS_SYMBOL,
+        PARAM_GET_SYMBOL,
+        PARAM_SET_SYMBOL,
         GLOBAL_LOAD_OPTIONAL_SYMBOL,
         RELATIONAL_SYMBOL,
         PROPERTY_STORE_STRICT_SYMBOL,
@@ -1378,6 +1391,12 @@ impl Backend for Cranelift {
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
+            param_get: self
+                .module
+                .declare_func_in_func(self.objects.param_get, &mut context.func),
+            param_set: self
+                .module
+                .declare_func_in_func(self.objects.param_set, &mut context.func),
             rest_from: self
                 .module
                 .declare_func_in_func(self.objects.rest_from, &mut context.func),
@@ -1575,15 +1594,23 @@ impl Lowering<'_> {
         // An ordinary object, not an array (§10.4.4.6): its own indices, `length`,
         // `Symbol.iterator`, and `callee` — the closure itself, or a thrower for a strict
         // function or a non-simple parameter list.
+        //
+        // `mode` 0 is the sloppy unmapped object, 1 the strict one, and `2 + n` the **mapped** one over
+        // the first `n` parameters (D-399) — a constant, so an unmapped function's prologue is the
+        // call it always was.
         if let Some(slot) = function.arguments_slot {
-            let strict = self
+            let mode = if function.strict_arguments {
+                1
+            } else if function.mapped_parameters != 0 {
+                2 + i64::from(function.mapped_parameters)
+            } else {
+                0
+            };
+            let mode = self.builder.ins().iconst(types::I64, mode);
+            let call = self
                 .builder
                 .ins()
-                .iconst(types::I64, i64::from(function.strict_arguments));
-            let call = self.builder.ins().call(
-                self.objects.create_arguments,
-                &[argc, argv, closure, strict],
-            );
+                .call(self.objects.create_arguments, &[argc, argv, closure, mode]);
             let built = self.builder.inst_results(call)[0];
             let variable = self.variable(slot);
             self.builder.def_var(variable, built);
@@ -2298,6 +2325,28 @@ impl Lowering<'_> {
                 };
                 let call = self.builder.ins().call(helper, &[object, key]);
                 Some(self.builder.inst_results(call)[0])
+            }
+            Op::ParamGet { arguments, index } => {
+                let arguments = self.value(*arguments);
+                let index = self.builder.ins().iconst(types::I64, i64::from(*index));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.param_get, &[arguments, index]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::ParamSet {
+                arguments,
+                index,
+                value,
+            } => {
+                let arguments = self.value(*arguments);
+                let index = self.builder.ins().iconst(types::I64, i64::from(*index));
+                let value = self.value(*value);
+                self.builder
+                    .ins()
+                    .call(self.objects.param_set, &[arguments, index, value]);
+                None
             }
             Op::SetPrototype { object, prototype } => {
                 let object = self.value(*object);
@@ -3046,6 +3095,12 @@ impl Jit {
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
+            param_get: self
+                .module
+                .declare_func_in_func(self.objects.param_get, &mut context.func),
+            param_set: self
+                .module
+                .declare_func_in_func(self.objects.param_set, &mut context.func),
             rest_from: self
                 .module
                 .declare_func_in_func(self.objects.rest_from, &mut context.func),

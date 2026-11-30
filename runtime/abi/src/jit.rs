@@ -122,6 +122,8 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_array_initialize,
         crisol_rest_from,
         crisol_create_arguments,
+        crisol_param_get,
+        crisol_param_set,
         crisol_global_load_optional,
         crisol_relational,
         crisol_property_store_strict,
