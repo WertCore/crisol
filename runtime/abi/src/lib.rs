@@ -7244,8 +7244,10 @@ extern "C" fn async_gen_next(
     })
 }
 
-/// `%AsyncGeneratorPrototype%.return(value)` — finishes it and answers a promise for
-/// `{ value, done: true }`. The abrupt form (no `finally`), as the sync `return` is.
+/// `%AsyncGeneratorPrototype%.return(value)` — a promise for the generator's result once it has
+/// returned. A generator suspended at a `yield` is resumed **as a `return value` there** (D-394), as
+/// the sync `return` is (D-392), so its `finally` blocks run — awaiting, yielding or throwing as
+/// they would; one not started, or finished, has none to run and settles `{ value, done: true }`.
 extern "C" fn async_gen_return(
     _closure: u64,
     this_value: u64,
@@ -7258,6 +7260,23 @@ extern "C" fn async_gen_return(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
+    let done = is_truthy(Value::from_bits(property_of(this_value, GEN_DONE)));
+    let started = Value::from_bits(property_of(this_value, GEN_STATE))
+        .as_number()
+        .is_some_and(|state| state != 0.0);
+    if started && !done {
+        return with_rooted(&[this_value, value], || {
+            let promise = new_promise_object();
+            with_rooted(&[promise], || {
+                // The flag is read at the resume point, which the drive reaches synchronously;
+                // it is cleared before anything later can resume the body again.
+                set_generator_returning(this_value, value, true);
+                async_gen_drive(this_value, promise, value);
+                set_generator_returning(this_value, Value::UNDEFINED.to_bits(), false);
+            });
+            promise
+        });
+    }
     set_generator_done(this_value);
     with_rooted(&[this_value, value], || {
         let promise = new_promise_object();
@@ -28473,15 +28492,23 @@ pub extern "C" fn crisol_iterate_step(record: u64, index: u64) -> u64 {
     })
 }
 
-/// `IteratorClose` for a `for-of` left early (D-392): calls the iterator's `return`, if it has one.
-/// For a throw completion (`suppress`), nothing `return` does — throwing, answering a non-object —
-/// replaces the exception already in flight. An array walk has nothing to close.
+/// `IteratorClose` for a `for-of` left early (D-392): calls the iterator's `return`, if it has one,
+/// and answers what it returned (a `for await` awaits that, D-394). For a throw completion
+/// (`suppress`), nothing `return` does — throwing, answering a non-object — replaces the exception
+/// already in flight. `record` is an iteration record or, for `for await`, the iterator itself; an
+/// array walk has nothing to close.
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_iterate_close(record: u64, suppress: u64) -> u64 {
     let suppress = suppress != 0;
-    let Some((iterator, _)) = iteration_record(record) else {
-        return Value::UNDEFINED.to_bits();
+    let iterator = match iteration_record(record) {
+        Some((iterator, _)) => iterator,
+        None if elements_of(record).is_none()
+            && Value::from_bits(record).kind() == crisol_value::Kind::Object =>
+        {
+            record
+        }
+        None => return Value::UNDEFINED.to_bits(),
     };
     with_rooted(&[record, iterator], || {
         let method = property_of(iterator, "return");
@@ -28504,7 +28531,12 @@ pub extern "C" fn crisol_iterate_close(record: u64, suppress: u64) -> u64 {
         }
         let result = with_rooted(&[method], || call_value(method, iterator, &[]));
         if suppress {
-            return Value::UNDEFINED.to_bits();
+            // Its exception is dropped; a result is still handed back, for `for await` to await.
+            return if Value::from_bits(result).is_exception() {
+                Value::UNDEFINED.to_bits()
+            } else {
+                result
+            };
         }
         if Value::from_bits(result).is_exception() {
             return result;
@@ -28512,7 +28544,7 @@ pub extern "C" fn crisol_iterate_close(record: u64, suppress: u64) -> u64 {
         if Value::from_bits(result).kind() != crisol_value::Kind::Object {
             return raise("an iterator's return must answer an object", "TypeError");
         }
-        Value::UNDEFINED.to_bits()
+        result
     })
 }
 

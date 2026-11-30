@@ -2432,13 +2432,47 @@ impl Lowering {
         let record = self.emit(Type::Unknown, Op::IterateOpen { object: subject });
         let record = self.propagate(record);
         let saved = self.enter_lexical(loop_head_names(&statement.left));
-        self.iteration_loop(record, &mut |this, value, exit, step| {
-            this.bind_loop_variable(&statement.left, value);
-            let labeled = this.enter_loop(exit, step);
-            this.statement(&statement.body);
-            this.leave_loop(labeled);
-        });
+        self.iteration_loop(
+            record,
+            &mut Self::sync_step,
+            &mut Self::sync_close,
+            &mut |this, value, exit, step| {
+                this.bind_loop_variable(&statement.left, value);
+                let labeled = this.enter_loop(exit, step);
+                this.statement(&statement.body);
+                this.leave_loop(labeled);
+            },
+        );
         self.leave_lexical(saved);
+    }
+
+    /// `for-of`'s turn: `Op::IterateStep` on the record (D-392).
+    fn sync_step(&mut self, record: u32, position: u32) -> ValueId {
+        let held = self.read(record);
+        let at = self.read(position);
+        let next = self.emit(
+            Type::Unknown,
+            Op::IterateStep {
+                record: held,
+                index: at,
+            },
+        );
+        self.propagate(next)
+    }
+
+    /// `for-of`'s `IteratorClose` (D-392).
+    fn sync_close(&mut self, record: u32, suppress: bool) {
+        let held = self.read(record);
+        let closed = self.emit(
+            Type::Unknown,
+            Op::IterateClose {
+                record: held,
+                suppress,
+            },
+        );
+        if !suppress {
+            self.propagate(closed);
+        }
     }
 
     /// A `for-of` loop over what `Op::IterateOpen` answered, one `Op::IterateStep` per turn (D-392).
@@ -2451,9 +2485,15 @@ impl Lowering {
     ///
     /// `body` lowers one turn given the value, the loop's exit and its continue target; `yield*`
     /// shares the loop with a body that only yields (D-393).
+    ///
+    /// `advance` takes the record and position slots and answers the next value or the hole marker;
+    /// `shut` closes the record, suppressing its errors when told to. [`Self::sync_step`] and
+    /// [`Self::sync_close`] are `for-of`'s; `for await` passes awaiting ones (D-394).
     fn iteration_loop(
         &mut self,
         record_value: ValueId,
+        advance: &mut dyn FnMut(&mut Self, u32, u32) -> ValueId,
+        shut: &mut dyn FnMut(&mut Self, u32, bool),
         body: &mut dyn FnMut(&mut Self, ValueId, BlockId, BlockId),
     ) {
         // `self.write`/`self.read` throughout, so the loop's state survives a suspension in the body
@@ -2496,16 +2536,7 @@ impl Lowering {
         });
 
         self.switch_to(header);
-        let held = self.read(record);
-        let at = self.read(position);
-        let next = self.emit(
-            Type::Unknown,
-            Op::IterateStep {
-                record: held,
-                index: at,
-            },
-        );
-        let next = self.propagate(next);
+        let next = advance(self, record, position);
         self.write(current, next);
         let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
         let done = self.emit(
@@ -2592,28 +2623,13 @@ impl Lowering {
         let reported = self.new_block();
         self.branch_if_completion(completion, 2.0, suppressed, reported);
         self.switch_to(suppressed);
-        let held = self.read(record);
-        self.emit(
-            Type::Unknown,
-            Op::IterateClose {
-                record: held,
-                suppress: true,
-            },
-        );
+        shut(self, record, true);
         self.terminate(Terminator::Jump {
             target: dispatch,
             args: Vec::new(),
         });
         self.switch_to(reported);
-        let held = self.read(record);
-        let closed = self.emit(
-            Type::Unknown,
-            Op::IterateClose {
-                record: held,
-                suppress: false,
-            },
-        );
-        self.propagate(closed);
+        shut(self, record, false);
         if !self.scope().terminated {
             self.terminate(Terminator::Jump {
                 target: dispatch,
@@ -2658,21 +2674,28 @@ impl Lowering {
             },
         );
         let iterator = self.propagate(iterator);
-        let iterator_slot = self.temporary();
-        self.write(iterator_slot, iterator);
-        let awaited_slot = self.temporary();
+        // The loop, closing, and finalizer routing are `for-of`'s (D-392); the turn awaits `next()`
+        // and the close awaits `return()` (D-394).
+        let saved = self.enter_lexical(loop_head_names(&statement.left));
+        self.iteration_loop(
+            iterator,
+            &mut Self::async_step,
+            &mut Self::async_close,
+            &mut |this, value, exit, step| {
+                this.bind_loop_variable(&statement.left, value);
+                let labeled = this.enter_loop(exit, step);
+                this.statement(&statement.body);
+                this.leave_loop(labeled);
+            },
+        );
+        self.leave_lexical(saved);
+    }
 
-        let header = self.new_block();
-        let body = self.new_block();
-        let step = self.new_block();
-        let exit = self.new_block();
-        self.terminate(Terminator::Jump {
-            target: header,
-            args: Vec::new(),
-        });
-
-        // Header: `awaited = await iterator.next()`, then branch on `awaited.done`.
-        self.switch_to(header);
+    /// `for await`'s turn: `awaited = await iterator.next()`, the hole marker when `awaited.done`,
+    /// else `await awaited.value`. Awaiting the value too is what a `for await` over a *sync*
+    /// iterable needs (`CreateAsyncFromSyncIterator`) — `for await (x of [p1, p2])` binds the
+    /// resolved values — and passes an async iterator's settled value straight through (D-292).
+    fn async_step(&mut self, iterator_slot: u32, _position: u32) -> ValueId {
         let iterator = self.read(iterator_slot);
         let next = self.emit(
             Type::Unknown,
@@ -2693,6 +2716,7 @@ impl Lowering {
         );
         let result = self.propagate(result);
         let awaited = self.yield_value(result, true);
+        let awaited_slot = self.temporary();
         self.write(awaited_slot, awaited);
         let awaited = self.read(awaited_slot);
         let done = self.emit(
@@ -2703,31 +2727,25 @@ impl Lowering {
             },
         );
         let done = self.propagate(done);
-        // `!!done` — a real boolean for the branch, whatever the result object carried.
-        let not_done = self.emit(
-            Type::Bool,
-            Op::Unary {
-                op: UnaryOp::Not,
-                operand: done,
-            },
-        );
-        let is_done = self.emit(
-            Type::Bool,
-            Op::Unary {
-                op: UnaryOp::Not,
-                operand: not_done,
-            },
-        );
+        let out = self.temporary();
+        let finished = self.new_block();
+        let more = self.new_block();
+        let join = self.new_block();
         self.terminate(Terminator::Branch {
-            condition: is_done,
-            then_block: exit,
+            condition: done,
+            then_block: finished,
             then_args: Vec::new(),
-            else_block: body,
+            else_block: more,
             else_args: Vec::new(),
         });
-
-        // Body: bind `awaited.value` to the loop target and run the body.
-        self.switch_to(body);
+        self.switch_to(finished);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        self.write(out, hole);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(more);
         let awaited = self.read(awaited_slot);
         let value = self.emit(
             Type::Unknown,
@@ -2737,29 +2755,53 @@ impl Lowering {
             },
         );
         let value = self.propagate(value);
-        // Await the value as well. A `for await` over a *sync* iterable awaits each value it yields —
-        // `CreateAsyncFromSyncIterator` — so `for await (x of [p1, p2])` binds the resolved values,
-        // not the promises (which would make `x` a pending promise and arithmetic on it `NaN`).
-        // Awaiting an already-settled value — a true async iterator's, or a plain one — passes it
-        // straight through (D-292).
         let value = self.yield_value(value, true);
-        self.bind_loop_variable(&statement.left, value);
-        let labeled = self.enter_loop(exit, step);
-        self.statement(&statement.body);
-        self.leave_loop(labeled);
+        self.write(out, value);
         self.terminate(Terminator::Jump {
-            target: step,
+            target: join,
             args: Vec::new(),
         });
+        self.switch_to(join);
+        self.read(out)
+    }
 
-        // `continue` lands here and goes straight back to the header — there is no increment.
-        self.switch_to(step);
-        self.terminate(Terminator::Jump {
-            target: header,
-            args: Vec::new(),
-        });
-
-        self.switch_to(exit);
+    /// `AsyncIteratorClose` for a `for await` left early: calls the iterator's `return()` and awaits
+    /// what it answered — for a throw completion dropping any error from either, so the loop's own
+    /// exception is the one that continues (D-394).
+    fn async_close(&mut self, iterator_slot: u32, suppress: bool) {
+        let iterator = self.read(iterator_slot);
+        let closed = self.emit(
+            Type::Unknown,
+            Op::IterateClose {
+                record: iterator,
+                suppress,
+            },
+        );
+        if suppress {
+            // A throw completion still awaits what `return()` answered, but a rejection of it is
+            // dropped: the loop's own exception is the one that continues.
+            let ignore = self.new_block();
+            let resume = self.new_block();
+            self.scope_mut().handlers.push(ignore);
+            self.yield_value(closed, true);
+            self.scope_mut().handlers.pop();
+            if !self.scope().terminated {
+                self.terminate(Terminator::Jump {
+                    target: resume,
+                    args: Vec::new(),
+                });
+            }
+            self.switch_to(ignore);
+            self.emit(Type::Unknown, Op::CaughtValue);
+            self.terminate(Terminator::Jump {
+                target: resume,
+                args: Vec::new(),
+            });
+            self.switch_to(resume);
+        } else {
+            let closed = self.propagate(closed);
+            self.yield_value(closed, true);
+        }
     }
 
     /// The iterator method `for await` uses: `iterable[Symbol.asyncIterator]`, or its
@@ -6947,9 +6989,14 @@ impl Lowering {
         // delegating generator closes the inner iterator.
         let record = self.emit(Type::Unknown, Op::IterateOpen { object: source });
         let record = self.propagate(record);
-        self.iteration_loop(record, &mut |this, value, _exit, _step| {
-            this.yield_value(value, false);
-        });
+        self.iteration_loop(
+            record,
+            &mut Self::sync_step,
+            &mut Self::sync_close,
+            &mut |this, value, _exit, _step| {
+                this.yield_value(value, false);
+            },
+        );
     }
 
     /// Whether an expression is a `yield` that [`Self::lower_yield`] can handle here (not a

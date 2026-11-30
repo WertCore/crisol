@@ -10067,3 +10067,16 @@ closed.
   lazily and yields each value, and a `return()` on the delegating generator closes `inner` through the loop's finally.
   Recorded gaps: a sent value is not forwarded to `inner`, a `throw()` is raised at the delegating `yield` (closing
   `inner`) rather than forwarded, and the expression's value (the inner return value) is not produced.
+
+## D-394
+
+**`for await` closes its iterator, and an async generator's `return()` runs its `finally` blocks.**
+
+- `iteration_loop` (D-392) takes its turn and its close as callbacks, so `for-of`, `yield*` and `for await` share one
+  loop, one finalizer and one closing rule. `for await`'s turn awaits `next()` and then the value (for a sync iterable,
+  `CreateAsyncFromSyncIterator`); its close calls `return()` through `crisol_iterate_close` — which now also accepts a
+  bare iterator and hands back what `return()` answered — and awaits that. For a throw completion the await still
+  happens, under a local handler that drops a rejection, so the loop's own exception continues.
+- `%AsyncGeneratorPrototype%.return(v)` on a generator suspended at a `yield` resumes it with the returning flag D-392
+  added, through the async driver, so its `finally` blocks run (awaiting, yielding or throwing as they would). Not
+  started or finished, it settles `{ value: v, done: true }` as before.

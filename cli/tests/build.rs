@@ -1991,21 +1991,30 @@ fn yield_star_delegates_lazily() {
     );
 }
 
-/// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
-/// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
-/// the array iterator's own tag uncovers the inherited one.
+/// `for await` closes its iterator when left early and awaits the close; an async generator's
+/// `return()` runs its `finally` blocks (D-394).
 #[test]
-fn the_iterator_prototype_is_tagged() {
+fn for_await_closes_and_async_return_runs_finally() {
     check(
-        "iterator-tag",
-        "var t = Object.prototype.toString; function* g() {} async function* ag() {} \
-         var it = [][Symbol.iterator](); var p = Object.getPrototypeOf(it); \
-         var r = [t.call(Iterator.prototype), t.call(Object.create(Iterator.prototype)), t.call(it), \
-                  t.call(g()), t.call(ag())]; \
-         delete p[Symbol.toStringTag]; r.push(t.call(it)); \
-         return r.join();",
-        "[object Iterator],[object Iterator],[object Array Iterator],[object Generator],\
-         [object AsyncGenerator],[object Iterator]",
+        "for-await-close",
+        "var log = []; \
+         async function* ag() { try { yield 1; yield 2; yield 3; } finally { await null; log.push('afin'); } } \
+         (async () => { \
+           for await (const v of ag()) { log.push('v' + v); if (v === 2) break; } \
+           log.push('|'); \
+           try { for await (const v of ag()) { throw new Error('x'); } } catch (e) { log.push(e.message); } \
+           log.push('|'); \
+           for await (const v of [Promise.resolve(5), 6]) log.push(v); \
+           log.push('|'); \
+           outer: for (const i of [1]) { for await (const v of ag()) { continue outer; } } \
+           log.push('|'); \
+           async function f() { for await (const v of ag()) return v; } log.push(await f()); \
+           log.push('|'); \
+           const it = ag(); await it.next(); log.push(JSON.stringify(await it.return(9))); \
+           print(log.join()); \
+         })(); \
+         return 0;",
+        "v1,v2,afin,|,afin,x,|,5,6,|,afin,|,afin,1,|,afin,{\"value\":9,\"done\":true}\n0",
     );
 }
 
@@ -2022,6 +2031,24 @@ fn an_accessor_element_stops_a_shrinking_length() {
          a.length = 0; r.push(a.length, 2 in a); \
          return r.join();",
         "TypeError,2,true,9,2,false",
+    );
+}
+
+/// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
+/// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
+/// the array iterator's own tag uncovers the inherited one.
+#[test]
+fn the_iterator_prototype_is_tagged() {
+    check(
+        "iterator-tag",
+        "var t = Object.prototype.toString; function* g() {} async function* ag() {} \
+         var it = [][Symbol.iterator](); var p = Object.getPrototypeOf(it); \
+         var r = [t.call(Iterator.prototype), t.call(Object.create(Iterator.prototype)), t.call(it), \
+                  t.call(g()), t.call(ag())]; \
+         delete p[Symbol.toStringTag]; r.push(t.call(it)); \
+         return r.join();",
+        "[object Iterator],[object Iterator],[object Array Iterator],[object Generator],\
+         [object AsyncGenerator],[object Iterator]",
     );
 }
 
