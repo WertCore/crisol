@@ -9933,3 +9933,14 @@ parsing put there. A reviver that replaces or adds a value gets an empty context
 - A record applies while `SameValue(record.value, current)`: identity for objects, content for strings, exact bits for
   numbers (`-0` is not `0`). Every recorded value is rooted for the walk, so a string the reviver detaches can still be
   compared.
+
+## D-391
+
+**The global object inherits from `Object.prototype`, and `RegExp.prototype.source` escapes its pattern.**
+
+- The global object's `[[Prototype]]` is implementation-defined; every host makes it `Object.prototype`, and code
+  relies on it (`globalThis.hasOwnProperty(…)`, `this.toString()`, `Object.getPrototypeOf(this).isPrototypeOf(this)`).
+  It was `null`. Set once the intrinsics exist (`settle_global_attributes`).
+- `source` now applies `EscapeRegExpPattern`: `(?:)` for the empty pattern, `\/` for a `/` that is neither escaped nor
+  in a class, and escapes for line terminators, so `eval("/" + re.source + "/")` is the same regular expression.
+  Patterns from literals never need it, and the getter then returns the stored text without allocating.

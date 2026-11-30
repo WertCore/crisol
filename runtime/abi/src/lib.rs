@@ -12878,9 +12878,73 @@ extern "C" fn regexp_source_getter(
         return new_string("(?:)");
     }
     match own_property(this_value, REGEXP_ORIGINAL_SOURCE) {
-        Some((_, source)) => source.to_bits(),
+        Some((_, source)) => {
+            let Some(text) = text_of(source.to_bits()) else {
+                return source.to_bits();
+            };
+            match escape_pattern(&text) {
+                Some(escaped) => with_rooted(&[this_value], || new_string(&escaped)),
+                None => source.to_bits(),
+            }
+        }
         None => raise("RegExp.prototype.source requires a RegExp", "TypeError"),
     }
+}
+
+/// `EscapeRegExpPattern`: the pattern spelled so that `/${source}/${flags}` reads back as the same
+/// regular expression — `(?:)` for the empty pattern (`//` is a comment), `\/` for a `/` that is
+/// neither escaped nor inside a class (`new RegExp("/")` would otherwise end the literal early), and
+/// escapes for the line terminators a literal cannot hold. `None` when the text needs no change,
+/// which is every pattern that came from a literal, so the common case allocates nothing.
+fn escape_pattern(text: &str) -> Option<String> {
+    if text.is_empty() {
+        return Some("(?:)".to_owned());
+    }
+    if !text.contains(['/', '\n', '\r', '\u{2028}', '\u{2029}']) {
+        return None;
+    }
+    let mut escaped = String::with_capacity(text.len() + 4);
+    let mut in_class = false;
+    let mut after_backslash = false;
+    let mut changed = false;
+    for ch in text.chars() {
+        let spelled = match ch {
+            '\n' => Some("\\n"),
+            '\r' => Some("\\r"),
+            '\u{2028}' => Some("\\u2028"),
+            '\u{2029}' => Some("\\u2029"),
+            _ => None,
+        };
+        if let Some(spelled) = spelled {
+            // An escaped line terminator (`\` then a newline) keeps its backslash and spells the
+            // character after it.
+            escaped.push_str(if after_backslash {
+                &spelled[1..]
+            } else {
+                spelled
+            });
+            changed = true;
+            after_backslash = false;
+            continue;
+        }
+        if after_backslash {
+            escaped.push(ch);
+            after_backslash = false;
+            continue;
+        }
+        match ch {
+            '\\' => after_backslash = true,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '/' if !in_class => {
+                escaped.push('\\');
+                changed = true;
+            }
+            _ => {}
+        }
+        escaped.push(ch);
+    }
+    changed.then_some(escaped)
 }
 
 /// `get RegExp.prototype.flags` — built from the individual flag properties in the fixed order
@@ -21862,6 +21926,12 @@ impl Runtime {
             self.define_hidden(prototype, STRING_PRIMITIVE, Value::FALSE);
         }
         self.install_late_accessors(globals);
+        // **The global object inherits from `Object.prototype`**, as it does in every host: its
+        // `[[Prototype]]` is implementation-defined, and `null` made `globalThis.hasOwnProperty`,
+        // `this.toString()` and `Object.getPrototypeOf(this).isPrototypeOf(this)` throw.
+        if let Some(prototype) = OBJECT_PROTOTYPE.with(std::cell::Cell::get) {
+            self.heap.set_prototype(globals, Some(prototype));
+        }
         if let Some(function) = self.global_object(globals, "Function") {
             FUNCTION_INTRINSIC.with(|cell| cell.set(Some(function)));
         }

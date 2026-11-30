@@ -1908,6 +1908,22 @@ fn json_revivers_see_the_source_text() {
     );
 }
 
+/// The global object inherits from `Object.prototype`, and a RegExp's `source` is escaped so that
+/// `/${source}/` reads back as the same pattern (D-391).
+#[test]
+fn the_global_object_and_regexp_source_round_trip() {
+    check(
+        "global-proto-regexp-source",
+        "var proto = Object.getPrototypeOf(this); \
+         var r = [proto === Object.prototype, proto.isPrototypeOf(this), globalThis.hasOwnProperty('Array'), \
+                  new RegExp('/').source, new RegExp('').source, /\\//.source, new RegExp('[/]').source, \
+                  new RegExp('a\\nb').source, String(new RegExp('/', 'g'))]; \
+         var re = eval('/' + new RegExp('/').source + '/'); r.push(re.test('/'), re.test('\\\\')); \
+         return r.join(' ');",
+        "true true true \\/ (?:) \\/ [/] a\\nb /\\//g true false",
+    );
+}
+
 /// `Promise.allKeyed`/`allSettledKeyed` settle to a null-prototype object over the input's own
 /// enumerable keys (symbols included), and reject for a non-object.
 #[test]
