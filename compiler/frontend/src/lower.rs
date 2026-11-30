@@ -637,6 +637,17 @@ fn js_name_of(debug: &str) -> String {
     }
 }
 
+/// The constant for a string literal's value, which the parser escapes when it holds a lone
+/// surrogate (D-395): such a literal is carried escaped and decoded by the runtime, every other
+/// literal as the plain text it is.
+fn string_constant(value: &str, lone_surrogates: bool) -> Constant {
+    if lone_surrogates {
+        Constant::EscapedString(value.to_owned())
+    } else {
+        Constant::String(value.to_owned())
+    }
+}
+
 /// A `ModuleExportName` as a string — an identifier or a string-literal export name.
 fn module_export_name(name: &oxc_ast::ast::ModuleExportName<'_>) -> String {
     use oxc_ast::ast::ModuleExportName as N;
@@ -2142,7 +2153,7 @@ impl Lowering {
                 Key::StringLiteral(literal) => {
                     return Some(self.emit(
                         Type::String,
-                        Op::Const(Constant::String(literal.value.to_string())),
+                        Op::Const(string_constant(&literal.value, literal.lone_surrogates)),
                     ));
                 }
                 _ => {}
@@ -4796,7 +4807,7 @@ impl Lowering {
             }
             Expression::StringLiteral(literal) => self.emit(
                 Type::String,
-                Op::Const(Constant::String(literal.value.to_string())),
+                Op::Const(string_constant(&literal.value, literal.lone_surrogates)),
             ),
             // `literal.value` is already the base-10 digits the parser normalised `0xFFn` and
             // `0b101n` down to, so the runtime parses one radix and the frontend needs no
@@ -8102,15 +8113,16 @@ impl Lowering {
     /// `"abc"` does not.
     fn template(&mut self, template: &oxc_ast::ast::TemplateLiteral<'_>) -> ValueId {
         let piece = |quasi: &oxc_ast::ast::TemplateElement<'_>| {
-            quasi
-                .value
-                .cooked
-                .as_ref()
-                .map_or_else(|| quasi.value.raw.to_string(), ToString::to_string)
+            quasi.value.cooked.as_ref().map_or_else(
+                || Constant::String(quasi.value.raw.to_string()),
+                |cooked| string_constant(cooked, quasi.lone_surrogates),
+            )
         };
         let mut quasis = template.quasis.iter();
-        let first = quasis.next().map(piece).unwrap_or_default();
-        let mut result = self.emit(Type::String, Op::Const(Constant::String(first)));
+        let first = quasis
+            .next()
+            .map_or_else(|| Constant::String(String::new()), piece);
+        let mut result = self.emit(Type::String, Op::Const(first));
 
         for (expression, quasi) in template.expressions.iter().zip(quasis) {
             let value = self.expression(expression);
@@ -8125,8 +8137,8 @@ impl Lowering {
             let text = piece(quasi);
             // An empty trailing piece adds nothing, so it is not emitted — `` `${a}${b}` ``
             // should not cost two concatenations with `""`.
-            if !text.is_empty() {
-                let tail = self.emit(Type::String, Op::Const(Constant::String(text)));
+            if !matches!(&text, Constant::String(text) if text.is_empty()) {
+                let tail = self.emit(Type::String, Op::Const(text));
                 result = self.emit(
                     Type::String,
                     Op::Binary {
@@ -8176,9 +8188,10 @@ impl Lowering {
             .quasis
             .iter()
             .map(|quasi| match &quasi.value.cooked {
-                Some(text) => {
-                    self.emit(Type::String, Op::Const(Constant::String(text.to_string())))
-                }
+                Some(text) => self.emit(
+                    Type::String,
+                    Op::Const(string_constant(text, quasi.lone_surrogates)),
+                ),
                 None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
             })
             .collect();
@@ -8259,7 +8272,9 @@ impl Lowering {
                     ObjectPropertyKind::ObjectProperty(property) => {
                         let name = match &property.key {
                             Key::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
-                            Key::StringLiteral(literal) => Some(literal.value.to_string()),
+                            Key::StringLiteral(literal) if !literal.lone_surrogates => {
+                                Some(literal.value.to_string())
+                            }
                             _ => None,
                         };
                         match name {
@@ -8404,7 +8419,11 @@ impl Lowering {
                 ObjectPropertyKind::ObjectProperty(property) => {
                     let name = match &property.key {
                         Key::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
-                        Key::StringLiteral(literal) => Some(literal.value.to_string()),
+                        // A key with a lone surrogate has no `String` spelling (D-395), so it
+                        // takes the computed path, which evaluates it as a value.
+                        Key::StringLiteral(literal) if !literal.lone_surrogates => {
+                            Some(literal.value.to_string())
+                        }
                         // A computed or numeric key is not known here, so it is stored through
                         // the computed path — which is also where the number-to-name rule
                         // lives, so `{1: x}` and `o[1] = x` cannot disagree about the name.

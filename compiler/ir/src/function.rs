@@ -110,6 +110,10 @@ pub enum Constant {
     Number(f64),
     /// A string.
     String(String),
+    /// A string holding a lone surrogate, which Rust's `String` cannot (D-395). Carried in the
+    /// parser's escape — U+FFFD then the code unit as four hex digits, and U+FFFD itself as
+    /// `\u{FFFD}fffd` — and decoded into WTF-8 by the runtime when the literal is evaluated.
+    EscapedString(String),
     /// A BigInt, as the base-10 digit string the parser normalised the literal to (`0xFFn`
     /// arrives here as `"255"`). Kept as text because the value is unbounded — it cannot be a
     /// machine word — and the runtime is what turns it into a heap cell (D-248).
@@ -128,7 +132,7 @@ impl Constant {
             Self::Null => Type::Null,
             Self::Bool(_) => Type::Bool,
             Self::Number(_) => Type::Number,
-            Self::String(_) => Type::String,
+            Self::String(_) | Self::EscapedString(_) => Type::String,
             // No `Type::BigInt` in the lattice, as there is none for symbols either: the
             // optimiser treats a BigInt as an opaque value rather than reasoning about it.
             Self::BigInt(_) => Type::Unknown,

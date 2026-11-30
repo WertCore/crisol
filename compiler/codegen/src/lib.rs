@@ -740,7 +740,7 @@ fn keys_of(function: &Function) -> Vec<String> {
                 | Op::GlobalLoad { name: key }
                 | Op::GlobalStore { name: key, .. }
                 | Op::GlobalLoadOptional { name: key } => key.as_str(),
-                Op::Const(Constant::String(text)) => text.as_str(),
+                Op::Const(Constant::String(text) | Constant::EscapedString(text)) => text.as_str(),
                 // A BigInt literal's digits are baked and interned exactly like a string's: the
                 // runtime takes a pointer and a length and parses them into a heap cell.
                 Op::Const(Constant::BigInt(digits)) => digits.as_str(),
@@ -1777,6 +1777,18 @@ impl Lowering<'_> {
                     .builder
                     .ins()
                     .call(self.objects.create_string, &[pointer, length]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::Const(Constant::EscapedString(text)) => {
+                // A literal with a lone surrogate (D-395): the same call, with the length's top
+                // bit set to say the bytes are the parser's escape rather than plain UTF-8. No
+                // second entry point, and the ordinary literal pays nothing for the case.
+                let (pointer, length) = self.text_operands(text)?;
+                let flagged = self.builder.ins().bor_imm_s(length, i64::MIN);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.create_string, &[pointer, flagged]);
                 Some(self.builder.inst_results(call)[0])
             }
             Op::Const(Constant::BigInt(digits)) => {
