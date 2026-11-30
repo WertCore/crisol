@@ -150,7 +150,7 @@ fn control_flow_compiles() {
                 left,
                 right,
             },
-            safepoint: Some(crisol_ir::Safepoint::default()),
+            safepoint: Some(Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Branch {
@@ -221,7 +221,7 @@ fn strict_equality_on_numbers_is_float_equality() {
                 left,
                 right,
             },
-            safepoint: Some(crisol_ir::Safepoint::default()),
+            safepoint: Some(Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Return(Some(result));
@@ -263,7 +263,7 @@ fn strict_equality_on_unknown_values_becomes_a_call() {
                 left,
                 right,
             },
-            safepoint: Some(crisol_ir::Safepoint::default()),
+            safepoint: Some(Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Return(Some(result));

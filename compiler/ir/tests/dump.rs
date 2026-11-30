@@ -78,7 +78,7 @@ fn a_function_dumps_the_way_it_is_expected_to() {
                 left: one,
                 right: two,
             },
-            safepoint: Some(crisol_ir::Safepoint::default()),
+            safepoint: Some(Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Branch {
