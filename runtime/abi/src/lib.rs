@@ -25698,6 +25698,12 @@ fn truncate_respecting_rules(object: u64, handle: GcRef, count: usize, wanted: u
     if wanted >= count {
         return count;
     }
+    // An accessor element is a hole plus an index-named slot, outside the element rules: a
+    // non-configurable one stops the shrink just as a non-configurable data element does.
+    let wanted = named_index_floor(handle, wanted, count).unwrap_or(wanted);
+    if wanted >= count {
+        return count;
+    }
     if own_property(object, ELEMENT_RULES).is_none() {
         with_runtime(|runtime| runtime.heap.truncate_elements(handle, wanted));
         return wanted;
@@ -25715,6 +25721,32 @@ fn truncate_respecting_rules(object: u64, handle: GcRef, count: usize, wanted: u
     }
     with_runtime(|runtime| runtime.heap.truncate_elements(handle, floor));
     floor
+}
+
+/// One past the highest **non-configurable index-named slot** in `wanted..count` — the floor an
+/// accessor element sets for a shrinking `length` — or `None` when there is none. An array with no
+/// index-named slots (every one nobody defined an accessor element on) answers after one shape walk.
+fn named_index_floor(handle: GcRef, wanted: usize, count: usize) -> Option<usize> {
+    with_runtime(|runtime| {
+        let shape = runtime.heap.shape_of(handle)?;
+        runtime
+            .shapes
+            .borrow()
+            .properties(shape)
+            .into_iter()
+            .filter(|(key, slot)| {
+                !key.is_symbol()
+                    && !runtime.heap.is_deleted(handle, slot.index())
+                    && !runtime
+                        .heap
+                        .attributes_of(handle, slot.index())
+                        .configurable
+            })
+            .filter_map(|(key, _)| canonical_index(key.as_str()))
+            .filter(|index| (wanted..count).contains(index))
+            .max()
+            .map(|index| index + 1)
+    })
 }
 
 /// Forgets a recorded [`SPARSE_LENGTH`], but only if one is present — so an ordinary array (which never

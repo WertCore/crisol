@@ -2009,6 +2009,22 @@ fn the_iterator_prototype_is_tagged() {
     );
 }
 
+/// A non-configurable accessor element stops a shrinking `length`, as a non-configurable data
+/// element does: `defineProperty` throws, plain assignment stops above it.
+#[test]
+fn an_accessor_element_stops_a_shrinking_length() {
+    check(
+        "accessor-element-length-floor",
+        "var r = []; var a = [0, 1, 2]; \
+         Object.defineProperty(a, '1', { get: function () { return 9; }, configurable: false }); \
+         try { Object.defineProperty(a, 'length', { value: 0 }); r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         r.push(a.length, a.hasOwnProperty('1'), a[1]); \
+         a.length = 0; r.push(a.length, 2 in a); \
+         return r.join();",
+        "TypeError,2,true,9,2,false",
+    );
+}
+
 /// `Promise.allKeyed`/`allSettledKeyed` settle to a null-prototype object over the input's own
 /// enumerable keys (symbols included), and reject for a non-object.
 #[test]
