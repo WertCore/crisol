@@ -103,6 +103,22 @@ impl std::fmt::Display for BuildError {
 ///
 /// [`BuildError`], naming the stage that stopped.
 pub fn build(source: &Path, output: &Path, runtime: &Path) -> Result<(), BuildError> {
+    build_with(source, output, runtime, false)
+}
+
+/// [`build`], with `dynamic_code` forcing the run-time compiler in even where the program does not
+/// visibly refer to `eval` or `Function` (D-382) — for code that reaches them indirectly, such as
+/// `(function () {}).constructor("…")`.
+///
+/// # Errors
+///
+/// [`BuildError`], naming the stage that stopped.
+pub fn build_with(
+    source: &Path,
+    output: &Path,
+    runtime: &Path,
+    dynamic_code: bool,
+) -> Result<(), BuildError> {
     let text = std::fs::read_to_string(source).map_err(|error| BuildError::Unreadable {
         path: source.to_path_buf(),
         message: error.to_string(),
@@ -113,7 +129,7 @@ pub fn build(source: &Path, output: &Path, runtime: &Path) -> Result<(), BuildEr
             messages: error.errors,
         })?;
 
-    compile_and_link(&lowered, output, runtime, true)
+    compile_and_link(&lowered, output, runtime, true, dynamic_code)
 }
 
 /// Compiles an ES module and everything it statically imports to a native executable at `output`
@@ -129,7 +145,32 @@ pub fn build_modules(entry: &Path, output: &Path, runtime: &Path) -> Result<(), 
     })?;
     // A module program has no completion value — the driver returns `undefined` — so the entry does not
     // print its result, only drains the microtask queue (an async module settles there).
-    compile_and_link(&lowered, output, runtime, false)
+    compile_and_link(&lowered, output, runtime, false, false)
+}
+
+/// Whether a lowered program can reach the run-time compiler: it reads the global `eval` or
+/// `Function`, or a property of that name (`globalThis.eval`, `window.Function`). Reading the IR
+/// rather than the text means a local binding that shadows either name is correctly not counted.
+/// Indirect routes (`(function () {}).constructor`, a computed key) are invisible here, which is
+/// what `--dynamic-code` is for.
+#[must_use]
+pub fn needs_dynamic_code(lowered: &crisol_frontend::Lowered) -> bool {
+    use crisol_ir::Op;
+    let dynamic = |name: &str| name == "eval" || name == "Function";
+    lowered.functions.iter().any(|function| {
+        function.blocks.iter().any(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|instruction| match &instruction.op {
+                    Op::GlobalLoad { name } | Op::GlobalLoadOptional { name } => {
+                        dynamic(name.as_str())
+                    }
+                    Op::PropertyLoad { key, .. } => dynamic(key.as_str()),
+                    _ => false,
+                })
+        })
+    })
 }
 
 /// Verifies, generates code for, and links a lowered program — shared by the single-file and module
@@ -140,7 +181,9 @@ fn compile_and_link(
     output: &Path,
     runtime: &Path,
     print_result: bool,
+    dynamic_code: bool,
 ) -> Result<(), BuildError> {
+    let dynamic_code = dynamic_code || needs_dynamic_code(lowered);
     if !lowered.is_faithful() {
         // Refused rather than compiled, because a program that silently omits what the
         // compiler did not understand is worse than one that does not build (D-59).
@@ -175,7 +218,7 @@ fn compile_and_link(
         message: error.to_string(),
     })?;
 
-    link(&object, output, runtime, print_result)
+    link(&object, output, runtime, print_result, dynamic_code)
 }
 
 /// The triple this build is running on.
@@ -197,6 +240,7 @@ fn link(
     output: &Path,
     runtime: &Path,
     print_result: bool,
+    dynamic_code: bool,
 ) -> Result<(), BuildError> {
     let directory = output.parent().unwrap_or(Path::new(".")).to_path_buf();
     let object_path = directory.join("crisol-program.o");
@@ -244,10 +288,12 @@ fn link(
              extern void crisol_report_uncaught(void);\n\
              extern unsigned long long crisol_global_object(void);\n\
              extern unsigned long long crisol_run_microtasks(unsigned long long keep);\n\
+             {dynamic_decl}\
              int main(void) {{\n\
                  unsigned long long argv[{slots}] = {{ {undefined}ULL }};\n\
                  crisol_register_stack_maps(&crisol_stack_maps[1], crisol_stack_maps[0]);\n\
                  crisol_register_functions(&crisol_functions[1], crisol_functions[0]);\n\
+                 {dynamic_call}\
                  unsigned long long result =\n\
                      crisol_program(0ULL, crisol_global_object(), {undefined}ULL, 0ULL, argv);\n\
                  result = crisol_run_microtasks(result);\n\
@@ -260,6 +306,18 @@ fn link(
              }}\n",
             undefined = crisol_value::Value::UNDEFINED.to_bits(),
             slots = crisol_codegen::ARGV_MIN_SLOTS,
+            // **The run-time compiler is referenced only from here, and only when needed** (D-382):
+            // without this call nothing reaches it and dead stripping removes it from the binary.
+            dynamic_decl = if dynamic_code {
+                "extern void crisol_enable_dynamic_code(void);\n"
+            } else {
+                ""
+            },
+            dynamic_call = if dynamic_code {
+                "crisol_enable_dynamic_code();\n                 "
+            } else {
+                ""
+            },
             exception = crisol_value::Value::EXCEPTION.to_bits(),
             // A script prints its completion value; a module has none (its driver returns `undefined`),
             // so it only drains and checks for an uncaught throw (D-294).

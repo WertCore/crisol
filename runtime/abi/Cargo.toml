@@ -14,8 +14,10 @@ crate-type = ["lib", "staticlib"]
 
 [features]
 # The run-time compiler: oxc and Cranelift in the runtime archive, so `eval` and `new Function` can
-# compile source text while the program runs (D-381). On by default; without it the debug archive is
-# a third the size (63 MB against 211 MB) and both answer with an `EvalError`.
+# compile source text while the program runs (D-381). It is reached only through
+# `crisol_enable_dynamic_code`, which a program's entry point calls only when it uses `eval`/`Function`
+# (or is built with `--dynamic-code`), so every other program dead-strips it away (D-382). Without the
+# feature both answer an `EvalError`.
 default = ["jit"]
 jit = ["dep:crisol-codegen", "dep:crisol-frontend", "dep:crisol-ir"]
 

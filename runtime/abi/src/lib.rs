@@ -209,7 +209,61 @@ extern "C" fn global_eval(
     let Some(text) = text_of(source) else {
         return raise("eval: the source text is unreadable", "EvalError");
     };
-    completed(jit::eval(&text))
+    completed(dynamic_eval(&text))
+}
+
+/// The run-time compiler's two entry points, once a program has asked for them (D-382).
+///
+/// **Reached only through this hook**, never called directly, so that nothing in the runtime
+/// references the compiler: `crisol_enable_dynamic_code` — called by a program's entry point only
+/// when the build found `eval`/`Function` in it, or was told `--dynamic-code` — is the one place
+/// that names `jit::eval`/`jit::dynamic_function`. A program that never calls it leaves oxc and
+/// Cranelift unreferenced, and the linker's dead stripping drops them from the binary entirely: no
+/// size, no memory, no start-up cost for the overwhelming majority of programs that never compile
+/// source at run time.
+struct DynamicCode {
+    eval: fn(&str) -> Result<u64, jit::Refusal>,
+    function: fn(&str, &str) -> Result<u64, jit::Refusal>,
+}
+
+static DYNAMIC_CODE: std::sync::OnceLock<DynamicCode> = std::sync::OnceLock::new();
+
+/// Installs the run-time compiler for `eval` and `new Function` (D-382). Called from the entry point
+/// of a program that needs it; idempotent. In a runtime built without the `jit` feature it installs
+/// nothing and both keep answering an `EvalError`.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_enable_dynamic_code() {
+    #[cfg(feature = "jit")]
+    let _ = DYNAMIC_CODE.set(DynamicCode {
+        eval: jit::eval,
+        function: jit::dynamic_function,
+    });
+}
+
+/// Why `eval`/`Function` cannot compile in this program: the compiler was not linked in.
+fn dynamic_code_absent() -> jit::Refusal {
+    jit::Refusal::Unsupported(
+        "compiling source text at run time is not enabled for this program: the build links the \
+         run-time compiler only when the program refers to `eval` or `Function`; rebuild with \
+         `crisol build --dynamic-code` to include it"
+            .to_owned(),
+    )
+}
+
+/// `jit::eval` through the hook.
+fn dynamic_eval(source: &str) -> Result<u64, jit::Refusal> {
+    match DYNAMIC_CODE.get() {
+        Some(code) => (code.eval)(source),
+        None => Err(dynamic_code_absent()),
+    }
+}
+
+/// `jit::dynamic_function` through the hook.
+fn dynamic_function(parameters: &str, body: &str) -> Result<u64, jit::Refusal> {
+    match DYNAMIC_CODE.get() {
+        Some(code) => (code.function)(parameters, body),
+        None => Err(dynamic_code_absent()),
+    }
 }
 
 /// What run-time code answered, or the error a refusal to run it is (D-381): a `SyntaxError` for text
@@ -260,7 +314,7 @@ extern "C" fn function_constructor(
         None => (String::new(), ""),
     };
     let closure = with_rooted(&[new_target], || {
-        completed(jit::dynamic_function(&parameters, body))
+        completed(dynamic_function(&parameters, body))
     });
     if Value::from_bits(closure).is_exception()
         || Value::from_bits(new_target).kind() != crisol_value::Kind::Object

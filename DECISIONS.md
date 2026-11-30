@@ -9796,3 +9796,31 @@ goes through the **same** frontend and Cranelift backend as the program, into ex
   compiler linked in; the link now passes `-Wl,-dead_strip` (macOS) / `-Wl,--gc-sections` (Linux), which brings it to
   25.6 MB. Link time is unchanged (~0.3 s). A runtime built with `--no-default-features` drops the compiler and answers
   both with an `EvalError`.
+
+## D-382
+
+**The run-time compiler is linked only into programs that can use it.**
+
+Status: Accepted
+
+D-381 linked oxc and Cranelift into every program: the `eval`/`Function` natives called the JIT directly, the natives table
+is always reachable, so dead stripping could not remove the compiler — a three-line debug program was 25.6 MB (10.5 MB
+before D-381). Run-time compilation must cost nothing for a program that does not use it, in size, memory or start-up.
+
+- **The compiler is reached only through a hook.** `eval` and `Function` call `dynamic_eval`/`dynamic_function`, which read
+  a `OnceLock<DynamicCode>` that starts empty — no static reference to the compiler. `crisol_enable_dynamic_code()`
+  (`#[no_mangle]`) installs `jit::eval`/`jit::dynamic_function` into it and is the **only** code that names them.
+- **The entry point calls it only when needed.** The build scans the lowered IR for a read of the global `eval` or
+  `Function`, or a property of that name (`globalThis.eval`); a local that shadows either name is a slot read, not a global
+  load, so it does not count. Only then does the generated `main` declare and call `crisol_enable_dynamic_code()`.
+  Otherwise nothing references the compiler and `-dead_strip` (macOS) / `--gc-sections` (Linux) remove it.
+- **Escape hatch.** `crisol build --dynamic-code` forces it in for code that reaches `Function` indirectly
+  (`(function () {}).constructor("…")`, a computed key) — which the scan cannot see. Without it, such code gets an
+  `EvalError` naming the flag, never a wrong answer.
+- **Lazy when present.** The JIT module, its symbol table and its registries are created on the first compile; the hook
+  check is one atomic load per `eval`/`Function` call and the collector's run-time-frame check one thread-local read per
+  collection.
+
+Measured (debug, macOS arm64): plain program **25.6 MB → 6.2 MB** (smaller than the 10.5 MB before D-381, because dead
+stripping now also drops unused runtime code); a program that uses `eval`/`new Function` stays 25.6 MB. Windows links
+without dead stripping and keeps the compiler (no change in behaviour, only size).

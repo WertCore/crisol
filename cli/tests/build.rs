@@ -1797,6 +1797,32 @@ fn promise_keyed_combinators() {
     );
 }
 
+/// The run-time compiler is linked only into a program that refers to `eval` or `Function` (D-382):
+/// one that reaches `Function` indirectly, without `--dynamic-code`, gets an `EvalError` naming the
+/// flag rather than a silent wrong answer; and the build's detection reads the IR, so a local that
+/// shadows the name does not count.
+#[test]
+fn the_run_time_compiler_is_linked_only_when_needed() {
+    check(
+        "dynamic-code-not-linked",
+        "var F = (function () {}).constructor; \
+         try { F('return 5'); return 'compiled'; } \
+         catch (e) { return e.constructor.name + ':' + (e.message.indexOf('--dynamic-code') >= 0); }",
+        "EvalError:true",
+    );
+    let detect = |source: &str| {
+        let lowered = crisol_frontend::lower("t", source).expect("parses");
+        crisol::build::needs_dynamic_code(&lowered)
+    };
+    assert!(detect("return eval('1');"));
+    assert!(detect("return new Function('return 1')();"));
+    assert!(detect("return globalThis.eval;"));
+    assert!(!detect("return 1 + 2;"));
+    assert!(!detect(
+        "function f(Function) { return Function; } return f(1);"
+    ));
+}
+
 /// `@@match` on a global pattern propagates a throwing `Get(result, "0")` instead of treating the
 /// exception as an empty match and looping for ever (`g-get-result-err`).
 #[test]
