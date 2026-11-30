@@ -9854,3 +9854,21 @@ Measured (debug, macOS arm64): a program using literal `new Function`/`eval` thr
 2 000 iterations of `new Function("a", "return a + 1")(i)` take **0.04 s** against **0.97 s** through the JIT (~24×):
 the code is native from the first call, with no parse or compile at run time. Computed source still goes through the
 JIT, linked only when such a call is present.
+
+## D-384
+
+**Block-scoped declarations shadow; they no longer overwrite.** A function's locals were one name→slot map, so a
+`let`/`const`/`class` inside a block reused the slot of an outer binding with the same name: `let x = 1; { let x = 2; }
+x` was `2`, and `const a = 1; if (c) { const a = 2; } a` likewise.
+
+- **A fresh slot per shadowing declaration, for the block's lifetime.** On entering a lexical environment, each name it
+  declares that already resolves in the function gets a new slot (with a cell when a closure shares the name, made at
+  entry as `hoist` does). On leaving, the old mapping is restored, and a name that was new to the block stops resolving,
+  so `{ let fresh; } typeof fresh` falls through to the global lookup.
+- **Where.** Plain blocks; `try`, `catch` and `finally` bodies; the `catch` parameter; the `switch` case block (one
+  environment for all cases); `for (let/const …;;)` heads; and `for (let/const … of/in …)` heads. In a generator the
+  shadowing slot gets its own key on the generator object, so the two bindings never share the property across a
+  `yield`.
+- **Free at run time.** It is a lowering-time renaming: no environment objects, no extra loads. A name that is not
+  shadowed keeps the single slot it had before.
+- Function declarations in blocks stay function-scoped (Annex B), as before.

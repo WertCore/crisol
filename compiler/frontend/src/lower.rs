@@ -2136,7 +2136,9 @@ impl Lowering {
     fn for_in_statement(&mut self, statement: &oxc_ast::ast::ForInStatement<'_>) {
         let subject = self.expression(&statement.right);
         let names = self.emit(Type::Object(None), Op::Enumerate { object: subject });
+        let saved = self.enter_lexical(loop_head_names(&statement.left));
         self.indexed_loop(names, &statement.left, &statement.body);
+        self.leave_lexical(saved);
     }
 
     /// `for (name of iterable) body`.
@@ -2161,7 +2163,9 @@ impl Lowering {
         // `crisol_iterate` raises on a non-iterable, so the signal has to be honoured here or
         // the loop would run over the signal itself.
         let values = self.propagate(values);
+        let saved = self.enter_lexical(loop_head_names(&statement.left));
         self.indexed_loop(values, &statement.left, &statement.body);
+        self.leave_lexical(saved);
     }
 
     /// `for await (x of iterable)` (D-267): walk through the iterator protocol, `await`-ing each
@@ -2511,6 +2515,22 @@ impl Lowering {
     ///
     /// An absent test means `true`: `for (;;)` is an infinite loop, not one that never runs.
     fn for_statement(&mut self, statement: &oxc_ast::ast::ForStatement<'_>) {
+        // A `let`/`const` head is the loop's own lexical environment (D-384).
+        let mut names = Vec::new();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration)) =
+            &statement.init
+            && !declaration.kind.is_var()
+        {
+            for declarator in &declaration.declarations {
+                collect_binding_names(&declarator.id, &mut names);
+            }
+        }
+        let saved = self.enter_lexical(names);
+        self.for_statement_body(statement);
+        self.leave_lexical(saved);
+    }
+
+    fn for_statement_body(&mut self, statement: &oxc_ast::ast::ForStatement<'_>) {
         // The `let` names the header declares, whose bindings are renewed per iteration.
         let mut per_iteration_slots: Vec<u32> = Vec::new();
         if let Some(init) = &statement.init {
@@ -2658,10 +2678,12 @@ impl Lowering {
 
         self.scope_mut().handlers.push(handler);
         // Each statement list hoists its own declarations (see `Statement::BlockStatement`).
+        let saved = self.enter_lexical(lexical_names(&statement.block.body));
         self.hoist(&statement.block.body);
         for inner in &statement.block.body {
             self.statement(inner);
         }
+        self.leave_lexical(saved);
         self.scope_mut().handlers.pop();
         self.terminate(Terminator::Jump {
             target: end,
@@ -2669,11 +2691,15 @@ impl Lowering {
         });
 
         self.switch_to(handler);
+        let caught_names = self.enter_lexical(catch_parameter_names(catch));
         self.bind_caught(catch);
+        let saved = self.enter_lexical(lexical_names(&catch.body.body));
         self.hoist(&catch.body.body);
         for inner in &catch.body.body {
             self.statement(inner);
         }
+        self.leave_lexical(saved);
+        self.leave_lexical(caught_names);
         self.terminate(Terminator::Jump {
             target: end,
             args: Vec::new(),
@@ -2731,10 +2757,12 @@ impl Lowering {
         let catch_entry = statement.handler.as_ref().map(|_| self.new_block());
         let body_handler = catch_entry.unwrap_or(throw_land);
         self.scope_mut().handlers.push(body_handler);
+        let saved = self.enter_lexical(lexical_names(&statement.block.body));
         self.hoist(&statement.block.body);
         for inner in &statement.block.body {
             self.statement(inner);
         }
+        self.leave_lexical(saved);
         self.scope_mut().handlers.pop();
         if !self.scope().terminated {
             self.set_completion(completion, 0.0);
@@ -2748,13 +2776,17 @@ impl Lowering {
         // finally, so its handler is the finally's throw path and the finalizer is still active.
         if let (Some(catch_entry), Some(catch)) = (catch_entry, statement.handler.as_ref()) {
             self.switch_to(catch_entry);
+            let caught_names = self.enter_lexical(catch_parameter_names(catch));
             self.bind_caught(catch);
             self.scope_mut().handlers.push(throw_land);
+            let saved = self.enter_lexical(lexical_names(&catch.body.body));
             self.hoist(&catch.body.body);
             for inner in &catch.body.body {
                 self.statement(inner);
             }
+            self.leave_lexical(saved);
             self.scope_mut().handlers.pop();
+            self.leave_lexical(caught_names);
             if !self.scope().terminated {
                 self.set_completion(completion, 0.0);
                 self.terminate(Terminator::Jump {
@@ -2782,10 +2814,12 @@ impl Lowering {
 
         // The finally block: run the body, then replay whatever completion brought us here.
         self.switch_to(finally_entry);
+        let saved = self.enter_lexical(lexical_names(&finally_body.body));
         self.hoist(&finally_body.body);
         for inner in &finally_body.body {
             self.statement(inner);
         }
+        self.leave_lexical(saved);
         if !self.scope().terminated {
             self.emit_finally_dispatch(&finalizer, after);
         }
@@ -3020,6 +3054,18 @@ impl Lowering {
     /// The discriminant is evaluated **once**, into a temporary, because the comparisons read
     /// it repeatedly and `switch (f())` must not call `f` per case.
     fn switch_statement(&mut self, statement: &oxc_ast::ast::SwitchStatement<'_>) {
+        // The case block is one lexical environment (D-384).
+        let names: Vec<String> = statement
+            .cases
+            .iter()
+            .flat_map(|case| lexical_names(&case.consequent))
+            .collect();
+        let saved = self.enter_lexical(names);
+        self.switch_statement_body(statement);
+        self.leave_lexical(saved);
+    }
+
+    fn switch_statement_body(&mut self, statement: &oxc_ast::ast::SwitchStatement<'_>) {
         let slot = self.temporary();
         let discriminant = self.expression(&statement.discriminant);
         self.emit_effect(Op::Store {
@@ -3664,6 +3710,56 @@ impl Lowering {
     /// outer binding rather than capturing it. Going through `slot` there would capture the
     /// outer one and then immediately overwrite it, which is the difference between
     /// `let x = 1` inside a closure and `x = 1`.
+    /// Enters a lexical environment for a block (D-384): every `let`/`const`/`class` name in `names`
+    /// that already has a binding in this function gets a **fresh slot** for the block's lifetime,
+    /// so the block's declaration shadows the outer one instead of overwriting it — `let x = 1;
+    /// { let x = 2; } x` was `2`, because slots were keyed by name per function. Returns what each
+    /// name meant before, for [`Lowering::leave_lexical`]; a name new to the block is recorded too,
+    /// so it stops resolving once the block ends.
+    fn enter_lexical(&mut self, names: Vec<String>) -> Vec<(String, Option<u32>)> {
+        let mut saved: Vec<(String, Option<u32>)> = Vec::new();
+        for name in names {
+            if saved.iter().any(|(known, _)| *known == name) {
+                continue;
+            }
+            let previous = self.scope().slots.get(&name).copied();
+            if previous.is_some() {
+                let scope = self.scope_mut();
+                let slot = scope.next_slot;
+                scope.next_slot += 1;
+                scope.slots.insert(name.clone(), slot);
+                // A generator local lives on the generator object under a key; the shadowing slot
+                // needs a key of its own or the two bindings would share the property.
+                if let Some(generator) = scope.generator.as_mut() {
+                    generator.locals.insert(slot, format!("$g_{name}#{slot}"));
+                }
+                // As `hoist` does for a lexical name a sibling function may capture: the cell is
+                // made at block entry and the declaration's own binding fills it.
+                if self.shared.contains(&name) {
+                    self.make_cell(slot);
+                    self.scope_mut().predeclared.insert(slot);
+                }
+            }
+            saved.push((name, previous));
+        }
+        saved
+    }
+
+    /// Leaves a lexical environment entered with [`Lowering::enter_lexical`]: each name means again
+    /// what it meant before the block, or nothing at all.
+    fn leave_lexical(&mut self, saved: Vec<(String, Option<u32>)>) {
+        for (name, previous) in saved.into_iter().rev() {
+            match previous {
+                Some(slot) => {
+                    self.scope_mut().slots.insert(name, slot);
+                }
+                None => {
+                    self.scope_mut().slots.remove(&name);
+                }
+            }
+        }
+    }
+
     fn declare(&mut self, name: &str) -> u32 {
         let scope = self.scope_mut();
         if let Some(slot) = scope.slots.get(name) {
@@ -3886,10 +3982,12 @@ impl Lowering {
                 // of a function: `Statement::FunctionDeclaration` lowers to nothing on the
                 // understanding that `hoist` bound it, so a block that skipped `hoist` dropped every
                 // function it declared — `{ function f() {} f(); }` read `f is not defined`.
+                let saved = self.enter_lexical(lexical_names(&block.body));
                 self.hoist(&block.body);
                 for statement in &block.body {
                     self.statement(statement);
                 }
+                self.leave_lexical(saved);
             }
             Statement::ThrowStatement(statement) => {
                 let value = self.expression(&statement.argument);
@@ -7817,6 +7915,49 @@ fn collect_var_names(statements: &[Statement<'_>], into: &mut Vec<String>) {
     for statement in statements {
         collect_var_names_of(statement, into);
     }
+}
+
+/// The names a `for (let/const x of/in …)` head binds — the loop's own lexical environment.
+fn loop_head_names(left: &oxc_ast::ast::ForStatementLeft<'_>) -> Vec<String> {
+    let mut names = Vec::new();
+    if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) = left
+        && !declaration.kind.is_var()
+    {
+        for declarator in &declaration.declarations {
+            collect_binding_names(&declarator.id, &mut names);
+        }
+    }
+    names
+}
+
+/// The names a `catch (…)` parameter binds — a block-scoped binding of the catch clause.
+fn catch_parameter_names(catch: &oxc_ast::ast::CatchClause<'_>) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(parameter) = &catch.param {
+        collect_binding_names(&parameter.pattern, &mut names);
+    }
+    names
+}
+
+/// The `let`/`const`/`class` names a statement list declares directly — its lexical declarations.
+fn lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
+    let mut names = Vec::new();
+    for statement in statements {
+        match statement {
+            Statement::VariableDeclaration(declaration) if !declaration.kind.is_var() => {
+                for declarator in &declaration.declarations {
+                    collect_binding_names(&declarator.id, &mut names);
+                }
+            }
+            Statement::ClassDeclaration(class) => {
+                if let Some(id) = &class.id {
+                    names.push(id.name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    names
 }
 
 /// Whether a directive prologue contains `"use strict"`.

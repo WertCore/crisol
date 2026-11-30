@@ -1779,6 +1779,33 @@ fn top_level_functions_are_global_properties() {
     );
 }
 
+/// A block's `let`/`const`/`class` shadows an outer binding of the same name for the block only
+/// (D-384) — plain blocks, `for` heads, `for-of`, `catch` parameters, `switch`, generators, and a
+/// closure over the inner binding.
+#[test]
+fn block_declarations_shadow_rather_than_overwrite() {
+    check(
+        "block-scoping",
+        "const r = []; \
+         let x = 1; { let x = 2; } r.push(x); \
+         const fs = []; { let y = 1; fs.push(() => y); } { let y = 2; fs.push(() => y); } \
+         r.push(fs.map(f => f()).join('+')); \
+         const a = 1; if (true) { const a = 2; } r.push(a); \
+         let z = 'outer'; function f() { { let z = 'inner'; } return z; } r.push(f()); \
+         function g() { let q = 1; for (let q = 5; q < 6; q++) {} for (const q of [7]) {} \
+           try { throw 3 } catch (q) {} switch (1) { case 1: let q = 9; } return q; } r.push(g()); \
+         let k = 0; const out = []; for (let i = 0; i < 3; i++) { let k = i * 2; out.push(() => k); } \
+         r.push(k, out.map(f => f()).join('+')); \
+         function* gen() { let w = 1; { let w = 2; yield w; } yield w; } r.push([...gen()].join('+')); \
+         let e = 'e'; try { throw 't' } catch (e) { let s = e; } r.push(e); \
+         class C {} { class C { m() { return 2 } } r.push(new C().m()); } r.push(typeof C); \
+         { let fresh = 1; } r.push(typeof fresh); \
+         let c2 = 1; { let c2 = 5; const h = () => c2; c2 = 6; r.push(h()); } r.push(c2); \
+         return r.join();",
+        "1,1+2,1,outer,1,0,0+2+4,2+1,e,2,function,undefined,6,1",
+    );
+}
+
 /// `Promise.allKeyed`/`allSettledKeyed` settle to a null-prototype object over the input's own
 /// enumerable keys (symbols included), and reject for a non-object.
 #[test]
