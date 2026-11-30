@@ -1396,8 +1396,19 @@ impl Lowering {
             // Declared before anything is hoisted, so it is the program's own slot whatever the
             // source names; the leading space keeps it out of every name the source can spell.
             let slot = self.declare(" completion");
-            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
-            self.write(slot, undefined);
+            // A directive is an expression statement, so the last one is the completion until a
+            // statement replaces it — `eval('"use strict"; ')` is `"use strict"`.
+            let initial = match program.directives.last() {
+                Some(directive) => self.emit(
+                    Type::String,
+                    Op::Const(string_constant(
+                        &directive.expression.value,
+                        directive.expression.lone_surrogates,
+                    )),
+                ),
+                None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+            };
+            self.write(slot, initial);
             self.completion = Some(slot);
         }
         self.hoist(&program.body);
@@ -4263,8 +4274,26 @@ impl Lowering {
         let strict = strict_caller || has_use_strict(&parsed.program.directives);
         let was_strict = std::mem::replace(&mut self.strict, strict);
         let completion = self.temporary();
-        let empty = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
-        self.write(completion, empty);
+        // **A directive is an expression statement too**, so `eval('"bj"')` is `"bj"`: the last
+        // one is the completion until a statement replaces it. The `"use strict"` this lowering
+        // prepended for a strict caller is not the source's, and is skipped.
+        let synthetic = usize::from(strict_caller);
+        let initial = match parsed
+            .program
+            .directives
+            .get(synthetic..)
+            .and_then(<[_]>::last)
+        {
+            Some(directive) => self.emit(
+                Type::String,
+                Op::Const(string_constant(
+                    &directive.expression.value,
+                    directive.expression.lone_surrogates,
+                )),
+            ),
+            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+        };
+        self.write(completion, initial);
         let was_completion = self.completion.replace(completion);
         let was_depth = std::mem::replace(&mut self.completion_depth, self.scopes.len());
 

@@ -1065,6 +1065,7 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         roots.extend(PROMISE_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(PROMISE_CONSTRUCTOR.with(std::cell::Cell::get));
         roots.extend(FUNCTION_INTRINSIC.with(std::cell::Cell::get));
+        roots.extend(SYMBOL_INTRINSIC.with(std::cell::Cell::get));
         roots.extend(EVAL_INTRINSIC.with(std::cell::Cell::get));
         roots.extend(ERROR_PROTOTYPE_HOME.with(std::cell::Cell::get));
         roots.extend(SET_PROTOTYPE.with(std::cell::Cell::get));
@@ -1161,6 +1162,10 @@ thread_local! {
     static FUNCTION_INTRINSIC: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
     static EVAL_INTRINSIC: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    /// `%Symbol%`, from which the runtime reads the well-known symbols — not the global `Symbol`,
+    /// which a program may replace (`globalThis.Symbol = { iterator: fake }`).
+    static SYMBOL_INTRINSIC: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
     /// `%Promise%` — the constructor `NewPromiseCapability` treats as the native fast path.
     static PROMISE_CONSTRUCTOR: std::cell::Cell<Option<GcRef>> =
@@ -22865,6 +22870,9 @@ impl Runtime {
         if let Some(function) = self.global_object(globals, "Function") {
             FUNCTION_INTRINSIC.with(|cell| cell.set(Some(function)));
         }
+        if let Some(symbol) = self.global_object(globals, "Symbol") {
+            SYMBOL_INTRINSIC.with(|cell| cell.set(Some(symbol)));
+        }
         if let Some(eval) = self.global_object(globals, "eval") {
             EVAL_INTRINSIC.with(|cell| cell.set(Some(eval)));
         }
@@ -30868,8 +30876,13 @@ fn iterator_key() -> Option<PropertyKey> {
 /// of each symbol kept in step by hand.
 fn well_known_symbol(name: &str) -> Option<u64> {
     with_runtime(|runtime| {
-        let globals = GLOBALS.with(std::cell::Cell::get)?;
-        let symbol = runtime.global_object(globals, "Symbol")?;
+        // `%Symbol%` as bootstrap left it: the well-known symbols are non-writable,
+        // non-configurable properties of it, so reading them there is always right, whatever the
+        // program has since assigned to the global `Symbol`.
+        let symbol = match SYMBOL_INTRINSIC.with(std::cell::Cell::get) {
+            Some(symbol) => symbol,
+            None => runtime.global_object(GLOBALS.with(std::cell::Cell::get)?, "Symbol")?,
+        };
         let key = PropertyKey::new(name);
         let shape = runtime.heap.shape_of(symbol)?;
         let slot = runtime.shapes.borrow().lookup(shape, &key)?;

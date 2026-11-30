@@ -2090,6 +2090,25 @@ fn length_conversion_and_inherited_read_only() {
     );
 }
 
+/// A directive is an expression statement, so it is an eval's completion value; the runtime reads
+/// the well-known symbols from `%Symbol%`, not whatever the global `Symbol` holds now.
+#[test]
+fn directive_completions_and_intrinsic_symbols() {
+    check(
+        "directive-completion-intrinsic-symbols",
+        "var r = [eval('\"bj\"'), eval(\"'a'; 'b'\"), eval('\"x\"; 1'), String(eval('')), (0, eval)('\"ind\"'), \
+                  (function () { 'use strict'; return String(eval('')); })()]; \
+         var orig = globalThis.Symbol, fake = orig('iterator'); \
+         globalThis.Symbol = { iterator: fake, asyncIterator: orig('ai') }; \
+         var input = { length: 2, 0: 0, 1: 1, [fake]() { throw new Error('fake called'); } }; \
+         var spread = [...[7, 8]]; \
+         Array.fromAsync(input).then(v => print('fa:' + v.join()), e => print('fa-err:' + e.message)); \
+         globalThis.Symbol = orig; \
+         return r.join('|') + '|' + spread.join();",
+        "fa:0,1\nbj|b|1|undefined|ind|undefined|7,8",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.
