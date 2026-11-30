@@ -619,9 +619,48 @@ pub extern "C" fn crisol_concat(left: u64, right: u64) -> u64 {
     })
 }
 
+/// `ToNumeric`'s first half for one operand: an object runs `ToPrimitive` with the number hint
+/// (`valueOf` first, or `@@toPrimitive`), which may throw; a symbol is a `TypeError`; any other
+/// primitive is already one. The arithmetic helpers then convert what this answers as they always
+/// have — a BigInt stays one (D-398 follow-up).
+fn numeric_operand(value: u64) -> Result<u64, u64> {
+    match Value::from_bits(value).kind() {
+        crisol_value::Kind::Object => with_rooted(&[value], || coerce_primitive(value, false)),
+        crisol_value::Kind::Symbol => Err(raise(
+            "a Symbol cannot be converted to a number",
+            "TypeError",
+        )),
+        _ => Ok(value),
+    }
+}
+
+/// [`numeric_operand`] for both operands of a binary operator, **left completely before right**,
+/// as `ApplyStringOrNumericBinaryOperator` orders it — and with the right one rooted while the
+/// left one's conversion runs user code. Two primitives pass through after one kind check each.
+fn numeric_operands(left: u64, right: u64) -> Result<(u64, u64), u64> {
+    let simple = |value: u64| {
+        !matches!(
+            Value::from_bits(value).kind(),
+            crisol_value::Kind::Object | crisol_value::Kind::Symbol
+        )
+    };
+    if simple(left) && simple(right) {
+        return Ok((left, right));
+    }
+    with_rooted(&[left, right], || {
+        let left = numeric_operand(left)?;
+        let right = with_rooted(&[left], || numeric_operand(right))?;
+        Ok((left, right))
+    })
+}
+
 /// `left - right`, for callers that could not prove both operands numeric.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_subtract(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     if let Some(bits) = bigint_numeric(left, right, NumericOp::Subtract) {
         return bits;
     }
@@ -631,6 +670,10 @@ pub extern "C" fn crisol_subtract(left: u64, right: u64) -> u64 {
 /// `left * right`.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_multiply(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     if let Some(bits) = bigint_numeric(left, right, NumericOp::Multiply) {
         return bits;
     }
@@ -640,6 +683,10 @@ pub extern "C" fn crisol_multiply(left: u64, right: u64) -> u64 {
 /// `left / right`.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_divide(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     if let Some(bits) = bigint_numeric(left, right, NumericOp::Divide) {
         return bits;
     }
@@ -653,6 +700,10 @@ pub extern "C" fn crisol_divide(left: u64, right: u64) -> u64 {
 /// this is a one-liner and not a correction.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_remainder(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     if let Some(bits) = bigint_numeric(left, right, NumericOp::Remainder) {
         return bits;
     }
@@ -662,6 +713,10 @@ pub extern "C" fn crisol_remainder(left: u64, right: u64) -> u64 {
 /// `left ** right`.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_exponent(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     if let Some(bits) = bigint_numeric(left, right, NumericOp::Exponent) {
         return bits;
     }
@@ -671,6 +726,10 @@ pub extern "C" fn crisol_exponent(left: u64, right: u64) -> u64 {
 /// `left & right`, on int32 — or on the full BigInts when either is one.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_bit_and(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     if let Some(bits) = bigint_numeric(left, right, NumericOp::BitAnd) {
         return bits;
     }
@@ -682,6 +741,10 @@ pub extern "C" fn crisol_bit_and(left: u64, right: u64) -> u64 {
 /// `left | right`, on int32.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_bit_or(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     if let Some(bits) = bigint_numeric(left, right, NumericOp::BitOr) {
         return bits;
     }
@@ -693,6 +756,10 @@ pub extern "C" fn crisol_bit_or(left: u64, right: u64) -> u64 {
 /// `left ^ right`, on int32.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_bit_xor(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     if let Some(bits) = bigint_numeric(left, right, NumericOp::BitXor) {
         return bits;
     }
@@ -708,6 +775,10 @@ pub extern "C" fn crisol_bit_xor(left: u64, right: u64) -> u64 {
 /// matching what the hardware happens to do.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_shift_left(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     if let Some(bits) = bigint_numeric(left, right, NumericOp::ShiftLeft) {
         return bits;
     }
@@ -718,6 +789,10 @@ pub extern "C" fn crisol_shift_left(left: u64, right: u64) -> u64 {
 /// `left >> right`, sign-propagating.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_shift_right(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     if let Some(bits) = bigint_numeric(left, right, NumericOp::ShiftRight) {
         return bits;
     }
@@ -731,6 +806,10 @@ pub extern "C" fn crisol_shift_right(left: u64, right: u64) -> u64 {
 /// than `-1`. That is also the reason it cannot be folded in with the other two.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_unsigned_shift_right(left: u64, right: u64) -> u64 {
+    let (left, right) = match numeric_operands(left, right) {
+        Ok(operands) => operands,
+        Err(thrown) => return thrown,
+    };
     // On a BigInt this is a `TypeError`, not a shift: `>>>` needs a fixed width to zero-fill.
     if let Some(bits) = bigint_numeric(left, right, NumericOp::UnsignedShiftRight) {
         return bits;
@@ -28992,6 +29071,10 @@ fn to_text(bits: u64) -> Option<String> {
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_negate(value: u64) -> u64 {
+    let value = match numeric_operand(value) {
+        Ok(value) => value,
+        Err(thrown) => return thrown,
+    };
     if Value::from_bits(value).is_bigint() {
         return bigint_of(value).map_or_else(|| Value::UNDEFINED.to_bits(), |v| new_bigint(&(-v)));
     }

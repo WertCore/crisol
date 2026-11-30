@@ -2109,6 +2109,23 @@ fn directive_completions_and_intrinsic_symbols() {
     );
 }
 
+/// Every arithmetic and bitwise operator converts an object operand with `ToPrimitive` (number
+/// hint), left before right; a symbol is a `TypeError` and a throwing `valueOf` propagates.
+#[test]
+fn arithmetic_converts_object_operands() {
+    check(
+        "arithmetic-object-operands",
+        "var o = { valueOf() { return 7; } }, log = []; \
+         var a = { valueOf() { log.push('a'); return 1; } }, b = { valueOf() { log.push('b'); return 2; } }; \
+         var r = [o - 1, o * 2, o / 7, o % 4, o ** 2, o & 3, o | 8, o ^ 1, o << 1, o >> 1, o >>> 1, -o, a - b, log.join('')]; \
+         try { Symbol() - 1; r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         try { -{ valueOf() { throw new RangeError('v'); } }; r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         var big = { valueOf() { return 5n; } }; r.push(10n - 3n, -5n, big - 1n); \
+         return r.join();",
+        "6,14,1,3,49,3,15,6,14,3,3,-7,-1,ab,TypeError,RangeError,7,-5,4",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.

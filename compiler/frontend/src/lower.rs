@@ -5905,13 +5905,19 @@ impl Lowering {
                 } else {
                     Type::Unknown
                 };
-                return self.emit(
+                let negated = self.emit(
                     ty,
                     Op::Unary {
                         op: UnaryOp::Negate,
                         operand,
                     },
                 );
+                // An unproven operand may be an object whose `valueOf` throws, or a symbol.
+                return if ty == Type::Number {
+                    negated
+                } else {
+                    self.propagate(negated)
+                };
             }
             // `+` is always a Number: on a BigInt it throws, and the exception signal is a
             // singleton that needs no rooting, so `Number` stays sound.
