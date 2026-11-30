@@ -12,11 +12,24 @@ repository.workspace = true
 # archive it can pass to `cc`, and an rlib is not one.
 crate-type = ["lib", "staticlib"]
 
+[features]
+# The run-time compiler: oxc and Cranelift in the runtime archive, so `eval` and `new Function` can
+# compile source text while the program runs (D-381). On by default; without it the debug archive is
+# a third the size (63 MB against 211 MB) and both answer with an `EvalError`.
+default = ["jit"]
+jit = ["dep:crisol-codegen", "dep:crisol-frontend", "dep:crisol-ir"]
+
 [lints]
 workspace = true
 
 [dependencies]
 crisol-builtins.workspace = true
+# The compiler, linked into the runtime so source text can be compiled while the program runs —
+# `eval` and `new Function` (D-381). The same frontend and backend the build uses, so run-time code
+# and the program cannot disagree about what a construct means.
+crisol-codegen = { workspace = true, optional = true }
+crisol-frontend = { workspace = true, optional = true }
+crisol-ir = { workspace = true, optional = true }
 crisol-gc.workspace = true
 crisol-value.workspace = true
 num-bigint.workspace = true

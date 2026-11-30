@@ -9742,3 +9742,57 @@ all. Full global-binding semantics (every top-level name a global-object propert
 `Promise.allKeyed` and `Promise.allSettledKeyed` (await-dictionary) reuse the combinator machinery: `C.resolve` and
 `Invoke(then)` over the input's own enumerable keys in `[[OwnPropertyKeys]]` order, with keyed element functions, settling to a
 null-prototype object (`CreateKeyedPromiseCombinatorResultObject`); a non-object input or any abrupt step rejects.
+
+## D-381
+
+**Run-time compilation: indirect `eval` and `new Function` JIT-compile through the AOT pipeline.**
+
+Status: Accepted
+
+`Function` was bound only so `Function.prototype` could be reached (calling it threw), and `eval` of a string was an
+`EvalError` — the engine had no compiler at run time. There is still no interpreter: source text handed over at run time
+goes through the **same** frontend and Cranelift backend as the program, into executable memory via `cranelift-jit`
+(already in the workspace for codegen's execution tests), and runs as native code.
+
+- **Linking.** `crisol-abi` depends on `crisol-frontend`/`crisol-codegen`/`crisol-ir` behind a default-on `jit` feature,
+  so the compiler is inside `libcrisol_abi.a`. Generated code calls `crisol_*` helpers by name; with no linker,
+  `jit::runtime_symbols()` maps every name `crisol_codegen::runtime_symbols()` can emit to the function's address in
+  this binary (a table, not `dlsym` — an executable does not export its symbols). The table is checked against the
+  backend's list before the first compile and by a test, so a helper added to the backend and not the table is a refusal,
+  not a call to address zero.
+- **Function indices.** `Jit::compile_unit(functions, base)` compiles one lowered program (unique `crisol_jit<N>_…`
+  symbols per unit, one finalize) and adds `base` to every `FunctionId` an `Op::Closure` names. Units are numbered from
+  `JIT_FUNCTION_BASE = 1<<24`, and `crisol_closure_code` resolves an index at or above it through the JIT's own table;
+  the program's registered `crisol_functions` table is untouched.
+- **GC.** The JIT ISA sets `preserve_frame_pointers` (as the AOT one does) so the frame walk passes through run-time
+  frames. Each unit's safepoints are registered **before it runs**, as `(return address → [(frame_offset, frame_size)])`
+  — the same SP-relative offset and span the `StackMapRow` table carries (D-371) — and `compiled_roots` consults them for
+  every frame alongside the program's rows. Probes and the acceptance cases pass under `CRISOL_GC_STRESS=1`, including
+  closures made by run-time code and called later from the program.
+- **Lifetime.** Compiled code is never freed (`JITModule` is per runtime thread and leaks its pages): a closure over it
+  can be held anywhere.
+- **`new Function(p…, body)`** (`CreateDynamicFunction`): each argument `ToString`'d in order (rooted; a throw
+  propagates), source `(function anonymous(<p,…>\n) {\n<body>\n})` parsed as a Script, which **must be one function
+  expression spanning the whole text** — a body that closes the function early parses as several statements and is a
+  `SyntaxError`, not run. Function 0 evaluates it in the global scope (it captures nothing) and returns the closure;
+  `name` is `"anonymous"` (`next_js_name`, since the lowering otherwise treats that word as "no name"), `length` from the
+  parameters, a fresh `prototype`, and `[[Prototype]]` from `new.target.prototype` when that is an object (so `class F
+  extends Function` works). Deviation: the name `anonymous` is bound inside the body. `GeneratorFunction`/`AsyncFunction`
+  constructors are not exposed (the runtime has no such globals); the frontend already accepts the kinds.
+- **`eval(x)`** is **always indirect**: a non-string returns unchanged; a string is parsed as a Script (no top-level
+  `return`; parse failure → `SyntaxError`), run with `this` = the global object, and answers its completion value — the
+  last expression statement executed in the program function (blocks/if/loops included, not nested functions);
+  `undefined` if none. Sloppy code's top-level function declarations are defined on the global object on entry (as
+  D-380), and its `var`s start from the global's current value and are stored back to the global object on normal
+  completion (so a throw midway publishes nothing; reads inside the script stay slot loads). Strict eval code keeps
+  both to itself. **Direct eval is out of scope**: `eval(s)` inside a function does not see that function's locals.
+- **Errors.** Parse failure → `SyntaxError`; a construct the lowering does not handle (or malformed IR) → `EvalError`
+  naming it, never a partial program.
+- **Known gap**: the AOT program's own top-level `var`/`let` bindings are slots, not global-object properties (D-380), so
+  run-time code cannot read them (`var x = 1; eval("x")` is a `ReferenceError`); top-level function declarations and
+  anything stored on `globalThis` are visible.
+- **Size and build cost.** Debug `libcrisol_abi.a` 63 MB → 211 MB; `cargo build -p crisol-abi` after a runtime edit
+  ~28 s (oxc/Cranelift are already built for the CLI). A debug three-line program was 10.5 MB and would be 45 MB with the
+  compiler linked in; the link now passes `-Wl,-dead_strip` (macOS) / `-Wl,--gc-sections` (Linux), which brings it to
+  25.6 MB. Link time is unchanged (~0.3 s). A runtime built with `--no-default-features` drops the compiler and answers
+  both with an `EvalError`.

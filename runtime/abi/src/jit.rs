@@ -1,0 +1,317 @@
+//! Compiling source text at run time — indirect `eval` and `new Function` (D-381).
+//!
+//! The ahead-of-time pipeline, unchanged, pointed at memory instead of an object file: the frontend
+//! lowers the text to IR, the Cranelift backend compiles every function of it into executable pages
+//! through `cranelift-jit`, and the program it produced is called like any compiled function. There
+//! is no interpreter; run-time code is native code exactly as the program's is.
+//!
+//! # What makes it the same as ahead-of-time code
+//!
+//! - **The runtime symbols are this binary's.** Generated code calls `crisol_*` helpers by name; a
+//!   linker resolves those for the program, and here [`runtime_symbols`] does — a table of every
+//!   name the backend can emit ([`crisol_codegen::runtime_symbols`]) against the address of the
+//!   function in this crate, checked before the first compile so a missing entry is a refusal
+//!   rather than a call to address zero.
+//! - **Its safepoints are registered with the collector.** Every row the backend reports is entered
+//!   into [`ROWS`] in the `StackMapRow` form the program's own table uses (function address, offset
+//!   of the safepoint, SP-relative slot offset, frame span — D-371), and `compiled_roots` consults
+//!   it alongside the program's table. The JIT keeps frame pointers on, so the frame walk passes
+//!   through run-time frames rather than stopping at them.
+//! - **Its closures carry function indices of their own.** A unit's `FunctionId`s are offset into a
+//!   range starting at [`JIT_FUNCTION_BASE`], and `crisol_closure_code` resolves an index there
+//!   through [`code`] — the program's table is never touched.
+//!
+//! Compiled code is **never freed**: a closure over it can be stored anywhere and called at any
+//! time, and nothing tracks when the last one dies.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use crisol_value::Value;
+
+/// The first function index a closure over run-time-compiled code carries.
+///
+/// Far above any program's function count, and exactly representable in the `f64` a closure keeps its
+/// index in. Indices below it name the program's own functions; from it upwards, [`code`]'s table.
+pub const JIT_FUNCTION_BASE: u32 = 1 << 24;
+
+thread_local! {
+    /// The JIT, made on first use. The runtime is per-thread, and so is the code it compiles.
+    static JIT: RefCell<Option<crisol_codegen::Jit>> = const { RefCell::new(None) };
+    /// Every run-time-compiled function's entry, indexed by its function index minus
+    /// [`JIT_FUNCTION_BASE`].
+    static CODE: RefCell<Vec<*const u8>> = const { RefCell::new(Vec::new()) };
+    /// Every run-time safepoint: return address → `(frame_offset, frame_size)` for each live slot.
+    ///
+    /// Keyed by the return address rather than scanned like the program's table, because the
+    /// collector asks once per frame per collection and this table only grows.
+    static ROWS: RefCell<HashMap<usize, Vec<(u32, u32)>>> = RefCell::new(HashMap::new());
+}
+
+/// The address of every runtime symbol generated code can call, by name.
+///
+/// A table rather than a `dlsym`: an executable does not export its symbols by default, and this
+/// one is linked from an archive that may have been stripped — the addresses taken here are the
+/// functions themselves, whatever the binary looks like.
+fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
+    macro_rules! table {
+        ($($name:ident),* $(,)?) => {
+            vec![$((stringify!($name), super::$name as *const u8)),*]
+        };
+    }
+    table![
+        crisol_add,
+        crisol_subtract,
+        crisol_multiply,
+        crisol_divide,
+        crisol_remainder,
+        crisol_exponent,
+        crisol_bit_and,
+        crisol_bit_or,
+        crisol_bit_xor,
+        crisol_shift_left,
+        crisol_shift_right,
+        crisol_unsigned_shift_right,
+        crisol_instanceof,
+        crisol_loose_equal,
+        crisol_loose_not_equal,
+        crisol_in,
+        crisol_create_object,
+        crisol_property_store,
+        crisol_define_accessor,
+        crisol_computed_define_accessor,
+        crisol_property_load,
+        crisol_closure_capture,
+        crisol_create_closure,
+        crisol_closure_set_capture,
+        crisol_closure_code,
+        crisol_construct_this,
+        crisol_construct_code,
+        crisol_construct_result,
+        crisol_create_array,
+        crisol_computed_load,
+        crisol_computed_store,
+        crisol_strict_equal,
+        crisol_throw,
+        crisol_pending_exception,
+        crisol_create_string,
+        crisol_create_bigint,
+        crisol_truthy,
+        crisol_global_load,
+        crisol_delete,
+        crisol_set_prototype,
+        crisol_name_closure,
+        crisol_name_computed,
+        crisol_make_generator,
+        crisol_enumerate,
+        crisol_iterate,
+        crisol_create_regexp,
+        crisol_array_extend,
+        crisol_object_spread,
+        crisol_apply,
+        crisol_apply_new_target,
+        crisol_sloppy_this,
+        crisol_super_result,
+        crisol_hide_members,
+        crisol_property_define,
+        crisol_computed_define,
+        crisol_create_arguments,
+        crisol_global_load_optional,
+        crisol_relational,
+        crisol_negate,
+        crisol_to_number,
+        crisol_not,
+        crisol_typeof,
+        crisol_async_start,
+        crisol_async_generator,
+    ]
+}
+
+/// The names generated code calls that [`runtime_symbols`] has no address for — empty unless the
+/// backend grew a helper this table was not told about.
+#[must_use]
+pub fn missing_symbols() -> Vec<&'static str> {
+    let table = runtime_symbols();
+    crisol_codegen::runtime_symbols()
+        .into_iter()
+        .filter(|name| !table.iter().any(|(known, _)| known == name))
+        .collect()
+}
+
+/// Why run-time code did not run.
+#[derive(Debug)]
+pub enum Refusal {
+    /// The source is not a valid program — a `SyntaxError`.
+    Syntax(String),
+    /// It is valid, and uses something this compiler does not handle yet.
+    Unsupported(String),
+}
+
+/// Compiles a lowered program into memory and registers it, returning the entry of function 0.
+fn compile(lowered: &crisol_frontend::Lowered) -> Result<*const u8, Refusal> {
+    if !lowered.is_faithful() {
+        return Err(Refusal::Unsupported(format!(
+            "cannot compile at run time: {}",
+            lowered
+                .unsupported
+                .iter()
+                .map(|note| note.what.clone())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    crisol_ir::verify_module(&lowered.functions).map_err(|errors| {
+        Refusal::Unsupported(format!(
+            "run-time code lowered to malformed IR: {}",
+            errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; ")
+        ))
+    })?;
+    let base = CODE.with(|code| {
+        u32::try_from(code.borrow().len())
+            .ok()
+            .and_then(|used| used.checked_add(JIT_FUNCTION_BASE))
+    });
+    let Some(base) = base else {
+        return Err(Refusal::Unsupported(
+            "too many functions compiled at run time".to_owned(),
+        ));
+    };
+    let compiled = JIT.with(|jit| {
+        let mut jit = jit.borrow_mut();
+        if jit.is_none() {
+            let missing = missing_symbols();
+            if !missing.is_empty() {
+                return Err(format!(
+                    "the runtime has no address for {}",
+                    missing.join(", ")
+                ));
+            }
+            *jit = Some(
+                crisol_codegen::Jit::new(&runtime_symbols()).map_err(|error| error.to_string())?,
+            );
+        }
+        let Some(jit) = jit.as_mut() else {
+            return Err("no JIT".to_owned());
+        };
+        jit.compile_unit(&lowered.functions, base)
+            .map_err(|error| error.to_string())
+    });
+    let compiled = compiled.map_err(Refusal::Unsupported)?;
+    // Registered before anything runs: the first allocation the code makes may collect.
+    ROWS.with(|rows| {
+        let mut rows = rows.borrow_mut();
+        for function in &compiled {
+            for safepoint in &function.report.safepoints {
+                let at = (function.address as usize).wrapping_add(safepoint.code_offset as usize);
+                let live = rows.entry(at).or_default();
+                for offset in &safepoint.live_offsets {
+                    live.push((*offset, safepoint.span));
+                }
+            }
+        }
+    });
+    CODE.with(|code| {
+        code.borrow_mut()
+            .extend(compiled.iter().map(|function| function.address));
+    });
+    compiled
+        .first()
+        .map(|function| function.address)
+        .ok_or_else(|| Refusal::Unsupported("run-time code compiled to nothing".to_owned()))
+}
+
+/// The first thing the parser said, as a `SyntaxError` message.
+fn syntax(failed: &crisol_frontend::ParseFailed) -> Refusal {
+    Refusal::Syntax(
+        failed
+            .errors
+            .first()
+            .map_or_else(|| "invalid source text".to_owned(), Clone::clone),
+    )
+}
+
+/// Runs `source` as an indirect `eval`'s global script, answering its completion value or the
+/// exception signal.
+///
+/// # Errors
+///
+/// [`Refusal`] when it does not parse or cannot be compiled; nothing has run then.
+pub fn eval(source: &str) -> Result<u64, Refusal> {
+    let lowered = crisol_frontend::lower_eval("eval", source).map_err(|failed| syntax(&failed))?;
+    run(&lowered)
+}
+
+/// Compiles the function `new Function(parameters…, body)` describes and answers the closure, in the
+/// global scope.
+///
+/// # Errors
+///
+/// [`Refusal`] when the text is not one function's parameters and body, or cannot be compiled.
+pub fn dynamic_function(parameters: &str, body: &str) -> Result<u64, Refusal> {
+    let lowered = crisol_frontend::lower_dynamic_function(
+        crisol_frontend::DynamicFunctionKind::Normal,
+        parameters,
+        body,
+    )
+    .map_err(|failed| syntax(&failed))?;
+    run(&lowered)
+}
+
+/// The uniform signature of every compiled function: `(closure, this, new.target, argc, argv)`.
+type Compiled = extern "C" fn(u64, u64, u64, u64, *const u64) -> u64;
+
+/// Compiles `lowered` and runs its program with `this` the global object, answering what it
+/// returned — a value, or the exception signal if it threw.
+///
+/// # Errors
+///
+/// [`Refusal::Unsupported`] when the program cannot be compiled; nothing has run then.
+pub fn run(lowered: &crisol_frontend::Lowered) -> Result<u64, Refusal> {
+    let entry = compile(lowered)?;
+    // SAFETY: `entry` is function 0 of the unit just compiled, which the backend defined with the
+    // uniform signature every compiled function has (`push_fixed_params`), and its code is never
+    // freed.
+    let program = unsafe { std::mem::transmute::<*const u8, Compiled>(entry) };
+    // A program takes no arguments; `argv` still has its one readable slot (`ARGV_MIN_SLOTS`).
+    let argv = [Value::UNDEFINED.to_bits(); crisol_codegen::ARGV_MIN_SLOTS];
+    Ok(program(
+        0,
+        super::crisol_global_object(),
+        Value::UNDEFINED.to_bits(),
+        0,
+        argv.as_ptr(),
+    ))
+}
+
+/// The entry of run-time-compiled function `index` (counted from [`JIT_FUNCTION_BASE`]), if there
+/// is one.
+#[must_use]
+pub fn code(index: usize) -> Option<*const u8> {
+    let offset = index.checked_sub(JIT_FUNCTION_BASE as usize)?;
+    CODE.with(|code| code.try_borrow().ok()?.get(offset).copied())
+}
+
+/// Every `(frame_offset, frame_size)` live at `return_address` in run-time-compiled code.
+///
+/// `try_borrow` because this runs inside a collection, which nothing here triggers while the table
+/// is borrowed — but a panic in the collector is the worst place to find out otherwise.
+#[must_use]
+pub fn live_at(return_address: *const u8) -> Vec<(u32, u32)> {
+    ROWS.with(|rows| {
+        rows.try_borrow()
+            .ok()
+            .and_then(|rows| rows.get(&(return_address as usize)).cloned())
+            .unwrap_or_default()
+    })
+}
+
+/// Whether any run-time code has been registered — lets the frame walk skip the lookup entirely in
+/// a program that never compiled any.
+#[must_use]
+pub fn has_code() -> bool {
+    CODE.with(|code| code.try_borrow().is_ok_and(|code| !code.is_empty()))
+}

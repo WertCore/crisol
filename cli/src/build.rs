@@ -302,6 +302,16 @@ fn link(
         // into a non-PIE without issue.
         command.arg("-no-pie");
     }
+    // **Unreferenced code is dropped at link time.** The runtime archive carries the run-time
+    // compiler (oxc and Cranelift, D-381) and every built-in, and without this a program linked all
+    // of it whether reachable or not — 45 MB for a debug build of a three-line program, against 26 MB
+    // with it. Everything the program can reach is referenced (the stack map and function tables
+    // relocate against each compiled function), so nothing it needs is a candidate.
+    if cfg!(target_os = "macos") {
+        command.arg("-Wl,-dead_strip");
+    } else if cfg!(target_os = "linux") {
+        command.arg("-Wl,--gc-sections");
+    }
     let result = command.output().map_err(|error| BuildError::Link {
         message: format!("cannot run {compiler}: {error}"),
     })?;

@@ -127,6 +127,112 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
     Ok(lowering.finish())
 }
 
+/// Parses `source` as a **Script** — no top-level `return` — reporting every early error.
+fn parse_script<'a>(
+    allocator: &'a Allocator,
+    source: &'a str,
+) -> Result<oxc_parser::ParserReturn<'a>, ParseFailed> {
+    let parsed = Parser::new(allocator, source, SourceType::script()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(ParseFailed {
+            errors: parsed.diagnostics.iter().map(ToString::to_string).collect(),
+        });
+    }
+    let regex_errors = regex_diagnostics(&parsed.program);
+    if !regex_errors.is_empty() {
+        return Err(ParseFailed {
+            errors: regex_errors,
+        });
+    }
+    Ok(parsed)
+}
+
+/// Lowers source text handed to an **indirect `eval`** at run time (D-381).
+///
+/// Function 0 runs the code with `this` the global object and returns its **completion value** —
+/// the value of the last expression statement the program function ran, `undefined` if none. A
+/// sloppy program's top-level `var` and function declarations become properties of the global
+/// object; a strict one keeps them to itself. It is parsed as a Script, so a top-level `return` is
+/// the `SyntaxError` it is in `eval`.
+///
+/// # Errors
+///
+/// [`ParseFailed`] when the source does not parse — which the caller throws as a `SyntaxError`.
+pub fn lower_eval(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
+    let allocator = Allocator::default();
+    let parsed = parse_script(&allocator, source)?;
+    let mut lowering = Lowering::new(name);
+    lowering.strict = has_use_strict(&parsed.program.directives);
+    lowering.shared = crate::escape::shared_variables(&parsed.program);
+    lowering.completion = Some(0);
+    lowering.publish_vars = !lowering.strict;
+    lowering.program(&parsed.program);
+    Ok(lowering.finish())
+}
+
+/// Which `CreateDynamicFunction` constructor is building the function (§20.2.1.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicFunctionKind {
+    /// `Function(...)`.
+    Normal,
+    /// `GeneratorFunction(...)`.
+    Generator,
+    /// `AsyncFunction(...)`.
+    Async,
+    /// `AsyncGeneratorFunction(...)`.
+    AsyncGenerator,
+}
+
+/// Lowers the function `new Function(p1, …, pn, body)` builds at run time (D-381).
+///
+/// The source is assembled exactly as `CreateDynamicFunction` assembles it —
+/// `(function anonymous(<parameters>\n) {\n<body>\n})` — and parsed as a Script. **It must be one
+/// function expression and nothing else**: a body such as `}); evil(); (function () {` parses as
+/// several statements, which is how a parameter or body that closes the function early is refused
+/// rather than run. Function 0 evaluates the expression in the global scope (it captures nothing) and
+/// returns the closure.
+///
+/// # Errors
+///
+/// [`ParseFailed`] when the parameters or the body do not parse as a function's, which the caller
+/// throws as a `SyntaxError`.
+pub fn lower_dynamic_function(
+    kind: DynamicFunctionKind,
+    parameters: &str,
+    body: &str,
+) -> Result<Lowered, ParseFailed> {
+    let prefix = match kind {
+        DynamicFunctionKind::Normal => "function",
+        DynamicFunctionKind::Generator => "function*",
+        DynamicFunctionKind::Async => "async function",
+        DynamicFunctionKind::AsyncGenerator => "async function*",
+    };
+    let source = format!("({prefix} anonymous({parameters}\n) {{\n{body}\n}})");
+    let allocator = Allocator::default();
+    let parsed = parse_script(&allocator, &source)?;
+    let program = &parsed.program;
+    let single_function = program.directives.is_empty()
+        && program.hashbang.is_none()
+        && matches!(program.body.as_slice(), [Statement::ExpressionStatement(statement)]
+            if matches!(statement.expression.without_parentheses(), Expression::FunctionExpression(_))
+                && statement.span.start == 0
+                && statement.span.end as usize == source.len());
+    if !single_function {
+        return Err(ParseFailed {
+            errors: vec![
+                "the parameters or body do not form a single function definition".to_owned(),
+            ],
+        });
+    }
+    let mut lowering = Lowering::new("anonymous");
+    lowering.shared = crate::escape::shared_variables(program);
+    lowering.completion = Some(0);
+    // The one function in the source is the first lowered, so it is the one this names.
+    lowering.next_js_name = Some("anonymous".to_owned());
+    lowering.program(program);
+    Ok(lowering.finish())
+}
+
 /// Every regular-expression literal whose pattern the engine cannot compile.
 ///
 /// **Reported at parse, where the specification puts it** (D-367): a literal with an invalid pattern
@@ -679,6 +785,17 @@ struct Lowering {
     strict: bool,
     /// Set just before a derived class's explicit constructor is lowered, and taken by it.
     derived_constructor_pending: bool,
+    /// The slot holding the script's **completion value**, when the program's result is that value
+    /// rather than what a top-level `return` hands back — run-time code (`eval`, `new Function`,
+    /// D-381). Every expression statement lowered directly in the program function writes here.
+    completion: Option<u32>,
+    /// Whether the program's top-level `var`s are published to the global object when it completes —
+    /// an indirect `eval` of sloppy code, whose var declarations are global bindings (D-381).
+    publish_vars: bool,
+    /// The JS-visible `.name` the next function lowered takes, whatever its source name says — the
+    /// `anonymous` a `new Function` is called, which is otherwise this lowering's own word for "no
+    /// name" and would come out as `""` (D-381).
+    next_js_name: Option<String>,
     /// Functions that would bind `arguments` if something asked for it, innermost last.
     ///
     /// An arrow is absent from this, which is what makes it inherit the enclosing function's —
@@ -763,6 +880,9 @@ impl Lowering {
             shared: std::collections::HashSet::new(),
             strict: false,
             derived_constructor_pending: false,
+            completion: None,
+            publish_vars: false,
+            next_js_name: None,
             binds_arguments: Vec::new(),
             binds_new_target: Vec::new(),
             pending_labels: Vec::new(),
@@ -1183,6 +1303,12 @@ impl Lowering {
         self.scopes.last().expect("a scope is always open")
     }
 
+    /// The JS-visible name for a function lowered under `name` — [`js_name_of`], unless a name was
+    /// set aside for it (`next_js_name`).
+    fn js_name(&mut self, name: &str) -> String {
+        self.next_js_name.take().unwrap_or_else(|| js_name_of(name))
+    }
+
     /// The type the IR gave a value, or `Unknown` if it was produced somewhere that did not record
     /// one (a block parameter, say). `Unknown` is the safe answer — it only ever causes *more*
     /// rooting, never less.
@@ -1204,7 +1330,33 @@ impl Lowering {
     }
 
     fn program(&mut self, program: &Program<'_>) {
+        if self.completion.is_some() {
+            // Declared before anything is hoisted, so it is the program's own slot whatever the
+            // source names; the leading space keeps it out of every name the source can spell.
+            let slot = self.declare(" completion");
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            self.write(slot, undefined);
+            self.completion = Some(slot);
+        }
         self.hoist(&program.body);
+        // **A sloppy `eval`'s `var`s are global bindings** (D-381). They stay slots while the code
+        // runs, so every read inside it is a plain load; each starts from the global's current value
+        // (a re-declared `var` keeps it), and is published back when the code completes.
+        let mut published = Vec::new();
+        if self.publish_vars {
+            collect_var_names(&program.body, &mut published);
+            for name in &published {
+                let current = self.emit(
+                    Type::Unknown,
+                    Op::GlobalLoadOptional {
+                        name: PropertyKey::new(name),
+                    },
+                );
+                let current = self.propagate(current);
+                let slot = self.slot(name);
+                self.write(slot, current);
+            }
+        }
         // **A script's top-level function declarations are properties of the global object**
         // (`CreateGlobalFunctionBinding`, D-380): `globalThis.f` and `hasOwnProperty.call(globalThis,
         // "f")` see them — test262's `asyncTest` checks for `$DONE` exactly that way. The binding itself
@@ -1220,7 +1372,9 @@ impl Lowering {
                 _ => None,
             })
             .collect();
-        if !declared.is_empty() {
+        // Run-time code publishes its functions only when it is a sloppy `eval`; a strict one keeps
+        // them in its own variable environment (D-381).
+        if !declared.is_empty() && (self.completion.is_none() || self.publish_vars) {
             let global = self.emit(
                 Type::Unknown,
                 Op::GlobalLoad {
@@ -1240,6 +1394,35 @@ impl Lowering {
         }
         for statement in &program.body {
             self.statement(statement);
+        }
+        if self.scope().terminated {
+            return;
+        }
+        if !published.is_empty() {
+            let global = self.emit(
+                Type::Unknown,
+                Op::GlobalLoad {
+                    name: PropertyKey::new("globalThis"),
+                },
+            );
+            let global = self.propagate(global);
+            for name in &published {
+                let slot = self.slot(name);
+                let value = self.read(slot);
+                let stored = self.emit(
+                    Type::Unknown,
+                    Op::PropertyStore {
+                        object: global,
+                        key: PropertyKey::new(name),
+                        value,
+                    },
+                );
+                self.propagate(stored);
+            }
+        }
+        if let Some(slot) = self.completion {
+            let value = self.read(slot);
+            self.terminate(Terminator::Return(Some(value)));
         }
     }
 
@@ -3432,7 +3615,14 @@ impl Lowering {
                     };
                     self.lower_yield_delegate(delegating.argument.as_ref());
                 } else {
-                    self.expression(&statement.expression);
+                    let value = self.expression(&statement.expression);
+                    // Run-time code's result is the last expression statement's value (D-381) —
+                    // only one in the program function itself, not in a nested function's body.
+                    if let Some(slot) = self.completion
+                        && self.scopes.len() == 1
+                    {
+                        self.write(slot, value);
+                    }
                 }
             }
             Statement::VariableDeclaration(declaration) => {
@@ -5372,7 +5562,7 @@ impl Lowering {
         outer.id = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
         // The user's closure is this outer stub, so `.length`/`.name` go on it (D-298).
         outer.arity = arity_of(params);
-        outer.js_name = js_name_of(name);
+        outer.js_name = self.js_name(name);
         let entry = outer.entry;
         self.functions.push(outer);
         self.scopes.push(Scope {
@@ -6113,7 +6303,7 @@ impl Lowering {
         function.id = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
         // The JS-visible `.length` and `.name` the runtime stamps on the closure (D-298).
         function.arity = arity_of(params);
-        function.js_name = js_name_of(name);
+        function.js_name = self.js_name(name);
         let entry = function.entry;
         self.functions.push(function);
         self.scopes.push(Scope {

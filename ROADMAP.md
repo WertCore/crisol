@@ -61,7 +61,9 @@ because each step constrains the next.
 ### Out of scope, for now
 
 - Vue, Svelte (see §3.5 for why Vue is harder than it looks)
-- `eval`, `new Function`
+- Direct `eval` — `eval` seeing the calling function's local scope. Indirect (global) `eval` and
+  `new Function` compile their text to native code at run time (D-381); there is still no
+  interpreter.
 - Node.js API compatibility
 
 ---

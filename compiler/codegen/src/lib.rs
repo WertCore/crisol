@@ -840,6 +840,63 @@ pub fn helper_symbols() -> Vec<&'static str> {
     HELPER_SYMBOLS.iter().map(|(_, symbol)| *symbol).collect()
 }
 
+/// **Every** runtime symbol generated code may call — the operators, the object helpers and the
+/// unary coercions.
+///
+/// What a JIT has to be handed ([`Jit::new`]): code compiled at run time cannot be linked, so each
+/// of these needs an address the caller looked up (D-381). A name missing from what it supplies is
+/// a call to address zero, so the runtime checks this list against its table before compiling.
+#[must_use]
+pub fn runtime_symbols() -> Vec<&'static str> {
+    let mut symbols = helper_symbols();
+    symbols.extend([
+        CREATE_OBJECT_SYMBOL,
+        PROPERTY_STORE_SYMBOL,
+        DEFINE_ACCESSOR_SYMBOL,
+        COMPUTED_DEFINE_ACCESSOR_SYMBOL,
+        PROPERTY_LOAD_SYMBOL,
+        CLOSURE_CAPTURE_SYMBOL,
+        CREATE_CLOSURE_SYMBOL,
+        SET_CAPTURE_SYMBOL,
+        CLOSURE_CODE_SYMBOL,
+        CONSTRUCT_THIS_SYMBOL,
+        CONSTRUCT_CODE_SYMBOL,
+        CONSTRUCT_RESULT_SYMBOL,
+        CREATE_ARRAY_SYMBOL,
+        COMPUTED_LOAD_SYMBOL,
+        COMPUTED_STORE_SYMBOL,
+        STRICT_EQUAL_SYMBOL,
+        THROW_SYMBOL,
+        PENDING_EXCEPTION_SYMBOL,
+        CREATE_STRING_SYMBOL,
+        CREATE_BIGINT_SYMBOL,
+        TRUTHY_SYMBOL,
+        GLOBAL_LOAD_SYMBOL,
+        DELETE_SYMBOL,
+        SET_PROTOTYPE_SYMBOL,
+        NAME_CLOSURE_SYMBOL,
+        NAME_COMPUTED_SYMBOL,
+        MAKE_GENERATOR_SYMBOL,
+        ENUMERATE_SYMBOL,
+        ITERATE_SYMBOL,
+        CREATE_REGEXP_SYMBOL,
+        ARRAY_EXTEND_SYMBOL,
+        OBJECT_SPREAD_SYMBOL,
+        APPLY_SYMBOL,
+        APPLY_NEW_TARGET_SYMBOL,
+        SLOPPY_THIS_SYMBOL,
+        SUPER_RESULT_SYMBOL,
+        HIDE_MEMBERS_SYMBOL,
+        PROPERTY_DEFINE_SYMBOL,
+        COMPUTED_DEFINE_SYMBOL,
+        CREATE_ARGUMENTS_SYMBOL,
+        GLOBAL_LOAD_OPTIONAL_SYMBOL,
+        RELATIONAL_SYMBOL,
+    ]);
+    symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
+    symbols
+}
+
 /// The Cranelift backend.
 ///
 /// `Debug` reports what it is targeting and nothing else: an `ObjectModule` holds every
@@ -1291,6 +1348,9 @@ impl Backend for Cranelift {
             keys,
             pointer,
             uniform,
+            // Ahead of time a closure names its function by its own id: the table the program
+            // registers is indexed exactly that way.
+            function_base: 0,
         };
         lowering.lower(function)?;
         // `finalize` needs the target's frontend config in this version — it is what decides
@@ -1368,6 +1428,10 @@ struct Lowering<'a> {
     pointer: cranelift_codegen::ir::Type,
     /// The signature every indirect call goes through.
     uniform: cranelift_codegen::ir::SigRef,
+    /// Added to every `FunctionId` a closure names. Zero ahead of time; for code compiled at run
+    /// time it moves the unit's functions into an index space of their own, so a closure the JIT
+    /// makes never names one of the program's functions (D-381).
+    function_base: u32,
 }
 
 impl Lowering<'_> {
@@ -1893,10 +1957,10 @@ impl Lowering<'_> {
                 // arguments were laid out, and those two only meet at link time — where a
                 // disagreement is silent.
                 let count = i64::try_from(captures.len()).unwrap_or(i64::MAX);
-                let index = self
-                    .builder
-                    .ins()
-                    .iconst(types::I64, i64::from(function.index()));
+                let index = self.builder.ins().iconst(
+                    types::I64,
+                    i64::from(function.index()) + i64::from(self.function_base),
+                );
                 let count_value = self.builder.ins().iconst(types::I64, count);
                 let call = self
                     .builder
@@ -2495,6 +2559,18 @@ pub struct Jit {
     objects: ObjectHelpers<cranelift_module::FuncId>,
     keys: HashMap<String, cranelift_module::DataId>,
     compiled: HashMap<String, *const u8>,
+    /// How many units [`Jit::compile_unit`] has compiled, which keeps their symbols distinct: every
+    /// unit has a function 0, and the module outlives all of them.
+    units: u32,
+}
+
+/// One function [`Jit::compile_unit`] put in memory.
+#[derive(Clone, Debug)]
+pub struct JitFunction {
+    /// Where its machine code starts — what a stack map row's function address is.
+    pub address: *const u8,
+    /// Its safepoints, measured from `address`.
+    pub report: Report,
 }
 
 impl std::fmt::Debug for Jit {
@@ -2512,11 +2588,21 @@ impl Jit {
     ///
     /// [`CodegenError`] when the host ISA cannot be determined or a symbol cannot be declared.
     pub fn new(symbols: &[(&str, *const u8)]) -> Result<Self, CodegenError> {
+        // **Frame pointers, as ahead of time.** The collector finds the values a compiled frame
+        // holds by walking the frame-pointer chain (`walk_frames`), and code compiled at run time
+        // sits on the same stack as the program's — a frame without a record would end the walk
+        // there and hide every frame above it (D-381).
+        let mut flags = settings::builder();
+        flags
+            .set("preserve_frame_pointers", "true")
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
         let isa = cranelift_native::builder()
             .map_err(|message| CodegenError::UnknownTarget {
                 triple: message.to_owned(),
             })?
-            .finish(settings::Flags::new(settings::builder()))
+            .finish(settings::Flags::new(flags))
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
@@ -2549,6 +2635,7 @@ impl Jit {
             objects,
             keys: HashMap::new(),
             compiled: HashMap::new(),
+            units: 0,
         })
     }
 
@@ -2558,13 +2645,68 @@ impl Jit {
     ///
     /// [`CodegenError`] naming what it refused.
     pub fn compile(&mut self, function: &Function) -> Result<Report, CodegenError> {
+        let (id, report) = self.define(function, &symbol_name(function), 0)?;
+        self.module
+            .finalize_definitions()
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        self.compiled.insert(
+            function.name.clone(),
+            self.module.get_finalized_function(id),
+        );
+        Ok(report)
+    }
+
+    /// Compiles every function of one lowered program and makes them all callable (D-381).
+    ///
+    /// `function_base` is added to every `FunctionId` a closure in the unit names, so the runtime
+    /// can tell the unit's functions from the program's and from every other unit's. The code is
+    /// **never freed**: a closure over it can be held anywhere, for as long as the process runs.
+    ///
+    /// # Errors
+    ///
+    /// [`CodegenError`] naming what it refused. Nothing in the unit is callable then.
+    pub fn compile_unit(
+        &mut self,
+        functions: &[Function],
+        function_base: u32,
+    ) -> Result<Vec<JitFunction>, CodegenError> {
+        let unit = self.units;
+        self.units += 1;
+        let mut defined = Vec::with_capacity(functions.len());
+        for function in functions {
+            let symbol = format!("crisol_jit{unit}_{}", symbol_name(function));
+            defined.push(self.define(function, &symbol, function_base)?);
+        }
+        self.module
+            .finalize_definitions()
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        Ok(defined
+            .into_iter()
+            .map(|(id, report)| JitFunction {
+                address: self.module.get_finalized_function(id),
+                report,
+            })
+            .collect())
+    }
+
+    /// Lowers `function` into the module under `symbol`, without finalizing it.
+    fn define(
+        &mut self,
+        function: &Function,
+        symbol: &str,
+        function_base: u32,
+    ) -> Result<(cranelift_module::FuncId, Report), CodegenError> {
         let mut signature = self.module.make_signature();
         push_fixed_params(&mut signature, self.module.target_config().pointer_type());
         signature.returns.push(AbiParam::new(types::I64));
 
         let id = self
             .module
-            .declare_function(&symbol_name(function), Linkage::Hidden, &signature)
+            .declare_function(symbol, Linkage::Hidden, &signature)
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
@@ -2761,6 +2903,7 @@ impl Jit {
             keys,
             pointer,
             uniform,
+            function_base,
         };
         lowering.lower(function)?;
         lowering.builder.finalize(frontend_config);
@@ -2779,20 +2922,14 @@ impl Jit {
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
-        self.module
-            .finalize_definitions()
-            .map_err(|error| CodegenError::Backend {
-                message: error.to_string(),
-            })?;
-        self.compiled.insert(
-            function.name.clone(),
-            self.module.get_finalized_function(id),
-        );
         let safepoints = read_safepoints(&context);
-        Ok(Report {
-            safepoints,
-            stack_map_entries,
-        })
+        Ok((
+            id,
+            Report {
+                safepoints,
+                stack_map_entries,
+            },
+        ))
     }
 
     /// The address of a compiled function, if it was compiled.

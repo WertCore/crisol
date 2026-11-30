@@ -7685,15 +7685,127 @@ fn a_constructor_prototype_is_the_one_instances_inherit() {
     );
 }
 
-/// **`Function` is bound so `Function.prototype` can be reached**, not because
-/// `new Function(body)` works — that compiles source at runtime, which this engine does not do,
-/// so calling it raises rather than answering something wrong.
+/// `Function(...)` and `new Function(...)` compile their text while the program runs (D-381).
 #[test]
-fn the_function_constructor_raises_rather_than_pretending() {
+fn the_function_constructor_compiles_its_body_at_run_time() {
     check(
         "function-ctor",
-        "let r = \"\"; try { Function(\"return 1\"); } catch (e) { r = e.name; } return r;",
-        "TypeError",
+        "return Function(\"return 1\")() + new Function(\"a\", \"b\", \"return a * b\")(6, 7);",
+        "43",
+    );
+    // Named `anonymous`, sized by its parameters, inheriting `Function.prototype`, with a
+    // `prototype` of its own — so it constructs like any function.
+    check(
+        "function-ctor-shape",
+        "var f = new Function(\"a, b\", \"c\", \"this.s = a + b + c;\"); \
+         var o = new f(1, 2, 3); \
+         return f.name + \",\" + f.length + \",\" + (Object.getPrototypeOf(f) === Function.prototype) \
+           + \",\" + (typeof f.prototype) + \",\" + o.s + \",\" + (o instanceof f);",
+        "anonymous,3,true,object,6,true",
+    );
+    // The scope is the global one: the caller's locals are invisible, globals are not.
+    check(
+        "function-ctor-global-scope",
+        "var r = []; function outer() { var hidden = 1; \
+           return new Function(\"return typeof hidden\")(); } \
+         r.push(outer()); r.push(new Function(\"return typeof Math.max\")()); \
+         r.push(new Function(\"return this\")() === globalThis); return r.join();",
+        "undefined,function,true",
+    );
+    // A bad body or parameter list is a `SyntaxError`; one that closes the function early is
+    // refused rather than run.
+    check(
+        "function-ctor-syntax-error",
+        "var r = []; \
+         try { new Function(\"return +\"); } catch (e) { r.push(e.name); } \
+         try { new Function(\"a,,\", \"\"); } catch (e) { r.push(e.name); } \
+         try { new Function(\"}); globalThis.leak = 1; (function() {\"); } catch (e) { r.push(e.name); } \
+         r.push(typeof globalThis.leak); return r.join();",
+        "SyntaxError,SyntaxError,SyntaxError,undefined",
+    );
+    // `ToString` of each argument, in order — a throwing `toString` propagates.
+    check(
+        "function-ctor-to-string",
+        "var seen = []; var p = { toString() { seen.push(\"p\"); return \"x\"; } }; \
+         var b = { toString() { seen.push(\"b\"); return \"return x + 1\"; } }; \
+         var f = Function(p, b); \
+         var r; try { Function({ toString() { throw new RangeError(\"no\"); } }); } \
+         catch (e) { r = e.name; } \
+         return seen.join() + \",\" + f(41) + \",\" + r;",
+        "p,b,42,RangeError",
+    );
+    // What the resizable-ArrayBuffer harness does: a class made at run time that extends a
+    // built-in, constructed and recognised by the program.
+    check(
+        "function-ctor-class",
+        "var C = new Function(\"return class MyUint8Array extends Uint8Array {}\")(); \
+         var a = new C(4); a[1] = 7; \
+         return C.name + \",\" + a.length + \",\" + a[1] + \",\" + (a instanceof Uint8Array);",
+        "MyUint8Array,4,7,true",
+    );
+    // Closures, objects and strings made by run-time code survive collections — its frames are
+    // stack-mapped (the stress run collects on every allocation).
+    check(
+        "function-ctor-gc",
+        "var make = new Function(\"n\", \
+           \"var out = []; for (var i = 0; i < n; i++) { let o = { v: 'x' + i }; \
+              out.push(function () { return o.v; }); } return out;\"); \
+         var fs = make(50); var s = 0; \
+         for (var i = 0; i < fs.length; i++) { s += fs[i]().length; } return s;",
+        "140",
+    );
+    // A subclass's `new.target.prototype` is the new function's prototype.
+    check(
+        "function-ctor-subclass",
+        "class F extends Function {} var f = new F(\"return 5\"); \
+         return (f instanceof F) + \",\" + f();",
+        "true,5",
+    );
+}
+
+/// Every `eval` is an **indirect** eval: a global script compiled at run time (D-381).
+#[test]
+fn indirect_eval_runs_a_global_script() {
+    // The completion value is the last expression statement's; non-strings come back as they are.
+    check(
+        "eval-completion",
+        "var o = {}; return eval(\"1; 2 + 3\") + \",\" + eval(\"var z = 1;\") + \",\" \
+           + (eval(o) === o) + \",\" + eval(\"if (true) { 'yes'; } else { 'no'; }\");",
+        "5,undefined,true,yes",
+    );
+    // Sloppy `var`s and functions become global properties; a strict script keeps its own.
+    check(
+        "eval-globals",
+        "eval(\"var fromEval = 4; function twice(x) { return 2 * x; }\"); \
+         eval(\"'use strict'; var hidden = 1;\"); \
+         return fromEval + \",\" + twice(fromEval) + \",\" + globalThis.fromEval + \",\" \
+           + (typeof hidden);",
+        "4,8,4,undefined",
+    );
+    // A function's locals are not visible to it; globals are, and `this` is the global object.
+    check(
+        "eval-is-indirect",
+        "globalThis.g = 10; function f() { var g = 1; return eval(\"g + 1\"); } \
+         return f() + \",\" + (0, eval)(\"this === globalThis\");",
+        "11,true",
+    );
+    // A bad script is a `SyntaxError`, and so is a `return` outside a function; a throw from the
+    // script reaches the caller.
+    check(
+        "eval-errors",
+        "var r = []; \
+         try { eval(\"1 +\"); } catch (e) { r.push(e.name); } \
+         try { eval(\"return 1\"); } catch (e) { r.push(e.name); } \
+         try { eval(\"throw new TypeError('t')\"); } catch (e) { r.push(e.name + ':' + e.message); } \
+         return r.join();",
+        "SyntaxError,SyntaxError,TypeError:t",
+    );
+    // Run-time code can make functions that compile more code, and call back into the program.
+    check(
+        "eval-nested",
+        "function log(x) { return 'L' + x; } \
+         return eval(\"var k = new Function('a', 'return log(a) + eval(\\\"1 + 1\\\")'); k('x')\");",
+        "Lx2",
     );
 }
 

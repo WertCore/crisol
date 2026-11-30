@@ -27,6 +27,66 @@ use crisol_value::{PropertyKey, Shapes, Value};
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero};
 
+#[cfg(feature = "jit")]
+pub mod jit;
+/// Without the `jit` feature there is no compiler in the runtime: `eval` of text and `new Function`
+/// are an `EvalError` that says so, and nothing is ever registered (D-381).
+#[cfg(not(feature = "jit"))]
+pub mod jit {
+    /// Why run-time code did not run.
+    #[derive(Debug)]
+    pub enum Refusal {
+        /// The source is not a valid program — a `SyntaxError`.
+        Syntax(String),
+        /// It cannot be compiled — always, in a runtime built without the compiler.
+        Unsupported(String),
+    }
+    /// The index from which closures over run-time code would be numbered.
+    pub const JIT_FUNCTION_BASE: u32 = 1 << 24;
+    fn absent() -> Refusal {
+        Refusal::Unsupported(
+            "source text cannot be compiled: this runtime was built without the `jit` feature"
+                .to_owned(),
+        )
+    }
+    /// Always refuses.
+    ///
+    /// # Errors
+    ///
+    /// Always [`Refusal::Unsupported`].
+    pub fn eval(_source: &str) -> Result<u64, Refusal> {
+        Err(absent())
+    }
+    /// Always refuses.
+    ///
+    /// # Errors
+    ///
+    /// Always [`Refusal::Unsupported`].
+    pub fn dynamic_function(_parameters: &str, _body: &str) -> Result<u64, Refusal> {
+        Err(absent())
+    }
+    /// There is no run-time code.
+    #[must_use]
+    pub const fn code(_index: usize) -> Option<*const u8> {
+        None
+    }
+    /// There are no run-time safepoints.
+    #[must_use]
+    pub const fn live_at(_return_address: *const u8) -> Vec<(u32, u32)> {
+        Vec::new()
+    }
+    /// There is no run-time code.
+    #[must_use]
+    pub const fn has_code() -> bool {
+        false
+    }
+    /// Nothing is missing from a table that is never used.
+    #[must_use]
+    pub const fn missing_symbols() -> Vec<&'static str> {
+        Vec::new()
+    }
+}
+
 /// Every symbol this crate provides to generated code.
 ///
 /// The backend declares imports by name and this crate defines them by name, and **nothing
@@ -126,10 +186,14 @@ fn to_number(bits: u64) -> f64 {
     }
 }
 
-/// `eval(x)` — the global function exists (a non-constructor of length 1, so `typeof eval`,
-/// `Promise.race.call(eval)` and friends behave), and a non-string argument is returned unchanged as
-/// the specification says. **Source text cannot be evaluated**: this engine compiles ahead of time and
-/// has no compiler at run time, so a string is an `EvalError` that says so rather than a wrong answer.
+/// `eval(x)` — **always an indirect eval** (PerformEval with `direct` false, D-381). A non-string
+/// argument is returned unchanged; a string is parsed as a Script (a `SyntaxError` if it is not one),
+/// compiled at run time by [`jit`], and run in the global scope with `this` the global object, and its
+/// completion value is the result. A sloppy script's `var`s and functions become global properties.
+///
+/// **Direct eval is not modelled**: `eval(s)` written inside a function does not see that function's
+/// locals — every call reaches this one global function, which has no access to its caller's scope. A
+/// construct the compiler cannot handle yet is an `EvalError` naming it, rather than a wrong answer.
 extern "C" fn global_eval(
     _closure: u64,
     _this_value: u64,
@@ -142,10 +206,81 @@ extern "C" fn global_eval(
     if Value::from_bits(source).kind() != crisol_value::Kind::String {
         return source;
     }
-    raise(
-        "eval of source text is not supported: crisol compiles ahead of time",
-        "EvalError",
-    )
+    let Some(text) = text_of(source) else {
+        return raise("eval: the source text is unreadable", "EvalError");
+    };
+    completed(jit::eval(&text))
+}
+
+/// What run-time code answered, or the error a refusal to run it is (D-381): a `SyntaxError` for text
+/// that does not parse, an `EvalError` naming what the compiler cannot handle yet.
+fn completed(outcome: Result<u64, jit::Refusal>) -> u64 {
+    match outcome {
+        Ok(result) => result,
+        Err(jit::Refusal::Syntax(message)) => raise(&message, "SyntaxError"),
+        Err(jit::Refusal::Unsupported(message)) => raise(&message, "EvalError"),
+    }
+}
+
+/// `Function(p1, …, pn, body)` and `new Function(…)` — `CreateDynamicFunction` (§20.2.1.1.1, D-381).
+///
+/// Every argument is converted with `ToString` in order (a symbol or a throwing `toString` stops it
+/// there); the last is the body and the rest the parameters, joined with commas. The function is
+/// compiled at run time and closes over **the global scope only** — never the caller's locals — and
+/// is named `anonymous`. Its prototype is `new.target.prototype` when that is an object, which is
+/// `Function.prototype` for a plain call or `new Function`, and a subclass's for `class F extends
+/// Function`.
+extern "C" fn function_constructor(
+    _closure: u64,
+    _this_value: u64,
+    new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    let arguments: Vec<u64> = (0..usize::try_from(argc).unwrap_or(0))
+        .map(|index| {
+            // SAFETY: the convention guarantees `argc` readable values at `argv`.
+            unsafe { argument(argc, argv, index) }
+        })
+        .collect();
+    let mut held = arguments.clone();
+    held.push(new_target);
+    let texts = with_rooted(&held, || {
+        arguments
+            .iter()
+            .map(|value| string_argument(*value))
+            .collect::<Result<Vec<String>, u64>>()
+    });
+    let texts = match texts {
+        Ok(texts) => texts,
+        Err(thrown) => return thrown,
+    };
+    let (parameters, body) = match texts.split_last() {
+        Some((body, parameters)) => (parameters.join(","), body.as_str()),
+        None => (String::new(), ""),
+    };
+    let closure = with_rooted(&[new_target], || {
+        completed(jit::dynamic_function(&parameters, body))
+    });
+    if Value::from_bits(closure).is_exception()
+        || Value::from_bits(new_target).kind() != crisol_value::Kind::Object
+    {
+        return closure;
+    }
+    // GetPrototypeFromConstructor(newTarget, "%Function.prototype%"): a `prototype` that is not an
+    // object leaves the default the closure already has.
+    with_rooted(&[closure, new_target], || {
+        let prototype = property_of(new_target, "prototype");
+        if Value::from_bits(prototype).is_exception() {
+            return prototype;
+        }
+        if Value::from_bits(prototype).kind() == crisol_value::Kind::Object
+            && let (Some(handle), Some(prototype)) = (handle_of(closure), handle_of(prototype))
+        {
+            with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(prototype)));
+        }
+        closure
+    })
 }
 
 /// Whether `ch` is JavaScript `WhiteSpace` or `LineTerminator` — what `StringToNumber` trims.
@@ -715,11 +850,14 @@ fn current_frame_pointer() -> *const usize {
 #[must_use]
 pub unsafe fn compiled_roots(limit: usize) -> Vec<Value> {
     let maps = stack_maps();
+    // Code compiled at run time registers its safepoints in a table of its own (D-381), consulted
+    // for every frame alongside the program's.
+    let run_time = jit::has_code();
+    if maps.is_none() && !run_time {
+        return Vec::new();
+    }
     // SAFETY: the caller promises the program is stopped at a safepoint.
     let frames = unsafe { walk_frames(limit) };
-    let Some(maps) = maps else {
-        return Vec::new();
-    };
     let mut roots = Vec::new();
     for (index, frame) in frames.iter().enumerate() {
         // A safepoint's live slot is named relative to *its own function's* stack pointer, and that
@@ -734,7 +872,11 @@ pub unsafe fn compiled_roots(limit: usize) -> Vec<Value> {
         let Some(caller) = frames.get(index + 1) else {
             continue;
         };
-        for (offset, frame_size) in maps.live_at(frame.return_address) {
+        let mut live = maps.map_or_else(Vec::new, |maps| maps.live_at(frame.return_address));
+        if run_time {
+            live.extend(jit::live_at(frame.return_address));
+        }
+        for (offset, frame_size) in live {
             // `caller.base` is the caller's frame pointer plus sixteen (its own incoming stack
             // pointer); `frame_size` is Cranelift's SP-to-FP span, so the caller's stack pointer at
             // the safepoint is `caller.base - 16 - frame_size`, and the live value sits `offset`
@@ -2090,7 +2232,7 @@ const GLOBAL_NATIVES: &[(&str, Native)] = &[
     ("String", to_string_global),
     ("Number", to_number_global),
     ("Boolean", to_boolean_global),
-    ("Function", unconstructable),
+    ("Function", function_constructor),
     ("parseInt", global_parse_int),
     ("parseFloat", global_parse_float),
     ("eval", global_eval),
@@ -3557,22 +3699,6 @@ extern "C" fn make_set(
         );
         fill_collection(collection, iterable, false)
     })
-}
-
-/// A global that exists so its `prototype` can be reached, but cannot be called.
-///
-/// **`Function` is bound because `Function.prototype` has to be reachable**, not because
-/// `new Function(body)` works — that compiles source at runtime, which this engine does not
-/// do. Calling it raises rather than answering something wrong, and the binding existing is
-/// what lets `Function.prototype.call` be named at all.
-extern "C" fn unconstructable(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    _argc: u64,
-    _argv: *const u64,
-) -> u64 {
-    raise("this constructor is not supported", "TypeError")
 }
 
 // ============================== Weak collections ==============================
@@ -26134,6 +26260,10 @@ pub extern "C" fn crisol_closure_code(closure: u64) -> *const u8 {
         reason = "a function index is a small non-negative integer by construction"
     )]
     let index = index as usize;
+    // A closure over code compiled at run time carries an index in the JIT's own range (D-381).
+    if index >= jit::JIT_FUNCTION_BASE as usize {
+        return jit::code(index).unwrap_or(fallback);
+    }
     // SAFETY: written once by `crisol_register_functions` before any compiled code runs.
     let functions = unsafe { FUNCTIONS };
     functions.get(index).copied().unwrap_or(fallback)

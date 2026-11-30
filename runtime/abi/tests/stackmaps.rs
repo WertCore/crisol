@@ -23,6 +23,18 @@ fn address(at: usize) -> *const u8 {
     at as *const u8
 }
 
+/// Code compiled at run time calls the runtime through a table of addresses rather than a linker
+/// (D-381), so every symbol the backend can emit has to be in it — a missing one would be a call to
+/// address zero the first time `eval` met that operator.
+#[test]
+fn the_run_time_compiler_can_reach_every_runtime_symbol() {
+    assert!(
+        crisol_abi::jit::missing_symbols().is_empty(),
+        "no address for {:?}",
+        crisol_abi::jit::missing_symbols()
+    );
+}
+
 #[test]
 fn a_return_address_finds_the_offsets_live_at_it() {
     let base = address(0x1000);

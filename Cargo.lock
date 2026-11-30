@@ -704,7 +704,10 @@ name = "crisol-abi"
 version = "0.0.0"
 dependencies = [
  "crisol-builtins",
+ "crisol-codegen",
+ "crisol-frontend",
  "crisol-gc",
+ "crisol-ir",
  "crisol-value",
  "icu_normalizer",
  "num-bigint",

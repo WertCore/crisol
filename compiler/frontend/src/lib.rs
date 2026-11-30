@@ -11,4 +11,7 @@ mod lower;
 
 pub use graph::{ModuleGraph, ModuleId};
 pub use loader::{Loader, Request, Unresolved};
-pub use lower::{Lowered, ModuleError, ParseFailed, Unsupported, lower, lower_modules};
+pub use lower::{
+    DynamicFunctionKind, Lowered, ModuleError, ParseFailed, Unsupported, lower,
+    lower_dynamic_function, lower_eval, lower_modules,
+};
