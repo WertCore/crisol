@@ -2034,6 +2034,21 @@ fn an_accessor_element_stops_a_shrinking_length() {
     );
 }
 
+/// `Date.prototype.toTemporalInstant` answers the instant's epoch nanoseconds, and no `Temporal`
+/// global appears (D-396).
+#[test]
+fn dates_convert_to_temporal_instants() {
+    check(
+        "date-temporal-instant",
+        "var r = [String(new Date(123456789).toTemporalInstant().epochNanoseconds), \
+                  String(new Date(-8.64e15).toTemporalInstant().epochNanoseconds), typeof Temporal]; \
+         try { new Date(NaN).toTemporalInstant(); } catch (e) { r.push(e.constructor.name); } \
+         try { Date.prototype.toTemporalInstant.call({}); } catch (e) { r.push(e.constructor.name); } \
+         return r.join();",
+        "123456789000000,-8640000000000000000000,undefined,RangeError,TypeError",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.

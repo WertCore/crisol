@@ -10080,3 +10080,10 @@ closed.
 - `%AsyncGeneratorPrototype%.return(v)` on a generator suspended at a `yield` resumes it with the returning flag D-392
   added, through the async driver, so its `finally` blocks run (awaiting, yielding or throwing as they would). Not
   started or finished, it settles `{ value: v, done: true }` as before.
+
+## D-396
+
+**`Date.prototype.toTemporalInstant` exists, minimally.** It answers an object whose `epochNanoseconds` is the time value
+× 10⁶ as a BigInt, throwing a `TypeError` for a non-date and a `RangeError` for an invalid one, as `toISOString` does.
+Temporal itself is not provided: no `Temporal` global and no `Temporal.Instant` prototype, so code that feature-tests
+`globalThis.Temporal` finds it absent rather than half-present. The method costs one native entry.

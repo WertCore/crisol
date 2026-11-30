@@ -8298,6 +8298,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Date.prototype", "setUTCSeconds", 2),
     ("Date.prototype", "toLocaleString", 0),
     ("Date.prototype", "toISOString", 0),
+    ("Date.prototype", "toTemporalInstant", 0),
     ("Date.prototype", "toJSON", 1),
     ("Date.prototype", "toString", 0),
     ("Date.prototype", "toUTCString", 0),
@@ -8985,6 +8986,7 @@ const DATE_NATIVES: &[(&str, Native)] = &[
     ("getUTCMilliseconds", date_milliseconds),
     ("getTimezoneOffset", date_timezone_offset),
     ("toISOString", date_to_iso),
+    ("toTemporalInstant", date_to_temporal_instant),
     ("toJSON", date_to_json),
     ("toString", date_to_text),
     ("toLocaleString", date_to_text),
@@ -9426,6 +9428,44 @@ extern "C" fn date_to_iso(
         || raise("this date cannot be represented as ISO text", "RangeError"),
         |text| new_string(&text),
     )
+}
+
+/// `Date.prototype.toTemporalInstant()` — the date's instant, whose `epochNanoseconds` is the time
+/// value × 10⁶ as a BigInt (D-396). A non-date is a `TypeError` and an invalid date a `RangeError`,
+/// as for `toISOString`.
+///
+/// **Minimal, and deliberately so:** Temporal itself is not provided, so the result is a plain
+/// object carrying `epochNanoseconds`, and there is no `Temporal` global — code that feature-tests
+/// `globalThis.Temporal` correctly finds it absent rather than half-present.
+extern "C" fn date_to_temporal_instant(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    let time = match require_time(this_value) {
+        Ok(time) => time,
+        Err(thrown) => return thrown,
+    };
+    if !time.is_finite() {
+        return raise("an invalid date has no instant", "RangeError");
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a valid time value is an integer within ±8.64e15"
+    )]
+    let nanoseconds = BigInt::from(time as i64) * BigInt::from(1_000_000);
+    let epoch = new_bigint(&nanoseconds);
+    with_rooted(&[epoch], || {
+        let instant = crisol_create_object();
+        if let Some(handle) = handle_of(instant) {
+            with_runtime(|runtime| {
+                runtime.define_hidden(handle, "epochNanoseconds", Value::from_bits(epoch));
+            });
+        }
+        instant
+    })
 }
 
 /// `OrdinaryToPrimitive(value, hint)` — `toString` then `valueOf` for a string hint, the other
