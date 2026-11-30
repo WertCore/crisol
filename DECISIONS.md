@@ -10150,3 +10150,9 @@ ms; 100 000 `indexOf("lazy dog", k)` 726 → 698 ms; 3 000 `split(" ")` 137 → 
 strings 332 → 249 ms. test262 (local corpus, scripts built and run one by one): `built-ins/String` 1200 → 1208 of 1223,
 `built-ins/JSON/stringify` 63 → 64 of 66, `built-ins/RegExp` outside `property-escapes/generated` 1211 → 1224 of 1410,
 and a 39-file sample of `property-escapes/generated` 34 → 36; no case that passed before fails now.
+
+**D-395 follow-up: the marked key spelling is injective.** A well-formed key beginning with U+FDD0 is itself escaped
+with the marker (`well_formed_key_name`, in `key_of` and `key_name`), and every marked name decodes, so no real key can
+alias one holding a lone surrogate. A string-literal key beginning with U+FDD0 takes the computed path in the frontend
+(as one with a lone surrogate already did), so literal, computed and destructured access spell it the same way. Raw
+paths that never meet such a key from source (JSON member names, built-in names) are unchanged.

@@ -2049,6 +2049,24 @@ fn dates_convert_to_temporal_instants() {
     );
 }
 
+/// The property-name spelling of a key with a lone surrogate is injective: a real key that begins
+/// with the marker U+FDD0, or that spells the escape, names a property of its own, and literal,
+/// computed and destructured access agree (D-395).
+#[test]
+fn ill_formed_key_spelling_is_injective() {
+    check(
+        "ill-formed-key-injective",
+        "var lone = '\\uD800', fake = '\\uFDD0\\uFFFDd800', k = '\\uFDD0x'; \
+         var o = {}; o[lone] = 'lone'; o[fake] = 'fake'; o[k] = 'marker'; \
+         var lit = { '\\uFDD0x': 'L' }; var { '\\uFDD0x': d } = lit; \
+         var keys = Object.keys(o); \
+         return [o[lone], o[fake], o['\\uFDD0x'], o.hasOwnProperty('\\uFDD0x'), keys.length, \
+                 keys.indexOf(lone), keys.indexOf(fake), keys.indexOf(k), \
+                 keys.map(s => s.length).join('+'), lit[k], d, Object.keys(lit)[0] === k].join();",
+        "lone,fake,marker,true,3,0,1,2,1+6+2,L,L,true",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.

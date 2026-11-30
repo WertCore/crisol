@@ -27800,7 +27800,9 @@ fn key_of(key: Value) -> Option<PropertyKey> {
         return with_string_bytes(key.to_bits(), |bytes, well_formed| {
             if well_formed {
                 // SAFETY: a well-formed string cell holds a `str`, so these are its UTF-8 bytes.
-                PropertyKey::new(unsafe { std::str::from_utf8_unchecked(bytes) })
+                PropertyKey::new(&well_formed_key_name(unsafe {
+                    std::str::from_utf8_unchecked(bytes)
+                }))
             } else {
                 PropertyKey::new(&ill_formed_key_name(bytes))
             }
@@ -27842,9 +27844,21 @@ fn key_of(key: Value) -> Option<PropertyKey> {
 /// Property names are Rust `str` all the way through the shape tree and the `(pointer, length)`
 /// property ABI, so a key with a lone surrogate travels as this spelling and is turned back into
 /// the string wherever a name becomes a value ([`name_value`]). The escape is canonical, so two
-/// equal strings name one property; it can only be confused with a real name that begins with
-/// U+FDD0 *and* contains U+FFFD followed by a surrogate's hex.
+/// equal strings name one property. **The spelling is injective:** a well-formed name that itself
+/// begins with U+FDD0 is escaped the same way ([`well_formed_key_name`]), so no real name can
+/// collide with a marked one, and every marked name decodes ([`name_wtf8`]).
 const ILL_FORMED_KEY: char = '\u{FDD0}';
+
+/// The property name for well-formed `text`: the text itself, unless it begins with
+/// [`ILL_FORMED_KEY`] — then it is escaped like an ill-formed name, so the marked spelling stays
+/// injective. Every other name is borrowed as it is, at no cost.
+fn well_formed_key_name(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.starts_with(ILL_FORMED_KEY) {
+        std::borrow::Cow::Owned(ill_formed_key_name(text.as_bytes()))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
 
 /// The property name for a string holding a lone surrogate. See [`ILL_FORMED_KEY`].
 fn ill_formed_key_name(bytes: &[u8]) -> String {
@@ -27859,7 +27873,7 @@ fn key_name(key: u64) -> Option<String> {
     if let Some(name) = with_string_bytes(key, |bytes, well_formed| {
         if well_formed {
             // SAFETY: a well-formed string cell holds a `str`, so these are its UTF-8 bytes.
-            unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned()
+            well_formed_key_name(unsafe { std::str::from_utf8_unchecked(bytes) }).into_owned()
         } else {
             ill_formed_key_name(bytes)
         }
@@ -27873,10 +27887,8 @@ fn key_name(key: u64) -> Option<String> {
 /// name, and the name's own bytes for every other.
 fn name_wtf8(name: &str) -> std::borrow::Cow<'_, [u8]> {
     match name.strip_prefix(ILL_FORMED_KEY) {
-        Some(escaped) if escaped.contains('\u{FFFD}') => {
-            std::borrow::Cow::Owned(wtf8::from_escaped(escaped))
-        }
-        _ => std::borrow::Cow::Borrowed(name.as_bytes()),
+        Some(escaped) => std::borrow::Cow::Owned(wtf8::from_escaped(escaped)),
+        None => std::borrow::Cow::Borrowed(name.as_bytes()),
     }
 }
 

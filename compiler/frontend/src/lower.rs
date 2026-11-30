@@ -640,6 +640,14 @@ fn js_name_of(debug: &str) -> String {
 /// The constant for a string literal's value, which the parser escapes when it holds a lone
 /// surrogate (D-395): such a literal is carried escaped and decoded by the runtime, every other
 /// literal as the plain text it is.
+/// Whether a string-literal key must take the computed path, where the runtime spells it as a
+/// property name (D-395): one with a lone surrogate has no `String` spelling, and one beginning with
+/// U+FDD0 — the runtime's ill-formed-key marker — is escaped there so the marked spelling stays
+/// injective. Every other literal key is a static name, as before.
+fn needs_computed_key(literal: &oxc_ast::ast::StringLiteral<'_>) -> bool {
+    literal.lone_surrogates || literal.value.starts_with('\u{FDD0}')
+}
+
 fn string_constant(value: &str, lone_surrogates: bool) -> Constant {
     if lone_surrogates {
         Constant::EscapedString(value.to_owned())
@@ -2115,7 +2123,9 @@ impl Lowering {
         } else {
             match key {
                 Key::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
-                Key::StringLiteral(literal) => Some(literal.value.to_string()),
+                Key::StringLiteral(literal) if !needs_computed_key(literal) => {
+                    Some(literal.value.to_string())
+                }
                 _ => None,
             }
         };
@@ -8272,7 +8282,7 @@ impl Lowering {
                     ObjectPropertyKind::ObjectProperty(property) => {
                         let name = match &property.key {
                             Key::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
-                            Key::StringLiteral(literal) if !literal.lone_surrogates => {
+                            Key::StringLiteral(literal) if !needs_computed_key(literal) => {
                                 Some(literal.value.to_string())
                             }
                             _ => None,
@@ -8421,7 +8431,7 @@ impl Lowering {
                         Key::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
                         // A key with a lone surrogate has no `String` spelling (D-395), so it
                         // takes the computed path, which evaluates it as a value.
-                        Key::StringLiteral(literal) if !literal.lone_surrogates => {
+                        Key::StringLiteral(literal) if !needs_computed_key(literal) => {
                             Some(literal.value.to_string())
                         }
                         // A computed or numeric key is not known here, so it is stored through
