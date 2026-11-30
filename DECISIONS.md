@@ -9968,3 +9968,36 @@ body, and `break` never called `return()`.
   current loop depth, which is right only for the innermost loop; `continue outer` from inside an inner loop's
   `try … finally` skipped it. It now crosses every finally pushed after the target loop was entered.
 - Destructuring and `yield*` still drain through `Op::Iterate`.
+## D-385
+
+**Strict-mode stores throw instead of failing silently, at no cost to sloppy code.**
+
+Status: Accepted
+
+The lowering knew which code was strict (`"use strict"`, classes, modules) but no store carried it, and the runtime had
+only the sloppy `[[Set]]`: in strict code a write to a primitive, to a frozen, non-writable, non-extensible or getter-only
+property, to a pinned array `length`, or to an undeclared name all completed silently where the specification requires a
+`TypeError` (`ReferenceError` for the name). test262 runs every `onlyStrict` case with `"use strict";` prepended, and many
+of those assert exactly these errors.
+
+- **What.** `Op::PropertyStore`, `Op::ComputedStore` and `Op::Delete` carry `strict: bool`, set from the lowering's
+  `strict` at every user-level assignment: plain, compound, logical, `++`/`--` and destructuring targets. Internal stores
+  (generator state, cells, class/prototype wiring, class fields, which define rather than set, and private fields, which are
+  not properties) stay `false`. A strict assignment to a name that resolves to no binding lowers to the new
+  `Op::GlobalStore`, which writes the global object's property when it exists and raises `ReferenceError` when it does not;
+  compound, logical and update forms read it through `GlobalLoad` first. Strict code prints as `set.strict`,
+  `delete.strict` and `set-global.strict` in an IR dump; sloppy code prints as before.
+- **Where.** Codegen picks a separate symbol for each strict op — `crisol_property_store_strict`,
+  `crisol_computed_store_strict`, `crisol_delete_strict`, `crisol_global_store_strict` — listed in `runtime_symbols()` and
+  in the JIT's table. In the runtime the store bodies became `property_store::<STRICT>`, `computed_store::<STRICT>` and
+  `symbol_property_store_with::<STRICT>`, and every silent refusal returns `refused::<STRICT>(…)`, which raises
+  `TypeError` when strict. `store_element` reports `Refused` apart from `Stored`; a shrink stopped by a non-configurable
+  element, a proxy `set` trap answering falsish and an inherited non-writable data property (`OrdinarySet` 2.a) refuse in
+  strict code. A strict write to a primitive (`primitive_store_strict`) calls a setter found on the wrapper's prototype
+  chain with the primitive as `this`, and otherwise raises; a string's own `length` and indices refuse first.
+  `crisol_delete_strict` raises when `crisol_delete` answers `false`.
+- **Why sloppy code pays nothing.** Strictness is known when the IR is built, so it chooses the symbol, not a run-time
+  flag (no thread-local mode). The sloppy `#[no_mangle]` entry points are thin wrappers over the `::<false>` copies, where
+  every `STRICT` test is a constant and `refused` is `undefined` with its message closure never built — the same machine
+  code path the bodies had. Behaviour of sloppy code is unchanged, including its known gaps (an unresolved sloppy
+  assignment still makes a local rather than a global; an inherited non-writable property is still shadowed).

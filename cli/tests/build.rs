@@ -6262,8 +6262,122 @@ fn keys_and_own_names_differ_on_enumerability() {
     );
 }
 
+/// The refused writes every strict-mode case below exercises, shared so the strict and the sloppy
+/// programs run exactly the same statements. Each `t(…)` records `no` when the write completed and
+/// the thrown error's constructor name otherwise.
+const REFUSED_WRITES: &str = r#"
+const r = [];
+function t(f) { try { f(); r.push('no'); } catch (e) { r.push(e.constructor.name); } }
+var s = "abc", k = "y";
+t(function () { s.x = 1; });
+t(function () { s[0] = "z"; });
+t(function () { s.length = 1; });
+t(function () { s[k] = 1; });
+t(function () { (5).x = 1; });
+t(function () { true.x = 1; });
+t(function () { Symbol().x = 1; });
+var frozen = Object.freeze({ a: 1 });
+t(function () { frozen.a = 2; });
+t(function () { frozen.b = 2; });
+t(function () { frozen["a"] = 2; });
+var ro = {};
+Object.defineProperty(ro, "x", { value: 1 });
+t(function () { ro.x = 2; });
+t(function () { ro.x += 1; });
+t(function () { ro.x++; });
+t(function () { [ro.x] = [5]; });
+t(function () { ({ y: ro.x } = { y: 5 }); });
+var child = Object.create(ro);
+t(function () { child.x = 3; });
+var closed = Object.preventExtensions({});
+t(function () { closed.n = 1; });
+t(function () { closed[Symbol.iterator] = 1; });
+var g = { get v() { return 1; } };
+t(function () { g.v = 2; });
+var a = [1, 2, 3];
+Object.defineProperty(a, "length", { writable: false });
+t(function () { a.length = 1; });
+t(function () { a[5] = 1; });
+var fa = Object.freeze([1]);
+t(function () { fa[0] = 2; });
+var nc = {};
+Object.defineProperty(nc, "x", { value: 1 });
+t(function () { return delete nc.x; });
+var p = new Proxy({}, { set: function () { return false; } });
+t(function () { p.x = 1; });
+t(function () { undeclaredAssigned = 1; });
+var o = {};
+t(function () { o.fine = 1; });
+r.push(o.fine, ro.x, frozen.a, a.length, fa[0]);
+"#;
+
+/// **Strict-mode code throws where sloppy code fails silently** (D-385). In a strict program a
+/// write to a primitive, a frozen, non-writable, non-extensible or getter-only property, a pinned
+/// array `length`, a refusing proxy, a non-configurable `delete` and an assignment to an undeclared
+/// name all throw; sloppy code runs the same statements and every one completes. Strictness is
+/// lexical: a sloppy function (`Function(…)`) called from strict code stays sloppy, and a
+/// `"use strict"` function or a class called from sloppy code stays strict.
+#[test]
+fn strict_mode_refused_writes_throw() {
+    // The `ReferenceError` for an assignment to an undeclared name; an existing global is written.
+    let strict = format!(
+        "\"use strict\"; {REFUSED_WRITES} \
+         globalThis.existing = 1; \
+         t(function () {{ existing = 2; }}); \
+         r.push(existing); \
+         t(function () {{ undeclaredCounter++; }}); \
+         t(function () {{ undeclaredSum += 1; }}); \
+         t(function () {{ undeclaredLogical ||= 1; }}); \
+         var sloppy = Function(\"o\", \"o.a = 5; implicitlyMade = 1; return delete o.a;\"); \
+         r.push(sloppy(frozen)); \
+         return r.join();"
+    );
+    check(
+        "strict-refused-writes",
+        &strict,
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,\
+         TypeError,TypeError,TypeError,\
+         TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,\
+         TypeError,TypeError,TypeError,\
+         TypeError,TypeError,TypeError,\
+         TypeError,TypeError,ReferenceError,no,\
+         1,1,1,3,1,no,2,\
+         ReferenceError,ReferenceError,ReferenceError,false",
+    );
+    let sloppy = format!(
+        "{REFUSED_WRITES} \
+         function strictInside() {{ \"use strict\"; frozen.a = 2; }} \
+         t(strictInside); \
+         class C {{ m() {{ frozen.a = 2; }} }} \
+         t(function () {{ new C().m(); }}); \
+         return r.join();"
+    );
+    check(
+        "sloppy-refused-writes",
+        &sloppy,
+        "no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,no,\
+         1,1,1,3,1,TypeError,TypeError",
+    );
+}
+
+/// **A strict write to a primitive still reaches a setter** on the wrapper's prototype chain, called
+/// with the primitive as `this`; only the absence of one is the `TypeError` (D-385).
+#[test]
+fn strict_mode_primitive_writes_call_inherited_setters() {
+    check(
+        "strict-primitive-setter",
+        "\"use strict\"; var seen = []; \
+         Object.defineProperty(String.prototype, \"hook\", { set: function (v) { seen.push(typeof this + v); }, configurable: true }); \
+         Object.defineProperty(Number.prototype, \"hook\", { set: function (v) { seen.push(typeof this + v); }, configurable: true }); \
+         \"abc\".hook = 1; (5).hook = 2; var k = \"hook\"; \"abc\"[k] = 3; \
+         try { \"abc\".other = 1; } catch (e) { seen.push(e.constructor.name); } \
+         return seen.join();",
+        "string1,number2,string3,TypeError",
+    );
+}
+
 /// **A write to a non-writable property is silently ignored**, not an error — outside strict
-/// mode, which is the only mode there is here.
+/// mode. Strict code raises instead (D-385, `strict_mode_refused_writes_throw`).
 #[test]
 fn a_write_to_a_non_writable_property_is_ignored() {
     check(

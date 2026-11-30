@@ -705,8 +705,16 @@ struct Scope {
 /// The resolved target of a logical assignment (`&&=`/`||=`/`??=`), evaluated once (D-264).
 enum LogicalTarget {
     Slot(u32),
-    Static { object: ValueId, name: String },
-    Computed { object: ValueId, key: ValueId },
+    /// A strict assignment to a name that resolves to no binding (D-385).
+    Global(String),
+    Static {
+        object: ValueId,
+        name: String,
+    },
+    Computed {
+        object: ValueId,
+        key: ValueId,
+    },
 }
 
 /// The name of a class field as the constructor needs to see it.
@@ -1032,6 +1040,7 @@ impl Lowering {
             object: exports,
             key: PropertyKey::new(name),
             value,
+            strict: false,
         });
     }
 
@@ -1313,6 +1322,7 @@ impl Lowering {
                 object: registry,
                 key,
                 value: exports,
+                strict: false,
             });
         }
         for &index in order {
@@ -1448,6 +1458,7 @@ impl Lowering {
                         object: global,
                         key: PropertyKey::new(name),
                         value,
+                        strict: false,
                     },
                 );
                 self.propagate(stored);
@@ -1486,7 +1497,14 @@ impl Lowering {
                 return self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
             }
         };
-        let removed = self.emit(Type::Bool, Op::Delete { object, key });
+        let removed = self.emit(
+            Type::Bool,
+            Op::Delete {
+                object,
+                key,
+                strict: self.strict,
+            },
+        );
         self.propagate(removed)
     }
 
@@ -1526,7 +1544,16 @@ impl Lowering {
         // propagated like any member access that can raise (D-275).
         match &update.argument {
             Target::AssignmentTargetIdentifier(identifier) => {
-                let slot = self.slot(identifier.name.as_str());
+                let name = identifier.name.as_str();
+                // Strict code with no binding for the name reads and writes the global, so a
+                // missing one is a `ReferenceError` (D-385).
+                if self.strict_unresolved(name) {
+                    let before = self.global_read(name);
+                    let after = step(self, before);
+                    self.global_store(name, after);
+                    return if update.prefix { after } else { before };
+                }
+                let slot = self.slot(name);
                 let before = self.read(slot);
                 let after = step(self, before);
                 self.write(slot, after);
@@ -1550,6 +1577,7 @@ impl Lowering {
                         object,
                         key,
                         value: after,
+                        strict: self.strict,
                     },
                 );
                 self.propagate(stored);
@@ -1567,6 +1595,7 @@ impl Lowering {
                         object,
                         key,
                         value: after,
+                        strict: self.strict,
                     },
                 );
                 self.propagate(stored);
@@ -1591,6 +1620,7 @@ impl Lowering {
                         object,
                         key,
                         value: after,
+                        strict: false,
                     },
                 );
                 self.propagate(stored);
@@ -1721,6 +1751,7 @@ impl Lowering {
                             self.emit_effect(Op::Delete {
                                 object: remainder,
                                 key,
+                                strict: false,
                             });
                         }
                     }
@@ -1888,8 +1919,7 @@ impl Lowering {
         use oxc_ast::ast::AssignmentTargetProperty as Property;
         match target {
             Target::AssignmentTargetIdentifier(identifier) => {
-                let slot = self.slot(identifier.name.as_str());
-                self.write(slot, value);
+                self.assign_name(identifier.name.as_str(), value);
             }
             Target::StaticMemberExpression(member) => {
                 let object = self.expression(&member.object);
@@ -1899,6 +1929,7 @@ impl Lowering {
                         object,
                         key: PropertyKey::new(member.property.name.as_str()),
                         value,
+                        strict: self.strict,
                     },
                 );
                 self.propagate(outcome);
@@ -1906,7 +1937,15 @@ impl Lowering {
             Target::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
-                let outcome = self.emit(Type::Unknown, Op::ComputedStore { object, key, value });
+                let outcome = self.emit(
+                    Type::Unknown,
+                    Op::ComputedStore {
+                        object,
+                        key,
+                        value,
+                        strict: self.strict,
+                    },
+                );
                 self.propagate(outcome);
             }
             // `this.#x = v` — a private field write, keyed the same as its read (D-274).
@@ -1919,6 +1958,7 @@ impl Lowering {
                         object,
                         key: PropertyKey::new(&key),
                         value,
+                        strict: false,
                     },
                 );
                 self.propagate(outcome);
@@ -1985,8 +2025,7 @@ impl Lowering {
                                 Some(default) => self.default_if_undefined(read, default),
                                 None => read,
                             };
-                            let slot = self.slot(shorthand.binding.name.as_str());
-                            self.write(slot, resolved);
+                            self.assign_name(shorthand.binding.name.as_str(), resolved);
                         }
                         Property::AssignmentTargetPropertyProperty(renamed) => {
                             // `{ key: target }` or `{ key: target = default }`.
@@ -2023,6 +2062,7 @@ impl Lowering {
                             self.emit_effect(Op::Delete {
                                 object: remainder,
                                 key,
+                                strict: false,
                             });
                         }
                     }
@@ -3158,6 +3198,7 @@ impl Lowering {
                 object: this,
                 key: PropertyKey::new(GEN_RETURN_KEY),
                 value,
+                strict: false,
             });
             let done = self.emit(Type::Number, Op::Const(Constant::Number(GEN_DONE_SIGNAL)));
             self.terminate(Terminator::Return(Some(done)));
@@ -3629,6 +3670,7 @@ impl Lowering {
                     object: cell,
                     key: PropertyKey::new(CELL_KEY),
                     value,
+                    strict: false,
                 });
                 return;
             }
@@ -3636,6 +3678,7 @@ impl Lowering {
                 object: this,
                 key: PropertyKey::new(&key),
                 value,
+                strict: false,
             });
             return;
         }
@@ -3645,6 +3688,7 @@ impl Lowering {
                 object: cell,
                 key: PropertyKey::new(CELL_KEY),
                 value,
+                strict: false,
             });
             return;
         }
@@ -3698,6 +3742,7 @@ impl Lowering {
                 object: this,
                 key: PropertyKey::new(&key),
                 value: cell,
+                strict: false,
             });
         } else {
             self.emit_effect(Op::Store { slot, value: cell });
@@ -3994,6 +4039,51 @@ impl Lowering {
         }
         self.switch_to(join);
         Some(self.read(result))
+    }
+
+    /// Whether assigning to `name` here is a **strict-mode assignment to an unresolvable
+    /// reference** (D-385): no binding in any scope, not `arguments` about to be bound, not a
+    /// module import. Such an assignment writes the global object's property, or throws a
+    /// `ReferenceError` when there is none. Sloppy code answers `false` and keeps the local an
+    /// unresolved assignment has always made.
+    fn strict_unresolved(&self, name: &str) -> bool {
+        self.strict
+            && !self.resolves(name)
+            && !(name == "arguments" && !self.binds_arguments.is_empty())
+            && !self.module_imports.contains_key(name)
+    }
+
+    /// Assigns `value` to the variable `name` — a slot, or the global in the strict unresolved case.
+    fn assign_name(&mut self, name: &str, value: ValueId) {
+        if self.strict_unresolved(name) {
+            self.global_store(name, value);
+        } else {
+            let slot = self.slot(name);
+            self.write(slot, value);
+        }
+    }
+
+    /// Reads the global `name`, raising a `ReferenceError` when there is none.
+    fn global_read(&mut self, name: &str) -> ValueId {
+        let value = self.emit(
+            Type::Unknown,
+            Op::GlobalLoad {
+                name: PropertyKey::new(name),
+            },
+        );
+        self.propagate(value)
+    }
+
+    /// A strict assignment to the unresolved name `name` (D-385).
+    fn global_store(&mut self, name: &str, value: ValueId) {
+        let stored = self.emit(
+            Type::Unknown,
+            Op::GlobalStore {
+                name: PropertyKey::new(name),
+                value,
+            },
+        );
+        self.propagate(stored);
     }
 
     fn resolves(&self, name: &str) -> bool {
@@ -5500,8 +5590,13 @@ impl Lowering {
     ) -> ValueId {
         match &assignment.left {
             oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
-                let slot = self.slot(identifier.name.as_str());
-                let current = self.read(slot);
+                let name = identifier.name.as_str();
+                // A strict assignment to an unbound name reads and writes the global (D-385).
+                let slot = (!self.strict_unresolved(name)).then(|| self.slot(name));
+                let current = match slot {
+                    Some(slot) => self.read(slot),
+                    None => self.global_read(name),
+                };
                 // `s += await x` / `s += yield x`: the current value is live across the suspension
                 // the right side contains, so it is spilled and read back — the same rule a binary
                 // operand follows (D-289).
@@ -5522,7 +5617,10 @@ impl Lowering {
                     },
                 );
                 let combined = self.propagate(combined);
-                self.write(slot, combined);
+                match slot {
+                    Some(slot) => self.write(slot, combined),
+                    None => self.global_store(name, combined),
+                }
                 combined
             }
             oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member) => {
@@ -5562,6 +5660,7 @@ impl Lowering {
                         object,
                         key: PropertyKey::new(member.property.name.as_str()),
                         value: combined,
+                        strict: self.strict,
                     },
                 );
                 self.propagate(outcome);
@@ -5601,6 +5700,7 @@ impl Lowering {
                         object,
                         key,
                         value: combined,
+                        strict: self.strict,
                     },
                 );
                 self.propagate(outcome);
@@ -5645,6 +5745,7 @@ impl Lowering {
                         object,
                         key: PropertyKey::new(&key),
                         value: combined,
+                        strict: false,
                     },
                 );
                 self.propagate(outcome);
@@ -5669,7 +5770,12 @@ impl Lowering {
         // before the branch — so `o[k()] ||= v` runs `k` once whether or not it assigns (D-264).
         let target = match &assignment.left {
             oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
-                LogicalTarget::Slot(self.slot(identifier.name.as_str()))
+                let name = identifier.name.as_str();
+                if self.strict_unresolved(name) {
+                    LogicalTarget::Global(name.to_owned())
+                } else {
+                    LogicalTarget::Slot(self.slot(name))
+                }
             }
             oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member) => {
                 let object = self.expression(&member.object);
@@ -5691,6 +5797,7 @@ impl Lowering {
         // The current value, through the ordinary read for the kind of target.
         let current = match &target {
             LogicalTarget::Slot(slot) => self.read(*slot),
+            LogicalTarget::Global(name) => self.global_read(name),
             LogicalTarget::Static { object, name } => {
                 let read = self.emit(
                     Type::Unknown,
@@ -5752,6 +5859,7 @@ impl Lowering {
         self.write(result, rhs);
         match &target {
             LogicalTarget::Slot(slot) => self.write(*slot, rhs),
+            LogicalTarget::Global(name) => self.global_store(name, rhs),
             LogicalTarget::Static { object, name } => {
                 let stored = self.emit(
                     Type::Unknown,
@@ -5759,6 +5867,7 @@ impl Lowering {
                         object: *object,
                         key: PropertyKey::new(name),
                         value: rhs,
+                        strict: self.strict,
                     },
                 );
                 self.propagate(stored);
@@ -5770,6 +5879,7 @@ impl Lowering {
                         object: *object,
                         key: *key,
                         value: rhs,
+                        strict: self.strict,
                     },
                 );
                 self.propagate(stored);
@@ -6212,6 +6322,7 @@ impl Lowering {
                 object: generator,
                 key: PropertyKey::new(&format!("$g_{name}")),
                 value,
+                strict: false,
             });
         }
         self.functions[index].parameters = parameter_slots;
@@ -6344,6 +6455,7 @@ impl Lowering {
                 object: this,
                 key: PropertyKey::new(GEN_RETURN_KEY),
                 value: undefined,
+                strict: false,
             });
             let done = self.emit(Type::Number, Op::Const(Constant::Number(GEN_DONE_SIGNAL)));
             self.terminate(Terminator::Return(Some(done)));
@@ -6446,6 +6558,7 @@ impl Lowering {
             object: this,
             key: PropertyKey::new(GEN_YIELDED_KEY),
             value,
+            strict: false,
         });
         // In an async generator, record which kind of suspension this is so the driver can tell a
         // yield (surface to the consumer) from an await (chain and resume). Elsewhere it is unread.
@@ -6461,6 +6574,7 @@ impl Lowering {
                 object: this,
                 key: PropertyKey::new(GEN_AWAITING_KEY),
                 value: flag,
+                strict: false,
             });
         }
         let state = {
@@ -6479,6 +6593,7 @@ impl Lowering {
             object: this,
             key: PropertyKey::new(GEN_STATE_KEY),
             value: state_const,
+            strict: false,
         });
         let signal = self.emit(Type::Number, Op::Const(Constant::Number(GEN_YIELD_SIGNAL)));
         self.terminate(Terminator::Return(Some(signal)));
@@ -6518,6 +6633,7 @@ impl Lowering {
             object: this,
             key: PropertyKey::new(GEN_THROW_KEY),
             value: cleared,
+            strict: false,
         });
         let not_throwing = self.emit(
             Type::Bool,
@@ -7353,6 +7469,7 @@ impl Lowering {
                             object: prototype,
                             key: computed_key,
                             value: closure,
+                            strict: false,
                         });
                     }
                 }
@@ -7399,6 +7516,7 @@ impl Lowering {
                         object: prototype,
                         key: PropertyKey::new(&method_name),
                         value: closure,
+                        strict: false,
                     });
                 }
             }
@@ -7436,12 +7554,14 @@ impl Lowering {
             object: constructor,
             key: PropertyKey::new("prototype"),
             value: prototype,
+            strict: false,
         });
         // `C.prototype.constructor === C` (made non-enumerable with the methods below).
         self.emit_effect(Op::PropertyStore {
             object: prototype,
             key: PropertyKey::new("constructor"),
             value: constructor,
+            strict: false,
         });
         // A static call reaches the parent's statics through the constructor's own chain:
         // `B.[[Prototype]] = A`.
@@ -7481,6 +7601,7 @@ impl Lowering {
                         object: constructor,
                         key: PropertyKey::new(&method_name),
                         value: closure,
+                        strict: false,
                     });
                 }
             }
@@ -7512,6 +7633,7 @@ impl Lowering {
                         object: constructor,
                         key,
                         value: closure,
+                        strict: false,
                     });
                 }
             }
@@ -7539,6 +7661,7 @@ impl Lowering {
                         object: constructor,
                         key: PropertyKey::new(&name),
                         value,
+                        strict: false,
                     });
                 }
                 // The key, computed at definition and parked in a slot, read back here in the same
@@ -7550,6 +7673,7 @@ impl Lowering {
                         object: constructor,
                         key,
                         value,
+                        strict: false,
                     });
                 }
             }
@@ -7643,6 +7767,7 @@ impl Lowering {
                         object: this,
                         key: PropertyKey::new(name),
                         value,
+                        strict: false,
                     });
                 }
                 // The key was computed once at definition and left in this slot; the constructor
@@ -7654,6 +7779,7 @@ impl Lowering {
                         object: this,
                         key,
                         value,
+                        strict: false,
                     });
                 }
             }
@@ -7871,6 +7997,7 @@ impl Lowering {
             object: strings,
             key: PropertyKey::new("raw"),
             value: raw_array,
+            strict: false,
         });
         let mut args = Vec::with_capacity(tagged.quasi.expressions.len() + 1);
         args.push(strings);
@@ -7969,6 +8096,7 @@ impl Lowering {
                                                 object: result,
                                                 key: PropertyKey::new(&name),
                                                 value,
+                                                strict: false,
                                             });
                                         } else {
                                             self.emit_effect(Op::PropertyDefine {
@@ -8116,6 +8244,7 @@ impl Lowering {
                                             object: result,
                                             key: PropertyKey::new(&name),
                                             value,
+                                            strict: false,
                                         });
                                     } else {
                                         self.emit_effect(Op::PropertyDefine {

@@ -17491,7 +17491,20 @@ fn derived_own_property(object: u64, name: &str) -> Option<(u64, crisol_value::A
     ))
 }
 
-/// Writes `value` at `index`, saying whether `object` was something that keeps elements.
+/// What [`store_element`] did with a write.
+enum ElementStore {
+    /// Not an element write at all — the caller stores a named property instead.
+    NotElement,
+    /// Written.
+    Stored,
+    /// An element write the array refused: a non-writable element, or growth past a pinned
+    /// `length` or into a non-extensible array. Silent in sloppy code, a `TypeError` in strict.
+    Refused,
+}
+
+/// Writes `value` at `index`, saying whether `object` was something that keeps elements and, if it
+/// was, whether it **refused** the write — which strict code raises on and sloppy code ignores
+/// (D-385).
 ///
 /// **The refusals are the element ones, not the slot ones.** An existing element may be
 /// written on a non-extensible object and a new one may not, because growing the run *is* the
@@ -17501,18 +17514,18 @@ fn derived_own_property(object: u64, name: &str) -> Option<(u64, crisol_value::A
 /// **A sparse index is not an element.** Elements are a dense `Vec`, so `a[4294967294] = 2` —
 /// a legal array index — asks for every slot below it as well. The specification's arrays are
 /// sparse; these are not, and the honest approximation is to stop pretending past the point
-/// where the memory would be absurd. Beyond the cap this answers `false` and the value becomes
+/// where the memory would be absurd. Beyond the cap this answers `NotElement` and the value becomes
 /// a named property: still stored, still readable by the same key, but not counted by
 /// `length`. That is wrong in a way a test can report rather than one that kills the process.
-fn store_element(object: u64, index: usize, value: u64) -> bool {
+fn store_element(object: u64, index: usize, value: u64) -> ElementStore {
     if index > DENSE_ELEMENT_LIMIT {
-        return false;
+        return ElementStore::NotElement;
     }
     let Some(handle) = handle_of(object) else {
-        return false;
+        return ElementStore::NotElement;
     };
     let Some(count) = with_runtime(|runtime| runtime.heap.element_count(handle)) else {
-        return false;
+        return ElementStore::NotElement;
     };
     let refused = if index < count {
         !element_rule(object, index).writable
@@ -17524,14 +17537,19 @@ fn store_element(object: u64, index: usize, value: u64) -> bool {
         !is_extensible(object) || own_flag(object, FIXED_LENGTH)
     };
     if refused {
-        // Handled, and silently — outside strict mode, as every other refused write is.
-        return true;
+        // Handled: silently outside strict mode, as every other refused write is, and a
+        // `TypeError` inside it — the caller decides which (D-385).
+        return ElementStore::Refused;
     }
-    with_runtime(|runtime| {
+    if with_runtime(|runtime| {
         runtime
             .heap
             .set_element(handle, index, Value::from_bits(value))
-    })
+    }) {
+        ElementStore::Stored
+    } else {
+        ElementStore::NotElement
+    }
 }
 
 /// Whether a write to element `index` of the array `object` has to be decided by its prototype
@@ -23122,6 +23140,9 @@ pub extern "C" fn crisol_create_object() -> u64 {
 /// the specification — `null.x = 1` is a `TypeError` — but throwing needs the unwinding path
 /// M13 does not have yet, and ignoring is the one behaviour that cannot corrupt the heap.
 ///
+/// This is the **sloppy-mode** entry point; strict code calls [`crisol_property_store_strict`],
+/// which is the same body with every refusal raising instead (D-385).
+///
 /// # Safety
 ///
 /// `key` must point to `length` readable bytes of UTF-8.
@@ -23132,12 +23153,72 @@ pub unsafe extern "C" fn crisol_property_store(
     length: u64,
     value: u64,
 ) -> u64 {
+    // SAFETY: forwarded unchanged; the caller's promise covers it.
+    unsafe { property_store::<false>(object, key, length, value) }
+}
+
+/// `object[key] = value` in **strict code** (D-385): what [`crisol_property_store`] does, except
+/// that a write the object refuses — a non-writable or getter-only property, a non-extensible
+/// object, a pinned array `length`, a primitive receiver with no setter for the key — is a
+/// `TypeError` rather than a silent no-op.
+///
+/// # Safety
+///
+/// `key` must point to `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crisol_property_store_strict(
+    object: u64,
+    key: *const u8,
+    length: u64,
+    value: u64,
+) -> u64 {
+    // SAFETY: forwarded unchanged; the caller's promise covers it.
+    unsafe { property_store::<true>(object, key, length, value) }
+}
+
+/// What a refused write answers (D-385): a `TypeError` in strict code, `undefined` — the write
+/// silently not happening — otherwise.
+///
+/// **`STRICT` is a const parameter, not an argument**, so each store body is compiled twice and
+/// the sloppy copy has no branch here at all: it returns `undefined` exactly as the bodies did
+/// before strict mode existed, and the message closure is never built.
+#[inline]
+fn refused<const STRICT: bool>(message: impl FnOnce() -> String) -> u64 {
+    if STRICT {
+        raise(&message(), "TypeError")
+    } else {
+        Value::UNDEFINED.to_bits()
+    }
+}
+
+/// The body of [`crisol_property_store`] and [`crisol_property_store_strict`], specialised on
+/// strictness at compile time (D-385).
+///
+/// # Safety
+///
+/// `key` must point to `length` readable bytes of UTF-8.
+unsafe fn property_store<const STRICT: bool>(
+    object: u64,
+    key: *const u8,
+    length: u64,
+    value: u64,
+) -> u64 {
     if let Some((target, handler)) = proxy_parts(object) {
         // SAFETY: the caller promises `length` readable UTF-8 bytes at `key`.
         let Some(name) = (unsafe { key_text(key, length) }) else {
             return Value::UNDEFINED.to_bits();
         };
-        return proxy_store(object, target, handler, &PropertyKey::new(&name), value);
+        return proxy_store::<STRICT>(object, target, handler, &PropertyKey::new(&name), value);
+    }
+    // **A primitive receiver has nowhere to put a property** (`OrdinarySet` with a non-object
+    // receiver), so strict code raises unless a setter up the wrapper's chain takes the write.
+    // Sloppy code keeps the path it always had.
+    if STRICT && Value::from_bits(object).kind() != crisol_value::Kind::Object {
+        // SAFETY: the caller promises `length` readable UTF-8 bytes at `key`.
+        let Some(name) = (unsafe { key_text(key, length) }) else {
+            return Value::UNDEFINED.to_bits();
+        };
+        return primitive_store_strict(object, &PropertyKey::new(&name), value);
     }
     let Some(handle) = handle_of(object) else {
         return nullish_access(object);
@@ -23176,7 +23257,9 @@ pub unsafe extern "C" fn crisol_property_store(
         // exactly as a non-writable property does. Checked here because the length has no slot
         // whose attributes the ordinary path could consult.
         if own_flag(object, FIXED_LENGTH) {
-            return Value::UNDEFINED.to_bits();
+            return refused::<STRICT>(|| {
+                "cannot assign to the read-only length of an array".into()
+            });
         }
         let wanted = to_number(value);
         // **Above 2^32-1 is a `RangeError`**, which is the specification's rule and also the
@@ -23199,8 +23282,13 @@ pub unsafe extern "C" fn crisol_property_store(
             // Grows with holes (D-64), shrinks respecting non-configurable elements, or — past the
             // dense limit — records the length rather than materialising it (D-329). A non-configurable
             // element stopping the shrink partway leaves whatever length that reached, which a
-            // non-strict `[[Set]]` swallows without complaint.
-            resize_array(object, handle, count, wanted);
+            // non-strict `[[Set]]` swallows without complaint and a strict one raises on.
+            let reached = resize_array(object, handle, count, wanted);
+            if STRICT && reached != wanted {
+                return refused::<STRICT>(|| {
+                    "cannot shrink an array past a non-configurable element".into()
+                });
+            }
         }
         return Value::UNDEFINED.to_bits();
     }
@@ -23211,9 +23299,14 @@ pub unsafe extern "C" fn crisol_property_store(
     // already had.
     if let Some(index) = canonical_index(&name)
         && !index_store_intercepted(object, index)
-        && store_element(object, index, value)
     {
-        return Value::UNDEFINED.to_bits();
+        match store_element(object, index, value) {
+            ElementStore::Stored => return Value::UNDEFINED.to_bits(),
+            ElementStore::Refused => {
+                return refused::<STRICT>(|| format!("cannot assign to element {name}"));
+            }
+            ElementStore::NotElement => {}
+        }
     }
     // **An index past the dense limit is a slot, but it is still an array index**: writing one at or
     // past `length` grows `length` to index + 1 (recorded, D-329), and a non-writable `length`
@@ -23225,7 +23318,7 @@ pub unsafe extern "C" fn crisol_property_store(
         let logical = indexed_length(object).unwrap_or(count);
         if index >= logical {
             if own_flag(object, FIXED_LENGTH) || !is_extensible(object) {
-                return Value::UNDEFINED.to_bits();
+                return refused::<STRICT>(|| format!("cannot add element {name}"));
             }
             with_runtime(|runtime| {
                 runtime.define_hidden(
@@ -23249,6 +23342,9 @@ pub unsafe extern "C" fn crisol_property_store(
         Store,
         /// A proxy up the chain, asked through its `set` trap with this receiver.
         Proxy(GcRef),
+        /// A non-writable data property on a prototype, which an assignment may not shadow
+        /// (`OrdinarySet` step 2.a). Only strict code asks; sloppy code keeps its old walk.
+        ReadOnly,
     }
 
     let action = with_runtime(|runtime| {
@@ -23265,9 +23361,11 @@ pub unsafe extern "C" fn crisol_property_store(
             if let Some(slot) = found
                 && !runtime.heap.is_deleted(object, slot.index())
             {
-                return runtime
-                    .heap
-                    .attributes_of(object, slot.index())
+                let attributes = runtime.heap.attributes_of(object, slot.index());
+                if STRICT && object != handle && !attributes.accessor && !attributes.writable {
+                    return Write::ReadOnly;
+                }
+                return attributes
                     .accessor
                     .then(|| runtime.heap.get(object, slot.index()))
                     .flatten()
@@ -23287,15 +23385,22 @@ pub unsafe extern "C" fn crisol_property_store(
             }
             // **A getter with no setter swallows the write**, silently outside strict mode —
             // which is what makes a read-only computed property read-only.
-            return Value::UNDEFINED.to_bits();
+            return refused::<STRICT>(|| format!("cannot set {name}, which has only a getter"));
         }
-        Write::Proxy(parent) => return proxy_parent_store(object, parent, &key, value),
+        Write::Proxy(parent) => return proxy_parent_store::<STRICT>(object, parent, &key, value),
+        Write::ReadOnly => {
+            return refused::<STRICT>(|| format!("cannot assign to read-only property {name}"));
+        }
         Write::Store => {
             // An index the chain had no say over is still an element of an array.
-            if let Some(index) = canonical_index(&name)
-                && store_element(object, index, value)
-            {
-                return Value::UNDEFINED.to_bits();
+            if let Some(index) = canonical_index(&name) {
+                match store_element(object, index, value) {
+                    ElementStore::Stored => return Value::UNDEFINED.to_bits(),
+                    ElementStore::Refused => {
+                        return refused::<STRICT>(|| format!("cannot assign to element {name}"));
+                    }
+                    ElementStore::NotElement => {}
+                }
             }
         }
     }
@@ -23305,18 +23410,22 @@ pub unsafe extern "C" fn crisol_property_store(
     // `Object.freeze` is worth anything at all. Asked after the walk: an inherited setter (the
     // `__proto__` one among them) still receives the write.
     if own_property(object, &name).is_none() && !is_extensible(object) {
-        return Value::UNDEFINED.to_bits();
+        return refused::<STRICT>(|| {
+            format!("cannot add property {name}: object is not extensible")
+        });
     }
 
-    with_runtime(|runtime| {
+    // `true` when the property exists and is non-writable — the one refusal decided inside the
+    // borrow, raised (in strict code) only once it is released.
+    let read_only = with_runtime(|runtime| {
         let Some(current) = runtime.heap.shape_of(handle) else {
-            return;
+            return false;
         };
         let (shape, slot, width) = {
             let mut shapes = runtime.shapes.borrow_mut();
             let shape = shapes.add(current, &key);
             let Some(slot) = shapes.lookup(shape, &key) else {
-                return;
+                return false;
             };
             (shape, slot, shapes.len(shape) as usize)
         };
@@ -23337,14 +23446,111 @@ pub unsafe extern "C" fn crisol_property_store(
                 .heap
                 .set_attributes(handle, slot, crisol_value::Attributes::DATA);
         } else if !runtime.heap.attributes_of(handle, slot).writable {
-            // **A write to a non-writable property is silently ignored**, not an error —
-            // outside strict mode, which is the only mode there is here. Only an existing
-            // property can be non-writable, which is why this is on the no-transition path.
-            return;
+            // **A write to a non-writable property is silently ignored** outside strict mode, and
+            // a `TypeError` inside it (D-385). Only an existing property can be non-writable, which
+            // is why this is on the no-transition path.
+            return true;
         }
         runtime.heap.set(handle, slot, Value::from_bits(value));
+        false
     });
+    if read_only {
+        return refused::<STRICT>(|| format!("cannot assign to read-only property {name}"));
+    }
     Value::UNDEFINED.to_bits()
+}
+
+/// A strict-code write to a property of a primitive (D-385). `OrdinarySet` with a non-object
+/// receiver can only succeed through a **setter** found on the wrapper's prototype chain — which is
+/// called with the primitive as `this` — and otherwise returns `false`, which strict code raises.
+/// A string's own `length` and indices are non-writable, so they refuse before any setter is asked.
+/// `null` and `undefined` are the `TypeError` they always were.
+fn primitive_store_strict(object: u64, key: &PropertyKey, value: u64) -> u64 {
+    enum Found {
+        Setter(u64),
+        Proxy(GcRef),
+        Nothing,
+    }
+    let held = Value::from_bits(object);
+    let prototype = match held.kind() {
+        crisol_value::Kind::Null | crisol_value::Kind::Undefined => {
+            return nullish_access(object);
+        }
+        crisol_value::Kind::String => {
+            let own = !key.is_symbol()
+                && (key.as_str() == "length"
+                    || canonical_index(key.as_str()).is_some_and(|index| {
+                        text_of(object).is_some_and(|text| index < text.encode_utf16().count())
+                    }));
+            if own {
+                return raise(
+                    &format!(
+                        "cannot assign to read-only property {} of a string",
+                        key.as_str()
+                    ),
+                    "TypeError",
+                );
+            }
+            &STRING_PROTOTYPE
+        }
+        crisol_value::Kind::Symbol => &SYMBOL_PROTOTYPE,
+        crisol_value::Kind::Boolean => &BOOLEAN_PROTOTYPE,
+        crisol_value::Kind::BigInt => &BIGINT_PROTOTYPE,
+        _ => &NUMBER_PROTOTYPE,
+    };
+    // Read inside `with_runtime`, which is what builds the runtime and fills the prototype cells.
+    let found = with_runtime(|runtime| {
+        let mut current = prototype.with(std::cell::Cell::get);
+        for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+            let Some(step) = current else { break };
+            if runtime.heap.internal(step, 0) == Some(PROXY_MARKER) {
+                return Found::Proxy(step);
+            }
+            let slot = runtime
+                .heap
+                .shape_of(step)
+                .and_then(|shape| runtime.shapes.borrow().lookup(shape, key));
+            if let Some(slot) = slot
+                && !runtime.heap.is_deleted(step, slot.index())
+            {
+                return if runtime.heap.attributes_of(step, slot.index()).accessor {
+                    runtime
+                        .heap
+                        .get(step, slot.index())
+                        .map_or(Found::Nothing, |pair| Found::Setter(pair.to_bits()))
+                } else {
+                    Found::Nothing
+                };
+            }
+            current = runtime.heap.prototype_of(step);
+        }
+        Found::Nothing
+    });
+    match found {
+        Found::Setter(pair) => {
+            if let Some((functions, _)) = elements_of(pair) {
+                let setter = element_at(functions, 1);
+                if is_callable(setter) {
+                    return call_value(setter, object, &[value]);
+                }
+            }
+        }
+        Found::Proxy(parent) => return proxy_parent_store::<true>(object, parent, key, value),
+        Found::Nothing => {}
+    }
+    let what = match held.kind() {
+        crisol_value::Kind::String => "a string",
+        crisol_value::Kind::Symbol => "a symbol",
+        crisol_value::Kind::Boolean => "a boolean",
+        crisol_value::Kind::BigInt => "a BigInt",
+        _ => "a number",
+    };
+    let name = if key.is_symbol() {
+        "a symbol-keyed property".to_owned()
+    } else {
+        format!("property {}", key.as_str())
+    };
+    raise(&format!("cannot create {name} on {what}"), "TypeError")
 }
 
 /// `object[key]`, or `undefined` if it has no such property.
@@ -24788,8 +24994,21 @@ fn symbol_property_load(object: u64, key: &PropertyKey) -> u64 {
 
 /// Writes a property named by a symbol. See [`symbol_property_load`].
 fn symbol_property_store(object: u64, key: &PropertyKey, value: u64) -> u64 {
+    symbol_property_store_with::<false>(object, key, value)
+}
+
+/// [`symbol_property_store`], specialised on strictness: in strict code each refusal raises
+/// (D-385).
+fn symbol_property_store_with<const STRICT: bool>(
+    object: u64,
+    key: &PropertyKey,
+    value: u64,
+) -> u64 {
     if let Some((target, handler)) = proxy_parts(object) {
-        return proxy_store(object, target, handler, key, value);
+        return proxy_store::<STRICT>(object, target, handler, key, value);
+    }
+    if STRICT && Value::from_bits(object).kind() != crisol_value::Kind::Object {
+        return primitive_store_strict(object, key, value);
     }
     let Some(handle) = handle_of(object) else {
         return Value::UNDEFINED.to_bits();
@@ -24797,6 +25016,7 @@ fn symbol_property_store(object: u64, key: &PropertyKey, value: u64) -> u64 {
     // A setter anywhere up the chain receives the write, as it does for a named property; a
     // proxy up the chain is asked through its `set` trap.
     let mut proxy_parent = None;
+    let mut inherited_read_only = false;
     let accessor = with_runtime(|runtime| {
         let mut current = Some(handle);
         for _ in 0..PROTOTYPE_CHAIN_LIMIT {
@@ -24810,9 +25030,12 @@ fn symbol_property_store(object: u64, key: &PropertyKey, value: u64) -> u64 {
             if let Some(slot) = slot
                 && !runtime.heap.is_deleted(step, slot.index())
             {
-                return runtime
-                    .heap
-                    .attributes_of(step, slot.index())
+                let attributes = runtime.heap.attributes_of(step, slot.index());
+                if STRICT && step != handle && !attributes.accessor && !attributes.writable {
+                    inherited_read_only = true;
+                    return None;
+                }
+                return attributes
                     .accessor
                     .then(|| runtime.heap.get(step, slot.index()))
                     .flatten()
@@ -24823,7 +25046,10 @@ fn symbol_property_store(object: u64, key: &PropertyKey, value: u64) -> u64 {
         None
     });
     if let Some(parent) = proxy_parent {
-        return proxy_parent_store(object, parent, key, value);
+        return proxy_parent_store::<STRICT>(object, parent, key, value);
+    }
+    if inherited_read_only {
+        return refused::<STRICT>(|| "cannot assign to a read-only symbol-keyed property".into());
     }
     if let Some(pair) = accessor {
         if let Some((functions, _)) = elements_of(pair) {
@@ -24832,10 +25058,14 @@ fn symbol_property_store(object: u64, key: &PropertyKey, value: u64) -> u64 {
                 return call_value(setter, object, &[value]);
             }
         }
-        return Value::UNDEFINED.to_bits();
+        return refused::<STRICT>(|| {
+            "cannot set a symbol-keyed property with only a getter".into()
+        });
     }
     if symbol_own_slot(object, key).is_none() && !is_extensible(object) {
-        return Value::UNDEFINED.to_bits();
+        return refused::<STRICT>(|| {
+            "cannot add a symbol-keyed property: object is not extensible".into()
+        });
     }
     // **Rooted here, where the shape is about to hold the address**, rather than on every
     // read of a symbol key. A shape outlives the objects using it, so the cell has to survive
@@ -24848,15 +25078,15 @@ fn symbol_property_store(object: u64, key: &PropertyKey, value: u64) -> u64 {
             }
         });
     }
-    with_runtime(|runtime| {
+    let read_only = with_runtime(|runtime| {
         let Some(current) = runtime.heap.shape_of(handle) else {
-            return;
+            return false;
         };
         let (shape, slot, width) = {
             let mut shapes = runtime.shapes.borrow_mut();
             let shape = shapes.add(current, key);
             let Some(slot) = shapes.lookup(shape, key) else {
-                return;
+                return false;
             };
             (shape, slot, shapes.len(shape) as usize)
         };
@@ -24870,10 +25100,14 @@ fn symbol_property_store(object: u64, key: &PropertyKey, value: u64) -> u64 {
                 .heap
                 .set_attributes(handle, slot, crisol_value::Attributes::DATA);
         } else if !runtime.heap.attributes_of(handle, slot).writable {
-            return;
+            return true;
         }
         runtime.heap.set(handle, slot, Value::from_bits(value));
+        false
     });
+    if read_only {
+        return refused::<STRICT>(|| "cannot assign to a read-only symbol-keyed property".into());
+    }
     Value::UNDEFINED.to_bits()
 }
 
@@ -26743,9 +26977,33 @@ pub extern "C" fn crisol_computed_load(object: u64, key: u64) -> u64 {
     unsafe { crisol_property_load(object, text.as_ptr(), text.len() as u64) }
 }
 
-/// `object[key] = value`.
+/// `object[key] = value` — the sloppy-mode entry point; strict code calls
+/// [`crisol_computed_store_strict`] (D-385).
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_computed_store(object: u64, key: u64, value: u64) -> u64 {
+    computed_store::<false>(object, key, value)
+}
+
+/// `object[key] = value` in strict code: a refused write is a `TypeError` (D-385).
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_computed_store_strict(object: u64, key: u64, value: u64) -> u64 {
+    computed_store::<true>(object, key, value)
+}
+
+/// The body of both computed stores, specialised on strictness at compile time (D-385).
+fn computed_store<const STRICT: bool>(object: u64, key: u64, value: u64) -> u64 {
+    if STRICT && Value::from_bits(object).kind() != crisol_value::Kind::Object {
+        // `ToPropertyKey` runs before the write is refused, so a key whose `toString` throws
+        // reports that instead.
+        if Value::from_bits(object).is_nullish() {
+            return nullish_access(object);
+        }
+        return match to_property_key(key) {
+            Ok(Some(name)) => primitive_store_strict(object, &name, value),
+            Ok(None) => Value::UNDEFINED.to_bits(),
+            Err(thrown) => thrown,
+        };
+    }
     if handle_of(object).is_none() {
         return nullish_access(object);
     }
@@ -26753,19 +27011,24 @@ pub extern "C" fn crisol_computed_store(object: u64, key: u64, value: u64) -> u6
 
     if let Some(index) = as_index(key)
         && !index_store_intercepted(object, index)
-        && store_element(object, index, value)
     {
-        return Value::UNDEFINED.to_bits();
+        match store_element(object, index, value) {
+            ElementStore::Stored => return Value::UNDEFINED.to_bits(),
+            ElementStore::Refused => {
+                return refused::<STRICT>(|| format!("cannot assign to element {index}"));
+            }
+            ElementStore::NotElement => {}
+        }
     }
     let Some(name) = key_of(key) else {
         return Value::UNDEFINED.to_bits();
     };
     if name.is_symbol() {
-        return symbol_property_store(object, &name, value);
+        return symbol_property_store_with::<STRICT>(object, &name, value);
     }
     let text = name.as_str().to_owned();
-    // SAFETY: as above.
-    unsafe { crisol_property_store(object, text.as_ptr(), text.len() as u64, value) }
+    // SAFETY: `text` is a live Rust string, so its pointer and length describe readable UTF-8.
+    unsafe { property_store::<STRICT>(object, text.as_ptr(), text.len() as u64, value) }
 }
 
 /// `left === right`, on values of any type.
@@ -27432,6 +27695,49 @@ fn error_prototype(kind: &str) -> Option<GcRef> {
             .get(constructor, slot.index())
             .and_then(|value| value.as_address())
             .map(GcRef::from_address)
+    })
+}
+
+/// `delete object[key]` in **strict code** (D-385): a property that will not go — a
+/// non-configurable one, or a proxy whose `deleteProperty` answers `false` — is a `TypeError`
+/// rather than `false`. The sloppy [`crisol_delete`] decides; this only reads its answer, so the
+/// sloppy operator is untouched.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_delete_strict(object: u64, key: u64) -> u64 {
+    let removed = crisol_delete(object, key);
+    if removed == Value::FALSE.to_bits() {
+        return raise("cannot delete a non-configurable property", "TypeError");
+    }
+    removed
+}
+
+/// An assignment to a name that resolves to no binding, in **strict code** (D-385): the global
+/// object's property when it has one — written with a strict `[[Set]]`, so a read-only global
+/// raises too — and a `ReferenceError` when it does not. Sloppy code never calls this; an
+/// unresolved sloppy assignment is lowered as it always was.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_global_store_strict(
+    name: *const u8,
+    length: u64,
+    value: u64,
+) -> u64 {
+    // SAFETY: the caller promises `length` readable UTF-8 bytes at `name`.
+    let Some(text) = (unsafe { key_text(name, length) }) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let global = crisol_global_object();
+    if Value::from_bits(global).is_undefined() || own_property(global, &text).is_none() {
+        return raise(&format!("{text} is not defined"), "ReferenceError");
+    }
+    with_rooted(&[global, value], || {
+        // SAFETY: as above.
+        unsafe { property_store::<true>(global, name, length, value) }
     })
 }
 
@@ -28187,17 +28493,34 @@ fn proxy_parent_load(receiver: u64, parent: GcRef, key: &PropertyKey) -> u64 {
 
 /// A write that reached a proxy on `receiver`'s prototype chain: the proxy's `[[Set]]`, with the
 /// original receiver. A refusal is silent, as any sloppy-mode assignment's is.
-fn proxy_parent_store(receiver: u64, parent: GcRef, key: &PropertyKey, value: u64) -> u64 {
+///
+/// In strict code a `false` status is a `TypeError` (D-385).
+fn proxy_parent_store<const STRICT: bool>(
+    receiver: u64,
+    parent: GcRef,
+    key: &PropertyKey,
+    value: u64,
+) -> u64 {
     let proxy = parent.to_value().to_bits();
     let Some((target, handler)) = proxy_parts(proxy) else {
         return Value::UNDEFINED.to_bits();
     };
     with_rooted(&[receiver, proxy, value], || {
         match proxy_set_status(receiver, target, handler, key, value) {
-            Ok(_) => Value::UNDEFINED.to_bits(),
+            Ok(true) => Value::UNDEFINED.to_bits(),
+            Ok(false) => refused::<STRICT>(|| proxy_refusal(key)),
             Err(thrown) => thrown,
         }
     })
+}
+
+/// The message a strict assignment raises when a proxy's `[[Set]]` answers `false`.
+fn proxy_refusal(key: &PropertyKey) -> String {
+    if key.is_symbol() {
+        "the proxy refused a symbol-keyed assignment".to_owned()
+    } else {
+        format!("the proxy refused the assignment to {}", key.as_str())
+    }
 }
 
 /// `proxy[key]`, through the `get` trap or straight to the target (§10.5.8).
@@ -28312,10 +28635,18 @@ fn proxy_set_status(
 
 /// `proxy[key] = value`, through the `set` trap or straight to the target.
 ///
-/// A refusal is silent here, as every other refused assignment outside strict mode is.
-fn proxy_store(receiver: u64, target: u64, handler: u64, key: &PropertyKey, value: u64) -> u64 {
+/// A refusal is silent outside strict mode, as every other refused assignment is, and a
+/// `TypeError` inside it (D-385).
+fn proxy_store<const STRICT: bool>(
+    receiver: u64,
+    target: u64,
+    handler: u64,
+    key: &PropertyKey,
+    value: u64,
+) -> u64 {
     match proxy_set_status(receiver, target, handler, key, value) {
-        Ok(_) => Value::UNDEFINED.to_bits(),
+        Ok(true) => Value::UNDEFINED.to_bits(),
+        Ok(false) => refused::<STRICT>(|| proxy_refusal(key)),
         Err(thrown) => thrown,
     }
 }

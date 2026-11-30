@@ -1797,7 +1797,7 @@ function C.constructor($1) {
 bb0:  ; entry
     v0: unknown = load $1
     v1: unknown = load $0
-    v2: unknown = set v1."x" = v0  ; safepoint []
+    v2: unknown = set.strict v1."x" = v0  ; safepoint []
     v3: bool = is-exception v2
     branch v3 -> bb1, bb2
 bb1:
@@ -1877,7 +1877,7 @@ function C.constructor($1) {
 bb0:  ; entry
     v0: unknown = load $1
     v1: unknown = load $0
-    v2: unknown = set v1."x" = v0  ; safepoint []
+    v2: unknown = set.strict v1."x" = v0  ; safepoint []
     v3: bool = is-exception v2
     branch v3 -> bb1, bb2
 bb1:
@@ -1971,7 +1971,7 @@ function C.constructor($1) {
 bb0:  ; entry
     v0: unknown = load $1
     v1: unknown = load $0
-    v2: unknown = set v1."x" = v0  ; safepoint []
+    v2: unknown = set.strict v1."x" = v0  ; safepoint []
     v3: bool = is-exception v2
     branch v3 -> bb1, bb2
 bb1:

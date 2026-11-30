@@ -494,6 +494,19 @@ pub enum Op {
         object: ValueId,
         /// The key, as a value.
         key: ValueId,
+        /// Whether the `delete` is strict code, where a refusal (a non-configurable property) is a
+        /// `TypeError` rather than `false` (D-385). Known when the IR is built, so it selects a
+        /// different runtime entry point instead of being asked at run time.
+        strict: bool,
+    },
+    /// Assigns to a name that resolves to no binding, **in strict code** (D-385): the global's
+    /// property when the global object has one, and a `ReferenceError` when it does not. Sloppy code
+    /// never emits it — an unresolved sloppy assignment keeps the local it has always made.
+    GlobalStore {
+        /// The name.
+        name: PropertyKey,
+        /// What to write.
+        value: ValueId,
     },
     /// Reads a name that resolves to no binding: a global, answering `undefined` when it is
     /// absent instead of raising.
@@ -540,6 +553,8 @@ pub enum Op {
         key: ValueId,
         /// What to store.
         value: ValueId,
+        /// Whether the store is strict code — see [`Op::PropertyStore`]'s `strict`.
+        strict: bool,
     },
     /// Writes a property.
     PropertyStore {
@@ -549,6 +564,11 @@ pub enum Op {
         key: PropertyKey,
         /// What to write.
         value: ValueId,
+        /// Whether the store is strict code, where a refused write (non-writable, non-extensible,
+        /// getter-only, a primitive receiver) is a `TypeError` instead of silently doing nothing
+        /// (D-385). Known when the IR is built, so it picks the runtime entry point; a sloppy store
+        /// calls exactly what it always has.
+        strict: bool,
     },
     /// Defines an own enumerable/writable/configurable data property — an object literal's
     /// `{ x: v }` (`CreateDataPropertyOrThrow`). Unlike [`Op::PropertyStore`] it runs no inherited
@@ -755,6 +775,7 @@ impl Op {
                 | Self::ComputedLoad { .. }
                 | Self::ComputedStore { .. }
                 | Self::Delete { .. }
+                | Self::GlobalStore { .. }
                 | Self::Enumerate { .. }
                 | Self::Iterate { .. }
                 | Self::IterateOpen { .. }
@@ -785,7 +806,9 @@ impl Op {
             | Self::CaughtValue
             | Self::GlobalLoad { .. }
             | Self::GlobalLoadOptional { .. } => Vec::new(),
-            Self::Store { value, .. } | Self::Await { value } => vec![*value],
+            Self::Store { value, .. } | Self::Await { value } | Self::GlobalStore { value, .. } => {
+                vec![*value]
+            }
             Self::Call {
                 callee,
                 this_value,
@@ -849,12 +872,14 @@ impl Op {
                 getter,
                 setter,
             } => vec![*object, *key, *getter, *setter],
-            Self::ComputedLoad { object, key } | Self::Delete { object, key } => {
+            Self::ComputedLoad { object, key } | Self::Delete { object, key, .. } => {
                 vec![*object, *key]
             }
             Self::ArrayExtend { array, value, .. } => vec![*array, *value],
             Self::ObjectExtend { object, source } => vec![*object, *source],
-            Self::ComputedStore { object, key, value } => vec![*object, *key, *value],
+            Self::ComputedStore {
+                object, key, value, ..
+            } => vec![*object, *key, *value],
             Self::CreateArray { elements } => elements.clone(),
             Self::Construct { callee, args } => {
                 let mut all = vec![*callee];

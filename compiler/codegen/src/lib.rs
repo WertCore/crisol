@@ -221,6 +221,12 @@ const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
 const REST_FROM_SYMBOL: &str = "crisol_rest_from";
 const GLOBAL_LOAD_OPTIONAL_SYMBOL: &str = "crisol_global_load_optional";
 const RELATIONAL_SYMBOL: &str = "crisol_relational";
+// The strict-code variants of the stores and `delete` (D-385): same signatures as the sloppy ones,
+// chosen when the IR is built, so a sloppy store calls exactly what it always called.
+const PROPERTY_STORE_STRICT_SYMBOL: &str = "crisol_property_store_strict";
+const COMPUTED_STORE_STRICT_SYMBOL: &str = "crisol_computed_store_strict";
+const DELETE_STRICT_SYMBOL: &str = "crisol_delete_strict";
+const GLOBAL_STORE_STRICT_SYMBOL: &str = "crisol_global_store_strict";
 
 /// The runtime symbol each unary operator calls when its operand's type is not known.
 ///
@@ -339,6 +345,14 @@ struct ObjectHelpers<T> {
     global_load_optional: T,
     /// `crisol_relational(left, right, which) -> boolean`
     relational: T,
+    /// `crisol_property_store_strict(object, key, length, value)` — a strict-code store
+    store_strict: T,
+    /// `crisol_computed_store_strict(object, key, value)` — a strict-code computed store
+    computed_store_strict: T,
+    /// `crisol_delete_strict(object, key) -> boolean` — a strict-code `delete`
+    delete_strict: T,
+    /// `crisol_global_store_strict(name, length, value)` — a strict assignment to an unresolved name
+    global_store_strict: T,
 }
 
 /// Declares the object helpers as imports in `module`.
@@ -513,6 +527,12 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     relational.params.push(AbiParam::new(types::I64));
     relational.returns.push(AbiParam::new(types::I64));
 
+    let mut global_store = module.make_signature();
+    global_store.params.push(AbiParam::new(pointer));
+    global_store.params.push(AbiParam::new(types::I64));
+    global_store.params.push(AbiParam::new(types::I64));
+    global_store.returns.push(AbiParam::new(types::I64));
+
     let mut global_load_optional = module.make_signature();
     global_load_optional.params.push(AbiParam::new(pointer));
     global_load_optional.params.push(AbiParam::new(types::I64));
@@ -659,6 +679,10 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         rest_from: declare(REST_FROM_SYMBOL, &rest_from)?,
         global_load_optional: declare(GLOBAL_LOAD_OPTIONAL_SYMBOL, &global_load_optional)?,
         relational: declare(RELATIONAL_SYMBOL, &relational)?,
+        store_strict: declare(PROPERTY_STORE_STRICT_SYMBOL, &store)?,
+        computed_store_strict: declare(COMPUTED_STORE_STRICT_SYMBOL, &computed_store)?,
+        delete_strict: declare(DELETE_STRICT_SYMBOL, &delete)?,
+        global_store_strict: declare(GLOBAL_STORE_STRICT_SYMBOL, &global_store)?,
         unary,
     })
 }
@@ -714,6 +738,7 @@ fn keys_of(function: &Function) -> Vec<String> {
                 | Op::PropertyDefine { key, .. }
                 | Op::DefineAccessor { key, .. }
                 | Op::GlobalLoad { name: key }
+                | Op::GlobalStore { name: key, .. }
                 | Op::GlobalLoadOptional { name: key } => key.as_str(),
                 Op::Const(Constant::String(text)) => text.as_str(),
                 // A BigInt literal's digits are baked and interned exactly like a string's: the
@@ -919,6 +944,10 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         CREATE_ARGUMENTS_SYMBOL,
         GLOBAL_LOAD_OPTIONAL_SYMBOL,
         RELATIONAL_SYMBOL,
+        PROPERTY_STORE_STRICT_SYMBOL,
+        COMPUTED_STORE_STRICT_SYMBOL,
+        DELETE_STRICT_SYMBOL,
+        GLOBAL_STORE_STRICT_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -1358,6 +1387,18 @@ impl Backend for Cranelift {
             relational: self
                 .module
                 .declare_func_in_func(self.objects.relational, &mut context.func),
+            store_strict: self
+                .module
+                .declare_func_in_func(self.objects.store_strict, &mut context.func),
+            computed_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.computed_store_strict, &mut context.func),
+            delete_strict: self
+                .module
+                .declare_func_in_func(self.objects.delete_strict, &mut context.func),
+            global_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.global_store_strict, &mut context.func),
             unary: self
                 .objects
                 .unary
@@ -2231,10 +2272,19 @@ impl Lowering<'_> {
                 let call = self.builder.ins().call(self.objects.enumerate, &[object]);
                 Some(self.builder.inst_results(call)[0])
             }
-            Op::Delete { object, key } => {
+            Op::Delete {
+                object,
+                key,
+                strict,
+            } => {
                 let object = self.value(*object);
                 let key = self.value(*key);
-                let call = self.builder.ins().call(self.objects.delete, &[object, key]);
+                let helper = if *strict {
+                    self.objects.delete_strict
+                } else {
+                    self.objects.delete
+                };
+                let call = self.builder.ins().call(helper, &[object, key]);
                 Some(self.builder.inst_results(call)[0])
             }
             Op::SetPrototype { object, prototype } => {
@@ -2285,14 +2335,21 @@ impl Lowering<'_> {
                     .call(self.objects.computed_load, &[object, key]);
                 Some(self.builder.inst_results(call)[0])
             }
-            Op::ComputedStore { object, key, value } => {
+            Op::ComputedStore {
+                object,
+                key,
+                value,
+                strict,
+            } => {
                 let object = self.value(*object);
                 let key = self.value(*key);
                 let value = self.value(*value);
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.objects.computed_store, &[object, key, value]);
+                let helper = if *strict {
+                    self.objects.computed_store_strict
+                } else {
+                    self.objects.computed_store
+                };
+                let call = self.builder.ins().call(helper, &[object, key, value]);
                 Some(self.builder.inst_results(call)[0])
             }
             Op::GlobalLoad { name } => {
@@ -2301,6 +2358,15 @@ impl Lowering<'_> {
                     .builder
                     .ins()
                     .call(self.objects.global_load, &[pointer, length]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::GlobalStore { name, value } => {
+                let value = self.value(*value);
+                let (pointer, length) = self.key_operands(name)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.global_store_strict, &[pointer, length, value]);
                 Some(self.builder.inst_results(call)[0])
             }
             Op::GlobalLoadOptional { name } => {
@@ -2372,14 +2438,26 @@ impl Lowering<'_> {
                     .call(self.objects.computed_define, &[object, key, value]);
                 Some(self.builder.inst_results(call)[0])
             }
-            Op::PropertyStore { object, key, value } => {
+            Op::PropertyStore {
+                object,
+                key,
+                value,
+                strict,
+            } => {
                 let object = self.value(*object);
                 let value = self.value(*value);
                 let (pointer, length) = self.key_operands(key)?;
+                // The strictness was decided when the IR was built, so it picks the symbol here and
+                // costs a sloppy store nothing at run time (D-385).
+                let helper = if *strict {
+                    self.objects.store_strict
+                } else {
+                    self.objects.store
+                };
                 let call = self
                     .builder
                     .ins()
-                    .call(self.objects.store, &[object, pointer, length, value]);
+                    .call(helper, &[object, pointer, length, value]);
                 // A store answers with the exception signal or `undefined`, because writing a
                 // property of `null` throws. The frontend checks it like any call.
                 Some(self.builder.inst_results(call)[0])
@@ -2965,6 +3043,18 @@ impl Jit {
             relational: self
                 .module
                 .declare_func_in_func(self.objects.relational, &mut context.func),
+            store_strict: self
+                .module
+                .declare_func_in_func(self.objects.store_strict, &mut context.func),
+            computed_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.computed_store_strict, &mut context.func),
+            delete_strict: self
+                .module
+                .declare_func_in_func(self.objects.delete_strict, &mut context.func),
+            global_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.global_store_strict, &mut context.func),
             unary: self
                 .objects
                 .unary

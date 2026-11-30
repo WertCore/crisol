@@ -55,6 +55,7 @@ fn a_function_dumps_the_way_it_is_expected_to() {
                     object,
                     key: PropertyKey::new("x"),
                     value: one,
+                    strict: false,
                 },
                 safepoint: Some(Safepoint { live: vec![object] }),
             },

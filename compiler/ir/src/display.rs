@@ -137,7 +137,14 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             "hide-members {object} (lock prototype: {lock_prototype})"
         ),
         Op::PropertyLoad { object, key } => write!(f, "get {object}.{key:?}"),
-        Op::PropertyStore { object, key, value } => write!(f, "set {object}.{key:?} = {value}"),
+        // A strict store is marked and a sloppy one is printed as it always was, so the flag is
+        // visible exactly where it changes what the store does (D-385).
+        Op::PropertyStore {
+            object,
+            key,
+            value,
+            strict,
+        } => write!(f, "set{} {object}.{key:?} = {value}", strict_mark(*strict)),
         Op::PrecompiledDynamic {
             kind,
             entry,
@@ -160,7 +167,11 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             setter,
         } => write!(f, "accessor {object}[{key}] get {getter} set {setter}"),
         Op::ComputedLoad { object, key } => write!(f, "get {object}[{key}]"),
-        Op::Delete { object, key } => write!(f, "delete {object}[{key}]"),
+        Op::Delete {
+            object,
+            key,
+            strict,
+        } => write!(f, "delete{} {object}[{key}]", strict_mark(*strict)),
         Op::Enumerate { object } => write!(f, "enumerate {object}"),
         Op::Iterate { object } => write!(f, "iterate {object}"),
         Op::IterateOpen { object } => write!(f, "iterate_open {object}"),
@@ -181,7 +192,12 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         }
         Op::ObjectExtend { object, source } => write!(f, "extend {object}, ...{source}"),
         Op::CreateRegExp { source, flags } => write!(f, "regexp /{source}/{flags}"),
-        Op::ComputedStore { object, key, value } => write!(f, "set {object}[{key}] = {value}"),
+        Op::ComputedStore {
+            object,
+            key,
+            value,
+            strict,
+        } => write!(f, "set{} {object}[{key}] = {value}", strict_mark(*strict)),
         Op::SetPrototype { object, prototype } => {
             write!(f, "set-prototype {object} <- {prototype}")
         }
@@ -202,6 +218,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         Op::CaughtValue => write!(f, "caught"),
         Op::GlobalLoad { name } => write!(f, "global {name:?}"),
         Op::GlobalLoadOptional { name } => write!(f, "global? {name:?}"),
+        Op::GlobalStore { name, value } => write!(f, "set-global.strict {name:?} = {value}"),
         Op::Construct { callee, args } => {
             let args: Vec<String> = args.iter().map(ToString::to_string).collect();
             write!(f, "new {callee}({})", args.join(", "))
@@ -297,3 +314,8 @@ const _: fn() = || {
     fn assert_display<T: fmt::Display>() {}
     assert_display::<Type>();
 };
+
+/// The suffix a strict store or `delete` is printed with — nothing for sloppy code.
+const fn strict_mark(strict: bool) -> &'static str {
+    if strict { ".strict" } else { "" }
+}
