@@ -720,6 +720,31 @@ impl Heap {
         }
     }
 
+    /// Resizes `handle`'s byte store to `length` bytes, keeping the bytes that still fit and
+    /// zeroing any it gains — a resizable `ArrayBuffer`'s `resize`. Returns whether there was a
+    /// store to resize.
+    pub fn resize_bytes(&self, handle: GcRef, length: usize) -> bool {
+        let mut cells = self.cells.borrow_mut();
+        let Some(cell) = cells.get_mut(handle.slot() as usize) else {
+            return false;
+        };
+        if cell.generation != handle.generation() {
+            return false;
+        }
+        match &mut cell.state {
+            State::Live { object, .. } => match object.bytes.take() {
+                Some(bytes) => {
+                    let mut grown = bytes.into_vec();
+                    grown.resize(length, 0);
+                    object.bytes = Some(grown.into_boxed_slice());
+                    true
+                }
+                None => false,
+            },
+            State::Free => false,
+        }
+    }
+
     /// Reads engine-private state, which no property access can reach.
     #[must_use]
     pub fn internal(&self, handle: GcRef, index: u32) -> Option<Value> {

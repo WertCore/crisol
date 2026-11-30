@@ -1198,6 +1198,13 @@ extern "C" fn array_iterator_next(
         // array answered `undefined` for every one.
         let length = if at == usize::MAX {
             0
+        } else if is_typed_array(target) {
+            // A typed array's length is its live `TypedArrayLength`, not a `length` lookup, and a
+            // view its buffer no longer covers is a `TypeError` rather than an empty walk.
+            match validate_typed_array(target) {
+                Ok((_, _, length, _)) => length,
+                Err(thrown) => return thrown,
+            }
         } else {
             match indexed_length(target) {
                 Ok(len) => len,
@@ -2169,18 +2176,24 @@ const TYPED_NATIVES: &[Native] = &[
     dv_set_uint32,
     dv_set_float32,
     dv_set_float64,
-    typed_array_map,         // TA_MAP_METHOD
-    typed_array_filter,      // TA_FILTER_METHOD
-    typed_array_sort,        // TA_SORT_METHOD
-    typed_array_to_sorted,   // TA_TO_SORTED_METHOD
-    typed_array_to_reversed, // TA_TO_REVERSED_METHOD
-    typed_array_with,        // TA_WITH_METHOD
-    typed_array_of,          // TA_OF_METHOD (static)
-    typed_array_from,        // TA_FROM_METHOD (static)
-    dv_get_bigint64,         // DV_GET_BIGINT64
-    dv_get_biguint64,        // DV_GET_BIGUINT64
-    dv_set_bigint64,         // DV_SET_BIGINT64
-    dv_set_biguint64,        // DV_SET_BIGUINT64
+    typed_array_map,                       // TA_MAP_METHOD
+    typed_array_filter,                    // TA_FILTER_METHOD
+    typed_array_sort,                      // TA_SORT_METHOD
+    typed_array_to_sorted,                 // TA_TO_SORTED_METHOD
+    typed_array_to_reversed,               // TA_TO_REVERSED_METHOD
+    typed_array_with,                      // TA_WITH_METHOD
+    typed_array_of,                        // TA_OF_METHOD (static)
+    typed_array_from,                      // TA_FROM_METHOD (static)
+    dv_get_bigint64,                       // DV_GET_BIGINT64
+    dv_get_biguint64,                      // DV_GET_BIGUINT64
+    dv_set_bigint64,                       // DV_SET_BIGINT64
+    dv_set_biguint64,                      // DV_SET_BIGUINT64
+    array_buffer_max_byte_length,          // AB_MAX_BYTE_LENGTH
+    array_buffer_resizable,                // AB_RESIZABLE
+    array_buffer_detached,                 // AB_DETACHED
+    array_buffer_resize,                   // AB_RESIZE
+    array_buffer_transfer,                 // AB_TRANSFER
+    array_buffer_transfer_to_fixed_length, // AB_TRANSFER_TO_FIXED_LENGTH
 ];
 
 /// Indices into [`TYPED_NATIVES`].
@@ -2218,6 +2231,14 @@ const DV_GET_BIGINT64: usize = 38;
 const DV_GET_BIGUINT64: usize = 39;
 const DV_SET_BIGINT64: usize = 40;
 const DV_SET_BIGUINT64: usize = 41;
+/// The resizable-buffer members of `ArrayBuffer.prototype`, appended after the `DataView` BigInt
+/// accessors.
+const AB_MAX_BYTE_LENGTH: usize = 42;
+const AB_RESIZABLE: usize = 43;
+const AB_DETACHED: usize = 44;
+const AB_RESIZE: usize = 45;
+const AB_TRANSFER: usize = 46;
+const AB_TRANSFER_TO_FIXED_LENGTH: usize = 47;
 
 /// The eight kinds a `DataView` reads and writes, in the order [`DV_GET_BASE`]/[`DV_SET_BASE`]
 /// lay them out — `Uint8Clamped` is absent, so this is not [`ELEMENT_KINDS`].
@@ -4099,6 +4120,14 @@ const TA_KIND: &str = "__taKind";
 /// shared native reached through `Int8Array.of`, `Float64Array.from`, … — can tell which kind of
 /// array to build from the receiver they were called on.
 const TA_CTOR_KIND: &str = "__taCtorKind";
+/// The [`TA_LENGTH`] (and `DataView` [`DV_LENGTH`]) a *length-tracking* view stores in place of a
+/// count: one built over a resizable buffer without an explicit length, whose length follows the
+/// buffer's as it grows and shrinks. Negative so no real count can be mistaken for it, and so the
+/// one property read that fetches the count also tells the two cases apart.
+const TA_TRACKING_LENGTH: f64 = -1.0;
+/// A resizable `ArrayBuffer`'s `[[ArrayBufferMaxByteLength]]`, as a hidden property. Its presence
+/// is what makes a buffer resizable; a fixed-length buffer has none.
+const ARRAY_BUFFER_MAX: &str = "__abMaxByteLength";
 
 /// The nine element kinds a typed array can have. `BigInt64`/`BigUint64` are absent because
 /// BigInt is not implemented.
@@ -4381,9 +4410,18 @@ fn is_detached(buffer: u64) -> bool {
     own_flag(buffer, ARRAY_BUFFER_DETACHED)
 }
 
-/// Whether the buffer a typed array or `DataView` views has been detached.
-fn view_is_detached(view: u64, buffer_key: &str) -> bool {
-    is_detached(property_of(view, buffer_key))
+/// A buffer's current byte length — `0` once detached, since detaching empties the store.
+fn buffer_byte_length(buffer: u64) -> usize {
+    handle_of(buffer)
+        .and_then(|handle| with_runtime(|runtime| runtime.heap.byte_len(handle)))
+        .unwrap_or(0)
+}
+
+/// A resizable buffer's `[[ArrayBufferMaxByteLength]]`, or `None` for a fixed-length one.
+fn buffer_max_byte_length(buffer: u64) -> Option<usize> {
+    own_property(buffer, ARRAY_BUFFER_MAX)
+        .and_then(|(_, value)| value.as_number())
+        .map(count_of)
 }
 
 /// Whether `object` is a typed array.
@@ -4391,14 +4429,70 @@ fn is_typed_array(object: u64) -> bool {
     own_flag(object, TYPED_ARRAY_BRAND)
 }
 
-/// A typed array's buffer, byte offset, element count and kind, or `None` if `object` is not one
-/// or is missing a field.
+/// A typed array's buffer, byte offset, *current* element count and kind, or `None` if `object`
+/// is not one or is missing a field. The count is the specification's `TypedArrayLength` — live
+/// for a length-tracking view, and `0` for a view the buffer no longer covers
+/// (`IsTypedArrayOutOfBounds`), so every element read and write bounds itself against the buffer
+/// as it is now, not as it was when the view was made.
 fn typed_array_parts(object: u64) -> Option<(u64, usize, usize, ElementKind)> {
+    let (buffer, offset, length, kind, _) = typed_array_record(object)?;
+    Some((buffer, offset, length, kind))
+}
+
+/// [`typed_array_parts`] plus whether the view is out of bounds — detached, or no longer inside
+/// a buffer that shrank. An out-of-bounds view reports a length of `0`.
+fn typed_array_record(object: u64) -> Option<(u64, usize, usize, ElementKind, bool)> {
     let kind = ElementKind::from_tag(count_of(property_number(object, TA_KIND)?))?;
     let offset = count_of(property_number(object, TA_OFFSET)?);
-    let length = count_of(property_number(object, TA_LENGTH)?);
+    let stored = property_number(object, TA_LENGTH)?;
     let buffer = property_of(object, TA_BUFFER);
-    Some((buffer, offset, length, kind))
+    let available = buffer_byte_length(buffer);
+    // A detached buffer's store is empty, so the arithmetic below already answers "out of
+    // bounds" for any view with a byte to cover; the flag settles the zero-length ones.
+    let out_of_bounds = |covered: bool| !covered || (available == 0 && is_detached(buffer));
+    if stored < 0.0 {
+        // Length-tracking ([`TA_TRACKING_LENGTH`]): every whole element from the offset on.
+        if out_of_bounds(offset <= available) {
+            return Some((buffer, offset, 0, kind, true));
+        }
+        return Some((
+            buffer,
+            offset,
+            (available - offset) / kind.bytes(),
+            kind,
+            false,
+        ));
+    }
+    let length = count_of(stored);
+    let end = offset.checked_add(length.checked_mul(kind.bytes())?)?;
+    if out_of_bounds(end <= available) {
+        return Some((buffer, offset, 0, kind, true));
+    }
+    Some((buffer, offset, length, kind, false))
+}
+
+/// `ValidateTypedArray`: the receiver's parts, or the `TypeError` for something that is not a
+/// typed array or whose buffer is detached or has shrunk out from under it.
+fn validate_typed_array(object: u64) -> Result<(u64, usize, usize, ElementKind), u64> {
+    match typed_array_record(object) {
+        Some((buffer, offset, length, kind, false)) => Ok((buffer, offset, length, kind)),
+        Some(_) => Err(raise(
+            "the typed array's buffer is detached or out of bounds",
+            "TypeError",
+        )),
+        None => Err(raise("this is not a typed array", "TypeError")),
+    }
+}
+
+/// `IsTypedArrayFixedLength`: neither length-tracking nor over a resizable buffer.
+fn typed_array_is_fixed_length(object: u64) -> bool {
+    !typed_array_tracks_length(object)
+        && buffer_max_byte_length(property_of(object, TA_BUFFER)).is_none()
+}
+
+/// Whether a typed array tracks its buffer's length rather than holding a fixed one.
+fn typed_array_tracks_length(object: u64) -> bool {
+    property_number(object, TA_LENGTH).is_some_and(|stored| stored < 0.0)
 }
 
 /// The element kind a typed-array constructor builds, read from the [`TA_CTOR_KIND`] stamp — the
@@ -4550,7 +4644,52 @@ fn new_array_buffer(length: usize) -> u64 {
     object
 }
 
-/// `new ArrayBuffer(length)`.
+/// `AllocateArrayBuffer(%ArrayBuffer%, length, max)`: a fixed-length buffer when `max` is
+/// `None`, a resizable one otherwise — or the `RangeError` for a length past the maximum or a
+/// size crisol will not reserve.
+fn allocate_array_buffer(length: usize, max: Option<usize>) -> Result<u64, u64> {
+    if let Some(max) = max {
+        if length > max {
+            return Err(raise(
+                "the length exceeds the maximum byte length",
+                "RangeError",
+            ));
+        }
+        checked_byte_length(max, 1)?;
+    }
+    let length = checked_byte_length(length, 1)?;
+    let buffer = new_array_buffer(length);
+    if let Some(max) = max
+        && let Some(handle) = handle_of(buffer)
+    {
+        with_rooted(&[buffer], || {
+            with_runtime(|runtime| {
+                runtime.define_hidden(handle, ARRAY_BUFFER_MAX, Value::number(index_number(max)));
+            });
+        });
+    }
+    Ok(buffer)
+}
+
+/// `GetArrayBufferMaxByteLengthOption(options)`: `None` unless `options` is an object whose
+/// `maxByteLength` is not `undefined`, else that value through `ToIndex`.
+fn max_byte_length_option(options: u64) -> Result<Option<usize>, u64> {
+    if !matches!(Value::from_bits(options).kind(), crisol_value::Kind::Object) {
+        return Ok(None);
+    }
+    let key = "maxByteLength";
+    // SAFETY: `key` is a live Rust string.
+    let max = unsafe { crisol_property_load(options, key.as_ptr(), key.len() as u64) };
+    if Value::from_bits(max).is_exception() {
+        return Err(max);
+    }
+    if Value::from_bits(max).is_undefined() {
+        return Ok(None);
+    }
+    to_index(max).map(Some)
+}
+
+/// `new ArrayBuffer(length, options)` — resizable when `options.maxByteLength` is given.
 extern "C" fn make_array_buffer(
     _closure: u64,
     _this_value: u64,
@@ -4559,14 +4698,195 @@ extern "C" fn make_array_buffer(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let length = match to_index(unsafe { argument(argc, argv, 0) }) {
+    let options = unsafe { argument(argc, argv, 1) };
+    // `options` arrived in `argv`, which the collector does not scan, and the length's
+    // coercion can run a `valueOf` that allocates.
+    with_rooted(&[options], || {
+        // SAFETY: as above.
+        let length = match to_index(unsafe { argument(argc, argv, 0) }) {
+            Ok(length) => length,
+            Err(thrown) => return thrown,
+        };
+        let max = match max_byte_length_option(options) {
+            Ok(max) => max,
+            Err(thrown) => return thrown,
+        };
+        match allocate_array_buffer(length, max) {
+            Ok(buffer) => buffer,
+            Err(thrown) => thrown,
+        }
+    })
+}
+
+/// The receiver of an `ArrayBuffer.prototype` member, or the `TypeError` for anything else.
+fn this_array_buffer(this_value: u64) -> Result<GcRef, u64> {
+    if !is_array_buffer(this_value) {
+        return Err(raise("this is not an ArrayBuffer", "TypeError"));
+    }
+    handle_of(this_value).ok_or_else(|| raise("this is not an ArrayBuffer", "TypeError"))
+}
+
+/// `get ArrayBuffer.prototype.maxByteLength` — the maximum of a resizable buffer, the length of
+/// a fixed one, and `0` once detached.
+extern "C" fn array_buffer_max_byte_length(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if let Err(thrown) = this_array_buffer(this_value) {
+        return thrown;
+    }
+    if is_detached(this_value) {
+        return Value::number(0.0).to_bits();
+    }
+    let max = buffer_max_byte_length(this_value).unwrap_or_else(|| buffer_byte_length(this_value));
+    Value::number(index_number(max)).to_bits()
+}
+
+/// `get ArrayBuffer.prototype.resizable`.
+extern "C" fn array_buffer_resizable(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if let Err(thrown) = this_array_buffer(this_value) {
+        return thrown;
+    }
+    boolean(buffer_max_byte_length(this_value).is_some()).to_bits()
+}
+
+/// `get ArrayBuffer.prototype.detached`.
+extern "C" fn array_buffer_detached(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if let Err(thrown) = this_array_buffer(this_value) {
+        return thrown;
+    }
+    boolean(is_detached(this_value)).to_bits()
+}
+
+/// `ArrayBuffer.prototype.resize(newLength)` — grows or shrinks a resizable buffer in place,
+/// keeping the bytes that still fit and zeroing new ones.
+extern "C" fn array_buffer_resize(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if let Err(thrown) = this_array_buffer(this_value) {
+        return thrown;
+    }
+    let Some(max) = buffer_max_byte_length(this_value) else {
+        return raise("the ArrayBuffer is not resizable", "TypeError");
+    };
+    // `ToIndex` first, then the detached check: the coercion can detach the buffer.
+    let new_length = match with_rooted(&[this_value], || {
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        to_index(unsafe { argument(argc, argv, 0) })
+    }) {
         Ok(length) => length,
         Err(thrown) => return thrown,
     };
-    match checked_byte_length(length, 1) {
-        Ok(length) => new_array_buffer(length),
-        Err(thrown) => thrown,
+    if is_detached(this_value) {
+        return raise("the ArrayBuffer is detached", "TypeError");
     }
+    if new_length > max {
+        return raise("the length exceeds the maximum byte length", "RangeError");
+    }
+    if let Some(handle) = handle_of(this_value) {
+        with_runtime(|runtime| runtime.heap.resize_bytes(handle, new_length));
+    }
+    Value::UNDEFINED.to_bits()
+}
+
+/// `ArrayBufferCopyAndDetach(O, newLength, preserveResizability)` — the body of `transfer`
+/// (which keeps a resizable buffer resizable) and `transferToFixedLength` (which does not).
+///
+/// # Safety
+///
+/// `argv` must point to `argc` readable values.
+unsafe fn array_buffer_copy_and_detach(
+    this_value: u64,
+    argc: u64,
+    argv: *const u64,
+    preserve_resizability: bool,
+) -> u64 {
+    if let Err(thrown) = this_array_buffer(this_value) {
+        return thrown;
+    }
+    // SAFETY: the caller promises `argc` readable values at `argv`.
+    let requested = unsafe { argument(argc, argv, 0) };
+    with_rooted(&[this_value], || {
+        let new_length = if Value::from_bits(requested).is_undefined() {
+            buffer_byte_length(this_value)
+        } else {
+            match to_index(requested) {
+                Ok(length) => length,
+                Err(thrown) => return thrown,
+            }
+        };
+        if is_detached(this_value) {
+            return raise("the ArrayBuffer is detached", "TypeError");
+        }
+        let max = if preserve_resizability {
+            buffer_max_byte_length(this_value)
+        } else {
+            None
+        };
+        let fresh = match allocate_array_buffer(new_length, max) {
+            Ok(fresh) => fresh,
+            Err(thrown) => return thrown,
+        };
+        let Some(from) = handle_of(this_value) else {
+            return fresh;
+        };
+        let copied = new_length.min(buffer_byte_length(this_value));
+        let bytes =
+            with_runtime(|runtime| runtime.heap.read_bytes(from, 0, copied)).unwrap_or_default();
+        with_rooted(&[fresh], || {
+            if let Some(into) = handle_of(fresh) {
+                with_runtime(|runtime| {
+                    runtime.heap.write_bytes(into, 0, &bytes);
+                    runtime.heap.attach_bytes(from, 0);
+                    runtime.define_hidden(from, ARRAY_BUFFER_DETACHED, Value::TRUE);
+                });
+            }
+        });
+        fresh
+    })
+}
+
+/// `ArrayBuffer.prototype.transfer(newLength)`.
+extern "C" fn array_buffer_transfer(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    unsafe { array_buffer_copy_and_detach(this_value, argc, argv, true) }
+}
+
+/// `ArrayBuffer.prototype.transferToFixedLength(newLength)`.
+extern "C" fn array_buffer_transfer_to_fixed_length(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    unsafe { array_buffer_copy_and_detach(this_value, argc, argv, false) }
 }
 
 /// `ArrayBuffer.isView(value)` — whether `value` is a typed array or a `DataView`.
@@ -4632,31 +4952,40 @@ extern "C" fn array_buffer_slice(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !is_array_buffer(this_value) {
-        return raise("this is not an ArrayBuffer", "TypeError");
-    }
-    let Some(handle) = handle_of(this_value) else {
-        return raise("this is not an ArrayBuffer", "TypeError");
-    };
-    let total = with_runtime(|runtime| runtime.heap.byte_len(handle)).unwrap_or(0);
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let start = match relative_index(unsafe { argument(argc, argv, 0) }, total, 0) {
-        Ok(start) => start,
+    let handle = match this_array_buffer(this_value) {
+        Ok(handle) => handle,
         Err(thrown) => return thrown,
     };
-    // SAFETY: as above.
+    if is_detached(this_value) {
+        return raise("the ArrayBuffer is detached", "TypeError");
+    }
+    let total = buffer_byte_length(this_value);
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let end_arg = unsafe { argument(argc, argv, 1) };
-    let end = if Value::from_bits(end_arg).is_undefined() {
-        total
-    } else {
-        match relative_index(end_arg, total, total) {
-            Ok(end) => end,
-            Err(thrown) => return thrown,
-        }
+    let bounds = with_rooted(&[this_value, end_arg], || {
+        // SAFETY: as above.
+        let start = relative_index(unsafe { argument(argc, argv, 0) }, total, 0)?;
+        let end = if Value::from_bits(end_arg).is_undefined() {
+            total
+        } else {
+            relative_index(end_arg, total, total)?
+        };
+        Ok::<_, u64>((start, end))
+    });
+    let (start, end) = match bounds {
+        Ok(bounds) => bounds,
+        Err(thrown) => return thrown,
     };
     let count = end.saturating_sub(start);
+    // **The coercions above can detach or shrink a resizable buffer**: re-check, and copy only
+    // the bytes still there.
+    if is_detached(this_value) {
+        return raise("the ArrayBuffer is detached", "TypeError");
+    }
+    let current = buffer_byte_length(this_value);
+    let copied = count.min(current.saturating_sub(start));
     let bytes =
-        with_runtime(|runtime| runtime.heap.read_bytes(handle, start, count)).unwrap_or_default();
+        with_runtime(|runtime| runtime.heap.read_bytes(handle, start, copied)).unwrap_or_default();
     let fresh = new_array_buffer(count);
     with_rooted(&[fresh], || {
         if let Some(into) = handle_of(fresh) {
@@ -4682,6 +5011,17 @@ fn typed_array_prototype(kind: ElementKind) -> Option<GcRef> {
 
 /// Builds a typed array of `kind` viewing `length` elements of `buffer` from `offset`.
 fn make_typed_array(kind: ElementKind, buffer: u64, offset: usize, length: usize) -> u64 {
+    make_typed_array_stored(kind, buffer, offset, index_number(length))
+}
+
+/// Builds a length-tracking typed array of `kind` over the resizable `buffer` from `offset`.
+fn make_typed_array_tracking(kind: ElementKind, buffer: u64, offset: usize) -> u64 {
+    make_typed_array_stored(kind, buffer, offset, TA_TRACKING_LENGTH)
+}
+
+/// The body of [`make_typed_array`]/[`make_typed_array_tracking`]: `stored` is the
+/// [`TA_LENGTH`] to record, a count or [`TA_TRACKING_LENGTH`].
+fn make_typed_array_stored(kind: ElementKind, buffer: u64, offset: usize, stored: f64) -> u64 {
     let object = crisol_create_object();
     with_rooted(&[object, buffer], || {
         if let Some(handle) = handle_of(object) {
@@ -4689,7 +5029,7 @@ fn make_typed_array(kind: ElementKind, buffer: u64, offset: usize, length: usize
                 runtime.define_hidden(handle, TYPED_ARRAY_BRAND, Value::TRUE);
                 runtime.define_hidden(handle, TA_BUFFER, Value::from_bits(buffer));
                 runtime.define_hidden(handle, TA_OFFSET, Value::number(index_number(offset)));
-                runtime.define_hidden(handle, TA_LENGTH, Value::number(index_number(length)));
+                runtime.define_hidden(handle, TA_LENGTH, Value::number(stored));
                 runtime.define_hidden(handle, TA_KIND, Value::number(index_number(kind.tag())));
                 if let Some(prototype) = typed_array_prototype(kind) {
                     runtime.heap.set_prototype(handle, Some(prototype));
@@ -4730,31 +5070,50 @@ unsafe fn typed_array_over_buffer(
     if !byte_offset.is_multiple_of(per) {
         return raise("start offset is not aligned", "RangeError");
     }
-    let total = handle_of(buffer)
-        .and_then(|handle| with_runtime(|runtime| runtime.heap.byte_len(handle)))
-        .unwrap_or(0);
-    if byte_offset > total {
-        return raise("offset is outside the buffer", "RangeError");
-    }
     // SAFETY: as above.
     let length_arg = unsafe { argument(argc, argv, 2) };
-    let length = if Value::from_bits(length_arg).is_undefined() {
-        let span = total - byte_offset;
-        if !span.is_multiple_of(per) {
-            return raise("byte length is not aligned", "RangeError");
-        }
-        span / per
+    let requested = if Value::from_bits(length_arg).is_undefined() {
+        None
     } else {
-        let requested = match to_index(length_arg) {
-            Ok(length) => length,
+        match to_index(length_arg) {
+            Ok(length) => Some(length),
             Err(thrown) => return thrown,
-        };
-        if byte_offset + requested * per > total {
-            return raise("length is outside the buffer", "RangeError");
         }
-        requested
     };
-    make_typed_array(kind, buffer, byte_offset, length)
+    // **Checked after both coercions**, which can detach the buffer.
+    if is_detached(buffer) {
+        return raise("the ArrayBuffer is detached", "TypeError");
+    }
+    let total = buffer_byte_length(buffer);
+    let resizable = buffer_max_byte_length(buffer).is_some();
+    match requested {
+        // Over a resizable buffer with no length given, the view tracks the buffer's length.
+        None if resizable => {
+            if byte_offset > total {
+                return raise("offset is outside the buffer", "RangeError");
+            }
+            make_typed_array_tracking(kind, buffer, byte_offset)
+        }
+        None => {
+            if !total.is_multiple_of(per) {
+                return raise("byte length is not aligned", "RangeError");
+            }
+            if byte_offset > total {
+                return raise("offset is outside the buffer", "RangeError");
+            }
+            make_typed_array(kind, buffer, byte_offset, (total - byte_offset) / per)
+        }
+        Some(length) => {
+            let fits = length
+                .checked_mul(per)
+                .and_then(|bytes| bytes.checked_add(byte_offset))
+                .is_some_and(|end| end <= total);
+            if !fits {
+                return raise("length is outside the buffer", "RangeError");
+            }
+            make_typed_array(kind, buffer, byte_offset, length)
+        }
+    }
 }
 
 /// `new TA(source)` where `source` is a typed array or an array-like — copy its elements, coerced
@@ -4824,12 +5183,13 @@ extern "C" fn typed_array_length_getter(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match property_number(this_value, TA_LENGTH) {
-        // **A detached buffer makes the view zero-length**, whatever its original element count.
-        Some(_) if is_typed_array(this_value) && view_is_detached(this_value, TA_BUFFER) => {
-            Value::number(0.0).to_bits()
+    // **A detached or out-of-bounds view is zero-length**, whatever its original element count,
+    // and a length-tracking one reports the buffer's current length — `typed_array_parts` answers
+    // both.
+    match typed_array_parts(this_value) {
+        Some((_, _, length, _)) if is_typed_array(this_value) => {
+            Value::number(index_number(length)).to_bits()
         }
-        Some(length) if is_typed_array(this_value) => Value::number(length).to_bits(),
         _ => raise("this is not a typed array", "TypeError"),
     }
 }
@@ -4845,9 +5205,6 @@ extern "C" fn typed_array_byte_length_getter(
     let Some((_, _, length, kind)) = typed_array_parts(this_value) else {
         return raise("this is not a typed array", "TypeError");
     };
-    if view_is_detached(this_value, TA_BUFFER) {
-        return Value::number(0.0).to_bits();
-    }
     Value::number(index_number(length * kind.bytes())).to_bits()
 }
 
@@ -4859,8 +5216,12 @@ extern "C" fn typed_array_byte_offset_getter(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match property_number(this_value, TA_OFFSET) {
-        Some(offset) if is_typed_array(this_value) => Value::number(offset).to_bits(),
+    match typed_array_record(this_value) {
+        // An out-of-bounds view reports `0`, not the offset it was made with.
+        Some((_, _, _, _, true)) if is_typed_array(this_value) => Value::number(0.0).to_bits(),
+        Some((_, offset, ..)) if is_typed_array(this_value) => {
+            Value::number(index_number(offset)).to_bits()
+        }
         _ => raise("this is not a typed array", "TypeError"),
     }
 }
@@ -4903,8 +5264,9 @@ extern "C" fn typed_array_set(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((_, _, length, _)) = typed_array_parts(this_value) else {
-        return raise("this is not a typed array", "TypeError");
+    let (_, _, length, _) = match validate_typed_array(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let offset = match to_index(unsafe { argument(argc, argv, 1) }) {
@@ -4951,7 +5313,15 @@ extern "C" fn typed_array_subarray(
         Err(thrown) => return thrown,
     };
     // SAFETY: as above.
-    let end = match relative_index(unsafe { argument(argc, argv, 1) }, length, length) {
+    let end_arg = unsafe { argument(argc, argv, 1) };
+    // **A length-tracking source with no `end` gives a length-tracking result**, which follows
+    // the buffer as it resizes rather than freezing today's length.
+    if typed_array_tracks_length(this_value) && Value::from_bits(end_arg).is_undefined() {
+        return with_rooted(&[buffer], || {
+            make_typed_array_tracking(kind, buffer, byte_offset + start * kind.bytes())
+        });
+    }
+    let end = match relative_index(end_arg, length, length) {
         Ok(end) => end,
         Err(thrown) => return thrown,
     };
@@ -4969,8 +5339,9 @@ extern "C" fn typed_array_slice(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((_, _, length, kind)) = typed_array_parts(this_value) else {
-        return raise("this is not a typed array", "TypeError");
+    let (_, _, length, kind) = match validate_typed_array(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let start = match relative_index(unsafe { argument(argc, argv, 0) }, length, 0) {
@@ -5007,8 +5378,9 @@ extern "C" fn typed_array_map(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((_, _, length, kind)) = typed_array_parts(this_value) else {
-        return raise("this is not a typed array", "TypeError");
+    let (_, _, length, kind) = match validate_typed_array(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let callback = unsafe { argument(argc, argv, 0) };
@@ -5055,8 +5427,9 @@ extern "C" fn typed_array_filter(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((_, _, length, kind)) = typed_array_parts(this_value) else {
-        return raise("this is not a typed array", "TypeError");
+    let (_, _, length, kind) = match validate_typed_array(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let callback = unsafe { argument(argc, argv, 0) };
@@ -5203,8 +5576,9 @@ extern "C" fn typed_array_sort(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((_, _, length, kind)) = typed_array_parts(this_value) else {
-        return raise("this is not a typed array", "TypeError");
+    let (_, _, length, kind) = match validate_typed_array(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let comparator = unsafe { argument(argc, argv, 0) };
@@ -5231,8 +5605,9 @@ extern "C" fn typed_array_to_sorted(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((_, _, length, kind)) = typed_array_parts(this_value) else {
-        return raise("this is not a typed array", "TypeError");
+    let (_, _, length, kind) = match validate_typed_array(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let comparator = unsafe { argument(argc, argv, 0) };
@@ -5270,8 +5645,9 @@ extern "C" fn typed_array_to_reversed(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    let Some((_, _, length, kind)) = typed_array_parts(this_value) else {
-        return raise("this is not a typed array", "TypeError");
+    let (_, _, length, kind) = match validate_typed_array(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     let result = match typed_array_over_new_buffer(kind, length) {
         Ok(result) => result,
@@ -5294,8 +5670,9 @@ extern "C" fn typed_array_with(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((_, _, length, kind)) = typed_array_parts(this_value) else {
-        return raise("this is not a typed array", "TypeError");
+    let (_, _, length, kind) = match validate_typed_array(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let relative = unsafe { argument(argc, argv, 0) };
@@ -5601,12 +5978,45 @@ fn is_data_view(object: u64) -> bool {
     own_flag(object, DATA_VIEW_BRAND)
 }
 
-/// A `DataView`'s buffer, byte offset and byte length, or `None` if `object` is not one.
-fn data_view_parts(object: u64) -> Option<(u64, usize, usize)> {
+/// A `DataView`'s buffer, byte offset and *current* byte length (`GetViewByteLength`), or `None`
+/// if `object` is not one. The inner `None` is a view that is out of bounds
+/// (`IsViewOutOfBounds`) — its buffer detached, or shrunk past the bytes it covers.
+fn data_view_record(object: u64) -> Option<(u64, usize, Option<usize>)> {
+    if !is_data_view(object) {
+        return None;
+    }
     let offset = count_of(property_number(object, DV_OFFSET)?);
-    let length = count_of(property_number(object, DV_LENGTH)?);
+    let stored = property_number(object, DV_LENGTH)?;
     let buffer = property_of(object, DV_BUFFER);
-    Some((buffer, offset, length))
+    if is_detached(buffer) {
+        return Some((buffer, offset, None));
+    }
+    let available = buffer_byte_length(buffer);
+    if offset > available {
+        return Some((buffer, offset, None));
+    }
+    if stored < 0.0 {
+        // Length-tracking: every byte from the offset on.
+        return Some((buffer, offset, Some(available - offset)));
+    }
+    let length = count_of(stored);
+    if offset + length > available {
+        return Some((buffer, offset, None));
+    }
+    Some((buffer, offset, Some(length)))
+}
+
+/// A `DataView`'s buffer, byte offset and current byte length, or the `TypeError` for a receiver
+/// that is not one or a view that is detached or out of bounds.
+fn data_view_parts(object: u64) -> Result<(u64, usize, usize), u64> {
+    match data_view_record(object) {
+        Some((buffer, offset, Some(length))) => Ok((buffer, offset, length)),
+        Some(_) => Err(raise(
+            "the DataView's buffer is detached or out of bounds",
+            "TypeError",
+        )),
+        None => Err(raise("this is not a DataView", "TypeError")),
+    }
 }
 
 /// `new DataView(buffer, byteOffset, byteLength)`.
@@ -5626,21 +6036,28 @@ extern "C" fn make_data_view(
         );
     }
     with_rooted(&[buffer], || {
-        let total = handle_of(buffer)
-            .and_then(|handle| with_runtime(|runtime| runtime.heap.byte_len(handle)))
-            .unwrap_or(0);
         // SAFETY: as above.
         let byte_offset = match to_index(unsafe { argument(argc, argv, 1) }) {
             Ok(offset) => offset,
             Err(thrown) => return thrown,
         };
+        // The offset's coercion can detach the buffer.
+        if is_detached(buffer) {
+            return raise("the ArrayBuffer is detached", "TypeError");
+        }
+        let total = buffer_byte_length(buffer);
         if byte_offset > total {
             return raise("offset is outside the buffer", "RangeError");
         }
         // SAFETY: as above.
         let length_arg = unsafe { argument(argc, argv, 2) };
         let byte_length = if Value::from_bits(length_arg).is_undefined() {
-            total - byte_offset
+            // Over a resizable buffer with no length given, the view tracks the buffer's length.
+            if buffer_max_byte_length(buffer).is_some() {
+                TA_TRACKING_LENGTH
+            } else {
+                index_number(total - byte_offset)
+            }
         } else {
             let requested = match to_index(length_arg) {
                 Ok(length) => length,
@@ -5649,8 +6066,18 @@ extern "C" fn make_data_view(
             if byte_offset + requested > total {
                 return raise("length is outside the buffer", "RangeError");
             }
-            requested
+            index_number(requested)
         };
+        // The length's coercion can detach or shrink the buffer, too.
+        if is_detached(buffer) {
+            return raise("the ArrayBuffer is detached", "TypeError");
+        }
+        let total = buffer_byte_length(buffer);
+        if byte_offset > total
+            || (byte_length >= 0.0 && byte_offset + count_of(byte_length) > total)
+        {
+            return raise("the view is outside the buffer", "RangeError");
+        }
         let object = crisol_create_object();
         with_rooted(&[object, buffer], || {
             if let Some(handle) = handle_of(object) {
@@ -5662,11 +6089,7 @@ extern "C" fn make_data_view(
                         DV_OFFSET,
                         Value::number(index_number(byte_offset)),
                     );
-                    runtime.define_hidden(
-                        handle,
-                        DV_LENGTH,
-                        Value::number(index_number(byte_length)),
-                    );
+                    runtime.define_hidden(handle, DV_LENGTH, Value::number(byte_length));
                     if let Some(prototype) = DATA_VIEW_PROTOTYPE.with(std::cell::Cell::get) {
                         runtime.heap.set_prototype(handle, Some(prototype));
                     }
@@ -5699,9 +6122,9 @@ extern "C" fn data_view_byte_length(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match property_number(this_value, DV_LENGTH) {
-        Some(length) if is_data_view(this_value) => Value::number(length).to_bits(),
-        _ => raise("this is not a DataView", "TypeError"),
+    match data_view_parts(this_value) {
+        Ok((_, _, length)) => Value::number(index_number(length)).to_bits(),
+        Err(thrown) => thrown,
     }
 }
 
@@ -5713,9 +6136,9 @@ extern "C" fn data_view_byte_offset(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match property_number(this_value, DV_OFFSET) {
-        Some(offset) if is_data_view(this_value) => Value::number(offset).to_bits(),
-        _ => raise("this is not a DataView", "TypeError"),
+    match data_view_parts(this_value) {
+        Ok((_, offset, _)) => Value::number(index_number(offset)).to_bits(),
+        Err(thrown) => thrown,
     }
 }
 
@@ -5735,8 +6158,9 @@ unsafe fn data_view_get(this_value: u64, kind: ElementKind, argc: u64, argv: *co
     };
     // SAFETY: as above.
     let little_endian = is_truthy(Value::from_bits(unsafe { argument(argc, argv, 1) }));
-    let Some((buffer, view_offset, byte_length)) = data_view_parts(this_value) else {
-        return raise("this is not a DataView", "TypeError");
+    let (buffer, view_offset, byte_length) = match data_view_parts(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     if byte_offset + kind.bytes() > byte_length {
         return raise("offset is outside the DataView", "RangeError");
@@ -5776,8 +6200,9 @@ unsafe fn data_view_set(this_value: u64, kind: ElementKind, argc: u64, argv: *co
     };
     // SAFETY: as above.
     let little_endian = is_truthy(Value::from_bits(unsafe { argument(argc, argv, 2) }));
-    let Some((buffer, view_offset, byte_length)) = data_view_parts(this_value) else {
-        return raise("this is not a DataView", "TypeError");
+    let (buffer, view_offset, byte_length) = match data_view_parts(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     if byte_offset + kind.bytes() > byte_length {
         return raise("offset is outside the DataView", "RangeError");
@@ -5851,8 +6276,9 @@ unsafe fn data_view_get_bigint(
     };
     // SAFETY: as above.
     let little_endian = is_truthy(Value::from_bits(unsafe { argument(argc, argv, 1) }));
-    let Some((buffer, view_offset, byte_length)) = data_view_parts(this_value) else {
-        return raise("this is not a DataView", "TypeError");
+    let (buffer, view_offset, byte_length) = match data_view_parts(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     if byte_offset + 8 > byte_length {
         return raise("offset is outside the DataView", "RangeError");
@@ -5903,8 +6329,9 @@ unsafe fn data_view_set_bigint(
     }
     // SAFETY: as above.
     let little_endian = is_truthy(Value::from_bits(unsafe { argument(argc, argv, 2) }));
-    let Some((buffer, view_offset, byte_length)) = data_view_parts(this_value) else {
-        return raise("this is not a DataView", "TypeError");
+    let (buffer, view_offset, byte_length) = match data_view_parts(this_value) {
+        Ok(parts) => parts,
+        Err(thrown) => return thrown,
     };
     if byte_offset + 8 > byte_length {
         return raise("offset is outside the DataView", "RangeError");
@@ -7244,6 +7671,10 @@ const ARITIES: &[(&str, &str, u32)] = &[
     // The constructors themselves, owned by no object — `Array.length` is one, not the number
     // of arrays. Their arities come from the same reading.
     ("global", "Array", 1),
+    ("ArrayBuffer.prototype", "resize", 1),
+    ("ArrayBuffer.prototype", "slice", 2),
+    ("ArrayBuffer.prototype", "transfer", 0),
+    ("ArrayBuffer.prototype", "transferToFixedLength", 0),
     ("global", "BigInt", 1),
     ("global", "Boolean", 1),
     ("global", "Date", 7),
@@ -17212,6 +17643,10 @@ fn is_extensible_checked(object: u64) -> Result<bool, u64> {
 fn prevent_extensions_checked(object: u64) -> Result<bool, u64> {
     use crisol_builtins::Trap::PreventExtensions as TRAP;
     let Some((target, handler)) = proxy_parts(object) else {
+        // A typed array whose length can change refuses (§10.4.5.x `[[PreventExtensions]]`).
+        if is_typed_array(object) && !typed_array_is_fixed_length(object) {
+            return Ok(false);
+        }
         prevent_extensions(object);
         return Ok(true);
     };
@@ -17249,7 +17684,51 @@ fn define_own_property(
     if let Some((target, handler)) = proxy_parts(object) {
         return proxy_define_own_property(target, handler, key, descriptor, holder);
     }
+    if !key.is_symbol() && is_typed_array(object) && is_canonical_numeric(key.as_str()) {
+        return typed_array_define_own_property(object, key.as_str(), descriptor);
+    }
     ordinary_define_own_property(object, key, descriptor)
+}
+
+/// Whether `name` is a `CanonicalNumericIndexString` — the spelling of a Number, `"-0"`
+/// included. On a typed array such a key names an element (or nothing), never an ordinary
+/// property.
+fn is_canonical_numeric(name: &str) -> bool {
+    name == "-0"
+        || name
+            .parse::<f64>()
+            .is_ok_and(|number| number_text(number) == name)
+}
+
+/// A typed array's `[[DefineOwnProperty]]` for a numeric key (§10.4.5.3): only a data property
+/// that is writable, enumerable and configurable can be defined, only at an index the view
+/// currently covers, and its value goes through the element store. The validity check runs
+/// against the live length — the key's coercion may have resized the buffer.
+fn typed_array_define_own_property(
+    object: u64,
+    name: &str,
+    descriptor: &crisol_builtins::PartialDescriptor,
+) -> Result<bool, u64> {
+    let Some(index) = canonical_index(name) else {
+        return Ok(false);
+    };
+    if typed_array_parts(object).is_none_or(|(_, _, length, _)| index >= length) {
+        return Ok(false);
+    }
+    if descriptor.configurable == Some(false)
+        || descriptor.enumerable == Some(false)
+        || descriptor.get.is_some()
+        || descriptor.set.is_some()
+        || descriptor.writable == Some(false)
+    {
+        return Ok(false);
+    }
+    if let Some(value) = descriptor.value
+        && let Some(thrown) = typed_array_element_store(object, index, value.to_bits())
+    {
+        return Err(thrown);
+    }
+    Ok(true)
 }
 
 /// A proxy's `[[DefineOwnProperty]]` (§10.5.6), every invariant checked.
@@ -19408,6 +19887,20 @@ fn restrict_own_properties_rooted(object: u64, handle: GcRef, writable: bool) {
 /// An ordinary object takes the bulk path (`restrict_own_properties`), which nothing can observe
 /// differently; a proxy goes key by key through its traps, as the specification spells it out.
 fn set_integrity_level(object: u64, frozen: bool) -> Result<bool, u64> {
+    if is_typed_array(object) {
+        // A view over a resizable buffer cannot be made non-extensible at all, and an element
+        // can never be made non-configurable (nor non-writable), so either level fails on a view
+        // with any element to restrict.
+        if !typed_array_is_fixed_length(object) {
+            return Ok(false);
+        }
+        if typed_array_parts(object).is_some_and(|(_, _, length, _)| length > 0) {
+            return Err(raise(
+                "cannot make a typed array's elements non-configurable",
+                "TypeError",
+            ));
+        }
+    }
     if proxy_parts(object).is_none() {
         prevent_extensions(object);
         restrict_own_properties(object, !frozen);
@@ -21921,15 +22414,29 @@ impl Runtime {
             let prototype = scope.alloc(shape, 0);
             ARRAY_BUFFER_PROTOTYPE.with(|cell| cell.set(Some(prototype.handle())));
             self.inherit_from_object(prototype.handle());
-            let getter = self.native_function(base + AB_BYTE_LENGTH);
-            self.install_accessor(prototype.handle(), "byteLength", getter);
-            let slice = self.native_function(base + AB_SLICE);
-            self.define_method(
-                prototype.handle(),
-                "ArrayBuffer.prototype",
-                "slice",
-                slice.to_value(),
-            );
+            for (name, offset) in [
+                ("byteLength", AB_BYTE_LENGTH),
+                ("maxByteLength", AB_MAX_BYTE_LENGTH),
+                ("resizable", AB_RESIZABLE),
+                ("detached", AB_DETACHED),
+            ] {
+                let getter = self.native_function(base + offset);
+                self.install_accessor(prototype.handle(), name, getter);
+            }
+            for (name, offset) in [
+                ("slice", AB_SLICE),
+                ("resize", AB_RESIZE),
+                ("transfer", AB_TRANSFER),
+                ("transferToFixedLength", AB_TRANSFER_TO_FIXED_LENGTH),
+            ] {
+                let method = self.native_function(base + offset);
+                self.define_method(
+                    prototype.handle(),
+                    "ArrayBuffer.prototype",
+                    name,
+                    method.to_value(),
+                );
+            }
         }
 
         // `%TypedArray%.prototype`, shared by every kind.
@@ -23731,7 +24238,11 @@ fn element_is_hole(object: u64, index: usize) -> bool {
         Some((array, _)) => !element_present(array, index) && !indexed_has(object, index),
         // A typed array has no holes — every index below its length is present — and its elements live
         // in a byte buffer, not the `Value` vector `elements_of` reads, so it reaches this arm too.
-        None if is_typed_array(object) => false,
+        // **Its length is the live one**: a resizable buffer shrunk mid-walk leaves the indices past
+        // the new end absent, and `HasProperty` answers `false` for them.
+        None if is_typed_array(object) => {
+            typed_array_parts(object).is_none_or(|(_, _, length, _)| index >= length)
+        }
         // An array-like's hole is an absent property, which only `HasProperty` can tell from one
         // holding `undefined` (D-330). Without this the hole-skipping methods (`reduceRight`, `reduce`,
         // `forEach`, …) folded every absent index of an array-like in as `undefined` rather than

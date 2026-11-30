@@ -6342,6 +6342,114 @@ fn detaching_a_buffer_empties_its_views() {
     );
 }
 
+/// A resizable `ArrayBuffer` (ES2024): `maxByteLength`, `resize`, length-tracking typed arrays and
+/// `DataView`s that follow the buffer, fixed-length views that go out of bounds when it shrinks
+/// and come back when it grows, and `transfer`/`transferToFixedLength`.
+#[test]
+fn resizable_array_buffers_resize_their_views() {
+    check(
+        "rab-members",
+        "let b = new ArrayBuffer(4, { maxByteLength: 8 }); \
+         let f = new ArrayBuffer(4); \
+         return [b.resizable, b.maxByteLength, b.byteLength, f.resizable, f.maxByteLength].join();",
+        "true,8,4,false,4",
+    );
+    check(
+        "rab-length-over-max",
+        "try { new ArrayBuffer(9, { maxByteLength: 8 }); return \"no\"; } \
+         catch (e) { return e instanceof RangeError; }",
+        "true",
+    );
+    check(
+        "rab-resize-bounds",
+        "let b = new ArrayBuffer(4, { maxByteLength: 8 }); let out = []; \
+         try { b.resize(9); } catch (e) { out.push(e.name); } \
+         try { new ArrayBuffer(4).resize(2); } catch (e) { out.push(e.name); } \
+         b.resize(0); out.push(b.byteLength); return out.join();",
+        "RangeError,TypeError,0",
+    );
+    check(
+        "rab-resize-keeps-bytes",
+        "let b = new ArrayBuffer(4, { maxByteLength: 8 }); let a = new Uint8Array(b); \
+         a[0] = 7; a[3] = 9; b.resize(2); b.resize(6); return Array.from(a).join();",
+        "7,0,0,0,0,0",
+    );
+    check(
+        "rab-tracking-and-fixed",
+        "let b = new ArrayBuffer(8, { maxByteLength: 16 }); \
+         let fixed = new Uint16Array(b, 0, 4); let track = new Uint16Array(b, 4); \
+         b.resize(6); let shrunk = [fixed.length, fixed.byteOffset, fixed.byteLength, track.length]; \
+         b.resize(3); let gone = [track.length, track.byteOffset, track[0]]; \
+         b.resize(12); return [shrunk, gone, fixed.length, track.length].join(';');",
+        "0,0,0,1;0,0,;4;4",
+    );
+    check(
+        "rab-hole-skipping-sees-live-length",
+        "let b = new ArrayBuffer(4, { maxByteLength: 8 }); let a = new Uint8Array(b); let seen = []; \
+         Array.prototype.forEach.call(a, (v, k) => { seen.push(k); if (k === 1) b.resize(2); }); \
+         return seen.join();",
+        "0,1",
+    );
+    check(
+        "rab-subarray-tracks",
+        "let b = new ArrayBuffer(4, { maxByteLength: 8 }); let s = new Uint8Array(b).subarray(1); \
+         b.resize(8); return s.length;",
+        "7",
+    );
+    check(
+        "rab-data-view",
+        "let b = new ArrayBuffer(4, { maxByteLength: 8 }); let track = new DataView(b); \
+         let fixed = new DataView(b, 0, 4); b.resize(2); let out = [track.byteLength]; \
+         try { fixed.byteLength; } catch (e) { out.push(e.name); } \
+         try { fixed.getInt8(0); } catch (e) { out.push(e.name); } \
+         try { track.getInt16(1); } catch (e) { out.push(e.name); } \
+         return out.join();",
+        "2,TypeError,TypeError,RangeError",
+    );
+    check(
+        "rab-transfer",
+        "let b = new ArrayBuffer(4, { maxByteLength: 8 }); new Uint8Array(b)[0] = 3; \
+         let t = b.transfer(); let f = t.transferToFixedLength(6); \
+         return [b.detached, b.byteLength, t.detached, t.resizable, t.maxByteLength, \
+                 f.resizable, f.byteLength, new Uint8Array(f)[0]].join();",
+        "true,0,true,true,0,false,6,3",
+    );
+    check(
+        "rab-slice-after-shrink",
+        "let b = new ArrayBuffer(8, { maxByteLength: 8 }); new Uint8Array(b).fill(1); \
+         let s = b.slice(0, { valueOf() { b.resize(2); return 4; } }); \
+         return [s.byteLength, s.resizable, Array.from(new Uint8Array(s)).join('')].join();",
+        "4,false,1100",
+    );
+    // A typed array's `[[DefineOwnProperty]]` writes the element, checked against the length the
+    // key's coercion left behind.
+    check(
+        "rab-define-property-after-grow",
+        "let b = new ArrayBuffer(4, { maxByteLength: 8 }); let a = new Uint8Array(b, 0, 4); \
+         b.resize(2); \
+         Object.defineProperty(a, { toString() { b.resize(6); return 0; } }, { value: 8 }); \
+         let ok = Reflect.defineProperty(a, '1', { value: 1, writable: false }); \
+         return Array.from(a).join() + ';' + ok;",
+        "8,0,0,0;false",
+    );
+    check(
+        "rab-freeze-throws",
+        "let b = new ArrayBuffer(0, { maxByteLength: 4 }); let out = []; \
+         try { Object.freeze(new Uint8Array(b)); } catch (e) { out.push(e.name); } \
+         try { Object.preventExtensions(new Uint8Array(b)); } catch (e) { out.push(e.name); } \
+         try { Object.seal(new Uint8Array(2)); } catch (e) { out.push(e.name); } \
+         out.push(Object.isFrozen(Object.freeze(new Uint8Array(0)))); return out.join();",
+        "TypeError,TypeError,TypeError,true",
+    );
+    check(
+        "rab-array-iterator-out-of-bounds",
+        "let b = new ArrayBuffer(4, { maxByteLength: 8 }); let it = Array.prototype.values.call( \
+         new Uint8Array(b, 0, 4)); b.resize(2); \
+         try { it.next(); return 'no'; } catch (e) { return e.name; }",
+        "TypeError",
+    );
+}
+
 /// The `v` (unicodeSets) flag: it parses, reports itself, does set operations in a character class,
 /// and is mutually exclusive with `u`.
 #[test]
