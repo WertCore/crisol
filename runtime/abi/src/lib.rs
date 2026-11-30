@@ -22,6 +22,7 @@
 
 use std::cell::RefCell;
 
+use crisol_builtins::wtf8;
 use crisol_gc::{GcRef, Heap};
 use crisol_value::{PropertyKey, Shapes, Value};
 use num_bigint::BigInt;
@@ -553,9 +554,17 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
         // argument is dead *after* the call, but the collection happens *during* it), so without
         // rooting them here the other operand is freed mid-convert and `to_text` returns `None` —
         // surfacing as a spurious `NaN` under GC pressure (D-363 follow-up).
-        return with_rooted(&[left, right], || match (to_text(left), to_text(right)) {
-            (Some(a), Some(b)) => new_string(&(a + &b)),
-            _ => from_number(f64::NAN),
+        return with_rooted(&[left, right], || {
+            match (to_contents(left), to_contents(right)) {
+                (Some(Contents::Text(a)), Some(Contents::Text(b))) => new_string(&(a + &b)),
+                // A lone surrogate on either side (D-395): joined as WTF-8, so a leading surrogate
+                // plus a trailing one is the single character they spell, not two halves of it.
+                (Some(mut a), Some(b)) => {
+                    a.push(&b);
+                    a.into_value()
+                }
+                _ => from_number(f64::NAN),
+            }
         });
     }
     // After the string check `+` behaves like the other arithmetic operators: two BigInts add,
@@ -1705,10 +1714,10 @@ fn sort_compare(left: u64, right: u64, comparator: u64) -> Result<f64, u64> {
         let order = coerce_number_strict(verdict)?;
         return Ok(if order.is_nan() { 0.0 } else { order });
     }
-    let left_text = string_argument(left)?;
-    let right_text = string_argument(right)?;
+    let left_text = argument_contents(left)?;
+    let right_text = argument_contents(right)?;
     Ok(
-        match left_text.encode_utf16().cmp(right_text.encode_utf16()) {
+        match wtf8::cmp_utf16(left_text.bytes(), right_text.bytes()) {
             std::cmp::Ordering::Less => -1.0,
             std::cmp::Ordering::Equal => 0.0,
             std::cmp::Ordering::Greater => 1.0,
@@ -2036,8 +2045,8 @@ extern "C" fn array_to_locale_text(
     };
     settle(with_rooted(&[object], || {
         let length = indexed_length(object)?;
-        let text = join_elements(object, length, ",", true)?;
-        Ok(new_string(&text))
+        let text = join_elements(object, length, &Contents::Text(",".to_owned()), true)?;
+        Ok(text.into_value())
     }))
 }
 
@@ -2395,6 +2404,10 @@ const GLOBAL_NATIVES: &[(&str, Native)] = &[
     ("FinalizationRegistry", make_finalization_registry),
     ("Iterator", make_iterator),
     ("AsyncIterator", make_async_iterator),
+    ("encodeURI", global_encode_uri),
+    ("encodeURIComponent", global_encode_uri_component),
+    ("decodeURI", global_decode_uri),
+    ("decodeURIComponent", global_decode_uri_component),
 ];
 
 /// The eleven typed-array constructor names, in [`ELEMENT_KINDS`] order.
@@ -7447,11 +7460,16 @@ extern "C" fn regexp_escape(
     if Value::from_bits(value).kind() != crisol_value::Kind::String {
         return raise("RegExp.escape needs a string", "TypeError");
     }
-    let Some(text) = text_of(value) else {
+    let Some(text) = contents_of(value) else {
         return new_string("");
     };
     let mut out = String::new();
-    for (position, ch) in text.chars().enumerate() {
+    for (position, point) in wtf8::code_points(text.bytes()).enumerate() {
+        // A lone surrogate is escaped as itself, `\uXXXX` (D-395) — it has no character to push.
+        let Some(ch) = char::from_u32(point) else {
+            out.push_str(&format!("\\u{point:04x}"));
+            continue;
+        };
         if position == 0 && ch.is_ascii_alphanumeric() {
             push_regexp_hex(ch, &mut out);
         } else {
@@ -7828,16 +7846,17 @@ extern "C" fn to_string_global(
         // `undefined` and `String(undefined)` really is `"undefined"`, so the two cases have to be
         // told apart by the count.
         let text = if argc == 0 {
-            String::new()
+            Contents::default()
         } else if receiver.is_none() && Value::from_bits(value).kind() == crisol_value::Kind::Symbol
         {
             // `String(sym)` is the one conversion of a symbol to text that succeeds:
             // `SymbolDescriptiveString`. `new String(sym)` still throws, through `ToString`.
             let description = property_text(value, SYMBOL_DESCRIPTION).unwrap_or_default();
-            format!("Symbol({description})")
+            Contents::Text(format!("Symbol({description})"))
         } else {
             // `ToString`, so a throwing `toString`/`valueOf` propagates and an object is asked.
-            match string_argument(value) {
+            // Read faithfully, so `String("\uD800")` keeps its lone surrogate (D-395).
+            match argument_contents(value) {
                 Ok(text) => text,
                 Err(thrown) => return thrown,
             }
@@ -7845,7 +7864,7 @@ extern "C" fn to_string_global(
         // Called with `new`, the receiver is a fresh object that will be the result, so the text it
         // wraps is recorded on it.
         if let Some(handle) = receiver {
-            let wrapped = new_string(&text);
+            let wrapped = text.clone().into_value();
             with_runtime(|runtime| {
                 runtime.define_hidden(handle, STRING_PRIMITIVE, Value::from_bits(wrapped));
             });
@@ -7856,12 +7875,12 @@ extern "C" fn to_string_global(
                 clippy::cast_precision_loss,
                 reason = "a string this long cannot be allocated"
             )]
-            let units = text.encode_utf16().count() as f64;
+            let units = wtf8::utf16_len(text.bytes()) as f64;
             with_runtime(|runtime| {
                 runtime.define_internal(handle, "length", Value::number(units));
             });
         }
-        new_string(&text)
+        text.into_value()
     })
 }
 
@@ -8215,6 +8234,10 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("global", "isFinite", 1),
     ("global", "isNaN", 1),
     ("global", "parseFloat", 1),
+    ("global", "encodeURI", 1),
+    ("global", "encodeURIComponent", 1),
+    ("global", "decodeURI", 1),
+    ("global", "decodeURIComponent", 1),
     ("global", "eval", 1),
     ("global", "parseInt", 2),
     ("global", "print", 1),
@@ -8911,12 +8934,12 @@ fn to_object(value: u64) -> Option<u64> {
             });
             // A string wrapper's `length` is a real property, because nothing else would
             // find it — the same reason `String` defines one at construction.
-            if let Some(text) = text_of(value) {
+            if let Some(units) = with_string_bytes(value, |bytes, _| wtf8::utf16_len(bytes)) {
                 #[expect(
                     clippy::cast_precision_loss,
                     reason = "a string this long cannot be allocated"
                 )]
-                let units = text.encode_utf16().count() as f64;
+                let units = units as f64;
                 with_runtime(|runtime| {
                     runtime.define_internal(handle, "length", Value::number(units));
                 });
@@ -10848,13 +10871,12 @@ extern "C" fn string_iterator(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
+    let text = match coercible_contents(this_value) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
     with_rooted(&[this_value], || {
-        let points: Vec<String> = text.chars().map(|point| point.to_string()).collect();
-        let array = names_as_array(&points);
+        let array = code_point_array(&text);
         with_rooted(&[array], || new_array_iterator(array, 1.0))
     })
 }
@@ -11226,7 +11248,12 @@ fn find_entry(array: GcRef, length: usize, stride: usize, key: u64) -> Option<us
         return None;
     }
     let number = wanted.as_number();
-    let text = text_of(key);
+    // Compared as stored — WTF-8 and whether it is well-formed — so a lone surrogate is a key of
+    // its own rather than the U+FFFD a `String` copy would make of it (D-395).
+    let text = contents_of(key).map(|contents| {
+        let well_formed = contents.as_text().is_some();
+        (contents.into_bytes(), well_formed)
+    });
     with_runtime(|runtime| {
         runtime.heap.with_elements(array, |elements| {
             let elements = &elements[..length.min(elements.len())];
@@ -11243,11 +11270,19 @@ fn find_entry(array: GcRef, length: usize, stride: usize, key: u64) -> Option<us
                         return true;
                     }
                     match &text {
-                        Some(text) if element.kind() == crisol_value::Kind::String => element
-                            .as_address()
-                            .map(GcRef::from_address)
-                            .and_then(|handle| runtime.heap.with_text(handle, |held| held == text))
-                            .unwrap_or(false),
+                        Some((text, well_formed))
+                            if element.kind() == crisol_value::Kind::String =>
+                        {
+                            element
+                                .as_address()
+                                .map(GcRef::from_address)
+                                .and_then(|handle| {
+                                    runtime.heap.with_wtf8(handle, |held, held_well_formed| {
+                                        held_well_formed == *well_formed && held == text.as_slice()
+                                    })
+                                })
+                                .unwrap_or(false)
+                        }
                         _ => false,
                     }
                 })
@@ -12806,6 +12841,155 @@ extern "C" fn global_is_finite(
     boolean(value.is_finite()).to_bits()
 }
 
+/// The characters `encodeURIComponent` leaves alone: `uriAlpha`, `DecimalDigit` and `uriMark`.
+const URI_UNESCAPED: &str = "-_.!~*'()";
+/// What `encodeURI` also leaves alone, and `decodeURI` will not decode: `uriReserved` and `#`.
+const URI_RESERVED: &str = ";/?:@&=+$,#";
+
+/// `Encode(string, extraUnescaped)` (§19.2.6.5) over the argument's code units.
+///
+/// **A lone surrogate is a `URIError`** — it has no UTF-8 encoding — which is only observable
+/// now that strings can hold one (D-395). Everything else not left alone is the percent-escaped
+/// UTF-8 of its code point, upper-case hex.
+fn uri_encode(argc: u64, argv: *const u64, extra: &str) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let units = match argument_units(unsafe { argument(argc, argv, 0) }) {
+        Ok(units) => units,
+        Err(thrown) => return thrown,
+    };
+    let mut out = String::with_capacity(units.len());
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        let Ok(character) = decoded else {
+            return raise("URI malformed", "URIError");
+        };
+        if character.is_ascii_alphanumeric()
+            || URI_UNESCAPED.contains(character)
+            || extra.contains(character)
+        {
+            out.push(character);
+            continue;
+        }
+        let mut buffer = [0u8; 4];
+        for byte in character.encode_utf8(&mut buffer).bytes() {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    new_string(&out)
+}
+
+/// `Decode(string, preserveEscapeSet)` (§19.2.6.6): each `%XX` run is UTF-8 decoded back to its
+/// code point, except an ASCII one in `preserve`, which stays escaped. A malformed escape or
+/// invalid UTF-8 — an overlong form, a surrogate, past U+10FFFF — is a `URIError`.
+fn uri_decode(argc: u64, argv: *const u64, preserve: &str) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let units = match argument_units(unsafe { argument(argc, argv, 0) }) {
+        Ok(units) => units,
+        Err(thrown) => return thrown,
+    };
+    let byte_at = |at: usize| -> Option<u8> {
+        if units.get(at) != Some(&u16::from(b'%')) {
+            return None;
+        }
+        let digit = |unit: Option<&u16>| {
+            unit.and_then(|&unit| char::from_u32(u32::from(unit)))
+                .and_then(|c| c.to_digit(16))
+        };
+        let (high, low) = (digit(units.get(at + 1))?, digit(units.get(at + 2))?);
+        u8::try_from(high * 16 + low).ok()
+    };
+    let malformed = || raise("URI malformed", "URIError");
+    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let mut at = 0;
+    while at < units.len() {
+        if units[at] != u16::from(b'%') {
+            out.push(units[at]);
+            at += 1;
+            continue;
+        }
+        let Some(lead) = byte_at(at) else {
+            return malformed();
+        };
+        if lead < 0x80 {
+            if preserve.contains(char::from(lead)) {
+                out.extend_from_slice(&units[at..at + 3]);
+            } else {
+                out.push(u16::from(lead));
+            }
+            at += 3;
+            continue;
+        }
+        let count = match lead {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => return malformed(),
+        };
+        let mut bytes = vec![lead];
+        for index in 1..count {
+            match byte_at(at + index * 3) {
+                Some(byte) if byte & 0xC0 == 0x80 => bytes.push(byte),
+                _ => return malformed(),
+            }
+        }
+        // `from_utf8` rejects exactly what the specification does: overlong forms, surrogates and
+        // anything past U+10FFFF.
+        let Some(character) = std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(|text| text.chars().next())
+        else {
+            return malformed();
+        };
+        let mut pair = [0u16; 2];
+        out.extend_from_slice(character.encode_utf16(&mut pair));
+        at += count * 3;
+    }
+    new_string_units(&out)
+}
+
+/// `encodeURI(uri)`.
+extern "C" fn global_encode_uri(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    uri_encode(argc, argv, URI_RESERVED)
+}
+
+/// `encodeURIComponent(component)`.
+extern "C" fn global_encode_uri_component(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    uri_encode(argc, argv, "")
+}
+
+/// `decodeURI(encodedURI)`.
+extern "C" fn global_decode_uri(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    uri_decode(argc, argv, URI_RESERVED)
+}
+
+/// `decodeURIComponent(encodedURIComponent)`.
+extern "C" fn global_decode_uri_component(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    uri_decode(argc, argv, "")
+}
+
 /// `Date.UTC(year, month, …)`.
 ///
 /// **Not `new Date(…)` with the same arguments**, though they look alike: this answers a time
@@ -13027,7 +13211,7 @@ extern "C" fn string_from_char_code(
         )]
         units.push(value as u16);
     }
-    new_string(&String::from_utf16_lossy(&units))
+    new_string_units(&units)
 }
 
 /// `String.fromCodePoint(…)` — whole code points, so an emoji takes one argument.
@@ -13038,7 +13222,7 @@ extern "C" fn string_from_code_point(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let mut out = String::new();
+    let mut out = Vec::new();
     for position in 0..argc as usize {
         // SAFETY: the convention guarantees `argc` readable values at `argv`.
         let value = match coerce_number_strict(unsafe { argument(argc, argv, position) }) {
@@ -13059,18 +13243,11 @@ extern "C" fn string_from_code_point(
             reason = "range-checked immediately above"
         )]
         let point = value as u32;
-        match char::from_u32(point) {
-            Some(character) => out.push(character),
-            // **A lone surrogate is legal here and cannot be represented.** JavaScript strings
-            // are UTF-16 and may hold an unpaired surrogate; these are Rust `String`s, which
-            // are UTF-8 and cannot. Raising was wrong — the specification says this succeeds —
-            // so the replacement character stands in, and the string is wrong in a way a test
-            // can see rather than an error a program cannot expect. Fixing it properly means
-            // WTF-8 or a UTF-16 rope, which is a representation change, not a patch.
-            None => out.push('\u{FFFD}'),
-        }
+        // **A lone surrogate is legal here** and is kept as one (D-395); a leading surrogate
+        // followed by a trailing one merges into the character they spell, as UTF-16 would.
+        wtf8::push_code_point(&mut out, point);
     }
-    new_string(&out)
+    new_string_wtf8(out)
 }
 
 /// `Date.now()`.
@@ -13575,16 +13752,70 @@ extern "C" fn regexp_test(
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     // **`ToString(string)` propagates** (spec step 3): a subject whose `toString` throws is the
     // answer, not swallowed to `""` (`exec`/`test` `A1_T7`/`A1_T8`, which `throw` a string).
-    let text = match string_argument(unsafe { argument(argc, argv, 0) }) {
+    let text = match argument_contents(unsafe { argument(argc, argv, 0) }) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
-    match with_pattern(this_value, |pattern| pattern.test(&text)) {
+    match with_pattern(this_value, |pattern| run_pattern(pattern, &text).is_some()) {
         Some(Ok(found)) => (if found { Value::TRUE } else { Value::FALSE }).to_bits(),
         // A throwing write-back of `lastIndex` is the answer.
         Some(Err(thrown)) => thrown,
         // As `exec`: a non-RegExp receiver is a `TypeError`, not a quiet `false`.
         None => raise("RegExp.prototype.test needs a RegExp receiver", "TypeError"),
+    }
+}
+
+/// One `RegExpBuiltinExec` match against `text`, by bytes when that agrees with the
+/// specification and in UTF-16 code units when it does not (D-395) — the units come back with the
+/// match, whose offsets then index them.
+fn run_pattern(
+    pattern: &mut crisol_builtins::JsRegExp,
+    text: &Contents,
+) -> Option<(crisol_builtins::Captured, Option<Vec<u16>>)> {
+    match text.as_text() {
+        Some(plain) if !pattern.wants_units(plain.as_bytes(), true) => {
+            pattern.exec(plain).map(|found| (found, None))
+        }
+        _ => {
+            let units = text.units();
+            pattern.exec_units(&units).map(|found| (found, Some(units)))
+        }
+    }
+}
+
+/// The string a match was found in, in the offsets its `Captured` uses: bytes of a `str`, or
+/// UTF-16 code units for a subject matched by [`run_pattern`]'s unit path (D-395).
+#[derive(Clone, Copy)]
+enum Subject<'a> {
+    /// Byte offsets into well-formed text.
+    Text(&'a str),
+    /// Code-unit offsets.
+    Units(&'a [u16]),
+}
+
+impl Subject<'_> {
+    /// The string between two offsets.
+    fn slice(self, start: usize, end: usize) -> u64 {
+        match self {
+            Self::Text(text) => new_string(text.get(start..end).unwrap_or_default()),
+            Self::Units(units) => new_string_units(units.get(start..end).unwrap_or_default()),
+        }
+    }
+
+    /// An offset as the code-unit index JavaScript reports.
+    fn unit_index(self, offset: usize) -> usize {
+        match self {
+            Self::Text(text) => wtf8::utf16_len(text.get(..offset).unwrap_or_default().as_bytes()),
+            Self::Units(_) => offset,
+        }
+    }
+
+    /// The whole string.
+    fn whole(self) -> u64 {
+        match self {
+            Self::Text(text) => new_string(text),
+            Self::Units(units) => new_string_units(units),
+        }
     }
 }
 
@@ -13604,7 +13835,7 @@ extern "C" fn regexp_exec(
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     // **`ToString(string)` propagates** (spec step 3): a subject whose `toString` throws is the
     // answer, not swallowed to `""` (`exec`/`test` `A1_T7`/`A1_T8`, which `throw` a string).
-    let text = match string_argument(unsafe { argument(argc, argv, 0) }) {
+    let text = match argument_contents(unsafe { argument(argc, argv, 0) }) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
@@ -13613,10 +13844,14 @@ extern "C" fn regexp_exec(
     let has_indices = original_flags(this_value).is_some_and(|flags| flags.contains('d'));
     // Rooted across the array's allocation: `this_value` reached here in a register and the
     // text came out of it.
-    match with_pattern(this_value, |pattern| pattern.exec(&text)) {
-        Some(Ok(Some(found))) => {
-            with_rooted(&[this_value], || match_result(&text, &found, has_indices))
-        }
+    match with_pattern(this_value, |pattern| run_pattern(pattern, &text)) {
+        Some(Ok(Some((found, units)))) => with_rooted(&[this_value], || {
+            let subject = match (&units, &text) {
+                (Some(units), _) => Subject::Units(units),
+                (None, text) => Subject::Text(text.as_text().unwrap_or_default()),
+            };
+            match_result(subject, &found, has_indices)
+        }),
         // **`null`, not `undefined`**, which is what `while ((m = re.exec(s)) !== null)` tests.
         Some(Ok(None)) => Value::NULL.to_bits(),
         // A throwing write-back of `lastIndex` is the answer.
@@ -13700,11 +13935,10 @@ extern "C" fn string_at(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
     let wanted = match integer_argument(argc, argv, 0) {
         Ok(wanted) => wanted,
         Err(thrown) => return thrown,
@@ -13732,8 +13966,8 @@ extern "C" fn string_trim_start(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match coercible_text(this_value) {
-        Ok(text) => new_string(text.trim_start_matches(is_js_whitespace)),
+    match coercible_contents(this_value) {
+        Ok(text) => trim_contents(&text, |text| text.trim_start_matches(is_js_whitespace)),
         Err(thrown) => thrown,
     }
 }
@@ -13746,19 +13980,18 @@ extern "C" fn string_trim_end(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match coercible_text(this_value) {
-        Ok(text) => new_string(text.trim_end_matches(is_js_whitespace)),
+    match coercible_contents(this_value) {
+        Ok(text) => trim_contents(&text, |text| text.trim_end_matches(is_js_whitespace)),
         Err(thrown) => thrown,
     }
 }
 
 /// `padStart` and `padEnd`, which differ only in which side the filling goes.
 fn pad_with(this_value: u64, argc: u64, argv: *const u64, at_start: bool) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
     let target = match integer_argument(argc, argv, 0) {
         Ok(target) => target,
         Err(thrown) => return thrown,
@@ -13778,37 +14011,41 @@ fn pad_with(this_value: u64, argc: u64, argv: *const u64, at_start: bool) -> u64
     )]
     let target = target.max(0.0) as usize;
     if target <= units.len() {
-        return new_string(&text);
+        return new_string_units(&units);
     }
     // SAFETY: as above.
     let given = unsafe { argument(argc, argv, 1) };
-    let filler = if Value::from_bits(given).kind() == crisol_value::Kind::Undefined {
-        " ".to_owned()
+    let filler_units = if Value::from_bits(given).kind() == crisol_value::Kind::Undefined {
+        vec![u16::from(b' ')]
     } else {
-        match string_argument(given) {
+        match argument_units(given) {
             Ok(filler) => filler,
             Err(thrown) => return thrown,
         }
     };
     // **An empty filler pads nothing**, and answering the original rather than looping is the
     // whole of why that case is checked.
-    if filler.is_empty() {
-        return new_string(&text);
+    if filler_units.is_empty() {
+        return new_string_units(&units);
     }
 
     let wanted = target - units.len();
-    let filler_units = code_units(&filler);
-    let mut padding: Vec<u16> = Vec::with_capacity(wanted);
-    while padding.len() < wanted {
-        let take = wanted - padding.len();
-        padding.extend(filler_units.iter().take(take));
+    let mut padded: Vec<u16> = Vec::with_capacity(target);
+    if !at_start {
+        padded.extend_from_slice(&units);
     }
-    let padding = String::from_utf16_lossy(&padding);
-    new_string(&if at_start {
-        format!("{padding}{text}")
-    } else {
-        format!("{text}{padding}")
-    })
+    // Where the filling stops: before the text when padding the start, at the target otherwise.
+    let goal = if at_start { wanted } else { target };
+    while padded.len() < goal {
+        let take = goal - padded.len();
+        padded.extend(filler_units.iter().take(take));
+    }
+    if at_start {
+        padded.extend_from_slice(&units);
+    }
+    // In code units throughout, so a filler cut mid-pair leaves the lone surrogate the
+    // specification asks for rather than a U+FFFD.
+    new_string_units(&padded)
 }
 
 /// `String.prototype.padStart`.
@@ -14047,7 +14284,9 @@ fn call_replacer(
     let whole = with_rooted(&arguments, || new_string(text));
     arguments.push(whole);
     if !capture.named.is_empty() {
-        let groups = with_rooted(&arguments, || named_groups_object(text, capture));
+        let groups = with_rooted(&arguments, || {
+            named_groups_object(Subject::Text(text), capture)
+        });
         arguments.push(groups);
     }
 
@@ -14297,6 +14536,13 @@ fn subject_text(roots: &[u64], given: u64) -> Result<String, u64> {
     with_rooted(roots, || string_argument(given))
 }
 
+/// [`subject_text`], faithfully: the subject as a string value with any lone surrogate kept
+/// (D-395), for the methods that only hand it on to `exec`.
+fn subject_value(roots: &[u64], given: u64) -> Result<u64, u64> {
+    let text = with_rooted(roots, || argument_contents(given))?;
+    Ok(with_rooted(roots, || text.into_value()))
+}
+
 extern "C" fn regexp_symbol_match(
     _closure: u64,
     this_value: u64,
@@ -14309,8 +14555,8 @@ extern "C" fn regexp_symbol_match(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let given = unsafe { argument(argc, argv, 0) };
-    let subject = match subject_text(&[this_value, given], given) {
-        Ok(text) => with_rooted(&[this_value], || new_string(&text)),
+    let subject = match subject_value(&[this_value, given], given) {
+        Ok(subject) => subject,
         Err(thrown) => return thrown,
     };
     with_rooted(&[this_value, subject], || {
@@ -14356,18 +14602,19 @@ extern "C" fn regexp_symbol_match(
             // **A throwing `ToString(result[0])` aborts the match** (spec 21.2.5.6 step 8.g.iv), it is
             // not swallowed to `""` (D-353) — on an `exec` that never returns `null`, swallowing it was
             // the only exit the loop had, so it spun forever and the process was killed.
-            let matched = match with_rooted(&collected, || string_argument(first)) {
+            let matched = match with_rooted(&collected, || argument_contents(first)) {
                 Ok(matched) => matched,
                 Err(thrown) => return thrown,
             };
-            let piece = with_rooted(&collected, || new_string(&matched));
+            let empty = matched.bytes().is_empty();
+            let piece = with_rooted(&collected, || matched.into_value());
             collected.push(piece);
             // **An empty match has to be stepped over by hand**, because it leaves
             // `lastIndex` where it was and the next call would find it again, for ever. The index is
             // `ToLength(? Get(rx, "lastIndex"))` — propagating a throwing coercion
             // (`g-match-empty-coerce-lastindex-err`) — then `AdvanceStringIndex`, which steps a whole
             // surrogate pair under `u`/`v`.
-            if matched.is_empty() {
+            if empty {
                 let unicode = flags_text.contains('u') || flags_text.contains('v');
                 let at_bits = with_rooted(&collected, || property_of(this_value, "lastIndex"));
                 if Value::from_bits(at_bits).is_exception() {
@@ -14424,8 +14671,8 @@ extern "C" fn regexp_symbol_search(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let given = unsafe { argument(argc, argv, 0) };
-    let subject = match subject_text(&[this_value, given], given) {
-        Ok(text) => with_rooted(&[this_value], || new_string(&text)),
+    let subject = match subject_value(&[this_value, given], given) {
+        Ok(subject) => subject,
         Err(thrown) => return thrown,
     };
     with_rooted(&[this_value, subject], || {
@@ -15250,8 +15497,8 @@ extern "C" fn regexp_symbol_match_all(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let given = unsafe { argument(argc, argv, 0) };
-    let subject = match subject_text(&[this_value, given], given) {
-        Ok(text) => with_rooted(&[this_value], || new_string(&text)),
+    let subject = match subject_value(&[this_value, given], given) {
+        Ok(subject) => subject,
         Err(thrown) => return thrown,
     };
     with_rooted(&[this_value, subject], || {
@@ -15457,11 +15704,10 @@ extern "C" fn string_code_point_at(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
     let position = match integer_argument(argc, argv, 0) {
         Ok(position) => position,
         Err(thrown) => return thrown,
@@ -15537,11 +15783,10 @@ extern "C" fn string_substr(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
     let start = match integer_argument(argc, argv, 0) {
         Ok(start) => start,
         Err(thrown) => return thrown,
@@ -15569,7 +15814,7 @@ extern "C" fn string_substr(
         reason = "both clamped into 0..=length just above"
     )]
     let (from, count) = (from as usize, count as usize);
-    new_string(&String::from_utf16_lossy(&units[from..from + count]))
+    new_string_units(&units[from..from + count])
 }
 
 /// `String.prototype.isWellFormed`.
@@ -15586,8 +15831,8 @@ extern "C" fn string_is_well_formed(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match coercible_text(this_value) {
-        Ok(_) => boolean(true).to_bits(),
+    match coercible_contents(this_value) {
+        Ok(text) => boolean(text.as_text().is_some()).to_bits(),
         Err(thrown) => thrown,
     }
 }
@@ -15602,7 +15847,7 @@ extern "C" fn string_normalize(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
+    let text = match coercible_contents(this_value) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
@@ -15616,11 +15861,27 @@ extern "C" fn string_normalize(
             Err(thrown) => return thrown,
         }
     };
-    let normalized = match form.as_str() {
-        "NFC" => icu_normalizer::ComposingNormalizerBorrowed::new_nfc().normalize(&text),
-        "NFD" => icu_normalizer::DecomposingNormalizerBorrowed::new_nfd().normalize(&text),
-        "NFKC" => icu_normalizer::ComposingNormalizerBorrowed::new_nfkc().normalize(&text),
-        "NFKD" => icu_normalizer::DecomposingNormalizerBorrowed::new_nfkd().normalize(&text),
+    let normalize: fn(&str) -> String = match form.as_str() {
+        "NFC" => |text| {
+            icu_normalizer::ComposingNormalizerBorrowed::new_nfc()
+                .normalize(text)
+                .into_owned()
+        },
+        "NFD" => |text| {
+            icu_normalizer::DecomposingNormalizerBorrowed::new_nfd()
+                .normalize(text)
+                .into_owned()
+        },
+        "NFKC" => |text| {
+            icu_normalizer::ComposingNormalizerBorrowed::new_nfkc()
+                .normalize(text)
+                .into_owned()
+        },
+        "NFKD" => |text| {
+            icu_normalizer::DecomposingNormalizerBorrowed::new_nfkd()
+                .normalize(text)
+                .into_owned()
+        },
         _ => {
             return raise(
                 "The normalization form should be one of NFC, NFD, NFKC, NFKD",
@@ -15628,10 +15889,13 @@ extern "C" fn string_normalize(
             );
         }
     };
-    new_string(&normalized)
+    // A lone surrogate is a starter nothing composes with, so each well-formed run normalizes on
+    // its own and the surrogates between them stay (D-395).
+    map_runs(text, normalize)
 }
 
-/// `String.prototype.toWellFormed` — the identity, for the reason above.
+/// `String.prototype.toWellFormed` — each lone surrogate replaced by U+FFFD, which is exactly what
+/// the lossy [`text_of`] read underneath [`coercible_text`] produces (D-395).
 extern "C" fn string_to_well_formed(
     _closure: u64,
     this_value: u64,
@@ -15810,7 +16074,7 @@ fn deduped_named(found: &crisol_builtins::Captured) -> Vec<(&str, Option<(usize,
     out
 }
 
-fn named_groups_object(text: &str, found: &crisol_builtins::Captured) -> u64 {
+fn named_groups_object(subject: Subject<'_>, found: &crisol_builtins::Captured) -> u64 {
     if found.named.is_empty() {
         return Value::UNDEFINED.to_bits();
     }
@@ -15822,7 +16086,7 @@ fn named_groups_object(text: &str, found: &crisol_builtins::Captured) -> u64 {
         with_runtime(|runtime| runtime.heap.set_prototype(handle, None));
         for (name, range) in deduped_named(found) {
             let value = match range {
-                Some((start, end)) => new_string(text.get(start..end).unwrap_or_default()),
+                Some((start, end)) => subject.slice(start, end),
                 None => Value::UNDEFINED.to_bits(),
             };
             // Each is rooted as it is made: the object holds it only once stored, and the next
@@ -15837,22 +16101,21 @@ fn named_groups_object(text: &str, found: &crisol_builtins::Captured) -> u64 {
 
 /// A `[start, end]` index pair in **code units**, or `undefined` for a group that did not
 /// participate — the shape a `d`-flag `indices` entry takes.
-fn index_pair(text: &str, range: Option<(usize, usize)>) -> u64 {
+fn index_pair(subject: Subject<'_>, range: Option<(usize, usize)>) -> u64 {
     let Some((start, end)) = range else {
         return Value::UNDEFINED.to_bits();
     };
     #[expect(clippy::cast_precision_loss, reason = "indices into a string")]
     let pair = [
-        Value::number(text.get(..start).unwrap_or_default().encode_utf16().count() as f64)
-            .to_bits(),
-        Value::number(text.get(..end).unwrap_or_default().encode_utf16().count() as f64).to_bits(),
+        Value::number(subject.unit_index(start) as f64).to_bits(),
+        Value::number(subject.unit_index(end) as f64).to_bits(),
     ];
     array_of_values(&pair)
 }
 
 /// The `indices.groups` object for a `d`-flag match — named groups to `[start, end]` pairs, with a
 /// null prototype, or `undefined` when the pattern names nothing (mirrors [`named_groups_object`]).
-fn named_indices_object(text: &str, found: &crisol_builtins::Captured) -> u64 {
+fn named_indices_object(subject: Subject<'_>, found: &crisol_builtins::Captured) -> u64 {
     if found.named.is_empty() {
         return Value::UNDEFINED.to_bits();
     }
@@ -15863,7 +16126,7 @@ fn named_indices_object(text: &str, found: &crisol_builtins::Captured) -> u64 {
         };
         with_runtime(|runtime| runtime.heap.set_prototype(handle, None));
         for (name, range) in deduped_named(found) {
-            let value = with_rooted(&[object], || index_pair(text, range));
+            let value = with_rooted(&[object], || index_pair(subject, range));
             with_rooted(&[object, value], || {
                 with_runtime(|runtime| runtime.define(handle, name, Value::from_bits(value)));
             });
@@ -15878,16 +16141,16 @@ fn named_indices_object(text: &str, found: &crisol_builtins::Captured) -> u64 {
 /// **Each pair is a heap array**, so they are collected into a `Vec` with the ones built so far held
 /// live across the next allocation (D-127), then the outer array is assembled from them — rather than
 /// nesting `with_new_array`, which let a pair be collected under GC stress and read back as `NaN`.
-fn match_indices_array(text: &str, found: &crisol_builtins::Captured) -> u64 {
+fn match_indices_array(subject: Subject<'_>, found: &crisol_builtins::Captured) -> u64 {
     let mut pairs: Vec<u64> = Vec::with_capacity(found.groups.len() + 1);
-    let whole = index_pair(text, Some((found.start, found.end)));
+    let whole = index_pair(subject, Some((found.start, found.end)));
     pairs.push(whole);
     for group in &found.groups {
-        let value = with_rooted(&pairs, || index_pair(text, *group));
+        let value = with_rooted(&pairs, || index_pair(subject, *group));
         pairs.push(value);
     }
     let array = with_rooted(&pairs, || array_of_values(&pairs));
-    let groups = with_rooted(&[array], || named_indices_object(text, found));
+    let groups = with_rooted(&[array], || named_indices_object(subject, found));
     with_rooted(&[array, groups], || {
         if let Some(handle) = handle_of(array) {
             with_runtime(|runtime| runtime.define(handle, "groups", Value::from_bits(groups)));
@@ -15901,15 +16164,15 @@ fn match_indices_array(text: &str, found: &crisol_builtins::Captured) -> u64 {
 ///
 /// Shared by `exec` and `match`, because a caller that compares the two — and test262 does,
 /// repeatedly — is comparing objects rather than the text in them.
-fn match_result(text: &str, found: &crisol_builtins::Captured, has_indices: bool) -> u64 {
+fn match_result(subject: Subject<'_>, found: &crisol_builtins::Captured, has_indices: bool) -> u64 {
     with_new_array(found.groups.len() + 1, |array| {
-        let whole = new_string(text.get(found.start..found.end).unwrap_or_default());
+        let whole = subject.slice(found.start, found.end);
         with_runtime(|runtime| {
             runtime.heap.set_element(array, 0, Value::from_bits(whole));
         });
         for (position, group) in found.groups.iter().enumerate() {
             let value = match group {
-                Some((start, end)) => new_string(text.get(*start..*end).unwrap_or_default()),
+                Some((start, end)) => subject.slice(*start, *end),
                 None => Value::UNDEFINED.to_bits(),
             };
             with_runtime(|runtime| {
@@ -15918,24 +16181,23 @@ fn match_result(text: &str, found: &crisol_builtins::Captured, has_indices: bool
                     .set_element(array, position + 1, Value::from_bits(value));
             });
         }
-        let prefix = text.get(..found.start).unwrap_or_default();
         #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
-        let index = Value::number(prefix.encode_utf16().count() as f64);
-        let input = new_string(text);
+        let index = Value::number(subject.unit_index(found.start) as f64);
+        let input = subject.whole();
         with_runtime(|runtime| {
             runtime.define(array, "index", index);
             runtime.define(array, "input", Value::from_bits(input));
         });
         // `groups` is built after `array` holds its elements, so a collection during its own
         // allocation finds them rooted through the live array.
-        let groups = named_groups_object(text, found);
+        let groups = named_groups_object(subject, found);
         with_rooted(&[groups], || {
             with_runtime(|runtime| runtime.define(array, "groups", Value::from_bits(groups)));
         });
         // `indices` (the `d` flag): a `[start, end]` pair per group, built after the array holds its
         // elements so a collection during its allocation finds them rooted through the live array.
         if has_indices {
-            let indices = match_indices_array(text, found);
+            let indices = match_indices_array(subject, found);
             with_rooted(&[indices], || {
                 with_runtime(|runtime| runtime.define(array, "indices", Value::from_bits(indices)));
             });
@@ -15981,6 +16243,46 @@ fn coercible_text(this_value: u64) -> Result<String, u64> {
     Ok(this_text(this_value).unwrap_or_default())
 }
 
+/// Trims `text` with `trim`, keeping any lone surrogate (D-395).
+///
+/// A lone surrogate and its U+FFFD stand-in are both three bytes, so the lossy copy has the same
+/// byte layout as the WTF-8: trimming the copy finds the byte range to keep in the original.
+/// Whitespace is never a surrogate, so the stand-in cannot be mistaken for it.
+fn trim_contents(text: &Contents, trim: impl Fn(&str) -> &str) -> u64 {
+    match text {
+        Contents::Text(text) => new_string(trim(text)),
+        Contents::Wtf8(bytes) => {
+            let lossy = wtf8::to_lossy(bytes);
+            let kept = trim(&lossy);
+            let start = kept.as_ptr() as usize - lossy.as_ptr() as usize;
+            new_string_wtf8(bytes[start..start + kept.len()].to_vec())
+        }
+    }
+}
+
+/// Applies `map` to each well-formed run of `text`, keeping the lone surrogates between them
+/// (D-395) — case mapping and normalization leave a lone surrogate as it is.
+fn map_runs(text: Contents, map: impl Fn(&str) -> String) -> u64 {
+    match text {
+        Contents::Text(text) => new_string(&map(&text)),
+        Contents::Wtf8(bytes) => {
+            let mut out = Vec::with_capacity(bytes.len());
+            let mut run = Vec::new();
+            for point in wtf8::code_points(&bytes) {
+                if wtf8::is_surrogate(point) {
+                    out.extend_from_slice(map(&String::from_utf8_lossy(&run)).as_bytes());
+                    run.clear();
+                    wtf8::push_code_point(&mut out, point);
+                } else {
+                    wtf8::push_code_point(&mut run, point);
+                }
+            }
+            out.extend_from_slice(map(&String::from_utf8_lossy(&run)).as_bytes());
+            new_string_wtf8(out)
+        }
+    }
+}
+
 /// The ECMAScript `WhiteSpace` and `LineTerminator` set `trim` strips (§7.2, §7.3).
 ///
 /// **Not Rust's `char::is_whitespace`.** That follows Unicode `White_Space`, which includes U+0085
@@ -15997,7 +16299,9 @@ fn is_js_whitespace(c: char) -> bool {
 /// (string hint), and a `toString`/`valueOf` that **throws propagates** instead of being swallowed to a
 /// default (the `return-abrupt-from-*` cases) — `to_text`, whose `None` the argument paths spent as a
 /// default, has no channel to surface that. A primitive coerces exactly as before.
-fn string_argument(bits: u64) -> Result<String, u64> {
+///
+/// Answers the primitive to read as text; [`string_argument`] and [`argument_contents`] read it.
+fn argument_primitive(bits: u64) -> Result<u64, u64> {
     let value = Value::from_bits(bits);
     // An exception sentinel handed straight from a failed `Get` is the throw itself, never a value
     // to stringify — answering text for it turned a poisoned getter into an empty match.
@@ -16029,9 +16333,38 @@ fn string_argument(bits: u64) -> Result<String, u64> {
         if held.kind() == crisol_value::Kind::Object {
             return Err(raise("cannot convert the object to a string", "TypeError"));
         }
-        return Ok(to_text(primitive).unwrap_or_default());
+        return Ok(primitive);
     }
-    Ok(to_text(bits).unwrap_or_default())
+    Ok(bits)
+}
+
+/// `ToString` of a method argument, as text (lossy for a lone surrogate — see [`text_of`]).
+fn string_argument(bits: u64) -> Result<String, u64> {
+    argument_primitive(bits).map(|primitive| to_text(primitive).unwrap_or_default())
+}
+
+/// `ToString` of a method argument, faithfully: a lone surrogate survives (D-395).
+fn argument_contents(bits: u64) -> Result<Contents, u64> {
+    argument_primitive(bits).map(|primitive| to_contents(primitive).unwrap_or_default())
+}
+
+/// `ToString` of a method argument as UTF-16 code units, lone surrogates included.
+fn argument_units(bits: u64) -> Result<Vec<u16>, u64> {
+    argument_contents(bits).map(|contents| contents.units())
+}
+
+/// [`coercible_text`], faithfully: the receiver's contents with any lone surrogate kept.
+fn coercible_contents(this_value: u64) -> Result<Contents, u64> {
+    match Value::from_bits(this_value).kind() {
+        crisol_value::Kind::String => Ok(contents_of(this_value).unwrap_or_default()),
+        crisol_value::Kind::Object => argument_contents(this_value),
+        _ => coercible_text(this_value).map(Contents::Text),
+    }
+}
+
+/// The receiver of a string method as UTF-16 code units, lone surrogates included.
+fn coercible_units(this_value: u64) -> Result<Vec<u16>, u64> {
+    coercible_contents(this_value).map(|contents| contents.units())
 }
 
 /// The spec's `IsRegExp` (D-347): `@@match` decides, falling back to crisol's `source`-based brand only
@@ -16085,11 +16418,10 @@ extern "C" fn string_char_at(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
     let index = match integer_argument(argc, argv, 0) {
         Ok(index) => index,
         Err(thrown) => return thrown,
@@ -16105,10 +16437,9 @@ extern "C" fn string_char_at(
         reason = "checked non-negative and finite"
     )]
     let at = index as usize;
-    units.get(at).map_or_else(
-        || new_string(""),
-        |unit| new_string(&String::from_utf16_lossy(&[*unit])),
-    )
+    units
+        .get(at)
+        .map_or_else(|| new_string(""), |unit| new_string_units(&[*unit]))
 }
 
 /// `String.prototype.charCodeAt`.
@@ -16119,11 +16450,10 @@ extern "C" fn string_char_code_at(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
     let index = match integer_argument(argc, argv, 0) {
         Ok(index) => index,
         Err(thrown) => return thrown,
@@ -16153,12 +16483,12 @@ extern "C" fn string_index_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let needle = match string_argument(unsafe { argument(argc, argv, 0) }) {
+    let needle = match argument_units(unsafe { argument(argc, argv, 0) }) {
         Ok(needle) => needle,
         Err(thrown) => return thrown,
     };
@@ -16170,8 +16500,6 @@ extern "C" fn string_index_of(
     };
     // Searched and reported in code units, so the answer is an index into the same space `charAt`
     // uses.
-    let units = code_units(&text);
-    let needle = code_units(&needle);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -16194,12 +16522,12 @@ extern "C" fn string_last_index_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let needle = match string_argument(unsafe { argument(argc, argv, 0) }) {
+    let needle = match argument_units(unsafe { argument(argc, argv, 0) }) {
         Ok(needle) => needle,
         Err(thrown) => return thrown,
     };
@@ -16211,8 +16539,6 @@ extern "C" fn string_last_index_of(
         Ok(from) => from.trunc(),
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
-    let needle = code_units(&needle);
     if needle.len() > units.len() {
         return Value::number(-1.0).to_bits();
     }
@@ -16237,8 +16563,8 @@ extern "C" fn string_includes(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -16253,7 +16579,7 @@ extern "C" fn string_includes(
         Ok(false) => {}
         Err(thrown) => return thrown,
     }
-    let needle = match string_argument(search) {
+    let needle = match argument_units(search) {
         Ok(needle) => needle,
         Err(thrown) => return thrown,
     };
@@ -16262,8 +16588,6 @@ extern "C" fn string_includes(
         Ok(from) => from,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
-    let needle = code_units(&needle);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -16285,8 +16609,8 @@ extern "C" fn string_starts_with(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -16301,7 +16625,7 @@ extern "C" fn string_starts_with(
         Ok(false) => {}
         Err(thrown) => return thrown,
     }
-    let needle = match string_argument(search) {
+    let needle = match argument_units(search) {
         Ok(needle) => needle,
         Err(thrown) => return thrown,
     };
@@ -16309,8 +16633,6 @@ extern "C" fn string_starts_with(
         Ok(from) => from,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
-    let needle = code_units(&needle);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -16328,8 +16650,8 @@ extern "C" fn string_ends_with(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -16344,11 +16666,10 @@ extern "C" fn string_ends_with(
         Ok(false) => {}
         Err(thrown) => return thrown,
     }
-    let needle = match string_argument(search) {
+    let needle = match argument_units(search) {
         Ok(needle) => needle,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let end_arg = unsafe { argument(argc, argv, 1) };
     // **The end position defaults to the length, and is where the match must finish** — which
@@ -16368,15 +16689,45 @@ extern "C" fn string_ends_with(
         let end = (asked.max(0.0) as usize).min(units.len());
         end
     };
-    let needle = code_units(&needle);
     let found = needle.len() <= end && units_match_at(&units, &needle, end - needle.len());
     boolean(found).to_bits()
+}
+
+/// The code unit at `index` of WTF-8 `bytes`, read without building the whole unit vector — an
+/// ASCII string, the common case, is indexed directly.
+fn unit_at(bytes: &[u8], index: usize) -> Option<u16> {
+    if bytes.is_ascii() {
+        return bytes.get(index).map(|&byte| u16::from(byte));
+    }
+    let mut seen = 0;
+    let mut at = 0;
+    while at < bytes.len() {
+        let (point, width) = wtf8::decode_at(bytes, at);
+        at += width;
+        let mut pair = [0u16; 2];
+        let units: &[u16] = match char::from_u32(point) {
+            Some(ch) => ch.encode_utf16(&mut pair),
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a surrogate fits in 16 bits"
+            )]
+            None => {
+                pair[0] = point as u16;
+                &pair[..1]
+            }
+        };
+        if index < seen + units.len() {
+            return Some(units[index - seen]);
+        }
+        seen += units.len();
+    }
+    None
 }
 
 /// The text between two code-unit positions.
 fn units_between(units: &[u16], start: usize, end: usize) -> u64 {
     let slice = units.get(start..end.max(start)).unwrap_or(&[]);
-    new_string(&String::from_utf16_lossy(slice))
+    new_string_units(slice)
 }
 
 /// `String.prototype.slice`.
@@ -16387,11 +16738,10 @@ extern "C" fn string_slice(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let start = match relative_index(unsafe { argument(argc, argv, 0) }, units.len(), 0) {
         Ok(start) => start,
@@ -16417,11 +16767,10 @@ extern "C" fn string_substring(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
-        Ok(text) => text,
+    let units = match coercible_units(this_value) {
+        Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    let units = code_units(&text);
     // `ToIntegerOrInfinity` of each argument (so a string, an object and a throwing `valueOf` are all
     // coerced, in order), then clamped into `0..=len`; only `undefined` as the end takes the length.
     let clamp = |bits: u64, fallback: usize| -> Result<usize, u64> {
@@ -16463,8 +16812,8 @@ extern "C" fn string_to_upper(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match coercible_text(this_value) {
-        Ok(text) => new_string(&text.to_uppercase()),
+    match coercible_contents(this_value) {
+        Ok(text) => map_runs(text, str::to_uppercase),
         Err(thrown) => thrown,
     }
 }
@@ -16477,8 +16826,8 @@ extern "C" fn string_to_lower(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match coercible_text(this_value) {
-        Ok(text) => new_string(&text.to_lowercase()),
+    match coercible_contents(this_value) {
+        Ok(text) => map_runs(text, str::to_lowercase),
         Err(thrown) => thrown,
     }
 }
@@ -16491,8 +16840,8 @@ extern "C" fn string_trim(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match coercible_text(this_value) {
-        Ok(text) => new_string(text.trim_matches(is_js_whitespace)),
+    match coercible_contents(this_value) {
+        Ok(text) => trim_contents(&text, |text| text.trim_matches(is_js_whitespace)),
         Err(thrown) => thrown,
     }
 }
@@ -16505,7 +16854,7 @@ extern "C" fn string_concat(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let mut out = match coercible_text(this_value) {
+    let mut out = match coercible_contents(this_value) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
@@ -16513,12 +16862,12 @@ extern "C" fn string_concat(
         // SAFETY: the convention guarantees `argc` readable values at `argv`.
         let piece = unsafe { argument(argc, argv, position) };
         // `ToString` per argument, left to right: a symbol or a throwing `toString` stops the walk.
-        match string_argument(piece) {
-            Ok(piece) => out.push_str(&piece),
+        match argument_contents(piece) {
+            Ok(piece) => out.push(&piece),
             Err(thrown) => return thrown,
         }
     }
-    new_string(&out)
+    out.into_value()
 }
 
 /// `String.prototype.repeat`.
@@ -16529,7 +16878,7 @@ extern "C" fn string_repeat(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let text = match coercible_text(this_value) {
+    let text = match coercible_contents(this_value) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
@@ -16552,10 +16901,10 @@ extern "C" fn string_repeat(
     // read as zero — and coercing it turned a silent wrong answer into a real request for a
     // gigabyte. Every engine has this limit; the difference is whether it says so.
     // An empty string repeats to the empty string however large the (finite) count.
-    if text.is_empty() {
+    if text.bytes().is_empty() {
         return new_string("");
     }
-    if count * index_as_f64(text.encode_utf16().count()) > ceiling {
+    if count * index_as_f64(wtf8::utf16_len(text.bytes())) > ceiling {
         return raise("repeat count is out of range", "RangeError");
     }
     #[expect(
@@ -16564,7 +16913,18 @@ extern "C" fn string_repeat(
         reason = "checked against the ceiling just above"
     )]
     let times = count as usize;
-    new_string(&text.repeat(times))
+    match text {
+        Contents::Text(text) => new_string(&text.repeat(times)),
+        // Pushed piece by piece so a copy ending in a leading surrogate merges with the next
+        // starting in a trailing one, keeping the canonical form (D-395).
+        Contents::Wtf8(bytes) => {
+            let mut out = Vec::with_capacity(bytes.len() * times);
+            for _ in 0..times {
+                wtf8::push(&mut out, &bytes);
+            }
+            new_string_wtf8(out)
+        }
+    }
 }
 
 /// `String.prototype.split`.
@@ -16598,7 +16958,7 @@ extern "C" fn string_split(
             }
             Ok(None) => {}
         }
-        let text = match coercible_text(this_value) {
+        let text = match coercible_contents(this_value) {
             Ok(text) => text,
             Err(thrown) => return thrown,
         };
@@ -16611,7 +16971,7 @@ extern "C" fn string_split(
         let separator = if Value::from_bits(given).is_undefined() {
             None
         } else {
-            match string_argument(given) {
+            match argument_contents(given) {
                 Ok(separator) => Some(separator),
                 Err(thrown) => return thrown,
             }
@@ -16619,12 +16979,39 @@ extern "C" fn string_split(
         if cap == 0 {
             return with_new_array(0, |array| array.to_value().to_bits());
         }
+        // A lone surrogate on either side splits in code units (D-395); well-formed text, the
+        // common case, splits as `str` below exactly as before.
+        let (text, separator) = match (text, separator) {
+            (Contents::Text(text), None) => (text, None),
+            (Contents::Text(text), Some(Contents::Text(separator))) => (text, Some(separator)),
+            (text, separator) => {
+                let mut pieces =
+                    split_units(&text.units(), separator.map(|s| s.units()).as_deref());
+                pieces.truncate(cap);
+                return contents_array(
+                    pieces
+                        .iter()
+                        .map(|piece| Contents::from_wtf8(wtf8::from_utf16(piece)))
+                        .collect(),
+                );
+            }
+        };
         let mut pieces: Vec<Option<String>> = match separator {
             // **An empty separator splits into code units**, not characters — an astral character is
             // two pieces — and no separator at all gives a one-element array holding the whole string.
+            Some(separator) if separator.is_empty() && !text.is_ascii() => {
+                let mut pieces = split_units(&code_units(&text), Some(&[]));
+                pieces.truncate(cap);
+                return contents_array(
+                    pieces
+                        .iter()
+                        .map(|piece| Contents::from_wtf8(wtf8::from_utf16(piece)))
+                        .collect(),
+                );
+            }
             Some(separator) if separator.is_empty() => text
-                .encode_utf16()
-                .map(|unit| Some(String::from_utf16_lossy(&[unit])))
+                .bytes()
+                .map(|byte| Some(char::from(byte).to_string()))
                 .collect(),
             Some(separator) => text
                 .split(&separator)
@@ -16635,6 +17022,31 @@ extern "C" fn string_split(
         pieces.truncate(cap);
         pieces_array(&pieces)
     })
+}
+
+/// `split` in UTF-16 code units: on every occurrence of `separator`, into single units when it is
+/// empty, or the whole string when there is none. The path for text a `str` cannot hold.
+fn split_units(units: &[u16], separator: Option<&[u16]>) -> Vec<Vec<u16>> {
+    let Some(separator) = separator else {
+        return vec![units.to_vec()];
+    };
+    if separator.is_empty() {
+        return units.iter().map(|unit| vec![*unit]).collect();
+    }
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    while at + separator.len() <= units.len() {
+        if units_match_at(units, separator, at) {
+            pieces.push(units[start..at].to_vec());
+            at += separator.len();
+            start = at;
+        } else {
+            at += 1;
+        }
+    }
+    pieces.push(units[start..].to_vec());
+    pieces
 }
 
 /// A one-element array holding `text`, which is what a separator that never matches gives.
@@ -17361,7 +17773,7 @@ extern "C" fn reflect_set(
                 Err(thrown) => thrown,
             };
         }
-        let Some(name) = to_text(key) else {
+        let Some(name) = key_name(key) else {
             return Value::FALSE.to_bits();
         };
         if refuses_assignment(target, &name) {
@@ -17824,8 +18236,7 @@ fn derived_own_property(object: u64, name: &str) -> Option<(u64, crisol_value::A
     }
 
     // A string's characters, which are fixed in every way a property can be.
-    let text = wrapped_text(object)?;
-    let units: Vec<u16> = text.encode_utf16().collect();
+    let units = wrapped_units(object)?;
     if name == "length" {
         return Some((
             Value::number(index_as_f64(units.len())).to_bits(),
@@ -17840,7 +18251,7 @@ fn derived_own_property(object: u64, name: &str) -> Option<(u64, crisol_value::A
     let index = canonical_index(name)?;
     let unit = units.get(index)?;
     Some((
-        new_string(&String::from_utf16_lossy(&[*unit])),
+        new_string_units(&[*unit]),
         crisol_value::Attributes {
             writable: false,
             enumerable: true,
@@ -19272,11 +19683,47 @@ extern "C" fn object_own_names(
     })
 }
 
+/// A string's code points as an array of one-character strings — what iterating a string yields.
+///
+/// A lone surrogate is a code point of its own here (D-395), so `[..."a\uD800b"]` has three
+/// elements; a pair is one.
+fn code_point_array(text: &Contents) -> u64 {
+    let points: Vec<Contents> = match text {
+        Contents::Text(text) => text
+            .chars()
+            .map(|point| Contents::Text(point.to_string()))
+            .collect(),
+        Contents::Wtf8(bytes) => wtf8::code_points(bytes)
+            .map(|point| {
+                let mut one = Vec::with_capacity(4);
+                wtf8::push_code_point(&mut one, point);
+                Contents::from_wtf8(one)
+            })
+            .collect(),
+    };
+    contents_array(points)
+}
+
+/// An array of strings from their contents, each stored before the next is made.
+fn contents_array(pieces: Vec<Contents>) -> u64 {
+    with_new_array(pieces.len(), |array| {
+        for (index, piece) in pieces.into_iter().enumerate() {
+            let text = piece.into_value();
+            with_runtime(|runtime| {
+                runtime
+                    .heap
+                    .set_element(array, index, Value::from_bits(text))
+            });
+        }
+        array.to_value().to_bits()
+    })
+}
+
 /// An array of strings, each stored before the next is made.
 fn names_as_array(names: &[String]) -> u64 {
     with_new_array(names.len(), |array| {
         for (index, name) in names.iter().enumerate() {
-            let text = new_string(name);
+            let text = name_value(name);
             with_runtime(|runtime| {
                 runtime
                     .heap
@@ -19340,15 +19787,18 @@ fn is_internal_property(name: &str) -> bool {
 /// **The kind is checked, not assumed.** Every wrapper keeps its primitive under the same
 /// hidden name, so a `Number` wrapper answers this too — and reading `new Number(12345)`'s
 /// primitive as text would give it five characters and five own properties.
-fn wrapped_text(object: u64) -> Option<String> {
+///
+/// As UTF-16 code units, which is what a wrapper's indices and `length` count — a lone surrogate
+/// is one of them (D-395).
+fn wrapped_units(object: u64) -> Option<Vec<u16>> {
     // A primitive string *is* the text; `Object.keys("ab")` coerces it to a wrapper and gets
     // the same properties, so the two answer alike here rather than at each caller.
-    if let Some(text) = text_of(object) {
-        return Some(text);
+    if let Some(units) = string_units(object) {
+        return Some(units);
     }
     // An own lookup rather than a property read: a wrapper's primitive is its own, and this
     // is asked once per `for-in`, where a chain walk that nearly always misses is not free.
-    text_of(own_property(object, STRING_PRIMITIVE)?.1.to_bits())
+    string_units(own_property(object, STRING_PRIMITIVE)?.1.to_bits())
 }
 
 /// The own property names of `this`'s first argument.
@@ -19374,7 +19824,7 @@ fn own_keys(object: u64) -> Vec<String> {
     }
     // Read before the borrow below: a hidden property is read by a property load, and a
     // property load enters the runtime itself.
-    let wrapped = wrapped_text(object);
+    let wrapped = wrapped_units(object).map(|units| units.len());
     with_runtime(|runtime| {
         let mut names: Vec<String> = Vec::new();
         // **Indices come first and in numeric order**, before the string-named properties, which
@@ -19397,8 +19847,8 @@ fn own_keys(object: u64) -> Vec<String> {
             // **A string wrapper owns one property per character.** They are materialised on
             // demand rather than stored (D-157), so the shape lists none of them and
             // `Object.keys(new String("ab"))` answered without them.
-            if let Some(text) = &wrapped {
-                for index in 0..text.encode_utf16().count() {
+            if let Some(count) = wrapped {
+                for index in 0..count {
                     names.push(number_text(index_as_f64(index)));
                 }
             }
@@ -19515,7 +19965,7 @@ fn enumerable_own_properties(target: u64, kind: Enumerate) -> u64 {
                         Err(thrown) => return thrown,
                     }
                     let entry = match kind {
-                        Enumerate::Keys => new_string(key.as_str()),
+                        Enumerate::Keys => name_value(key.as_str()),
                         Enumerate::Values | Enumerate::Entries => {
                             let value = load_with_key(object, key);
                             if Value::from_bits(value).is_exception() {
@@ -19525,7 +19975,7 @@ fn enumerable_own_properties(target: u64, kind: Enumerate) -> u64 {
                                 value
                             } else {
                                 with_rooted(&[value], || {
-                                    let text = new_string(key.as_str());
+                                    let text = name_value(key.as_str());
                                     with_rooted(&[text], || array_of_values(&[text, value]))
                                 })
                             }
@@ -22001,7 +22451,16 @@ impl Runtime {
             // `Proxy` has none either: a proxy has no prototype of its own to inherit.
             if !matches!(
                 *name,
-                "eval" | "parseInt" | "parseFloat" | "isNaN" | "isFinite" | "Proxy"
+                "eval"
+                    | "parseInt"
+                    | "parseFloat"
+                    | "isNaN"
+                    | "isFinite"
+                    | "Proxy"
+                    | "encodeURI"
+                    | "encodeURIComponent"
+                    | "decodeURI"
+                    | "decodeURIComponent"
             ) {
                 let prototype = scope.alloc(shape, 0);
                 self.inherit_from_object(prototype.handle());
@@ -24080,9 +24539,10 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
         // `length` on an array is not stored anywhere — it *is* the element count, and has to
         // answer correctly after `a[9] = 1` grew the array without any property being written.
         if name == "length"
+            && Value::from_bits(object).kind() == crisol_value::Kind::String
             && let Some(units) = runtime
                 .heap
-                .with_text(handle, |text| text.encode_utf16().count())
+                .with_wtf8(handle, |bytes, _| wtf8::utf16_len(bytes))
         {
             #[expect(
                 clippy::cast_precision_loss,
@@ -24150,19 +24610,29 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
                     runtime.shapes.borrow().lookup(shape, &key)
                 })
                 .and_then(|slot| runtime.heap.get(handle, slot.index()))
+                .filter(|value| value.kind() == crisol_value::Kind::String)
                 .and_then(|value| value.as_address())
                 .map(GcRef::from_address)
-                .and_then(|cell| runtime.heap.with_text(cell, ToOwned::to_owned))
+                .and_then(|cell| {
+                    runtime
+                        .heap
+                        .with_wtf8(cell, |bytes, _| unit_at(bytes, index))
+                })
                 // A *primitive* string is the cell itself, so `"ab"["0"]` reads here rather
                 // than through a wrapper it never made.
-                .or_else(|| runtime.heap.with_text(handle, ToOwned::to_owned));
-            if let Some(text) = held {
-                let units: Vec<u16> = text.encode_utf16().collect();
-                // Past the end is not a character: an own property defined there, or the
-                // prototype chain, answers it.
-                if let Some(unit) = units.get(index) {
-                    return Found::Value(new_string(&String::from_utf16_lossy(&[*unit])));
-                }
+                .or_else(|| {
+                    (Value::from_bits(object).kind() == crisol_value::Kind::String)
+                        .then(|| {
+                            runtime
+                                .heap
+                                .with_wtf8(handle, |bytes, _| unit_at(bytes, index))
+                        })
+                        .flatten()
+                });
+            // Past the end is not a character: an own property defined there, or the
+            // prototype chain, answers it.
+            if let Some(Some(unit)) = held {
+                return Found::Value(new_string_units(&[unit]));
             }
         }
 
@@ -25259,9 +25729,10 @@ fn index_value(index: usize) -> u64 {
 fn same_value(element: Value, wanted: Value) -> bool {
     match (element.as_number(), wanted.as_number()) {
         (Some(left), Some(right)) => left == right,
-        (None, None) if element.kind() == crisol_value::Kind::String => text_of(element.to_bits())
-            .zip(text_of(wanted.to_bits()))
-            .is_some_and(|(a, b)| a == b),
+        (None, None) if element.kind() == crisol_value::Kind::String => {
+            wanted.kind() == crisol_value::Kind::String
+                && same_string(element.to_bits(), wanted.to_bits())
+        }
         (None, None) => element == wanted,
         _ => false,
     }
@@ -26328,27 +26799,34 @@ extern "C" fn array_join(
         // SAFETY: as above.
         let given = unsafe { argument(argc, argv, 0) };
         let separator = if Value::from_bits(given).is_undefined() {
-            ",".to_owned()
+            Contents::Text(",".to_owned())
         } else {
-            string_argument(given)?
+            argument_contents(given)?
         };
         let text = join_elements(object, length, &separator, false)?;
-        Ok(new_string(&text))
+        Ok(text.into_value())
     }))
 }
 
 /// The walk `join` and `toLocaleString` share: each element read through `Get`, `null` and
 /// `undefined` as empty, everything else `ToString`ed — or, for `toLocaleString`, its own
 /// `toLocaleString()` called and that `ToString`ed.
-fn join_elements(object: u64, length: usize, separator: &str, locale: bool) -> Result<String, u64> {
-    let mut out = String::new();
+///
+/// Joined as [`Contents`], so an element or separator holding a lone surrogate keeps it (D-395).
+fn join_elements(
+    object: u64,
+    length: usize,
+    separator: &Contents,
+    locale: bool,
+) -> Result<Contents, u64> {
+    let mut out = Contents::default();
     for index in 0..length {
         // **The length comes from the program**, so the result is unbounded unless bounded here.
-        if out.len() > MAX_STRING_UNITS {
+        if out.bytes().len() > MAX_STRING_UNITS {
             return Err(raise("joined string is too long", "RangeError"));
         }
         if index > 0 {
-            out.push_str(separator);
+            out.push(separator);
         }
         let element = indexed_get_checked(object, index)?;
         if Value::from_bits(element).is_nullish() {
@@ -26370,11 +26848,11 @@ fn join_elements(object: u64, length: usize, separator: &str, locale: bool) -> R
             if Value::from_bits(shown).is_exception() {
                 return Err(shown);
             }
-            with_rooted(&[shown], || string_argument(shown))?
+            with_rooted(&[shown], || argument_contents(shown))?
         } else {
-            with_rooted(&[element], || string_argument(element))?
+            with_rooted(&[element], || argument_contents(element))?
         };
-        out.push_str(&text);
+        out.push(&text);
     }
     Ok(out)
 }
@@ -27310,7 +27788,14 @@ fn key_of(key: Value) -> Option<PropertyKey> {
     // existed, which made `o["a"]` silently do nothing — a computed read answered `undefined`
     // and a computed write was discarded, neither saying a word.
     if key.kind() == crisol_value::Kind::String {
-        return text_of(key.to_bits()).map(|text| PropertyKey::new(&text));
+        return with_string_bytes(key.to_bits(), |bytes, well_formed| {
+            if well_formed {
+                // SAFETY: a well-formed string cell holds a `str`, so these are its UTF-8 bytes.
+                PropertyKey::new(unsafe { std::str::from_utf8_unchecked(bytes) })
+            } else {
+                PropertyKey::new(&ill_formed_key_name(bytes))
+            }
+        });
     }
     key.as_number().map_or_else(
         || match key.kind() {
@@ -27339,6 +27824,60 @@ fn key_of(key: Value) -> Option<PropertyKey> {
         },
         |number| Some(PropertyKey::new(&number_text(number))),
     )
+}
+
+/// Marks a property name that spells a string with a lone surrogate (D-395): U+FDD0, one of the
+/// noncharacters Unicode reserves for a process's internal use, followed by the string in the
+/// parser's lossless escape ([`wtf8::to_escaped`]).
+///
+/// Property names are Rust `str` all the way through the shape tree and the `(pointer, length)`
+/// property ABI, so a key with a lone surrogate travels as this spelling and is turned back into
+/// the string wherever a name becomes a value ([`name_value`]). The escape is canonical, so two
+/// equal strings name one property; it can only be confused with a real name that begins with
+/// U+FDD0 *and* contains U+FFFD followed by a surrogate's hex.
+const ILL_FORMED_KEY: char = '\u{FDD0}';
+
+/// The property name for a string holding a lone surrogate. See [`ILL_FORMED_KEY`].
+fn ill_formed_key_name(bytes: &[u8]) -> String {
+    let mut name = String::from(ILL_FORMED_KEY);
+    name.push_str(&wtf8::to_escaped(bytes));
+    name
+}
+
+/// A primitive key as the property name it spells: [`to_text`], except that a string holding a
+/// lone surrogate takes its [`ILL_FORMED_KEY`] spelling rather than a lossy copy (D-395).
+fn key_name(key: u64) -> Option<String> {
+    if let Some(name) = with_string_bytes(key, |bytes, well_formed| {
+        if well_formed {
+            // SAFETY: a well-formed string cell holds a `str`, so these are its UTF-8 bytes.
+            unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned()
+        } else {
+            ill_formed_key_name(bytes)
+        }
+    }) {
+        return Some(name);
+    }
+    to_text(key)
+}
+
+/// A property name as its string's WTF-8 — the inverse of [`ill_formed_key_name`] for a marked
+/// name, and the name's own bytes for every other.
+fn name_wtf8(name: &str) -> std::borrow::Cow<'_, [u8]> {
+    match name.strip_prefix(ILL_FORMED_KEY) {
+        Some(escaped) if escaped.contains('\u{FFFD}') => {
+            std::borrow::Cow::Owned(wtf8::from_escaped(escaped))
+        }
+        _ => std::borrow::Cow::Borrowed(name.as_bytes()),
+    }
+}
+
+/// A property name as the string value it names — what `Object.keys`, `for-in` and a proxy trap
+/// are handed. Plain text for every name but one spelling a lone surrogate (D-395).
+fn name_value(name: &str) -> u64 {
+    if name.starts_with(ILL_FORMED_KEY) {
+        return new_string_wtf8(name_wtf8(name).into_owned());
+    }
+    new_string(name)
 }
 
 /// Allocates `[…]` with `length` elements, all `undefined`.
@@ -27540,9 +28079,9 @@ pub extern "C" fn crisol_strict_equal(left: u64, right: u64) -> u64 {
             if left.kind() == crisol_value::Kind::String
                 && right.kind() == crisol_value::Kind::String =>
         {
-            text_of(left.to_bits())
-                .zip(text_of(right.to_bits()))
-                .is_some_and(|(a, b)| a == b)
+            // Compared in place (D-395): no copy of either side, and a lone surrogate equals only
+            // itself.
+            same_string(left.to_bits(), right.to_bits())
         }
         // **Two BigInts compare by value, not by handle**, for the same reason strings do: they
         // are primitives, so `1n === 1n` is true however many cells the two came from.
@@ -27664,13 +28203,26 @@ pub extern "C" fn crisol_instanceof(left: u64, right: u64) -> u64 {
 }
 
 /// The characters of a string value.
+///
+/// **Lossy for a lone surrogate**, which comes back as U+FFFD: a Rust `String` cannot hold one
+/// (D-395). The paths that must keep it — length, indexing, concatenation, equality, the
+/// code-unit methods — read [`contents_of`] or [`string_units`] instead.
 fn text_of(bits: u64) -> Option<String> {
     let value = Value::from_bits(bits);
     if value.kind() != crisol_value::Kind::String {
         return None;
     }
     let handle = value.as_address().map(GcRef::from_address)?;
-    with_runtime(|runtime| runtime.heap.with_text(handle, ToOwned::to_owned))
+    with_runtime(|runtime| {
+        runtime.heap.with_wtf8(handle, |bytes, well_formed| {
+            if well_formed {
+                // SAFETY: a well-formed string cell holds a `str`, so these are its UTF-8 bytes.
+                unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned()
+            } else {
+                wtf8::to_lossy(bytes).into_owned()
+            }
+        })
+    })
 }
 
 /// Reads the `BigInt` a value names, or `None` if it is not one.
@@ -27912,11 +28464,211 @@ fn new_string(text: &str) -> u64 {
 #[unsafe(no_mangle)]
 #[must_use]
 pub unsafe extern "C" fn crisol_create_string(text: *const u8, length: u64) -> u64 {
-    // SAFETY: the caller promises `length` readable UTF-8 bytes at `text`.
-    let Some(text) = (unsafe { key_text(text, length) }) else {
+    // **The top bit of the length marks a literal holding a lone surrogate** (D-395): its bytes
+    // are the parser's escape, decoded here into WTF-8. One test on a bit every other literal has
+    // clear, rather than a second entry point for codegen and the JIT to import.
+    const ESCAPED: u64 = 1 << 63;
+    if text.is_null() {
+        return Value::UNDEFINED.to_bits();
+    }
+    let Ok(count) = usize::try_from(length & !ESCAPED) else {
         return Value::UNDEFINED.to_bits();
     };
-    new_string(&text)
+    // SAFETY: the caller promises `count` readable UTF-8 bytes at `text`.
+    let bytes = unsafe { std::slice::from_raw_parts(text, count) };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    if length & ESCAPED != 0 {
+        return new_string_wtf8(wtf8::from_escaped(text));
+    }
+    new_string(text)
+}
+
+/// Allocates a string from WTF-8 `bytes` (D-395): a well-formed string as UTF-8, exactly as
+/// [`new_string`] would, and one holding a lone surrogate in the cell's byte store.
+///
+/// The bytes must be canonical — a pair never split into two surrogates — which every builder in
+/// [`wtf8`] guarantees. Only the paths that can meet a lone surrogate come through here, so the
+/// scan it costs is never paid by plain text.
+fn new_string_wtf8(bytes: Vec<u8>) -> u64 {
+    if let Some(text) = wtf8::as_utf8(&bytes) {
+        return new_string(text);
+    }
+    with_runtime(|runtime| {
+        let shape = runtime.shapes.borrow().root();
+        let scope = runtime.heap.scope();
+        let cell = scope.alloc(shape, 0);
+        runtime.heap.make_wtf8_string(cell.handle(), &bytes);
+        if let Some(prototype) = STRING_PROTOTYPE.with(std::cell::Cell::get) {
+            runtime.heap.set_prototype(cell.handle(), Some(prototype));
+        }
+        cell.handle().to_value().as_address().map_or_else(
+            || Value::UNDEFINED.to_bits(),
+            |address| Value::string(address).to_bits(),
+        )
+    })
+}
+
+/// Allocates a string from UTF-16 code units — `units_between`, `fromCharCode` and every other
+/// builder that works in units. A lone surrogate survives; a pair becomes its character.
+fn new_string_units(units: &[u16]) -> u64 {
+    // `from_utf16` fails exactly when there is a lone surrogate, so well-formed text takes the
+    // same path it always did.
+    match String::from_utf16(units) {
+        Ok(text) => new_string(&text),
+        Err(_) => new_string_wtf8(wtf8::from_utf16(units)),
+    }
+}
+
+/// A string's contents as stored: UTF-8 when well-formed — nearly always — and WTF-8 when it
+/// holds a lone surrogate (D-395). What the faithful paths read instead of [`text_of`], which
+/// can only give a lone surrogate back as U+FFFD.
+#[derive(Clone, Debug)]
+enum Contents {
+    /// Well-formed text.
+    Text(String),
+    /// WTF-8 with at least one lone surrogate.
+    Wtf8(Vec<u8>),
+}
+
+impl Default for Contents {
+    fn default() -> Self {
+        Self::Text(String::new())
+    }
+}
+
+impl Contents {
+    /// The WTF-8 bytes, which for well-formed text are its UTF-8.
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Wtf8(bytes) => bytes,
+        }
+    }
+
+    /// The text, when it holds no lone surrogate.
+    fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(text),
+            Self::Wtf8(_) => None,
+        }
+    }
+
+    /// The UTF-16 code units.
+    fn units(&self) -> Vec<u16> {
+        match self {
+            Self::Text(text) => code_units(text),
+            Self::Wtf8(bytes) => wtf8::utf16_units(bytes),
+        }
+    }
+
+    /// Appends `other` — concatenation, keeping the canonical form across the join.
+    fn push(&mut self, other: &Self) {
+        match (&mut *self, other) {
+            (Self::Text(text), Self::Text(more)) => text.push_str(more),
+            (this, _) => {
+                let mut bytes = std::mem::take(this).into_bytes();
+                wtf8::push(&mut bytes, other.bytes());
+                *this = Self::from_wtf8(bytes);
+            }
+        }
+    }
+
+    /// Back to WTF-8 bytes.
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Text(text) => text.into_bytes(),
+            Self::Wtf8(bytes) => bytes,
+        }
+    }
+
+    /// Classifies canonical WTF-8 bytes.
+    fn from_wtf8(bytes: Vec<u8>) -> Self {
+        if wtf8::has_surrogate(&bytes) {
+            return Self::Wtf8(bytes);
+        }
+        match String::from_utf8(bytes) {
+            Ok(text) => Self::Text(text),
+            Err(error) => Self::Wtf8(error.into_bytes()),
+        }
+    }
+
+    /// Allocates the string.
+    fn into_value(self) -> u64 {
+        match self {
+            Self::Text(text) => new_string(&text),
+            Self::Wtf8(bytes) => new_string_wtf8(bytes),
+        }
+    }
+}
+
+/// The contents of a string value, faithfully, or `None` if it is not a string.
+fn contents_of(bits: u64) -> Option<Contents> {
+    let value = Value::from_bits(bits);
+    if value.kind() != crisol_value::Kind::String {
+        return None;
+    }
+    let handle = value.as_address().map(GcRef::from_address)?;
+    with_runtime(|runtime| {
+        runtime.heap.with_wtf8(handle, |bytes, well_formed| {
+            if well_formed {
+                // SAFETY: a well-formed string cell holds a `str`, so these are its UTF-8 bytes.
+                Contents::Text(unsafe { std::str::from_utf8_unchecked(bytes) }.to_owned())
+            } else {
+                Contents::Wtf8(bytes.to_vec())
+            }
+        })
+    })
+}
+
+/// Reads a string value's WTF-8 bytes in place, with whether they are well-formed.
+fn with_string_bytes<R>(bits: u64, body: impl FnOnce(&[u8], bool) -> R) -> Option<R> {
+    let value = Value::from_bits(bits);
+    if value.kind() != crisol_value::Kind::String {
+        return None;
+    }
+    let handle = value.as_address().map(GcRef::from_address)?;
+    with_runtime(|runtime| runtime.heap.with_wtf8(handle, body))
+}
+
+/// The UTF-16 code units of a string value, lone surrogates included.
+fn string_units(bits: u64) -> Option<Vec<u16>> {
+    with_string_bytes(bits, |bytes, _| wtf8::utf16_units(bytes))
+}
+
+/// `ToString` of a value, faithfully: a string is read as stored, anything else as [`to_text`].
+fn to_contents(bits: u64) -> Option<Contents> {
+    let value = Value::from_bits(bits);
+    if value.kind() == crisol_value::Kind::String {
+        return contents_of(bits);
+    }
+    // An object is asked exactly as `to_text` asks it, so a `toString` answering a string with a
+    // lone surrogate is read faithfully too.
+    if value.kind() == crisol_value::Kind::Object && handle_of(bits).is_some() && !is_callable(bits)
+    {
+        let asked = to_primitive_text(bits);
+        if asked != bits {
+            return to_contents(asked);
+        }
+    }
+    to_text(bits).map(Contents::Text)
+}
+
+/// Whether two string values hold the same code units — `===` on strings — compared in place.
+fn same_string(left: u64, right: u64) -> bool {
+    let (Some(a), Some(b)) = (
+        Value::from_bits(left).as_address(),
+        Value::from_bits(right).as_address(),
+    ) else {
+        return false;
+    };
+    with_runtime(|runtime| {
+        runtime
+            .heap
+            .same_string(GcRef::from_address(a), GcRef::from_address(b))
+    })
+    .unwrap_or(false)
 }
 
 /// A BigInt literal, from the base-10 digits the object file carries (D-248).
@@ -28408,13 +29160,10 @@ pub extern "C" fn crisol_iterate(value: u64) -> u64 {
         return value;
     }
     if Value::from_bits(value).kind() == crisol_value::Kind::String {
-        let Some(text) = text_of(value) else {
+        let Some(text) = contents_of(value) else {
             return raise("cannot iterate this value", "TypeError");
         };
-        return with_rooted(&[value], || {
-            let points: Vec<String> = text.chars().map(|point| point.to_string()).collect();
-            names_as_array(&points)
-        });
+        return with_rooted(&[value], || code_point_array(&text));
     }
     if let Some(items) = iterate_by_protocol(value) {
         return items;
@@ -28730,7 +29479,7 @@ fn proxy_of(target: u64, handler: u64) -> crisol_builtins::Proxy<HeapTarget> {
 /// A key as the value a trap is handed.
 fn key_value(key: &PropertyKey) -> u64 {
     key.symbol_address().map_or_else(
-        || new_string(key.as_str()),
+        || name_value(key.as_str()),
         |address| Value::symbol(address).to_bits(),
     )
 }
@@ -33290,6 +34039,10 @@ const NOT_CONSTRUCTORS: &[&str] = &[
     "parseFloat",
     "isNaN",
     "isFinite",
+    "encodeURI",
+    "encodeURIComponent",
+    "decodeURI",
+    "decodeURIComponent",
     "Symbol",
     "BigInt",
 ];
@@ -33455,10 +34208,7 @@ impl ParseRecord {
         match (left.as_number(), right.as_number()) {
             (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
             (None, None) if left.kind() == crisol_value::Kind::String => {
-                right.kind() == crisol_value::Kind::String
-                    && text_of(self.value)
-                        .zip(text_of(value))
-                        .is_some_and(|(a, b)| a == b)
+                right.kind() == crisol_value::Kind::String && same_string(self.value, value)
             }
             (None, None) => self.value == value,
             _ => false,
@@ -33513,7 +34263,7 @@ fn internalize_json(holder: u64, key: u64, reviver: u64, record: Option<&ParseRe
                         .map(|(_, child)| child)
                 }
             });
-            let element = with_rooted(&[holder, key, reviver, value], || new_string(&name));
+            let element = with_rooted(&[holder, key, reviver, value], || name_value(&name));
             let revived = with_rooted(&[holder, key, reviver, value, element], || {
                 internalize_json(value, element, reviver, child)
             });
@@ -33687,7 +34437,7 @@ impl JsonSerializer {
 
     /// `SerializeJSONProperty(state, key, holder)` — `None` is `undefined` (nothing to write).
     fn property(&mut self, holder: u64, key: &str) -> Result<Option<String>, u64> {
-        let key_value = with_rooted(&self.live(&[holder]), || new_string(key));
+        let key_value = with_rooted(&self.live(&[holder]), || name_value(key));
         let live = self.live(&[holder, key_value]);
         let mut value = with_rooted(&live, || crisol_computed_load(holder, key_value));
         if Value::from_bits(value).is_exception() {
@@ -33732,8 +34482,8 @@ impl JsonSerializer {
                         Value::number(number).to_bits()
                     }
                     crisol_value::Kind::String => {
-                        let text = with_rooted(&live, || string_argument(value))?;
-                        return Ok(Some(crisol_builtins::quote_json_string(&text)));
+                        let text = with_rooted(&live, || argument_contents(value))?;
+                        return Ok(Some(crisol_builtins::quote_json_wtf8(text.bytes())));
                     }
                     crisol_value::Kind::Boolean => primitive.to_bits(),
                     _ if primitive.is_bigint() => primitive.to_bits(),
@@ -33750,8 +34500,11 @@ impl JsonSerializer {
                 ));
             }
             crisol_value::Kind::String => {
-                let text = text_of(value).unwrap_or_default();
-                return Ok(Some(crisol_builtins::quote_json_string(&text)));
+                // Read as stored, so a lone surrogate is escaped as `\uXXXX` rather than turned into
+                // U+FFFD first (D-395).
+                let quoted =
+                    with_string_bytes(value, |bytes, _| crisol_builtins::quote_json_wtf8(bytes));
+                return Ok(Some(quoted.unwrap_or_else(|| "\"\"".to_owned())));
             }
             _ => {}
         }
@@ -33818,7 +34571,7 @@ impl JsonSerializer {
                 let colon = if self.gap.is_empty() { ":" } else { ": " };
                 parts.push(format!(
                     "{}{colon}{text}",
-                    crisol_builtins::quote_json_string(&key)
+                    crisol_builtins::quote_json_wtf8(&name_wtf8(&key))
                 ));
             }
         }
@@ -34369,7 +35122,7 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
         }
         return Value::FALSE.to_bits();
     }
-    let Some(name) = to_text(key) else {
+    let Some(name) = key_name(key) else {
         return Value::FALSE.to_bits();
     };
 
@@ -34604,14 +35357,20 @@ pub extern "C" fn crisol_relational(left: u64, right: u64, which: u64) -> u64 {
                 && Value::from_bits(right).kind() == crisol_value::Kind::String;
 
             let outcome = if both_strings {
-                let (Some(a), Some(b)) = (text_of(left), text_of(right)) else {
+                // **By UTF-16 code unit, not by byte** (D-395): UTF-8 byte order puts U+E000–U+FFFF
+                // before the supplementary planes, which UTF-16 sorts first, and a lone surrogate
+                // has no `String` to compare at all. Read in place, so neither side is copied.
+                let Some(order) = with_string_bytes(left, |a, _| {
+                    with_string_bytes(right, |b, _| wtf8::cmp_utf16(a, b))
+                })
+                .flatten() else {
                     return Value::FALSE.to_bits();
                 };
                 match which {
-                    0 => a < b,
-                    1 => a <= b,
-                    2 => a > b,
-                    _ => a >= b,
+                    0 => order.is_lt(),
+                    1 => order.is_le(),
+                    2 => order.is_gt(),
+                    _ => order.is_ge(),
                 }
             } else {
                 let a = to_number(left);
