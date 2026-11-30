@@ -3988,6 +3988,20 @@ impl Lowering {
                     .argument
                     .as_ref()
                     .map(|argument| self.value_expression(argument));
+                // An async generator's `return e` awaits `e` in the body (D-389), so the consumer
+                // gets the settled value and a rejection meets the body's own `try`.
+                let value = match value {
+                    Some(value)
+                        if self
+                            .scope()
+                            .generator
+                            .as_ref()
+                            .is_some_and(|generator| generator.is_async_generator) =>
+                    {
+                        Some(self.yield_value(value, true))
+                    }
+                    other => other,
+                };
                 self.emit_return(value);
             }
             Statement::IfStatement(statement) => {
@@ -6203,6 +6217,21 @@ impl Lowering {
         let value = match argument {
             Some(argument) => self.expression(argument),
             None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+        };
+        // **An async generator's `yield v` awaits `v` first** (`AsyncGeneratorYield`, D-389): the
+        // consumer's `next()` settles with the fulfilled value, never the promise, and a rejection is
+        // thrown into the generator at the `yield`. The await is its own suspension, and the settled
+        // value it resumes with is what the yield then hands out.
+        let value = if !is_await
+            && self
+                .scope()
+                .generator
+                .as_ref()
+                .is_some_and(|generator| generator.is_async_generator)
+        {
+            self.yield_value(value, true)
+        } else {
+            value
         };
         self.yield_value(value, is_await)
     }

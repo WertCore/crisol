@@ -6947,10 +6947,9 @@ extern "C" fn async_resume_call(
 // each answer one. The driver steps the body to the next *yield* — chaining any *await* along the way
 // with `.then`, the spawn an async function uses — then settles the promise with `{ value, done }`.
 // Yield and await share the one suspension; the body records which it was in `GEN_AWAITING`, and the
-// driver reads it to tell "surface this value" (yield) from "await it and resume" (await). Recorded
-// shortcuts, the same the sync generator and async function already take: `yield x` does not
-// `Await(x)` first, a rejected await rejects the result rather than resuming an inner `catch`, and
-// `throw` does not resume a `catch`.
+// driver reads it to tell "surface this value" (yield) from "await it and resume" (await). `yield x`
+// and `return x` await `x` first, and a rejected await is thrown into the body at the await (D-389).
+// Recorded shortcut, the one the sync generator takes: `throw` does not resume a `catch`.
 
 /// `crisol_async_generator(generator)` — turns the generator a `function*` outer stub made into an
 /// async one: its brand and async prototype, so its methods answer promises. It keeps the generator
@@ -7131,7 +7130,7 @@ fn async_gen_resume_function(generator: u64, promise: u64, rejects: bool) -> u64
 }
 
 /// The body of an async generator's await-resume callback: drive on with the fulfilled value, or
-/// reject the result promise when the awaited value rejected.
+/// throw the rejection into the body at the await.
 extern "C" fn async_gen_resume_call(
     closure: u64,
     _this_value: u64,
@@ -7145,11 +7144,13 @@ extern "C" fn async_gen_resume_call(
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let settled = unsafe { argument(argc, argv, 0) };
     with_rooted(&[generator, promise, settled], || {
-        if rejects {
-            settle_promise(promise, settled, true);
-        } else {
-            async_gen_drive(generator, promise, settled);
+        // A rejected await is thrown into the body at the await (D-389), as an async function's is
+        // (D-293): the resume point raises the sent value, so the body's own `try`/`catch` runs, and
+        // an uncaught one finishes the body with the exception, which rejects the result promise.
+        if rejects && let Some(handle) = handle_of(generator) {
+            with_runtime(|runtime| runtime.define_hidden(handle, GEN_THROW, boolean(true)));
         }
+        async_gen_drive(generator, promise, settled);
     });
     Value::UNDEFINED.to_bits()
 }

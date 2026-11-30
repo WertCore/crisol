@@ -9906,3 +9906,17 @@ The specification's `ArrayLiteral` is `CreateDataPropertyOrThrow`.
   the array `crisol_create_array` just made, with the index a plain integer. No property lookup, no prototype walk, no
   typed-array or proxy check — every literal is cheaper to build than before, as well as correct.
 - The hole marker still writes a hole, so `[1, , 3]` keeps its gap (D-282).
+
+## D-389
+
+**Async generators await what they yield and return, and a rejected await is thrown into the body.** Three shortcuts
+recorded in D-267 were observable: `yield p` handed the consumer the promise itself (`Array.fromAsync` with a mapping
+function multiplied promises into `NaN`), `return p` did too, and a rejected `await` rejected the consumer's promise
+instead of reaching the generator's own `try`/`catch`.
+
+- `yield e` in an async generator lowers to an await of `e` followed by the yield of the settled value
+  (`AsyncGeneratorYield`); `return e` to an await of `e` followed by the return. Both awaits are ordinary suspensions,
+  so a rejection is thrown at that point in the body.
+- The await-resume callback flags a rejection with `GEN_THROW`, exactly as an async function's does (D-293), and drives
+  on: the resume point raises it, and only an uncaught one rejects the result promise.
+- Still a shortcut: `throw()` on a suspended generator does not resume a `catch`, as for sync generators.

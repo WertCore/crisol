@@ -1864,6 +1864,33 @@ fn the_iterator_prototype_is_tagged() {
     );
 }
 
+/// An async generator awaits what it yields and returns, and a rejected await is thrown into its body
+/// where its own `try` catches it (D-389).
+#[test]
+fn async_generators_await_yields_returns_and_rejections() {
+    check(
+        "async-generator-awaits",
+        "var out = []; \
+         async function* a() { try { await Promise.reject(new Error('r1')); } catch (e) { yield 'c1 ' + e.message; } } \
+         async function* b() { try { yield Promise.reject(new Error('r2')); } catch (e) { yield 'c2 ' + e.message; } } \
+         async function* c() { try { return Promise.reject(new Error('r3')); } catch (e) { yield 'c3 ' + e.message; } } \
+         async function* d() { yield Promise.resolve(5); return Promise.resolve(9); } \
+         async function* e() { await Promise.reject(new Error('r5')); } \
+         (async function () { \
+           for (const gen of [a, b, c]) { for await (const v of gen()) out.push(v); } \
+           const it = d(); let r = await it.next(); out.push(typeof r.value + ':' + r.value); \
+           r = await it.next(); out.push(r.value + ':' + r.done); \
+           try { await e().next(); out.push('no'); } catch (x) { out.push('rejected ' + x.message); } \
+           const m = await Array.fromAsync({ [Symbol.asyncIterator]: async function* () { \
+             for (let i = 0; i < 4; i++) yield Promise.resolve(i * 2); } }, (v, i) => v * i); \
+           out.push(m.join('+')); \
+           print(out.join()); \
+         })(); \
+         return 0;",
+        "c1 r1,c2 r2,c3 r3,number:5,9:true,rejected r5,0+2+8+18\n0",
+    );
+}
+
 /// `Promise.allKeyed`/`allSettledKeyed` settle to a null-prototype object over the input's own
 /// enumerable keys (symbols included), and reject for a non-object.
 #[test]
