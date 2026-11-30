@@ -33207,7 +33207,7 @@ pub extern "C" fn crisol_array_extend(array: u64, value: u64, spread: u64) -> u6
 ///
 /// **An ordinary object, not an array**: it inherits from `Object.prototype`, so
 /// `Array.isArray(arguments)` is `false` and `Object.prototype.toString` reads
-/// `[object Arguments]` (from the [`ARGUMENTS_BRAND`] stand-in for `[[ParameterMap]]`). Its own
+/// `[object Arguments]` (from the `ARGUMENTS_BRAND` stand-in for `[[ParameterMap]]`). Its own
 /// properties are each argument under its index (writable, enumerable, configurable), a
 /// `length` that does not follow later index writes (writable, configurable, not enumerable),
 /// `Symbol.iterator` = `%Array.prototype.values%`, and `callee`: the function itself for a

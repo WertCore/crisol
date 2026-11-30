@@ -8,12 +8,12 @@
 //! # What makes it the same as ahead-of-time code
 //!
 //! - **The runtime symbols are this binary's.** Generated code calls `crisol_*` helpers by name; a
-//!   linker resolves those for the program, and here [`runtime_symbols`] does — a table of every
+//!   linker resolves those for the program, and here `runtime_symbols` does — a table of every
 //!   name the backend can emit ([`crisol_codegen::runtime_symbols`]) against the address of the
 //!   function in this crate, checked before the first compile so a missing entry is a refusal
 //!   rather than a call to address zero.
 //! - **Its safepoints are registered with the collector.** Every row the backend reports is entered
-//!   into [`ROWS`] in the `StackMapRow` form the program's own table uses (function address, offset
+//!   into `ROWS` in the `StackMapRow` form the program's own table uses (function address, offset
 //!   of the safepoint, SP-relative slot offset, frame span — D-371), and `compiled_roots` consults
 //!   it alongside the program's table. The JIT keeps frame pointers on, so the frame walk passes
 //!   through run-time frames rather than stopping at them.
@@ -128,7 +128,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
     ]
 }
 
-/// The names generated code calls that [`runtime_symbols`] has no address for — empty unless the
+/// The names generated code calls that `runtime_symbols` has no address for — empty unless the
 /// backend grew a helper this table was not told about.
 #[must_use]
 pub fn missing_symbols() -> Vec<&'static str> {
