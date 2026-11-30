@@ -528,6 +528,11 @@ bb0:  ; entry
     v2: unknown = load $1
     v3: unknown = load $2
     v4: bool = == v2, v3  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb1, bb2
+bb1:
+    return v4
+bb2:
     store $3, v4
     return
 }
@@ -545,6 +550,11 @@ bb0:  ; entry
     v2: unknown = load $1
     v3: unknown = load $2
     v4: bool = != v2, v3  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb1, bb2
+bb1:
+    return v4
+bb2:
     store $3, v4
     return
 }
