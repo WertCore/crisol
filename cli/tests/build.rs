@@ -1891,6 +1891,23 @@ fn async_generators_await_yields_returns_and_rejections() {
     );
 }
 
+/// A reviver gets `{ source }` for a primitive parsing put there, and loses it once the value was
+/// replaced (`JSON.parse` source text access, D-390).
+#[test]
+fn json_revivers_see_the_source_text() {
+    check(
+        "json-reviver-source",
+        "var log = []; \
+         JSON.parse('[1.0, -0, \"s\", [], {\"q\": 1e3}]', function (k, v, c) { \
+           log.push(k + '=' + ('source' in c ? c.source : '-')); return v; }); \
+         var log2 = []; \
+         JSON.parse('[1,[]]', function (k, v, c) { log2.push(k + '=' + c.source); \
+           if (v === 1) this[1].push('x'); return this[k]; }); \
+         return log.join() + ' ' + log2.join();",
+        "0=1.0,1=-0,2=\"s\",3=-,q=1e3,4=-,=- 0=1,0=undefined,1=undefined,=undefined",
+    );
+}
+
 /// `Promise.allKeyed`/`allSettledKeyed` settle to a null-prototype object over the input's own
 /// enumerable keys (symbols included), and reject for a non-object.
 #[test]

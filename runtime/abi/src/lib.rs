@@ -19078,6 +19078,23 @@ extern "C" fn object_keys(
     })
 }
 
+/// `EnumerableOwnProperties(object, key)` as names, with every abrupt completion kept: a proxy's
+/// throwing `ownKeys` or `getOwnPropertyDescriptor` trap propagates instead of reading as no keys.
+fn enumerable_key_names(object: u64) -> Result<Vec<String>, u64> {
+    with_rooted(&[object], || {
+        with_holder(|holder| {
+            let keys = own_property_keys(object, holder)?;
+            let mut names = Vec::new();
+            for key in keys.iter().filter(|key| !key.is_symbol()) {
+                if get_own_property(object, key, holder)?.is_some_and(|found| found.enumerable()) {
+                    names.push(key.as_str().to_owned());
+                }
+            }
+            Ok(names)
+        })
+    })
+}
+
 /// The own property names a `for-in` or `Object.keys` would see.
 fn enumerable_keys(object: u64) -> Vec<String> {
     let Some(handle) = handle_of(object) else {
@@ -32301,18 +32318,84 @@ fn from_json(json: &crisol_builtins::Json) -> u64 {
     }
 }
 
-/// `JSON.parse`.
+/// A JSON parse record (`JSON.parse` source text access, D-390): the value parsing made at one
+/// position, its source text when it is a primitive, and the records of its elements or entries.
+/// The reviver walk hands a primitive's source to the reviver only while the holder still has the
+/// value parsing put there.
+struct ParseRecord {
+    value: u64,
+    source: Option<String>,
+    elements: Vec<ParseRecord>,
+    entries: Vec<(String, ParseRecord)>,
+}
+
+impl ParseRecord {
+    /// Pairs the freshly parsed `value` with its [`crisol_builtins::Source`], position by position.
+    fn of(value: u64, source: &crisol_builtins::Source, values: &mut Vec<u64>) -> Self {
+        values.push(value);
+        let mut record = Self {
+            value,
+            source: None,
+            elements: Vec::new(),
+            entries: Vec::new(),
+        };
+        match source {
+            crisol_builtins::Source::Primitive(text) => record.source = Some(text.clone()),
+            crisol_builtins::Source::Array(items) => {
+                if let Some((array, _)) = elements_of(value) {
+                    record.elements = items
+                        .iter()
+                        .enumerate()
+                        .map(|(index, item)| Self::of(element_at(array, index), item, values))
+                        .collect();
+                }
+            }
+            crisol_builtins::Source::Object(entries) => {
+                record.entries = entries
+                    .iter()
+                    .map(|(key, item)| {
+                        (key.clone(), Self::of(property_of(value, key), item, values))
+                    })
+                    .collect();
+            }
+        }
+        record
+    }
+
+    /// `SameValue(record.[[Value]], value)`: identity for objects, content for strings, the exact
+    /// number (`-0` is not `0`).
+    fn matches(&self, value: u64) -> bool {
+        let (left, right) = (Value::from_bits(self.value), Value::from_bits(value));
+        match (left.as_number(), right.as_number()) {
+            (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
+            (None, None) if left.kind() == crisol_value::Kind::String => {
+                right.kind() == crisol_value::Kind::String
+                    && text_of(self.value)
+                        .zip(text_of(value))
+                        .is_some_and(|(a, b)| a == b)
+            }
+            (None, None) => self.value == value,
+            _ => false,
+        }
+    }
+}
+
 /// `InternalizeJSONProperty` — the `JSON.parse` reviver walk (D-333). `holder[key]` is revived bottom-up:
 /// each nested element first (an array by index, an object by its own enumerable keys, each snapshotted
 /// before the walk), then `reviver.call(holder, key, value)`, whose result replaces the property — or
 /// deletes it when `undefined`. It runs on the freshly parsed tree, which holds only plain data properties.
-fn internalize_json(holder: u64, key: u64, reviver: u64) -> u64 {
+///
+/// `record` is this position's parse record; it applies only while the holder still has the value
+/// parsing put there (D-390). Then a primitive's reviver call gets `{ source }` with its text, and
+/// the children are matched to their own records; once the value was replaced, nothing below it is.
+fn internalize_json(holder: u64, key: u64, reviver: u64, record: Option<&ParseRecord>) -> u64 {
     let value = with_rooted(&[holder, key, reviver], || {
         crisol_computed_load(holder, key)
     });
     if Value::from_bits(value).is_exception() {
         return value;
     }
+    let record = record.filter(|record| record.matches(value));
     if Value::from_bits(value).kind() == crisol_value::Kind::Object {
         // `IsArray` (a revoked proxy throws), then the keys to visit: an array's indices up to
         // `LengthOfArrayLike` (a throwing `length` propagates), or its own enumerable names.
@@ -32325,12 +32408,28 @@ fn internalize_json(holder: u64, key: u64, reviver: u64) -> u64 {
                         Err(thrown) => return thrown,
                     }
                 }
-                Ok(false) => with_rooted(&[holder, key, reviver, value], || enumerable_keys(value)),
+                Ok(false) => match with_rooted(&[holder, key, reviver, value], || {
+                    enumerable_key_names(value)
+                }) {
+                    Ok(names) => names,
+                    Err(thrown) => return thrown,
+                },
             };
-        for name in names {
+        for (index, name) in names.into_iter().enumerate() {
+            let child = record.and_then(|record| {
+                if record.entries.is_empty() {
+                    record.elements.get(index)
+                } else {
+                    record
+                        .entries
+                        .iter()
+                        .find(|(entry, _)| *entry == name)
+                        .map(|(_, child)| child)
+                }
+            });
             let element = with_rooted(&[holder, key, reviver, value], || new_string(&name));
             let revived = with_rooted(&[holder, key, reviver, value, element], || {
-                internalize_json(value, element, reviver)
+                internalize_json(value, element, reviver, child)
             });
             if Value::from_bits(revived).is_exception() {
                 return revived;
@@ -32354,8 +32453,21 @@ fn internalize_json(holder: u64, key: u64, reviver: u64) -> u64 {
             }
         }
     }
-    with_rooted(&[holder, key, reviver, value], || {
-        call_value(reviver, holder, &[key, value])
+    // The context: `{ source }` for a primitive parsing put here, `{}` otherwise.
+    let context = with_rooted(&[holder, key, reviver, value], || {
+        let context = crisol_create_object();
+        if let Some(source) = record.and_then(|record| record.source.as_deref())
+            && Value::from_bits(value).kind() != crisol_value::Kind::Object
+        {
+            let text = with_rooted(&[context], || new_string(source));
+            if let Some(handle) = handle_of(context) {
+                with_runtime(|runtime| runtime.define(handle, "source", Value::from_bits(text)));
+            }
+        }
+        context
+    });
+    with_rooted(&[holder, key, reviver, value, context], || {
+        call_value(reviver, holder, &[key, value, context])
     })
 }
 
@@ -32388,6 +32500,15 @@ extern "C" fn json_parse(
     if !is_callable(reviver) {
         return parsed;
     }
+    // The parse records are built only for a reviver (D-390); every value they hold stays rooted for
+    // the walk, so a string the reviver detaches can still be compared.
+    let Ok(sources) = crisol_builtins::sources(&text) else {
+        return parsed;
+    };
+    let mut held = vec![parsed, reviver];
+    let record = with_rooted(&[parsed, reviver], || {
+        ParseRecord::of(parsed, &sources, &mut held)
+    });
     // **A reviver walks the result from a synthetic root whose `""` names it** (D-333), which is what
     // gives the top-level value a holder and a key to be handed to the reviver like every other.
     with_rooted(&[parsed, reviver], || {
@@ -32398,7 +32519,9 @@ extern "C" fn json_parse(
         }
         let empty = with_rooted(&[parsed, reviver, root], || new_string(""));
         with_rooted(&[parsed, reviver, root, empty], || {
-            internalize_json(root, empty, reviver)
+            with_rooted(&held, || {
+                internalize_json(root, empty, reviver, Some(&record))
+            })
         })
     })
 }

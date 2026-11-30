@@ -9920,3 +9920,16 @@ instead of reaching the generator's own `try`/`catch`.
 - The await-resume callback flags a rejection with `GEN_THROW`, exactly as an async function's does (D-293), and drives
   on: the resume point raises it, and only an uncaught one rejects the result promise.
 - Still a shortcut: `throw()` on a suspended generator does not resume a `catch`, as for sync generators.
+
+## D-390
+
+**A `JSON.parse` reviver is handed `{ source }`** (JSON.parse source text access): the third argument, a fresh object
+whose `source` is the exact text of a primitive (`1.0`, `-0`, `"s"`), present only while the holder still has the value
+parsing put there. A reviver that replaces or adds a value gets an empty context for it and for everything under it.
+
+- `crisol_builtins::sources` walks the validated text once more and returns a `Source` tree shaped like the value; the
+  runtime pairs it with the parsed graph into parse records (value + source + children). Both are built **only when a
+  reviver is passed**, so a plain `JSON.parse` is unchanged in cost.
+- A record applies while `SameValue(record.value, current)`: identity for objects, content for strings, exact bits for
+  numbers (`-0` is not `0`). Every recorded value is rooted for the walk, so a string the reviver detaches can still be
+  compared.
