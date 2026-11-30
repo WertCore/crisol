@@ -1066,6 +1066,8 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         roots.extend(ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(ITERATOR_HELPER_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(REGEXP_STRING_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
+        roots.extend(MAP_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
+        roots.extend(SET_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(ASYNC_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(ASYNC_ITERATOR_HELPER_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(NUMBER_PROTOTYPE.with(std::cell::Cell::get));
@@ -1185,6 +1187,13 @@ thread_local! {
     /// own iterable and reaches the helpers) and carries the one `next` that drives `RegExpExec` a
     /// match at a time.
     static REGEXP_STRING_ITERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    /// `%MapIteratorPrototype%` and `%SetIteratorPrototype%` (D-386) — the prototypes of the live
+    /// iterators `Map.prototype.entries`/`keys`/`values` and their `Set` counterparts return. Each
+    /// inherits `%Iterator.prototype%` and carries its own `next` and `[Symbol.toStringTag]`.
+    static MAP_ITERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    static SET_ITERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
     /// `%AsyncIterator.prototype%` (D-309) — the async counterpart of `%Iterator.prototype%`, where
     /// the async iterator helpers live and that every async generator inherits from.
@@ -3517,7 +3526,28 @@ const SYMBOL_NATIVES: &[(&str, Native)] =
 /// The cost is lookup: this is a scan, where a `HashMap` is not. Correct and linear beats fast
 /// and leaking, and the day it matters the fix is a real hash table in the heap rather than a
 /// Rust one beside it.
+///
+/// **Deletion leaves a tombstone** (D-386): the entry's key (and a map's value) becomes
+/// `Value::EMPTY`, the hole marker no program value can be, and nothing shifts. An index into the
+/// array therefore keeps naming the same entry for as long as the array is the collection's, which
+/// is what lets an iterator — a JavaScript object holding an `(array, index)` pair — stay live
+/// across deletions. Every walker skips `EMPTY` keys. When tombstones outnumber the live entries
+/// the survivors move to a fresh array and the old one records a forward link to it
+/// ([`BACKING_FORWARD`]), which a cursor on the old array follows lazily.
 const COLLECTION_ENTRIES: &str = "__entries";
+/// The internal slot of a collection's backing array that holds its forward link: `undefined`
+/// while the array is the collection's current one, the newer array once it has been compacted or
+/// cleared away (D-386). A cursor at `index` on a forwarded array moves to `stride ×` (the live
+/// entries before `index`) on the newer one — the same next entry, since compaction keeps order.
+///
+/// **A forwarded array keeps only where its live entries were**: its elements are replaced by the
+/// ascending indices those entries had, which is all a cursor needs to find its place, so the old
+/// entries' storage is released the moment the survivors have moved. A `clear` leaves it empty —
+/// no entry survives, so every cursor lands at the start.
+const BACKING_FORWARD: u32 = 0;
+/// The fewest entries (live or tombstoned) a backing array holds before a delete may compact it.
+/// Below this a scan over a few holes is cheaper than an allocation.
+const COMPACT_MIN_ENTRIES: usize = 8;
 /// How many entries a `Map` or `Set` holds, maintained on every mutation rather than counted on
 /// every read.
 ///
@@ -3573,13 +3603,197 @@ fn require_set(this_value: u64) -> Option<u64> {
     }
 }
 
-/// Records how many entries a collection now holds.
-fn set_collection_size(collection: u64, entries: usize, stride: usize) {
+/// Records how many live entries a collection now holds.
+fn set_collection_size(collection: u64, count: usize) {
     if let Some(handle) = handle_of(collection) {
         #[expect(clippy::cast_precision_loss, reason = "a count of heap entries")]
-        let size = (entries / stride) as f64;
+        let size = count as f64;
         with_runtime(|runtime| runtime.define_hidden(handle, COLLECTION_SIZE, Value::number(size)));
     }
+}
+
+/// How many live entries a collection holds — its `[[Size]]`, which tombstones do not count.
+fn collection_count(collection: u64) -> usize {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a count this code wrote, always a non-negative whole number"
+    )]
+    own_property(collection, COLLECTION_SIZE)
+        .and_then(|(_, value)| value.as_number())
+        .map_or(0, |count| count as usize)
+}
+
+/// A fresh backing array holding `elements`, with its forward slot empty (D-386).
+///
+/// Returned unrooted, like [`array_of_values`]: the caller stores it before allocating again. Any
+/// heap values in `elements` must be reachable from elsewhere across this allocation.
+fn new_backing_array(elements: Vec<Value>) -> u64 {
+    with_runtime(|runtime| {
+        let shape = runtime.shapes.borrow().root();
+        let scope = runtime.heap.scope();
+        let array = scope.alloc_with_internals(shape, 0, 1);
+        runtime.heap.replace_elements(array.handle(), elements);
+        if let Some(prototype) = ARRAY_PROTOTYPE.with(std::cell::Cell::get) {
+            runtime.heap.set_prototype(array.handle(), Some(prototype));
+        }
+        array.to_value().to_bits()
+    })
+}
+
+/// Runs `body` over a backing array's raw elements, tombstones (`EMPTY`) included.
+fn scan_entries<R>(array: GcRef, body: impl FnOnce(&[Value]) -> R) -> Option<R> {
+    with_runtime(|runtime| runtime.heap.with_elements(array, body))
+}
+
+/// The newer array a backing array was forwarded to, if it has been (D-386).
+fn forwarded_to(array: GcRef) -> Option<GcRef> {
+    with_runtime(|runtime| runtime.heap.internal(array, BACKING_FORWARD))
+        .and_then(Value::as_address)
+        .map(GcRef::from_address)
+}
+
+/// Moves a cursor off forwarded arrays onto the collection's current one: at each hop the index
+/// becomes `stride ×` the number of live entries before it, which is where the same next entry
+/// sits after compaction (and zero after a `clear`, whose old array is emptied). A forwarded array
+/// holds the ascending indices of its live entries ([`BACKING_FORWARD`]), so the count is a binary
+/// search.
+fn follow_forward(mut array: GcRef, mut index: usize, stride: usize) -> (GcRef, usize) {
+    while let Some(newer) = forwarded_to(array) {
+        #[expect(clippy::cast_precision_loss, reason = "an index into a backing array")]
+        let at = index as f64;
+        let live = scan_entries(array, |positions| {
+            positions.partition_point(|position| position.as_number().is_some_and(|p| p < at))
+        })
+        .unwrap_or(0);
+        index = live * stride;
+        array = newer;
+    }
+    (array, index)
+}
+
+/// The first live entry at or after `from`: its index, key and value (a set's value is its key).
+fn next_live_entry(array: GcRef, from: usize, stride: usize) -> Option<(usize, u64, u64)> {
+    scan_entries(array, |elements| {
+        let mut index = from;
+        while index < elements.len() {
+            let key = elements[index];
+            if !key.is_empty() {
+                let value = if stride == 2 {
+                    elements.get(index + 1).copied().unwrap_or(Value::UNDEFINED)
+                } else {
+                    key
+                };
+                return Some((index, key.to_bits(), value.to_bits()));
+            }
+            index += stride;
+        }
+        None
+    })
+    .flatten()
+}
+
+/// Appends a `stride`-wide entry to a collection's current backing array and counts it.
+fn append_entry(collection: u64, array: GcRef, length: usize, key: u64, value: u64, stride: usize) {
+    with_runtime(|runtime| {
+        runtime
+            .heap
+            .set_element(array, length, Value::from_bits(key));
+        if stride == 2 {
+            runtime
+                .heap
+                .set_element(array, length + 1, Value::from_bits(value));
+        }
+    });
+    set_collection_size(collection, collection_count(collection) + 1);
+}
+
+/// Visits a collection's live entries in order, each as `(key, value)`, following deletions,
+/// additions, compaction and `clear` made by `visit` itself — the walk `forEach` and the set
+/// methods specify. `visit` answers `Ok(true)` to stop early.
+///
+/// **A cursor on the Rust stack, not a registry** (D-386): the walk holds `(array, index)` and
+/// re-resolves it through [`follow_forward`] before every step, so whatever the callback did, the
+/// next entry is the one the specification's index into `[[MapData]]` would reach. The array is
+/// rooted across each callback because compaction may leave this walk its only holder.
+fn walk_collection_live(
+    collection: u64,
+    stride: usize,
+    mut visit: impl FnMut(u64, u64) -> Result<bool, u64>,
+) -> Result<bool, u64> {
+    let Some((mut array, _)) = entries_of(collection) else {
+        return Ok(false);
+    };
+    let mut index = 0;
+    loop {
+        (array, index) = follow_forward(array, index, stride);
+        let Some((at, key, value)) = next_live_entry(array, index, stride) else {
+            return Ok(false);
+        };
+        index = at + stride;
+        let held = array.to_value().to_bits();
+        if with_rooted(&[held, key, value], || visit(key, value))? {
+            return Ok(true);
+        }
+    }
+}
+
+/// Tombstones the entry at `at` and, when the holes now outnumber the live entries, compacts.
+fn remove_entry(collection: u64, array: GcRef, at: usize, stride: usize) {
+    let length = with_runtime(|runtime| {
+        runtime.heap.set_element(array, at, Value::EMPTY);
+        if stride == 2 {
+            runtime.heap.set_element(array, at + 1, Value::EMPTY);
+        }
+        runtime.heap.element_count(array).unwrap_or(0)
+    });
+    let live = collection_count(collection).saturating_sub(1);
+    set_collection_size(collection, live);
+    let entries = length / stride;
+    if entries >= COMPACT_MIN_ENTRIES && entries - live > live {
+        compact_entries(collection, array, stride);
+    }
+}
+
+/// Moves a collection's live entries into a fresh backing array and forwards the old one to it.
+///
+/// The old array is then cut down to the indices its live entries had — all a cursor still on it
+/// needs to find its place in the new one — so the entries' storage goes at once, and what remains
+/// lives exactly as long as some iterator or walk holds it.
+fn compact_entries(collection: u64, old: GcRef, stride: usize) {
+    let Some((survivors, positions)) = scan_entries(old, |elements| {
+        let mut survivors = Vec::new();
+        let mut positions = Vec::new();
+        for (entry, slots) in elements.chunks(stride).enumerate() {
+            if !slots[0].is_empty() {
+                survivors.extend_from_slice(slots);
+                #[expect(clippy::cast_precision_loss, reason = "an index into a backing array")]
+                positions.push(Value::number((entry * stride) as f64));
+            }
+        }
+        (survivors, positions)
+    }) else {
+        return;
+    };
+    // The survivors stay reachable through `collection` → `old` across the allocation.
+    with_rooted(&[collection], || {
+        let fresh = new_backing_array(survivors);
+        install_backing_array(collection, old, fresh);
+    });
+    with_runtime(|runtime| runtime.heap.replace_elements(old, positions));
+}
+
+/// Points `collection` at `fresh` and forwards `old` to it. Allocates nothing, so `fresh` needs
+/// no rooting between its allocation and this.
+fn install_backing_array(collection: u64, old: GcRef, fresh: u64) {
+    with_runtime(|runtime| {
+        runtime
+            .heap
+            .set_internal(old, BACKING_FORWARD, Value::from_bits(fresh));
+        if let Some(handle) = handle_of(collection) {
+            runtime.define_hidden(handle, COLLECTION_ENTRIES, Value::from_bits(fresh));
+        }
+    });
 }
 
 /// The receiver a native constructor should initialize in place, if it was reached through
@@ -3609,7 +3823,7 @@ fn new_collection_into(target: Option<u64>, prototype: Option<GcRef>, is_set: bo
             return;
         };
         // Stored before the size is written, so nothing is unrooted across an allocation.
-        let entries = array_of_values(&[]);
+        let entries = new_backing_array(Vec::new());
         with_runtime(|runtime| {
             runtime.define_hidden(handle, COLLECTION_ENTRIES, Value::from_bits(entries));
             runtime.define_hidden(handle, COLLECTION_SIZE, Value::number(0.0));
@@ -3743,6 +3957,14 @@ fn open_iterator(iterable: u64) -> Result<(u64, u64), u64> {
 fn step_cached_iterator(iterator: u64, next: u64) -> Result<Option<u64>, u64> {
     if !is_callable(next) {
         return Err(raise("an iterator needs a `next` method", "TypeError"));
+    }
+    // A Map or Set iterator with its built-in `next` is stepped in place (D-386): the result object
+    // that call would make is fresh and ordinary, so reading its `done` and `value` back is
+    // unobservable, and skipping it saves an allocation and two lookups per step.
+    if let Some((handle, kind)) = native_collection_next(iterator, next) {
+        return Ok(with_rooted(&[iterator], || {
+            collection_iterator_item(handle, kind)
+        }));
     }
     with_rooted(&[iterator, next], || {
         let outcome = call_value(next, iterator, &[]);
@@ -3890,8 +4112,9 @@ fn new_weak_collection(target: Option<u64>, prototype: Option<GcRef>, brand: &st
     object
 }
 
-/// Removes the `stride`-wide entry at `at`, closing the gap so insertion order survives — the
-/// [`remove_entry`] a weak collection needs, without the `size` write it does not.
+/// Removes the `stride`-wide entry at `at`, closing the gap so insertion order survives. A weak
+/// collection is never iterated, so nothing holds an index into its array and it can shift
+/// rather than tombstone as [`remove_entry`] does (D-386); it has no `size` to write either.
 fn weak_remove_entry(array: GcRef, length: usize, at: usize, stride: usize) {
     with_runtime(|runtime| {
         for index in at..length - stride {
@@ -8287,6 +8510,8 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("AsyncIterator.prototype", "flatMap", 1),
     ("Async Iterator Helper", "next", 0),
     ("Async Iterator Helper", "return", 0),
+    ("Map Iterator", "next", 0),
+    ("Set Iterator", "next", 0),
 ];
 
 /// The arity the specification gives `owner.name`, if it gives one.
@@ -8331,7 +8556,14 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     error_stack_get,
     error_stack_set,
     throw_type_error_call,
+    map_iterator_next,
+    set_iterator_next,
 ];
+
+/// The indices within [`ANONYMOUS_NATIVES`] of `%MapIteratorPrototype%.next` and
+/// `%SetIteratorPrototype%.next` (D-386), installed by hand on their prototypes.
+const MAP_ITERATOR_NEXT: usize = 28;
+const SET_ITERATOR_NEXT: usize = 29;
 
 /// The index within [`ANONYMOUS_NATIVES`] of `get Symbol.prototype.description`.
 const SYMBOL_DESCRIPTION_GET: usize = 24;
@@ -10583,48 +10815,200 @@ extern "C" fn iterator_self(
     this_value
 }
 
-/// A snapshot iterator over a Map or Set — its keys, values, or `[key, value]` entries.
+/// What internal slot zero holds on a Map or Set iterator (D-386).
 ///
-/// **A snapshot, not a live view.** The specification iterates lazily, so a deletion made
-/// during the loop is observed; this materialises the contents once into an array and hands
-/// back an ordinary array iterator over it. Every ordinary use — `for (x of m)`, `[...m]`,
-/// `Array.from(m.keys())` — sees the same result; only a program that mutates the collection
-/// *while* iterating it can tell the difference (D-232). Reusing the array iterator is why this
-/// needs no new prototype or dispatch entry.
+/// `false` because every other occupant of that slot is something else: a function's index is a
+/// number, a proxy's marker `null`, a promise's `true`, and a backing array's forward link
+/// `undefined` or an object. So the brand check `next` makes is one slot read and one compare.
+const COLLECTION_ITERATOR_MARKER: Value = Value::FALSE;
+/// The iterator's backing array, or `undefined` once it has finished.
+const CI_ARRAY_SLOT: u32 = 1;
+/// The index of the next entry to look at in that array.
+const CI_INDEX_SLOT: u32 = 2;
+/// What it yields: `0` keys, `1` values, `2` entries, plus [`CI_SET`] for a Set iterator.
+const CI_KIND_SLOT: u32 = 3;
+/// How many internal slots a collection iterator has.
+const CI_SLOTS: usize = 4;
+/// The bit of a collection iterator's kind that marks it a Set iterator.
+const CI_SET: u8 = 4;
+
+/// A live iterator over a Map or Set — its keys, values, or `[key, value]` entries (D-386).
+///
+/// **Live, as the specification's is**, replacing the snapshot D-232 took. The iterator is an
+/// ordinary object inheriting `%MapIteratorPrototype%`/`%SetIteratorPrototype%` whose internal
+/// slots hold the collection's backing array and an index into it. Deletion tombstones rather
+/// than shifts, so the index keeps naming the same entry; compaction and `clear` forward the old
+/// array, and the iterator follows on its next step. Entries added later are appended and seen;
+/// deleted ones are skipped. Nothing is copied, and nothing is registered anywhere.
 ///
 /// `want`: 0 keys, 1 values, 2 entries.
 fn collection_iterator(this_value: u64, is_map: bool, want: u8) -> u64 {
-    let Some((array, length)) = entries_of(this_value) else {
-        return new_array_iterator(crisol_create_array(0), 1.0);
-    };
-    let stride = if is_map { 2 } else { 1 };
+    // A brand-checked collection always has a backing array; `undefined` is an exhausted iterator.
+    let array = entries_of(this_value).map_or(Value::UNDEFINED, |(array, _)| array.to_value());
+    let kind = want | if is_map { 0 } else { CI_SET };
+    // The array stays reachable through the rooted collection across the allocation.
     with_rooted(&[this_value], || {
-        let mut items: Vec<u64> = Vec::new();
-        let mut index = 0;
-        while index < length {
-            let key = element_at(array, index);
-            let value = if is_map {
-                element_at(array, index + 1)
+        with_runtime(|runtime| {
+            let shape = runtime.shapes.borrow().root();
+            let scope = runtime.heap.scope();
+            let iterator = scope.alloc_with_internals(shape, 0, CI_SLOTS);
+            let handle = iterator.handle();
+            runtime
+                .heap
+                .set_internal(handle, 0, COLLECTION_ITERATOR_MARKER);
+            runtime.heap.set_internal(handle, CI_ARRAY_SLOT, array);
+            runtime
+                .heap
+                .set_internal(handle, CI_INDEX_SLOT, Value::number(0.0));
+            runtime
+                .heap
+                .set_internal(handle, CI_KIND_SLOT, Value::number(f64::from(kind)));
+            let prototype = if is_map {
+                MAP_ITERATOR_PROTOTYPE.with(std::cell::Cell::get)
             } else {
-                key
+                SET_ITERATOR_PROTOTYPE.with(std::cell::Cell::get)
             };
-            let item = match want {
-                0 => key,
-                1 => value,
-                // An entry is its own two-element array, which allocates — so the items
-                // gathered so far, and the key and value, stay rooted across the build.
-                _ => with_rooted(&items, || {
-                    with_rooted(&[key, value], || array_of_values(&[key, value]))
-                }),
-            };
-            items.push(item);
-            index += stride;
-        }
-        // The array iterator walks a real array's *values*, so a keys/values/entries snapshot
-        // is always read with kind 1.
-        let snapshot = with_rooted(&items, || array_of_values(&items));
-        with_rooted(&[snapshot], || new_array_iterator(snapshot, 1.0))
+            if let Some(prototype) = prototype {
+                runtime.heap.set_prototype(handle, Some(prototype));
+            }
+            iterator.to_value().to_bits()
+        })
     })
+}
+
+/// The handle and kind of a Map or Set iterator, or `None` for any other value.
+fn collection_iterator_parts(value: u64) -> Option<(GcRef, u8)> {
+    if Value::from_bits(value).kind() != crisol_value::Kind::Object {
+        return None;
+    }
+    let handle = handle_of(value)?;
+    with_runtime(|runtime| {
+        if runtime.heap.internal(handle, 0)? != COLLECTION_ITERATOR_MARKER {
+            return None;
+        }
+        let kind = runtime.heap.internal(handle, CI_KIND_SLOT)?.as_number()?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a kind this code wrote, always a small whole number"
+        )]
+        let kind = kind as u8;
+        Some((handle, kind))
+    })
+}
+
+/// Steps a Map or Set iterator to its next live entry, answering its key and value.
+///
+/// **`None` once exhausted, and for ever after**: the array slot is cleared, as the specification
+/// sets `[[IteratedObject]]` to `undefined`, so an entry added later is not seen and the arrays the
+/// iterator held can be collected.
+fn collection_iterator_advance(handle: GcRef, kind: u8) -> Option<(u64, u64)> {
+    let stride = if kind & CI_SET == 0 { 2 } else { 1 };
+    let (array, index) = with_runtime(|runtime| {
+        let array = runtime
+            .heap
+            .internal(handle, CI_ARRAY_SLOT)?
+            .as_address()
+            .map(GcRef::from_address)?;
+        let index = runtime.heap.internal(handle, CI_INDEX_SLOT)?.as_number()?;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "an index this code wrote, always a non-negative whole number"
+        )]
+        let index = index as usize;
+        Some((array, index))
+    })?;
+    let (array, index) = follow_forward(array, index, stride);
+    let found = next_live_entry(array, index, stride);
+    with_runtime(|runtime| match found {
+        Some((at, _, _)) => {
+            runtime
+                .heap
+                .set_internal(handle, CI_ARRAY_SLOT, array.to_value());
+            #[expect(clippy::cast_precision_loss, reason = "an index into a backing array")]
+            let next = (at + stride) as f64;
+            runtime
+                .heap
+                .set_internal(handle, CI_INDEX_SLOT, Value::number(next));
+        }
+        None => {
+            runtime
+                .heap
+                .set_internal(handle, CI_ARRAY_SLOT, Value::UNDEFINED);
+        }
+    });
+    found.map(|(_, key, value)| (key, value))
+}
+
+/// The next value a Map or Set iterator yields — the key, the value, or a fresh `[key, value]` —
+/// or `None` once it is done.
+fn collection_iterator_item(handle: GcRef, kind: u8) -> Option<u64> {
+    let (key, value) = collection_iterator_advance(handle, kind)?;
+    Some(match kind & !CI_SET {
+        0 => key,
+        1 => value,
+        // Rooted across the pair's allocation: the caller need not hold the iterator, and without
+        // it nothing else may reach the key and value.
+        _ => with_rooted(&[key, value], || array_of_values(&[key, value])),
+    })
+}
+
+/// `%MapIteratorPrototype%.next` and `%SetIteratorPrototype%.next`: `{ value, done }`, after a
+/// brand check that rejects anything but an iterator of the matching kind — a Set iterator handed
+/// to the Map one's `next` is a `TypeError`, as the specification's distinct slots make it.
+fn collection_iterator_next(this_value: u64, set: bool) -> u64 {
+    let Some((handle, kind)) =
+        collection_iterator_parts(this_value).filter(|(_, kind)| (kind & CI_SET != 0) == set)
+    else {
+        return raise(
+            if set {
+                "this is not a Set Iterator"
+            } else {
+                "this is not a Map Iterator"
+            },
+            "TypeError",
+        );
+    };
+    match collection_iterator_item(handle, kind) {
+        Some(item) => iterator_result(item, false),
+        None => iterator_result(Value::UNDEFINED.to_bits(), true),
+    }
+}
+
+/// `%MapIteratorPrototype%.next()`.
+extern "C" fn map_iterator_next(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    collection_iterator_next(this_value, false)
+}
+
+/// `%SetIteratorPrototype%.next()`.
+extern "C" fn set_iterator_next(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    collection_iterator_next(this_value, true)
+}
+
+/// The handle and kind of `iterator` when `next` is the built-in `next` of its kind — the one case
+/// in which stepping it here, without calling `next` or reading a result object, is unobservable.
+fn native_collection_next(iterator: u64, next: u64) -> Option<(GcRef, u8)> {
+    let (handle, kind) = collection_iterator_parts(iterator)?;
+    let native: Native = if kind & CI_SET == 0 {
+        map_iterator_next
+    } else {
+        set_iterator_next
+    };
+    (is_native_function(next) && std::ptr::eq(crisol_closure_code(next), native as *const u8))
+        .then_some((handle, kind))
 }
 
 /// `Map.prototype.keys`.
@@ -10771,11 +11155,47 @@ extern "C" fn set_size_getter(
     collection_size(this_value)
 }
 
-/// Where `key` sits in the backing array, stepping by `stride`.
+/// Where `key` sits in the backing array, stepping by `stride` — never at a tombstone (D-386).
+///
+/// **One heap borrow for the whole scan.** SameValueZero needs the heap only to read a string's
+/// text, so a non-string key compares bits (or numbers) straight off the element slice, and a
+/// string key reads each candidate string's text in place rather than copying both sides out per
+/// element. An `EMPTY` tombstone is never a number, a string, or any key a program can pass.
 fn find_entry(array: GcRef, length: usize, stride: usize, key: u64) -> Option<usize> {
-    (0..length)
-        .step_by(stride)
-        .find(|index| same_value_zero(element_at(array, *index), key))
+    let wanted = Value::from_bits(key);
+    if wanted.is_empty() {
+        return None;
+    }
+    let number = wanted.as_number();
+    let text = text_of(key);
+    with_runtime(|runtime| {
+        runtime.heap.with_elements(array, |elements| {
+            let elements = &elements[..length.min(elements.len())];
+            elements
+                .iter()
+                .step_by(stride)
+                .position(|element| {
+                    if let Some(wanted) = number {
+                        return element.as_number().is_some_and(|held| {
+                            held == wanted || (held.is_nan() && wanted.is_nan())
+                        });
+                    }
+                    if *element == wanted {
+                        return true;
+                    }
+                    match &text {
+                        Some(text) if element.kind() == crisol_value::Kind::String => element
+                            .as_address()
+                            .map(GcRef::from_address)
+                            .and_then(|handle| runtime.heap.with_text(handle, |held| held == text))
+                            .unwrap_or(false),
+                        _ => false,
+                    }
+                })
+                .map(|position| position * stride)
+        })
+    })
+    .flatten()
 }
 
 /// `Map.prototype.get`.
@@ -10821,26 +11241,15 @@ extern "C" fn map_set(
     // SAFETY: as above.
     let value = unsafe { argument(argc, argv, 1) };
 
-    let existing = find_entry(array, length, 2, key);
-    with_runtime(|runtime| match existing {
+    match find_entry(array, length, 2, key) {
         // **An existing key keeps its position.** Insertion order is observable through
         // `forEach`, and re-setting a key does not move it to the end.
-        Some(at) => {
+        Some(at) => with_runtime(|runtime| {
             runtime
                 .heap
                 .set_element(array, at + 1, Value::from_bits(value));
-        }
-        None => {
-            runtime
-                .heap
-                .set_element(array, length, Value::from_bits(key));
-            runtime
-                .heap
-                .set_element(array, length + 1, Value::from_bits(value));
-        }
-    });
-    if existing.is_none() {
-        set_collection_size(this_value, length + 2, 2);
+        }),
+        None => append_entry(this_value, array, length, key, value, 2),
     }
     // Answers the map, so `m.set(a, 1).set(b, 2)` chains.
     this_value
@@ -10865,93 +11274,18 @@ extern "C" fn map_has(
     boolean(find_entry(array, length, 2, key).is_some()).to_bits()
 }
 
-thread_local! {
-    /// The live index of every walk over a collection now on the Rust stack (`forEach`, the set
-    /// methods' `has`-driven loops), keyed by the collection's backing array.
-    static LIVE_CURSORS: RefCell<Vec<(GcRef, usize)>> = const { RefCell::new(Vec::new()) };
-}
-
-/// A walk's position in a collection's backing array that deletions and `clear` keep pointing
-/// at the same next entry.
-///
-/// **Deletion compacts the backing array**, where the specification leaves an `empty` slot, so
-/// an index captured before a callback deleted an earlier entry would skip the entry that slid
-/// into its place. Every removal adjusts the open cursors on that array instead, which is what
-/// lets `forEach` visit an entry deleted and re-added during the walk, as the specification does.
-struct LiveCursor {
-    depth: usize,
-}
-
-impl LiveCursor {
-    fn open(array: GcRef) -> Self {
-        LIVE_CURSORS.with(|cursors| {
-            let mut cursors = cursors.borrow_mut();
-            cursors.push((array, 0));
-            Self {
-                depth: cursors.len() - 1,
-            }
-        })
-    }
-
-    fn get(&self) -> usize {
-        LIVE_CURSORS.with(|cursors| cursors.borrow().get(self.depth).map_or(0, |entry| entry.1))
-    }
-
-    fn advance(&self, by: usize) {
-        LIVE_CURSORS.with(|cursors| {
-            if let Some(entry) = cursors.borrow_mut().get_mut(self.depth) {
-                entry.1 += by;
-            }
-        });
-    }
-}
-
-impl Drop for LiveCursor {
-    fn drop(&mut self) {
-        LIVE_CURSORS.with(|cursors| cursors.borrow_mut().truncate(self.depth));
-    }
-}
-
-/// Moves the open cursors on `array` back over a removed entry at `at`, or to the start for a
-/// `clear` (`at` of `None`).
-fn adjust_live_cursors(array: GcRef, at: Option<usize>, stride: usize) {
-    LIVE_CURSORS.with(|cursors| {
-        for entry in cursors.borrow_mut().iter_mut() {
-            if entry.0 != array {
-                continue;
-            }
-            match at {
-                Some(at) if entry.1 > at => entry.1 -= stride,
-                Some(_) => {}
-                None => entry.1 = 0,
-            }
-        }
-    });
-}
-
 /// Writes `value` under `key` in a map: in place when the key is present, appended otherwise.
 fn map_store(map: u64, key: u64, value: u64) {
     let Some((array, length)) = entries_of(map) else {
         return;
     };
-    let existing = find_entry(array, length, 2, key);
-    with_runtime(|runtime| match existing {
-        Some(at) => {
+    match find_entry(array, length, 2, key) {
+        Some(at) => with_runtime(|runtime| {
             runtime
                 .heap
                 .set_element(array, at + 1, Value::from_bits(value));
-        }
-        None => {
-            runtime
-                .heap
-                .set_element(array, length, Value::from_bits(key));
-            runtime
-                .heap
-                .set_element(array, length + 1, Value::from_bits(value));
-        }
-    });
-    if existing.is_none() {
-        set_collection_size(map, length + 2, 2);
+        }),
+        None => append_entry(map, array, length, key, value, 2),
     }
 }
 
@@ -11015,22 +11349,6 @@ extern "C" fn map_get_or_insert_computed(
     })
 }
 
-/// Removes the entry at `at`, closing the gap so insertion order survives.
-fn remove_entry(collection: u64, array: GcRef, length: usize, at: usize, stride: usize) {
-    adjust_live_cursors(array, Some(at), stride);
-    with_runtime(|runtime| {
-        for index in at..length - stride {
-            let moved = runtime
-                .heap
-                .element(array, index + stride)
-                .unwrap_or(Value::UNDEFINED);
-            runtime.heap.set_element(array, index, moved);
-        }
-        runtime.heap.truncate_elements(array, length - stride);
-    });
-    set_collection_size(collection, length - stride, stride);
-}
-
 /// `Map.prototype.delete`.
 extern "C" fn map_delete(
     _closure: u64,
@@ -11052,7 +11370,7 @@ extern "C" fn map_delete(
         // The two operators are asking different questions.
         return Value::FALSE.to_bits();
     };
-    remove_entry(this_value, array, length, at, 2);
+    remove_entry(this_value, array, at, 2);
     Value::TRUE.to_bits()
 }
 
@@ -11085,11 +11403,22 @@ extern "C" fn set_clear(
 }
 
 /// Empties a Map or Set already brand-checked by the caller.
+///
+/// **Forwarded to a fresh array, the old one emptied** (D-386): a cursor still on the old array
+/// then finds no live entry before its index and lands at the start of the new one, so an iterator
+/// that was part-way through sees exactly the entries added after the `clear`. Emptying the old
+/// array releases everything it held at once. An already-empty array needs neither: every cursor
+/// on it is at its start.
 fn clear_collection(this_value: u64) -> u64 {
-    if let Some((array, _)) = entries_of(this_value) {
-        adjust_live_cursors(array, None, 1);
-        with_runtime(|runtime| runtime.heap.truncate_elements(array, 0));
-        set_collection_size(this_value, 0, 1);
+    if let Some((array, length)) = entries_of(this_value) {
+        if length > 0 {
+            with_rooted(&[this_value], || {
+                let fresh = new_backing_array(Vec::new());
+                with_runtime(|runtime| runtime.heap.truncate_elements(array, 0));
+                install_backing_array(this_value, array, fresh);
+            });
+        }
+        set_collection_size(this_value, 0);
     }
     Value::UNDEFINED.to_bits()
 }
@@ -11108,9 +11437,6 @@ extern "C" fn map_for_each(
     if let Some(thrown) = require_map(this_value) {
         return thrown;
     }
-    let Some((array, _length)) = entries_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let callback = unsafe { argument(argc, argv, 0) };
     // **Checked before a single element is read.** `[1, 2].map(5)` throws
@@ -11125,23 +11451,16 @@ extern "C" fn map_for_each(
     // SAFETY: as above.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
-        let cursor = LiveCursor::open(array);
-        // `length` is re-read rather than captured, and the cursor follows deletions, so a
-        // callback that deletes or adds entries is observed as the specification orders it.
-        loop {
-            let index = cursor.get();
-            if index + 1 >= entries_of(this_value).map_or(0, |(_, len)| len) {
-                break;
-            }
-            let key = element_at(array, index);
-            let value = element_at(array, index + 1);
-            cursor.advance(2);
+        // A live walk, so a callback that deletes or adds entries is observed as the
+        // specification orders it (D-386).
+        walk_collection_live(this_value, 2, |key, value| {
             let outcome = call_value(callback, this_arg, &[value, key, this_value]);
             if Value::from_bits(outcome).is_exception() {
-                return outcome;
+                return Err(outcome);
             }
-        }
-        Value::UNDEFINED.to_bits()
+            Ok(false)
+        })
+        .map_or_else(|thrown| thrown, |_| Value::UNDEFINED.to_bits())
     })
 }
 
@@ -11162,12 +11481,7 @@ extern "C" fn set_add(
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = canonical_key(unsafe { argument(argc, argv, 0) });
     if find_entry(array, length, 1, value).is_none() {
-        with_runtime(|runtime| {
-            runtime
-                .heap
-                .set_element(array, length, Value::from_bits(value));
-        });
-        set_collection_size(this_value, length + 1, 1);
+        append_entry(this_value, array, length, value, value, 1);
     }
     this_value
 }
@@ -11210,7 +11524,7 @@ extern "C" fn set_delete(
     let Some(at) = find_entry(array, length, 1, value) else {
         return Value::FALSE.to_bits();
     };
-    remove_entry(this_value, array, length, at, 1);
+    remove_entry(this_value, array, at, 1);
     Value::TRUE.to_bits()
 }
 
@@ -11327,11 +11641,19 @@ fn canonical_key(value: u64) -> u64 {
     }
 }
 
-/// The elements of a set right now, in order.
+/// The elements of a set right now, in order — its live entries, tombstones skipped.
 fn set_elements(set: u64) -> Vec<u64> {
-    entries_of(set).map_or_else(Vec::new, |(array, length)| {
-        (0..length).map(|index| element_at(array, index)).collect()
-    })
+    entries_of(set)
+        .and_then(|(array, _)| {
+            scan_entries(array, |elements| {
+                elements
+                    .iter()
+                    .filter(|element| !element.is_empty())
+                    .map(|element| element.to_bits())
+                    .collect()
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a set currently holds `value` (`SetDataHas`).
@@ -11339,9 +11661,10 @@ fn set_data_has(set: u64, value: u64) -> bool {
     entries_of(set).is_some_and(|(array, length)| find_entry(array, length, 1, value).is_some())
 }
 
-/// The current number of elements of a set.
+/// The current number of elements of a set — its `[[Size]]`, not its backing array's length,
+/// which counts tombstones too.
 fn set_data_size(set: u64) -> usize {
-    entries_of(set).map_or(0, |(_, length)| length)
+    collection_count(set)
 }
 
 /// [`set_data_size`] as a number, to compare against a set-like's `size`.
@@ -11351,25 +11674,11 @@ fn set_data_count(set: u64) -> f64 {
     count
 }
 
-/// Visits a set's elements by live index, re-reading its length after every callback, as the
-/// set methods' `has`-driven loops do — so elements a callback adds are visited too. `visit`
-/// answers `Ok(true)` to stop early.
+/// Visits a set's elements live, as the set methods' `has`-driven loops do — so elements a
+/// callback adds are visited too and ones it deletes are not. `visit` answers `Ok(true)` to stop
+/// early.
 fn walk_set_live(set: u64, mut visit: impl FnMut(u64) -> Result<bool, u64>) -> Result<bool, u64> {
-    let Some((array, _)) = entries_of(set) else {
-        return Ok(false);
-    };
-    let cursor = LiveCursor::open(array);
-    loop {
-        let index = cursor.get();
-        if index >= set_data_size(set) {
-            return Ok(false);
-        }
-        let element = element_at(array, index);
-        cursor.advance(1);
-        if visit(element)? {
-            return Ok(true);
-        }
-    }
+    walk_collection_live(set, 1, |element, _| visit(element))
 }
 
 /// Drains a set-like's `keys()` iterator. `visit` answers `true` to stop early, which closes the
@@ -11432,7 +11741,7 @@ fn build_set(values: &[u64]) -> u64 {
                         length += 1;
                     }
                 }
-                set_collection_size(result, length, 1);
+                set_collection_size(result, length);
             }
         });
         result
@@ -11648,9 +11957,6 @@ extern "C" fn set_for_each(
     if let Some(thrown) = require_set(this_value) {
         return thrown;
     }
-    let Some((array, _)) = entries_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let callback = unsafe { argument(argc, argv, 0) };
     // **Checked before a single element is read.** `[1, 2].map(5)` throws
@@ -11665,20 +11971,14 @@ extern "C" fn set_for_each(
     // SAFETY: as above.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
-        let cursor = LiveCursor::open(array);
-        loop {
-            let index = cursor.get();
-            if index >= entries_of(this_value).map_or(0, |(_, len)| len) {
-                break;
-            }
-            let value = element_at(array, index);
-            cursor.advance(1);
+        walk_set_live(this_value, |value| {
             let outcome = call_value(callback, this_arg, &[value, value, this_value]);
             if Value::from_bits(outcome).is_exception() {
-                return outcome;
+                return Err(outcome);
             }
-        }
-        Value::UNDEFINED.to_bits()
+            Ok(false)
+        })
+        .map_or_else(|thrown| thrown, |_| Value::UNDEFINED.to_bits())
     })
 }
 
@@ -21040,6 +21340,24 @@ impl Runtime {
                     self.define_keyed(regexp_iter.handle(), &tag_key, text);
                 }
             }
+
+            // **`%MapIteratorPrototype%` and `%SetIteratorPrototype%` (D-386).** The prototypes of
+            // the live collection iterators: each inherits `%Iterator.prototype%` (its own
+            // iterable, and the helpers) and carries its own `next`. Their `[Symbol.toStringTag]`
+            // is defined with the `Map`/`Set` tags below. Rooted through their cells before the
+            // methods allocate.
+            for (cell, owner, native) in [
+                (&MAP_ITERATOR_PROTOTYPE, "Map Iterator", MAP_ITERATOR_NEXT),
+                (&SET_ITERATOR_PROTOTYPE, "Set Iterator", SET_ITERATOR_NEXT),
+            ] {
+                let prototype = scope.alloc(shape, 0);
+                cell.with(|slot| slot.set(Some(prototype.handle())));
+                self.heap
+                    .set_prototype(prototype.handle(), Some(iterator_prototype.handle()));
+                let index = NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len() + native;
+                let next = self.native_function(index);
+                self.define_method(prototype.handle(), owner, "next", next.to_value());
+            }
         }
 
         // **An async generator is its own async-iterator** — `for await` reaches its `next` through
@@ -21341,9 +21659,14 @@ impl Runtime {
                     );
                 }
             }
-            // `Map.prototype[Symbol.toStringTag]` and `Set.prototype[Symbol.toStringTag]` — data
-            // properties, non-writable but configurable.
-            for (cell, name) in [(&MAP_PROTOTYPE, "Map"), (&SET_PROTOTYPE, "Set")] {
+            // `Map.prototype[Symbol.toStringTag]` and `Set.prototype[Symbol.toStringTag]`, and their
+            // iterators' (D-386) — data properties, non-writable but configurable.
+            for (cell, name) in [
+                (&MAP_PROTOTYPE, "Map"),
+                (&SET_PROTOTYPE, "Set"),
+                (&MAP_ITERATOR_PROTOTYPE, "Map Iterator"),
+                (&SET_ITERATOR_PROTOTYPE, "Set Iterator"),
+            ] {
                 let Some(prototype) = cell.with(std::cell::Cell::get) else {
                     continue;
                 };

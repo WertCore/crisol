@@ -603,6 +603,46 @@ impl Heap {
         }
     }
 
+    /// Runs `body` over every element of `handle` in place, holes included, or answers `None` if
+    /// it is not an array.
+    ///
+    /// **One borrow for a whole scan**, where [`Heap::element`] takes one per read. A caller
+    /// walking a long run — a `Map` lookup, a collection iterator skipping tombstones — pays a
+    /// slice index per element instead of a borrow and a generation check. `body` must not
+    /// allocate or write the heap; reading other cells (a string's text) is fine.
+    pub fn with_elements<R>(&self, handle: GcRef, body: impl FnOnce(&[Value]) -> R) -> Option<R> {
+        let cells = self.cells.borrow();
+        let cell = cells.get(handle.slot() as usize)?;
+        if cell.generation != handle.generation() {
+            return None;
+        }
+        match &cell.state {
+            State::Live { object, .. } => object.elements.as_deref().map(body),
+            State::Free => None,
+        }
+    }
+
+    /// Makes `handle` an array holding exactly `elements`, replacing any it had.
+    ///
+    /// The bulk form of [`Heap::set_element`], for building a whole run at once without a borrow
+    /// and a bounds check per element.
+    pub fn replace_elements(&self, handle: GcRef, elements: Vec<Value>) -> bool {
+        let mut cells = self.cells.borrow_mut();
+        let Some(cell) = cells.get_mut(handle.slot() as usize) else {
+            return false;
+        };
+        if cell.generation != handle.generation() {
+            return false;
+        }
+        match &mut cell.state {
+            State::Live { object, .. } => {
+                object.elements = Some(elements);
+                true
+            }
+            State::Free => false,
+        }
+    }
+
     /// Writes an element, growing the array if `index` is past the end.
     ///
     /// Growing is what `a[5] = 1` on a three-element array does, and the skipped indices become

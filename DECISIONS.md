@@ -10001,3 +10001,52 @@ of those assert exactly these errors.
   every `STRICT` test is a constant and `refused` is `undefined` with its message closure never built — the same machine
   code path the bodies had. Behaviour of sloppy code is unchanged, including its known gaps (an unresolved sloppy
   assignment still makes a local rather than a global; an inherited non-writable property is still shadowed).
+## D-386
+
+**Map and Set iterators are live objects over tombstoned backing arrays.**
+
+Status: Accepted
+
+D-232 snapshotted a collection into a fresh array and handed back an Array Iterator over it, so an entry added during a
+walk was never seen, a deleted one still was, `clear()` then `add()` was missed, and `toString` said `[object Array
+Iterator]`.
+
+- **Tombstones.** `delete` writes `Value::EMPTY` (the hole marker, which no program value can be) into the entry's key slot
+  — and its value slot, for a Map — and decrements `[[Size]]`; nothing shifts, so an index into the backing array keeps
+  naming the same entry. Every walker skips `EMPTY` keys: `find_entry`, `forEach`, the set methods, `set_elements`, and the
+  iterators. `size` is `[[Size]]`, never the array's length. Weak collections are never iterated and still shift.
+- **Compaction with forwarding.** When a delete leaves more holes than live entries in an array of at least eight entries,
+  the survivors move to a fresh backing array, `__entries` points at it, and the old array's one internal slot records a
+  forward link to it. The old array's elements are then replaced by the ascending indices its live entries had, so the
+  entries' storage is freed at once. A cursor holding `(old array, index)` moves lazily on its next step: the new index is
+  `stride ×` the live entries before `index` (a binary search over those indices), hop after hop. `clear` forwards to a
+  fresh empty array and empties the old one, so a part-way iterator lands at the start and sees whatever is added after.
+  No registry: an old array lives exactly as long as an iterator or walk holds it. `LiveCursor`/`LIVE_CURSORS` are gone;
+  `forEach` and the set methods' live walks hold `(array, index)` on the Rust stack and follow the same links, rooting the
+  array across each callback.
+- **Iterator objects.** `%MapIteratorPrototype%` and `%SetIteratorPrototype%` inherit `%Iterator.prototype%` and each carry
+  their own `next` (length 0, non-enumerable) and a `[Symbol.toStringTag]` of `"Map Iterator"`/`"Set Iterator"`
+  (non-writable, non-enumerable, configurable). An iterator is an object with four internal slots — a `false` marker
+  (functions hold a number there, proxies `null`, promises `true`), the backing array, the next index, and the kind — and no
+  properties. Exhaustion clears the array slot, as the specification forgets `[[IteratedObject]]`, so it stays done. `next`
+  on anything but an iterator of its own kind is a `TypeError`.
+- **Draining stays as it was.** Spread, destructuring, `Array.from`, `new Map(map)` and `for-of` still reach the iterator
+  through the protocol; `step_cached_iterator` steps a built-in collection iterator in place (its `next` is the built-in
+  one for the kind, so the result object it would make is unobservable). `for-of` itself still drains its iterable before
+  the first turn, so liveness shows through a held iterator's `next` and through `forEach`, not yet through `for-of`.
+- **Lookups.** `find_entry` scans under one heap borrow: a non-string key compares bits or numbers off the element slice,
+  and a string key reads each candidate's text in place instead of copying both sides out per element.
+- **Cost model.** Memory: a backing array grows to at most twice its live entries (plus eight) before compacting; it carries
+  one internal slot; an iterator is one object with four internal slots; a forwarded array keeps one number per entry that
+  was live when it moved, and only while something holds it. Speed: `delete` is O(find) plus amortised O(1) compaction,
+  `clear` is O(1) plus one empty-array allocation when non-empty, an iterator step is amortised O(1), and a forward hop is
+  O(log n) once.
+- **Deferred.** A lazy `for-of` (stepping the iterator per turn, with `IteratorClose` on `break`/`return`/`throw`) is a
+  separate lowering change; once it lands, a `for-of` over a Map or Set is live through these same iterators.
+
+Measured (macOS arm64, the default profile, best of two, machine shared with other builds so ±20%): 3 000 `set`s and 30 000
+numeric `get`s on a Map 0.79 s → 0.37 s; 6 000 string-key `get`s on a 1 500-entry Map 0.73 s → 0.13 s; `for (const [k, v] of
+map)` over 3 000 entries ×100 5.0 s → 0.81 s (the drain no longer builds a snapshot and an Array Iterator); `[...map.keys()]`
+×100 0.80 s → 0.50 s; 4 000 deletes then re-adds 0.41 s → 0.17 s; `Set.prototype.forEach` unchanged at 0.28 s; 200 000
+set/delete pairs on a 1 000-entry Map 6.1 s → 2.7 s at peak RSS 41.7 MB → 43.5 MB, and 43.7 MB with a stale iterator held
+throughout. A program's binary grows ~40 KB.

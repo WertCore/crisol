@@ -4822,6 +4822,182 @@ fn a_map_or_set_iterates() {
     );
 }
 
+/// **Map and Set iterators are live** (D-386): an entry deleted before the iterator reaches it is
+/// skipped, one added is visited, and `clear` followed by an add is seen — through a
+/// held iterator's `next`, and `forEach` alike.
+#[test]
+fn map_and_set_iterators_are_live() {
+    check(
+        "map-iter-live-next",
+        "const m = new Map([[1, \"a\"], [2, \"b\"], [3, \"c\"]]); const seen = []; const it = m.entries(); \
+         for (let r = it.next(); !r.done; r = it.next()) { const k = r.value[0]; seen.push(k); \
+           if (k === 1) { m.delete(2); m.set(4, \"d\"); } } \
+         return seen.join();",
+        "1,3,4",
+    );
+    check(
+        "set-iter-readd-next",
+        "const s = new Set([1, 2, 3]); const seen = []; let once = false; const it = s.values(); \
+         for (let r = it.next(); !r.done; r = it.next()) { const v = r.value; seen.push(v); \
+           if (v === 1 && !once) { once = true; s.delete(1); s.add(1); } } \
+         return seen.join();",
+        "1,2,3,1",
+    );
+    check(
+        "set-values-sees-add",
+        "const s = new Set([1]); const it = s.values(); s.add(2); \
+         const a = it.next().value; const b = it.next().value; return a + \",\" + b;",
+        "1,2",
+    );
+    check(
+        "set-iter-after-clear",
+        "const s = new Set([1, 2, 3]); const it = s.values(); it.next(); s.clear(); s.add(9); \
+         const r = it.next(); const t = it.next(); return r.value + \",\" + r.done + \",\" + t.done;",
+        "9,false,true",
+    );
+    check(
+        "map-entries-skips-deleted",
+        "const m = new Map([[1, 1], [2, 2], [3, 3]]); const it = m.entries(); \
+         const first = it.next().value; m.delete(2); const second = it.next().value; \
+         return first.join(\":\") + \",\" + second.join(\":\") + \",\" + it.next().done;",
+        "1:1,3:3,true",
+    );
+    // Exhaustion is permanent: an iterator that has answered `done` keeps answering it, even
+    // after the collection grows.
+    check(
+        "collection-iter-stays-done",
+        "const m = new Map([[1, 1]]); const it = m.keys(); it.next(); const r1 = it.next(); \
+         m.set(2, 2); const r2 = it.next(); const s = new Set(); const e = s.entries(); \
+         const d1 = e.next().done; s.add(5); const d2 = e.next().done; \
+         return [r1.done, r2.done, String(r2.value), d1, d2].join();",
+        "true,true,undefined,true,true",
+    );
+    // `forEach` follows deletions, additions and `clear` made by its own callback.
+    check(
+        "map-for-each-churn",
+        "const m = new Map(); for (let i = 0; i < 16; i++) m.set(i, \"v\" + i); const out = []; \
+         m.forEach((v, k) => { out.push(k + \"=\" + v); \
+           if (k === 2) { for (let i = 3; i < 14; i++) m.delete(i); m.set(100, \"x\"); } \
+           if (k === 100) m.set(200, \"y\"); }); \
+         return out.join();",
+        "0=v0,1=v1,2=v2,14=v14,15=v15,100=x,200=y",
+    );
+    check(
+        "set-for-each-clear",
+        "const s = new Set([1, 2, 3]); const out = []; \
+         s.forEach(v => { out.push(v); if (v === 1) { s.clear(); s.add(7); s.add(8); } \
+           if (v === 7) s.delete(8); }); \
+         return out.join() + \"|\" + s.size;",
+        "1,7|1",
+    );
+}
+
+/// **Heavy churn compacts the backing array under a live iterator** (D-386). Deletes past the
+/// compaction threshold move the survivors to a fresh array several times over while an iterator
+/// is held or part-way through a walk; each resumes at exactly the next surviving entry.
+#[test]
+fn collection_iterators_survive_compaction() {
+    check(
+        "map-iter-churn-held",
+        "const m = new Map(); for (let i = 0; i < 40; i++) m.set(i, i * 10); const it = m.keys(); \
+         const out = [it.next().value, it.next().value]; \
+         for (let i = 0; i < 38; i++) if (i % 3 !== 2) m.delete(i); \
+         for (let i = 100; i < 105; i++) m.set(i, i); \
+         for (let round = 0; round < 3; round++) { \
+           for (let i = 200; i < 230; i++) m.set(i, i); for (let i = 200; i < 230; i++) m.delete(i); } \
+         m.set(300, 0); \
+         for (let r = it.next(); !r.done; r = it.next()) out.push(r.value); \
+         return out.join() + \"|\" + m.size;",
+        "0,1,2,5,8,11,14,17,20,23,26,29,32,35,38,39,100,101,102,103,104,300|20",
+    );
+    check(
+        "set-iter-churn-next",
+        "const s = new Set(); for (let i = 0; i < 30; i++) s.add(i); const out = []; const it = s.keys(); \
+         for (let r = it.next(); !r.done; r = it.next()) { const v = r.value; out.push(v); \
+           if (v === 5) { for (let i = 0; i < 30; i++) if (i !== 7 && i !== 20 && i !== 3) s.delete(i); \
+             s.add(50); s.add(3); } \
+           if (v === 20) { for (let i = 60; i < 90; i++) { s.add(i); s.delete(i); } s.add(99); } \
+           if (v === 99) s.delete(50); } \
+         return out.join() + \"|\" + [...s].join();",
+        "0,1,2,3,4,5,7,20,50,99|3,7,20,99",
+    );
+    // Lookups, `size` and the set methods see only live entries once tombstones are present.
+    check(
+        "collection-lookups-with-tombstones",
+        "const m = new Map(); for (let i = 0; i < 50; i++) m.set(\"k\" + i, i); \
+         for (let i = 0; i < 50; i += 2) m.delete(\"k\" + i); m.set(\"k0\", \"again\"); \
+         const s = new Set([\"x\", NaN, 0, -0, \"y\"]); s.delete(\"x\"); \
+         return [m.size, m.get(\"k1\"), m.get(\"k2\"), m.has(\"k49\"), m.get(\"k0\"), \
+           [...m.keys()].slice(-2).join(), s.size, s.has(NaN), s.has(-0), [...s].join()].join();",
+        "26,1,,true,again,k49,k0,3,true,true,NaN,0,y",
+    );
+    check(
+        "set-methods-with-tombstones",
+        "const a = new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]); for (let i = 1; i <= 8; i++) a.delete(i); \
+         a.add(11); const b = new Set([9, 11, 12]); \
+         return [[...a.union(b)].join(), [...a.intersection(b)].join(), [...a.difference(b)].join(), \
+           [...a.symmetricDifference(b)].join(), a.isSubsetOf(b), a.isSupersetOf(new Set([10])), \
+           a.isDisjointFrom(new Set([1, 2]))].join(\"|\");",
+        "9,10,11,12|9,11|10|10,12|false|true|true",
+    );
+    check(
+        "collection-spread-and-from",
+        "const m = new Map([[\"a\", 1], [\"b\", 2], [\"c\", 3]]); m.delete(\"b\"); \
+         const s = new Set([3, 1, 2]); s.delete(1); s.add(1); const [first, ...rest] = m.keys(); \
+         return [[...m].join(\";\"), Array.from(m.values()).join(), [...s].join(), first, rest.join(), \
+           [...m.entries()].length, new Map(m).size, Array.from(s.entries()).join(\";\")].join(\"|\");",
+        "a,1;c,3|1,3|3,2,1|a|c|2|2|3,3;2,2;1,1",
+    );
+}
+
+/// **`%MapIteratorPrototype%` and `%SetIteratorPrototype%` exist** (D-386): each inherits
+/// `%IteratorPrototype%`, carries a non-enumerable `next` of length 0 and a non-writable,
+/// configurable `[Symbol.toStringTag]`, and its `next` rejects every other receiver — including
+/// the other collection's iterator.
+#[test]
+fn collection_iterator_prototypes_follow_the_specification() {
+    check(
+        "collection-iter-tags",
+        "return [Object.prototype.toString.call(new Map().entries()), \
+           Object.prototype.toString.call(new Set().values()), \
+           Object.prototype.toString.call(new Map()[Symbol.iterator]())].join();",
+        "[object Map Iterator],[object Set Iterator],[object Map Iterator]",
+    );
+    check(
+        "collection-iter-chain",
+        "const p = Object.getPrototypeOf(new Map().entries()); \
+         const ip = Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())); \
+         const q = Object.getPrototypeOf(new Set().values()); \
+         return [p.hasOwnProperty(\"next\"), Object.getPrototypeOf(p) === ip, \
+           Object.getPrototypeOf(new Map().keys()) === p, Object.getPrototypeOf(new Map().values()) === p, \
+           q !== p, Object.getPrototypeOf(q) === ip, Object.getPrototypeOf(new Set().entries()) === q, \
+           Set.prototype.keys === Set.prototype.values, \
+           Map.prototype[Symbol.iterator] === Map.prototype.entries, \
+           Set.prototype[Symbol.iterator] === Set.prototype.values].join();",
+        "true,true,true,true,true,true,true,true,true,true",
+    );
+    check(
+        "collection-iter-descriptors",
+        "const p = Object.getPrototypeOf(new Map().entries()); \
+         const t = Object.getOwnPropertyDescriptor(p, Symbol.toStringTag); \
+         const n = Object.getOwnPropertyDescriptor(p, \"next\"); \
+         const q = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(new Set().values()), Symbol.toStringTag); \
+         return [t.value, t.writable, t.enumerable, t.configurable, q.value, typeof n.value, n.writable, \
+           n.enumerable, n.configurable, n.value.length, n.value.name, Object.keys(p).length].join();",
+        "Map Iterator,false,false,true,Set Iterator,function,true,false,true,0,next,0",
+    );
+    check(
+        "collection-iter-wrong-receiver",
+        "const mapNext = Object.getPrototypeOf(new Map().entries()).next; \
+         const setNext = Object.getPrototypeOf(new Set().values()).next; const out = []; \
+         for (const [f, r] of [[mapNext, new Set().values()], [setNext, new Map().keys()], [mapNext, {}], \
+           [mapNext, new Map()], [setNext, [][Symbol.iterator]()], [mapNext, undefined]]) { \
+           try { f.call(r); out.push(\"no\"); } catch (e) { out.push(e.name); } } \
+         return out.join();",
+        "TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+    );
+}
+
 #[test]
 fn filter_keeps_what_the_callback_accepts() {
     check(
