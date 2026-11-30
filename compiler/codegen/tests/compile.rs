@@ -514,3 +514,31 @@ fn a_program_with_no_safepoints_still_emits_a_table() {
     let needle = crisol_codegen::STACK_MAP_SYMBOL.as_bytes();
     assert!(object.windows(needle.len()).any(|window| window == needle));
 }
+
+/// Every runtime function generated code can call is in `runtime_symbols()`, the list a JIT's
+/// address table is checked against (D-381). A helper declared but left off it was not caught by
+/// that check, and the first run-time code with a rest parameter panicked inside the JIT with
+/// "can't resolve symbol crisol_rest_from".
+#[test]
+fn every_declared_runtime_symbol_is_listed() {
+    let source = include_str!("../src/lib.rs");
+    let listed = crisol_codegen::runtime_symbols();
+    // Tables the program object defines itself, not functions anything is handed an address for.
+    let data = ["crisol_functions", "crisol_stack_maps"];
+    let mut missing: Vec<&str> = Vec::new();
+    for (at, _) in source.match_indices("\"crisol_") {
+        let name = &source[at + 1..];
+        let Some(end) = name.find('"') else { continue };
+        let name = &name[..end];
+        let plain = name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_');
+        if plain && !data.contains(&name) && !listed.contains(&name) && !missing.contains(&name) {
+            missing.push(name);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "declared but not in runtime_symbols(): {missing:?}"
+    );
+}

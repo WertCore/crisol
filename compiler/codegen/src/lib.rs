@@ -900,6 +900,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         COMPUTED_DEFINE_SYMBOL,
         PRECOMPILED_DYNAMIC_SYMBOL,
         ARRAY_INITIALIZE_SYMBOL,
+        REST_FROM_SYMBOL,
         CREATE_ARGUMENTS_SYMBOL,
         GLOBAL_LOAD_OPTIONAL_SYMBOL,
         RELATIONAL_SYMBOL,
