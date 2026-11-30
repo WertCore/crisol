@@ -242,9 +242,10 @@ pub extern "C" fn crisol_enable_dynamic_code() {
 
 /// `Function(…)`, `new Function(…)` or `eval(…)` whose source was compiled at build time (D-383).
 ///
-/// `kind` is 0 for a call of `Function`, 1 for `new Function`, 2 for `eval`; `entry` closes over the
-/// precompiled unit's program function, which answers the new function (or the eval's completion
-/// value) when run with `this` the global object. **If the global no longer holds the built-in** —
+/// `kind` is 0 for a call of `Function`, 1 for `new Function`, 2 for a direct `eval` (D-387); for 0
+/// and 1 `entry` closes over the precompiled unit's program function, which answers the new function
+/// when run with `this` the global object. For 2 the code is inline in the caller, and the answer is
+/// the hole marker, telling it to run that code. **If the global no longer holds the built-in** —
 /// a program replaced `Function` or `eval` — the original strings in `arguments` go to whatever it
 /// holds now, called or constructed exactly as the source said, so the precompilation is never
 /// observable.
@@ -265,6 +266,12 @@ pub extern "C" fn crisol_precompiled_dynamic(kind: u64, entry: u64, arguments: u
             FUNCTION_INTRINSIC.with(std::cell::Cell::get)
         };
         if handle_of(callee).is_some() && handle_of(callee) == intrinsic {
+            // A direct `eval` was lowered inline in its caller (D-387): the hole marker tells the
+            // caller to run that code. It is never a JavaScript value, so it cannot be confused
+            // with anything a replacement `eval` returns.
+            if kind == 2 {
+                return Value::EMPTY.to_bits();
+            }
             // The built-in: run the code compiled ahead of time, exactly as the run-time compiler
             // would have run what it compiled — `this` the global object, no arguments.
             return call_value(entry, crisol_global_object(), &[]);

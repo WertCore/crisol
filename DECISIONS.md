@@ -9872,3 +9872,25 @@ x` was `2`, and `const a = 1; if (c) { const a = 2; } a` likewise.
 - **Free at run time.** It is a lowering-time renaming: no environment objects, no extra loads. A name that is not
   shadowed keeps the single slot it had before.
 - Function declarations in blocks stay function-scoped (Annex B), as before.
+
+## D-387
+
+**A direct `eval` of a literal is lowered inline, in its caller's scope.** D-383 compiled literal `eval` source at
+build time, but as a separate global-scope unit, so `function f() { var x = 1; return eval("x + 1"); }` threw
+`x is not defined`. Direct eval's whole point is the caller's scope.
+
+- **Inline.** The source is parsed when the caller is lowered, and its statements are lowered right there, between a
+  guard and a join: locals, `this`, `arguments` and `new.target` are the caller's own slots, a `throw` reaches the
+  caller's handlers, and the completion value (the last expression statement's, at the eval's own depth) is the call's
+  value.
+- **Scoping.** The eval's `let`/`const`/`class` live only for the eval (D-384's lexical environments). A sloppy eval's
+  `var`s and functions join the caller's function scope, and at a script's top level they are also defined on the
+  global object, as an indirect eval's are. A strict eval (strict caller or its own directive) keeps them to itself.
+- **Captures.** Escape analysis parses the literal and walks it at the call's depth, so a closure the eval code
+  creates, or an outer variable it assigns, gets a cell exactly as written-out code would.
+- **Guarded, so never observable.** `crisol_precompiled_dynamic` kind 2 answers the hole marker while the global
+  `eval` is the built-in, and the inline code runs; otherwise the replacement is called with the original strings.
+  Source that does not parse becomes a `throw new SyntaxError(…)` at the call; source the lowering cannot handle falls
+  back to the run-time compiler.
+- **Cost.** One runtime call and a compare at the call site; no run-time compiler is linked (a literal-only program is
+  6.3 MB, as in D-383) and no parse happens at run time.

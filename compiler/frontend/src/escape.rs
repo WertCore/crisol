@@ -105,6 +105,25 @@ impl<'a> Visit<'a> for Escape {
         oxc_ast_visit::walk::walk_statements(self, statements);
     }
 
+    /// **A direct `eval` of a literal is lowered inline** (D-387), so its source is part of the
+    /// program as far as captures go: it is parsed here and walked at the depth of the call.
+    fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+        if let oxc_ast::ast::Expression::Identifier(callee) = &call.callee
+            && callee.name == "eval"
+            && let Some(oxc_ast::ast::Argument::StringLiteral(literal)) = call.arguments.first()
+        {
+            let allocator = oxc_allocator::Allocator::default();
+            let source = literal.value.to_string();
+            let parsed =
+                oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::script())
+                    .parse();
+            if parsed.diagnostics.is_empty() {
+                Visit::visit_program(self, &parsed.program);
+            }
+        }
+        oxc_ast_visit::walk::walk_call_expression(self, call);
+    }
+
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
         self.note_assignment(&assignment.left);
         oxc_ast_visit::walk::walk_assignment_expression(self, assignment);

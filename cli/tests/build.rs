@@ -1818,6 +1818,36 @@ fn the_iterator_prototype_is_tagged() {
     );
 }
 
+/// A direct `eval` of a literal runs in its caller's scope (D-387): it reads and writes locals,
+/// `arguments` and `this`, a sloppy one's `var`s join the function, a strict one's do not, its
+/// throws reach the caller's handlers, and a replaced `eval` gets the original string.
+#[test]
+fn direct_eval_sees_the_callers_scope() {
+    check(
+        "direct-eval-scope",
+        "const r = []; \
+         function t(f) { try { r.push(String(f())); } catch (e) { r.push(e.constructor.name); } } \
+         t(() => { var x = 1; return eval('x + 1'); }); \
+         t(() => { let y = 2; return eval('y * 3'); }); \
+         t(() => { eval('var z = 5'); return z; }); \
+         t(() => { var w = 1; eval('w = 9'); return w; }); \
+         t(() => { 'use strict'; eval('var q = 1'); return typeof q; }); \
+         t(function () { return eval('typeof this'); }); \
+         var g = 7; t(() => eval('g')); \
+         t(() => { function inner() { return eval('arguments.length'); } return inner(1, 2); }); \
+         t(() => { let n = 0; const h = () => eval('n = 5'); h(); return n; }); \
+         t(() => { try { eval('throw 7'); } catch (x) { return 'caught ' + x; } }); \
+         t(() => eval('1 +')); \
+         t(() => eval('let a = 1; { let a = 2; } a')); \
+         t(() => { var c = 0; for (var i = 0; i < 3; i++) eval('c += i'); return c; }); \
+         t(() => eval(\"eval('1 + 1')\")); \
+         t(() => { const real = eval; globalThis.eval = function (s) { return 'replaced:' + s; }; \
+           try { return eval('1'); } finally { globalThis.eval = real; } }); \
+         return r.join();",
+        "2,6,5,9,undefined,object,7,2,5,caught 7,SyntaxError,1,3,2,replaced:1",
+    );
+}
+
 /// `Promise.allKeyed`/`allSettledKeyed` settle to a null-prototype object over the input's own
 /// enumerable keys (symbols included), and reject for a non-object.
 #[test]
@@ -7875,12 +7905,14 @@ fn indirect_eval_runs_a_global_script() {
            + (typeof hidden);",
         "4,8,4,undefined",
     );
-    // A function's locals are not visible to it; globals are, and `this` is the global object.
+    // An indirect eval does not see a function's locals; globals it does, and `this` is the global
+    // object. A direct one sees the caller's scope (D-387).
     check(
         "eval-is-indirect",
-        "globalThis.g = 10; function f() { var g = 1; return eval(\"g + 1\"); } \
-         return f() + \",\" + (0, eval)(\"this === globalThis\");",
-        "11,true",
+        "globalThis.g = 10; function f() { var g = 1; return (0, eval)(\"g + 1\"); } \
+         function d() { var g = 1; return eval(\"g + 1\"); } \
+         return f() + \",\" + (0, eval)(\"this === globalThis\") + \",\" + d();",
+        "11,true,2",
     );
     // A bad script is a `SyntaxError`, and so is a `return` outside a function; a throw from the
     // script reaches the caller.

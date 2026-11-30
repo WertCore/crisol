@@ -237,6 +237,11 @@ pub fn lower_dynamic_function(
 /// moment the `Function`/`eval` call runs, not to the build, so the precompiled call throws it then —
 /// with no run-time compiler needed to rediscover it.
 fn throws_syntax_error(failed: &ParseFailed) -> Result<Lowered, ParseFailed> {
+    lower_eval("eval", &syntax_error_source(failed))
+}
+
+/// Source text that throws `failed`'s first parse error as a `SyntaxError` when it runs.
+fn syntax_error_source(failed: &ParseFailed) -> String {
     let message = failed
         .errors
         .first()
@@ -250,7 +255,7 @@ fn throws_syntax_error(failed: &ParseFailed) -> Result<Lowered, ParseFailed> {
             ch => vec![ch],
         })
         .collect();
-    lower_eval("eval", &format!("throw new SyntaxError(\"{quoted}\");"))
+    format!("throw new SyntaxError(\"{quoted}\");")
 }
 
 /// Every regular-expression literal whose pattern the engine cannot compile.
@@ -809,6 +814,10 @@ struct Lowering {
     /// rather than what a top-level `return` hands back — run-time code (`eval`, `new Function`,
     /// D-381). Every expression statement lowered directly in the program function writes here.
     completion: Option<u32>,
+    /// How many scopes deep the code whose completion value [`Lowering::completion`] records is:
+    /// 1 for a program, deeper for a direct `eval` lowered inline in a function (D-387). Expression
+    /// statements write the completion only at exactly this depth, never in a nested function.
+    completion_depth: usize,
     /// Whether the program's top-level `var`s are published to the global object when it completes —
     /// an indirect `eval` of sloppy code, whose var declarations are global bindings (D-381).
     publish_vars: bool,
@@ -901,6 +910,7 @@ impl Lowering {
             strict: false,
             derived_constructor_pending: false,
             completion: None,
+            completion_depth: 1,
             publish_vars: false,
             next_js_name: None,
             binds_arguments: Vec::new(),
@@ -3598,18 +3608,14 @@ impl Lowering {
                 _ => None,
             })
             .collect::<Option<Vec<String>>>()?;
-        let (kind, unit) = if name == "eval" {
+        if name == "eval" {
             // `new eval(…)` is a TypeError and `eval()` is `undefined`; both stay on the ordinary path.
             if construct || texts.is_empty() {
                 return None;
             }
-            (
-                2_u8,
-                lower_eval("eval", &texts[0])
-                    .or_else(|failed| throws_syntax_error(&failed))
-                    .ok()?,
-            )
-        } else {
+            return self.inline_direct_eval(texts);
+        }
+        let (kind, unit) = {
             let (parameters, body) = match texts.split_last() {
                 Some((body, parameters)) => (parameters.join(","), body.clone()),
                 None => (String::new(), String::new()),
@@ -3659,6 +3665,136 @@ impl Lowering {
             },
         );
         Some(self.propagate(result))
+    }
+
+    /// **A direct `eval` of source known at build time is lowered inline, in the caller's scope**
+    /// (D-387): the code reads and writes the caller's locals, `this`, `arguments` and `new.target`
+    /// directly, as slots, and its `throw`s land in the caller's handlers. Its `let`/`const`/`class`
+    /// (and, in strict code, its `var`s and functions) live only for the eval; a sloppy eval's `var`s
+    /// join the caller's function scope — and, at a script's top level, the global object.
+    ///
+    /// Guarded so it is never observable: `crisol_precompiled_dynamic` (kind 2) answers the hole
+    /// marker while the global `eval` is still the built-in, and the inline code runs; if a program
+    /// replaced `eval`, the replacement is called with the original strings instead. Source that does
+    /// not parse throws its `SyntaxError` when the call runs; source the lowering cannot handle is
+    /// left to the run-time path (`None`).
+    fn inline_direct_eval(&mut self, texts: Vec<String>) -> Option<ValueId> {
+        let strict_caller = self.strict;
+        // The caller's strictness is the eval's: parse it as such, so a strict-only early error
+        // (`with`, legacy octal) is reported.
+        let parse_text = if strict_caller {
+            format!("\"use strict\";{}", texts[0])
+        } else {
+            texts[0].clone()
+        };
+        let source = match lower_eval("eval", &parse_text) {
+            Ok(unit) if unit.is_faithful() => parse_text,
+            Ok(_) => return None,
+            Err(failed) => syntax_error_source(&failed),
+        };
+
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let elements: Vec<ValueId> = texts
+            .into_iter()
+            .map(|text| self.emit(Type::String, Op::Const(Constant::String(text))))
+            .collect();
+        let arguments = self.emit(Type::Object(None), Op::CreateArray { elements });
+        let replaced = self.emit(
+            Type::Unknown,
+            Op::PrecompiledDynamic {
+                kind: 2,
+                entry: undefined,
+                arguments,
+            },
+        );
+        let replaced = self.propagate(replaced);
+        let result = self.temporary();
+        self.write(result, replaced);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        let intrinsic = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: replaced,
+                right: hole,
+            },
+        );
+        let inline = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: intrinsic,
+            then_block: inline,
+            then_args: Vec::new(),
+            else_block: join,
+            else_args: Vec::new(),
+        });
+
+        self.switch_to(inline);
+        let allocator = Allocator::default();
+        let parsed = parse_script(&allocator, &source).ok()?;
+        let body = &parsed.program.body;
+        let strict = strict_caller || has_use_strict(&parsed.program.directives);
+        let was_strict = std::mem::replace(&mut self.strict, strict);
+        let completion = self.temporary();
+        let empty = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.write(completion, empty);
+        let was_completion = self.completion.replace(completion);
+        let was_depth = std::mem::replace(&mut self.completion_depth, self.scopes.len());
+
+        let mut names = lexical_names(body);
+        let mut vars = Vec::new();
+        collect_var_names(body, &mut vars);
+        for statement in body {
+            if let Statement::FunctionDeclaration(declaration) = statement
+                && let Some(id) = &declaration.id
+            {
+                vars.push(id.name.to_string());
+            }
+        }
+        if strict {
+            // A strict eval has a variable environment of its own.
+            names.extend(vars.iter().cloned());
+        }
+        let saved = self.enter_lexical(names);
+        self.hoist(body);
+        for statement in body {
+            self.statement(statement);
+        }
+        self.leave_lexical(saved);
+
+        self.completion = was_completion;
+        self.completion_depth = was_depth;
+        self.strict = was_strict;
+        if !self.scope().terminated {
+            // At a sloppy script's top level the eval's `var`s and functions are global bindings,
+            // as an indirect eval's are (D-381).
+            if !strict && self.scopes.len() == 1 && !vars.is_empty() {
+                let global = self.emit(
+                    Type::Unknown,
+                    Op::GlobalLoad {
+                        name: PropertyKey::new("globalThis"),
+                    },
+                );
+                let global = self.propagate(global);
+                for name in &vars {
+                    let slot = self.slot(name);
+                    let value = self.read(slot);
+                    self.emit_effect(Op::PropertyDefine {
+                        object: global,
+                        key: PropertyKey::new(name),
+                        value,
+                    });
+                }
+            }
+            let value = self.read(completion);
+            self.write(result, value);
+            self.terminate(Terminator::Jump {
+                target: join,
+                args: Vec::new(),
+            });
+        }
+        self.switch_to(join);
+        Some(self.read(result))
     }
 
     fn resolves(&self, name: &str) -> bool {
@@ -3834,7 +3970,7 @@ impl Lowering {
                     // Run-time code's result is the last expression statement's value (D-381) —
                     // only one in the program function itself, not in a nested function's body.
                     if let Some(slot) = self.completion
-                        && self.scopes.len() == 1
+                        && self.scopes.len() == self.completion_depth
                     {
                         self.write(slot, value);
                     }
