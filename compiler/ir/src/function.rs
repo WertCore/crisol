@@ -793,9 +793,28 @@ impl Op {
                 | Self::SuperCall { .. }
                 | Self::CallSpread { .. }
                 | Self::SuperCallSpread { .. }
-                // `+` reaches `ToPrimitive`, which calls `valueOf` or `toString` — user code,
-                // which can allocate. The other operators coerce primitives that already exist.
-                | Self::Binary { op: BinaryOp::Add, .. }
+                // **Every operator that can reach user code or allocate.** `+`, template
+                // concatenation, the relational and loose comparisons and `ToNumber` reach
+                // `ToPrimitive`, which calls `valueOf`/`toString`/`@@toPrimitive`; `instanceof`
+                // calls `@@hasInstance`, `in` a proxy's `has` trap; arithmetic on BigInts allocates
+                // its result. Marking one too many costs a spill at a call; missing one let a value
+                // live only across it be collected under the program's feet.
+                | Self::Binary { .. }
+                | Self::Unary {
+                    op: UnaryOp::Negate | UnaryOp::ToNumber | UnaryOp::BitNot,
+                    ..
+                }
+                | Self::Compare {
+                    op: CompareOp::Less
+                        | CompareOp::LessEqual
+                        | CompareOp::Greater
+                        | CompareOp::GreaterEqual,
+                    ..
+                }
+                // A global can be an accessor (`Object.defineProperty(globalThis, …)`), and its
+                // getter is user code.
+                | Self::GlobalLoad { .. }
+                | Self::GlobalLoadOptional { .. }
                 | Self::PropertyLoad { .. }
                 | Self::PropertyStore { .. }
                 | Self::PropertyDefine { .. }

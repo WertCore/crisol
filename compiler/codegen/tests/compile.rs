@@ -64,8 +64,9 @@ fn arithmetic(op: BinaryOp) -> Function {
             result: Some(result),
             ty: if numeric { Type::Number } else { Type::Unknown },
             op: Op::Binary { op, left, right },
-            // `+` can collect, because ToPrimitive calls user code (D-79).
-            safepoint: (!numeric).then(Safepoint::default),
+            // Every binary operator can collect: ToPrimitive calls user code and BigInt arithmetic
+            // allocates (D-79).
+            safepoint: Some(Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Return(Some(result));
@@ -149,7 +150,7 @@ fn control_flow_compiles() {
                 left,
                 right,
             },
-            safepoint: None,
+            safepoint: Some(crisol_ir::Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Branch {
@@ -220,7 +221,7 @@ fn strict_equality_on_numbers_is_float_equality() {
                 left,
                 right,
             },
-            safepoint: None,
+            safepoint: Some(crisol_ir::Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Return(Some(result));
@@ -262,7 +263,7 @@ fn strict_equality_on_unknown_values_becomes_a_call() {
                 left,
                 right,
             },
-            safepoint: None,
+            safepoint: Some(crisol_ir::Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Return(Some(result));

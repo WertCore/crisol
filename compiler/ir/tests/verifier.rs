@@ -98,7 +98,7 @@ fn a_diamond_with_block_parameters_verifies() {
                 left: zero,
                 right: zero,
             },
-            safepoint: None,
+            safepoint: Some(crisol_ir::Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Branch {

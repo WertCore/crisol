@@ -47,7 +47,7 @@ bb0:  ; entry
 bb1:
     v2: unknown = load $2
     v3: number = const 2.0
-    v4: bool = lt v2, v3
+    v4: bool = lt v2, v3  ; safepoint []
     v5: bool = is-exception v4
     branch v5 -> bb5, bb6
 bb2:
@@ -92,7 +92,7 @@ bb0:  ; entry
 bb1:
     v1: unknown = load $1
     v2: number = const 4.0
-    v3: bool = lt v1, v2
+    v3: bool = lt v1, v2  ; safepoint []
     v4: bool = is-exception v3
     branch v4 -> bb5, bb6
 bb2:
@@ -147,7 +147,7 @@ bb1:
 bb2:
     v4: unknown = load $1
     v5: number = const 2.0
-    v6: bool = lt v4, v5
+    v6: bool = lt v4, v5  ; safepoint []
     v7: bool = is-exception v6
     branch v7 -> bb4, bb5
 bb3:
@@ -169,7 +169,7 @@ bb0:  ; entry
     v2: number = const 0.0
     name-closure v0 name=v1 length=v2  ; safepoint []
     store $1, v0
-    v3: unknown = global "globalThis"
+    v3: unknown = global "globalThis"  ; safepoint []
     v4: bool = is-exception v3
     branch v4 -> bb1, bb2
 bb1:
@@ -527,7 +527,7 @@ bb0:  ; entry
     store $2, v1
     v2: unknown = load $1
     v3: unknown = load $2
-    v4: bool = == v2, v3
+    v4: bool = == v2, v3  ; safepoint []
     store $3, v4
     return
 }
@@ -544,7 +544,7 @@ bb0:  ; entry
     store $2, v1
     v2: unknown = load $1
     v3: unknown = load $2
-    v4: bool = != v2, v3
+    v4: bool = != v2, v3  ; safepoint []
     store $3, v4
     return
 }
@@ -561,7 +561,7 @@ bb0:  ; entry
     store $1, v0
     v2: string = const "a"
     v3: unknown = load $1
-    v4: bool = in v2, v3
+    v4: bool = in v2, v3  ; safepoint []
     v5: bool = is-exception v4
     branch v5 -> bb1, bb2
 bb1:
@@ -607,7 +607,7 @@ bb0:  ; entry
     store $2, v1
     v2: unknown = load $1
     v3: unknown = load $2
-    v4: bool = lt v2, v3
+    v4: bool = lt v2, v3  ; safepoint []
     v5: bool = is-exception v4
     branch v5 -> bb1, bb2
 bb1:
@@ -629,7 +629,7 @@ bb0:  ; entry
     store $2, v1
     v2: unknown = load $1
     v3: unknown = load $2
-    v4: bool = le v2, v3
+    v4: bool = le v2, v3  ; safepoint []
     v5: bool = is-exception v4
     branch v5 -> bb1, bb2
 bb1:
@@ -651,7 +651,7 @@ bb0:  ; entry
     store $2, v1
     v2: unknown = load $1
     v3: unknown = load $2
-    v4: bool = gt v2, v3
+    v4: bool = gt v2, v3  ; safepoint []
     v5: bool = is-exception v4
     branch v5 -> bb1, bb2
 bb1:
@@ -673,7 +673,7 @@ bb0:  ; entry
     store $2, v1
     v2: unknown = load $1
     v3: unknown = load $2
-    v4: bool = ge v2, v3
+    v4: bool = ge v2, v3  ; safepoint []
     v5: bool = is-exception v4
     branch v5 -> bb1, bb2
 bb1:
@@ -845,7 +845,7 @@ bb0:  ; entry
 bb1:
     v1: unknown = load $1
     v2: number = const 10.0
-    v3: bool = lt v1, v2
+    v3: bool = lt v1, v2  ; safepoint []
     v4: bool = is-exception v3
     branch v4 -> bb4, bb5
 bb2:
@@ -872,7 +872,7 @@ bb0:  ; entry
 bb1:
     v1: unknown = load $1
     v2: number = const 10.0
-    v3: bool = lt v1, v2
+    v3: bool = lt v1, v2  ; safepoint []
     v4: bool = is-exception v3
     branch v4 -> bb4, bb5
 bb2:
@@ -1097,7 +1097,7 @@ function subtract {
 bb0:  ; entry
     v0: number = const 3.0
     v1: number = const 1.0
-    v2: number = - v0, v1
+    v2: number = - v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1110,7 +1110,7 @@ function multiply {
 bb0:  ; entry
     v0: number = const 2.0
     v1: number = const 3.0
-    v2: number = * v0, v1
+    v2: number = * v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1123,7 +1123,7 @@ function divide {
 bb0:  ; entry
     v0: number = const 6.0
     v1: number = const 2.0
-    v2: number = / v0, v1
+    v2: number = / v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1136,7 +1136,7 @@ function remainder {
 bb0:  ; entry
     v0: number = const 7.0
     v1: number = const 3.0
-    v2: number = % v0, v1
+    v2: number = % v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1149,7 +1149,7 @@ function exponent {
 bb0:  ; entry
     v0: number = const 2.0
     v1: number = const 8.0
-    v2: number = ** v0, v1
+    v2: number = ** v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1180,7 +1180,7 @@ function bitwise-and {
 bb0:  ; entry
     v0: number = const 6.0
     v1: number = const 3.0
-    v2: number = & v0, v1
+    v2: number = & v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1193,7 +1193,7 @@ function bitwise-or {
 bb0:  ; entry
     v0: number = const 6.0
     v1: number = const 3.0
-    v2: number = | v0, v1
+    v2: number = | v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1206,7 +1206,7 @@ function bitwise-xor {
 bb0:  ; entry
     v0: number = const 6.0
     v1: number = const 3.0
-    v2: number = ^ v0, v1
+    v2: number = ^ v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1219,7 +1219,7 @@ function shift-left {
 bb0:  ; entry
     v0: number = const 1.0
     v1: number = const 4.0
-    v2: number = << v0, v1
+    v2: number = << v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1232,7 +1232,7 @@ function shift-right {
 bb0:  ; entry
     v0: number = const 16.0
     v1: number = const 2.0
-    v2: number = >> v0, v1
+    v2: number = >> v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1245,7 +1245,7 @@ function unsigned-shift-right {
 bb0:  ; entry
     v0: number = const 1.0
     v1: number = const 0.0
-    v2: number = >>> v0, v1
+    v2: number = >>> v0, v1  ; safepoint []
     store $1, v2
     return
 }
@@ -1257,7 +1257,7 @@ let a = -1;
 function negate {
 bb0:  ; entry
     v0: number = const 1.0
-    v1: number = - v0
+    v1: number = - v0  ; safepoint []
     store $1, v1
     return
 }
@@ -1269,7 +1269,7 @@ let a = +"1";
 function unary-plus {
 bb0:  ; entry
     v0: string = const "1"
-    v1: number = + v0
+    v1: number = + v0  ; safepoint []
     v2: bool = is-exception v1
     branch v2 -> bb1, bb2
 bb1:
@@ -1298,7 +1298,7 @@ let a = ~0;
 function bitwise-not {
 bb0:  ; entry
     v0: number = const 0.0
-    v1: number = ~ v0
+    v1: number = ~ v0  ; safepoint []
     store $1, v1
     return
 }
@@ -1380,7 +1380,7 @@ bb0:  ; entry
     v1: unknown = load $1
     store $3, v1
     v2: null = const null
-    v3: bool = == v1, v2
+    v3: bool = == v1, v2  ; safepoint []
     branch v3 -> bb1, bb2
 bb1:
     v4: number = const 1.0
@@ -1423,7 +1423,7 @@ bb0:  ; entry
     v0: number = const 1.0
     v1: number = const 2.0
     v2: number = const 3.0
-    v3: number = * v1, v2
+    v3: number = * v1, v2  ; safepoint []
     v4: unknown = + v0, v3  ; safepoint []
     v5: bool = is-exception v4
     branch v5 -> bb1, bb2

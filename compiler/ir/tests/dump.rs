@@ -78,7 +78,7 @@ fn a_function_dumps_the_way_it_is_expected_to() {
                 left: one,
                 right: two,
             },
-            safepoint: None,
+            safepoint: Some(crisol_ir::Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Branch {
@@ -94,7 +94,7 @@ function example {
 bb0:  ; entry
     v0: number = const 1.0
     v1: number = const 2.0
-    v2: bool = lt v0, v1
+    v2: bool = lt v0, v1  ; safepoint []
     branch v2 -> bb2, bb1(v1)
 bb1(v4: number):
     return v4

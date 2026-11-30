@@ -80,7 +80,8 @@ fn binary(op: BinaryOp, left_value: f64, right_value: f64) -> Function {
             result: Some(result),
             ty: if numeric { Type::Number } else { Type::Unknown },
             op: Op::Binary { op, left, right },
-            safepoint: (!numeric).then(crisol_ir::Safepoint::default),
+            // Every binary operator can collect (ToPrimitive, BigInt results).
+            safepoint: Some(crisol_ir::Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Return(Some(result));
@@ -207,7 +208,7 @@ fn a_branch_takes_the_right_arm() {
                 left,
                 right,
             },
-            safepoint: None,
+            safepoint: Some(crisol_ir::Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Branch {
@@ -246,7 +247,10 @@ fn compare(op: CompareOp, left_value: f64, right_value: f64) -> Function {
             result: Some(result),
             ty: Type::Bool,
             op: Op::Compare { op, left, right },
-            safepoint: None,
+            // Relational comparisons reach `ToPrimitive`, so they can collect; equality does not.
+            safepoint: Op::Compare { op, left, right }
+                .can_collect()
+                .then(crisol_ir::Safepoint::default),
         },
     ];
     entry.terminator = Terminator::Return(Some(result));
