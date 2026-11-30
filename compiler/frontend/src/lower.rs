@@ -5869,6 +5869,11 @@ impl Lowering {
         if matches!(op, BinaryOp::In | BinaryOp::InstanceOf) {
             return self.propagate(result);
         }
+        // `==` converts an object operand with `ToPrimitive`, whose `valueOf` may throw; two proven
+        // Numbers cannot.
+        if matches!(op, BinaryOp::LooseEqual | BinaryOp::LooseNotEqual) && !both_numbers {
+            return self.propagate(result);
+        }
         // A BigInt operator raises on a type mismatch (`1n + 1`), a zero divisor (`1n / 0n`) or an
         // unsigned right shift. It cannot when both operands are proven Numbers — then `ty` is
         // `Number` — so the common numeric path stays a plain instruction with no unwind branch,
@@ -5924,7 +5929,25 @@ impl Lowering {
             UnaryOperator::UnaryPlus => (UnaryOp::ToNumber, Type::Number),
             // `!` is `ToBoolean` inverted, so it always produces a boolean and never fails.
             UnaryOperator::LogicalNot => (UnaryOp::Not, Type::Bool),
-            UnaryOperator::BitwiseNot => (UnaryOp::BitNot, Type::Number),
+            // `~x` is a Number when `x` is one; on a BigInt it is a BigInt, so an unproven operand
+            // yields `Unknown`, and may throw (an object's `valueOf`, a symbol).
+            UnaryOperator::BitwiseNot => {
+                let operand = self.expression(&unary.argument);
+                let numeric = self.type_of(operand) == Type::Number;
+                let ty = if numeric { Type::Number } else { Type::Unknown };
+                let inverted = self.emit(
+                    ty,
+                    Op::Unary {
+                        op: UnaryOp::BitNot,
+                        operand,
+                    },
+                );
+                return if numeric {
+                    inverted
+                } else {
+                    self.propagate(inverted)
+                };
+            }
             // `typeof` produces one of a fixed set of strings, and is the only operator that
             // does not throw on an undeclared identifier.
             // **`typeof` is the one operator that does not throw on an undeclared name.** The

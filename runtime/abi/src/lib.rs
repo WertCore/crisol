@@ -29081,6 +29081,24 @@ pub extern "C" fn crisol_negate(value: u64) -> u64 {
     from_number(-to_number(value))
 }
 
+/// `~value` — `ToNumeric`, then the bitwise complement: `ToInt32` of a number inverted, or
+/// `-x - 1` for a BigInt. An object converts with the number hint first and may throw.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_bit_not(value: u64) -> u64 {
+    let value = match numeric_operand(value) {
+        Ok(value) => value,
+        Err(thrown) => return thrown,
+    };
+    if Value::from_bits(value).is_bigint() {
+        return bigint_of(value).map_or_else(
+            || Value::UNDEFINED.to_bits(),
+            |v| new_bigint(&(-v - BigInt::from(1))),
+        );
+    }
+    crisol_bit_xor(value, Value::number(-1.0).to_bits())
+}
+
 /// `+value` — `ToNumber`, which is why `+"1"` is `1`.
 ///
 /// **`+` on a BigInt throws.** It is the one coercion the language forbids, precisely so that
@@ -35193,8 +35211,9 @@ pub extern "C" fn crisol_loose_equal(left: u64, right: u64) -> u64 {
     // `valueOf`, which is JavaScript and allocates — and the *other* operand is a live value
     // nothing else is holding. The symptom is a comparison that is right until a collection
     // lands in the middle of it.
-    with_rooted(&[left, right], || {
-        boolean(loosely_equal(left, right, 0)).to_bits()
+    with_rooted(&[left, right], || match loosely_equal(left, right, 0) {
+        Ok(equal) => boolean(equal).to_bits(),
+        Err(thrown) => thrown,
     })
 }
 
@@ -35202,8 +35221,9 @@ pub extern "C" fn crisol_loose_equal(left: u64, right: u64) -> u64 {
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_loose_not_equal(left: u64, right: u64) -> u64 {
-    with_rooted(&[left, right], || {
-        boolean(!loosely_equal(left, right, 0)).to_bits()
+    with_rooted(&[left, right], || match loosely_equal(left, right, 0) {
+        Ok(equal) => boolean(!equal).to_bits(),
+        Err(thrown) => thrown,
     })
 }
 
@@ -35214,10 +35234,10 @@ pub extern "C" fn crisol_loose_not_equal(left: u64, right: u64) -> u64 {
 /// `valueOf` that returns another object cannot spin forever.
 const COERCION_ROUNDS: u32 = 4;
 
-/// The comparison behind `==`.
-fn loosely_equal(left: u64, right: u64, round: u32) -> bool {
+/// The comparison behind `==` — or the exception an object's `ToPrimitive` threw.
+fn loosely_equal(left: u64, right: u64, round: u32) -> Result<bool, u64> {
     if round >= COERCION_ROUNDS {
-        return false;
+        return Ok(false);
     }
     let a = Value::from_bits(left);
     let b = Value::from_bits(right);
@@ -35231,12 +35251,12 @@ fn loosely_equal(left: u64, right: u64, round: u32) -> bool {
     // **`null` and `undefined` equal each other and nothing else**, so this is checked before
     // any coercion — `null == 0` must not become `0 == 0`.
     if nullish(a) || nullish(b) {
-        return nullish(a) && nullish(b);
+        return Ok(nullish(a) && nullish(b));
     }
 
     // Same type is `===`, which already knows about `NaN` and the two zeroes.
     if a.kind() == b.kind() && !(a.as_number().is_some() ^ b.as_number().is_some()) {
-        return Value::from_bits(crisol_strict_equal(left, right)) == Value::TRUE;
+        return Ok(Value::from_bits(crisol_strict_equal(left, right)) == Value::TRUE);
     }
 
     // A boolean becomes a number first, whichever side it is on.
@@ -35262,10 +35282,10 @@ fn loosely_equal(left: u64, right: u64, round: u32) -> bool {
     // and `1n == "1"` are both true; `1n == 1.5` is false. This is the one place two different
     // types are equal by value rather than after coercing one to the other.
     if a.is_bigint() && (numeric(b) || stringy(b)) {
-        return bigint_loose_eq_primitive(left, right);
+        return Ok(bigint_loose_eq_primitive(left, right));
     }
     if (numeric(a) || stringy(a)) && b.is_bigint() {
-        return bigint_loose_eq_primitive(right, left);
+        return Ok(bigint_loose_eq_primitive(right, left));
     }
 
     // An object meeting a primitive becomes a primitive — a BigInt or a symbol counts as one
@@ -35281,15 +35301,16 @@ fn loosely_equal(left: u64, right: u64, round: u32) -> bool {
     // **The fresh primitive is rooted before the next round.** `toString` returns a new
     // string, and the round after this one may call *another* `valueOf` — which allocates,
     // with the string reachable from nothing.
+    // The conversion is `ToPrimitive` with the default hint, and its throw is `==`'s.
     if objectish(a) && primitive(b) {
-        let primitive = to_primitive(left);
+        let primitive = coerce_primitive_hinted(left, "default")?;
         return with_rooted(&[primitive], || loosely_equal(primitive, right, round + 1));
     }
     if primitive(a) && objectish(b) {
-        let primitive = to_primitive(right);
+        let primitive = coerce_primitive_hinted(right, "default")?;
         return with_rooted(&[primitive], || loosely_equal(left, primitive, round + 1));
     }
-    false
+    Ok(false)
 }
 
 /// `<`, `<=`, `>`, `>=` when a BigInt is on at least one side, both already primitives.

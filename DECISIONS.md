@@ -10231,3 +10231,11 @@ dominate, and the parameter call does not show.
 - Cost: on the non-numeric paths, one tag compare per operand in `+` and one compare-and-branch after a non-numeric
   `<`. Deferred: `-`, `*`, `/` and the bitwise operators still read an object operand as `NaN`, and `==` still cannot
   propagate a throwing `ToPrimitive`.
+
+**D-398 follow-up: every numeric operator converts objects, `~` exists, `==` can throw.** The arithmetic and bitwise
+helpers run `ToPrimitive` (number hint) on an object operand, left before right, with a symbol a `TypeError`
+(`numeric_operands`); two primitives pass after one kind check each. `~` had no code generation at all — any program
+using it failed to compile — and is now `crisol_bit_not` (`ToInt32` complement, or `-x - 1` for a BigInt). `==`/`!=`
+convert with the default hint through the throwing `ToPrimitive`, and an unproven comparison checks for the exception.
+Every one of these operators carries a safepoint (`Op::can_collect`), since each can run user code or allocate.
+

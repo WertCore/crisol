@@ -238,6 +238,7 @@ const GLOBAL_STORE_STRICT_SYMBOL: &str = "crisol_global_store_strict";
 /// the backend picks by operator exactly as it does for the binary helpers.
 const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
     (crisol_ir::UnaryOp::Negate, "crisol_negate"),
+    (crisol_ir::UnaryOp::BitNot, "crisol_bit_not"),
     (crisol_ir::UnaryOp::ToNumber, "crisol_to_number"),
     (crisol_ir::UnaryOp::Not, "crisol_not"),
     (crisol_ir::UnaryOp::TypeOf, "crisol_typeof"),
@@ -1960,8 +1961,8 @@ impl Lowering<'_> {
                     }
                     // Everything else is a call. The coercing forms of the above need
                     // `ToNumber` or `ToBoolean`, and `typeof` produces a string — none of
-                    // which is an instruction. `~` still has none, because it needs modular
-                    // `ToInt32` (D-87).
+                    // which is an instruction. `~` is a call too: it needs modular `ToInt32`
+                    // (D-87), and a BigInt's complement allocates.
                     other => {
                         let Some((_, helper)) =
                             self.objects.unary.iter().find(|(op, _)| *op == *other)

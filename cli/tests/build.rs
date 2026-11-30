@@ -2126,6 +2126,25 @@ fn arithmetic_converts_object_operands() {
     );
 }
 
+/// `~` compiles (it did not at all), converts objects, complements BigInts; `==` propagates a
+/// throwing `ToPrimitive`.
+#[test]
+fn bitwise_not_and_loose_equality_convert() {
+    check(
+        "bitwise-not-loose-equality",
+        "var o = { valueOf() { return 5; } }, x = 5; \
+         var r = [~x, ~o, ~5n, ~'3', ~~3.7, ~-1, ~2147483648, ~undefined]; \
+         try { ~Symbol(); r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         r.push(~'abc'.indexOf('z') ? 'found' : 'missing'); \
+         var bad = { valueOf() { throw new RangeError('v'); } }; \
+         try { bad == 1; r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         try { 1 != bad; r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         var one = { valueOf() { return 1; } }; r.push(one == 1, [] == false, one != 2); \
+         return r.join();",
+        "-6,-6,-6,-4,3,0,2147483647,-1,TypeError,missing,RangeError,RangeError,true,true,true",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.

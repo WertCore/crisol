@@ -132,6 +132,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_delete_strict,
         crisol_global_store_strict,
         crisol_negate,
+        crisol_bit_not,
         crisol_to_number,
         crisol_not,
         crisol_typeof,
