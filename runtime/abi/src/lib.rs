@@ -9479,16 +9479,19 @@ extern "C" fn date_to_temporal_instant(
         reason = "a valid time value is an integer within ±8.64e15"
     )]
     let nanoseconds = BigInt::from(time as i64) * BigInt::from(1_000_000);
-    let epoch = new_bigint(&nanoseconds);
-    with_rooted(&[epoch], || {
-        let instant = crisol_create_object();
+    // The object first, rooted, and the BigInt stored the moment it exists: a BigInt held across an
+    // allocation is not kept alive by the root set, and under GC stress the instant was left holding
+    // a freed cell.
+    let instant = crisol_create_object();
+    with_rooted(&[instant], || {
+        let epoch = new_bigint(&nanoseconds);
         if let Some(handle) = handle_of(instant) {
             with_runtime(|runtime| {
                 runtime.define_hidden(handle, "epochNanoseconds", Value::from_bits(epoch));
             });
         }
-        instant
-    })
+    });
+    instant
 }
 
 /// `OrdinaryToPrimitive(value, hint)` — `toString` then `valueOf` for a string hint, the other
@@ -25195,13 +25198,19 @@ fn nullish_access(object: u64) -> u64 {
 /// the result array collected the callback, and the call landed on `crisol_not_a_function`.
 /// `this` needs it too — `a.map(…)` leaves `a` dead at the call site, so the array being
 /// mapped is no more rooted than the callback.
+///
+/// **Every value with a heap cell is rooted, BigInts included.** `handle_of` answers `None` for a
+/// BigInt on purpose (a BigInt must fail every "is this an object?" test), and this filtered through
+/// it — so a BigInt held across an allocation here was silently left unrooted, and under GC stress
+/// came back as a freed cell (an empty `epochNanoseconds`). The cell address is what keeps it alive,
+/// so that is what is rooted.
 fn with_rooted<R>(values: &[u64], body: impl FnOnce() -> R) -> R {
     with_runtime(|runtime| {
         let scope = runtime.heap.scope();
         let _roots: Vec<_> = values
             .iter()
-            .filter_map(|value| handle_of(*value))
-            .map(|handle| scope.root(handle))
+            .filter_map(|value| Value::from_bits(*value).as_address())
+            .map(|address| scope.root(GcRef::from_address(address)))
             .collect();
         body()
     })
