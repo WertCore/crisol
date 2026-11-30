@@ -6376,6 +6376,61 @@ fn strict_mode_primitive_writes_call_inherited_setters() {
     );
 }
 
+/// **An array index holding an accessor calls its setter on write** — named (`a[0]`) and computed
+/// (`a[k]`) alike — instead of storing into the elements and replacing the accessor, even a
+/// non-configurable one. An index accessor inherited from `Array.prototype` takes the write without
+/// growing `length`, and a getter-only one refuses it: silently in sloppy code, a `TypeError` in
+/// strict (test262 `Object/defineProperty/15.2.3.6-4-209` and kin).
+#[test]
+fn an_index_accessor_receives_the_write() {
+    check(
+        "index-accessor-setter",
+        "var r = []; var a = []; \
+         Object.defineProperty(a, \"0\", { get: function () { return 11; }, set: function () {}, configurable: true, enumerable: true }); \
+         Object.defineProperty(a, \"0\", { get: function () { return 14; }, set: function (v) { a.hit = v; }, configurable: false, enumerable: false }); \
+         a[0] = \"x\"; r.push(a.hit, a[0]); \
+         var k = \"0\"; a[k] = \"y\"; r.push(a.hit); \
+         var b = []; Object.defineProperty(b, \"0\", { get: function () { return 1; }, set: function (v) { b.hit = v; } }); \
+         b[0] = \"z\"; r.push(b.hit); \
+         var o = (function () { return arguments; })(); \
+         Object.defineProperty(o, \"0\", { get: function () { return o.v; }, set: function (v) { o.v = v; }, configurable: false }); \
+         o[0] = \"w\"; r.push(o.v, o[0]); \
+         Object.defineProperty(Array.prototype, \"3\", { set: function (v) { r.push(\"proto\" + v); }, configurable: true }); \
+         var c = []; c[3] = 7; r.push(c.length); var d = []; d[\"3\"] = 8; r.push(d.length); \
+         delete Array.prototype[3]; \
+         var e = [1]; Object.defineProperty(e, \"0\", { get: function () { return 1; } }); \
+         e[0] = 5; r.push(e[0]); \
+         var strict = function () { \"use strict\"; e[0] = 6; }; \
+         try { strict(); r.push(\"no\"); } catch (error) { r.push(error.constructor.name); } \
+         return r.join();",
+        "x,14,y,z,w,w,proto7,0,proto8,0,1,TypeError",
+    );
+}
+
+/// **An object key goes through `ToPropertyKey` before the index check** — `ToPrimitive` with the
+/// string hint — so `x[new String("0")] = 0` writes element 0 rather than being dropped, and the
+/// read converts the same way (test262 `Array/S15.4_A1.1_T8`). A key whose `toString` throws reports
+/// that error. `arguments` keeps its own `length` when an index past it is written (test262
+/// `Array/prototype/forEach/15.4.4.18-2-17`).
+#[test]
+fn an_object_key_is_converted_before_the_index_check() {
+    check(
+        "object-key-index",
+        "var r = []; \
+         var x = []; x[new String(\"0\")] = 0; r.push(x[0], x.length); \
+         var y = []; y[new String(\"1\")] = 1; r.push(y[1], y[new String(\"1\")], y.length); \
+         var z = []; z[new String(\"1.1\")] = 1; r.push(z[\"1.1\"], z.length); \
+         var w = {}; w[{ toString: function () { return \"k\"; } }] = 2; r.push(w.k); \
+         try { w[{ toString: function () { throw new RangeError(); } }] = 3; } catch (e) { r.push(e.constructor.name); } \
+         function f(a, b) { arguments[2] = 9; var seen = 0; \
+           Array.prototype.forEach.call(arguments, function () { seen++; }); \
+           return [arguments.length, arguments[2], seen].join(\"/\"); } \
+         r.push(f(12, 11)); \
+         return r.join();",
+        "0,1,1,1,2,1,0,2,RangeError,2/9/2",
+    );
+}
+
 /// **A write to a non-writable property is silently ignored**, not an error — outside strict
 /// mode. Strict code raises instead (D-385, `strict_mode_refused_writes_throw`).
 #[test]

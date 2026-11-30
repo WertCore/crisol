@@ -17571,6 +17571,20 @@ fn index_store_intercepted(object: u64, index: usize) -> bool {
     }
     let key = PropertyKey::new(&number_text(index_as_f64(index)));
     with_runtime(|runtime| {
+        // **An accessor element is a hole plus a slot**, so the array's own slot under the index is
+        // asked first: its setter receives the write (or a getter-only one refuses it). Storing into
+        // the elements instead replaced the accessor — even a non-configurable one — and never called
+        // the setter.
+        let own = runtime
+            .heap
+            .shape_of(handle)
+            .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key));
+        if own.is_some_and(|slot| {
+            !runtime.heap.is_deleted(handle, slot.index())
+                && runtime.heap.attributes_of(handle, slot.index()).accessor
+        }) {
+            return true;
+        }
         let mut current = runtime.heap.prototype_of(handle);
         for _ in 0..PROTOTYPE_CHAIN_LIMIT {
             let Some(step) = current else {
@@ -23308,28 +23322,6 @@ unsafe fn property_store<const STRICT: bool>(
             ElementStore::NotElement => {}
         }
     }
-    // **An index past the dense limit is a slot, but it is still an array index**: writing one at or
-    // past `length` grows `length` to index + 1 (recorded, D-329), and a non-writable `length`
-    // refuses the write. `x[2147483648] = 1` makes `x.length` 2147483649.
-    if let Some(index) = canonical_index(&name)
-        && index < u32::MAX as usize
-        && let Some(count) = with_runtime(|runtime| runtime.heap.element_count(handle))
-    {
-        let logical = indexed_length(object).unwrap_or(count);
-        if index >= logical {
-            if own_flag(object, FIXED_LENGTH) || !is_extensible(object) {
-                return refused::<STRICT>(|| format!("cannot add element {name}"));
-            }
-            with_runtime(|runtime| {
-                runtime.define_hidden(
-                    handle,
-                    SPARSE_LENGTH,
-                    Value::number(index_as_f64(index + 1)),
-                );
-            });
-        }
-    }
-
     // **A write to an accessor calls its setter**, and that is JavaScript — so the pair is
     // fetched and the call made outside any runtime borrow, for the same reason a getter is
     // (see `crisol_property_load`). Looked for up the chain, because a setter inherited from a
@@ -23400,6 +23392,27 @@ unsafe fn property_store<const STRICT: bool>(
                         return refused::<STRICT>(|| format!("cannot assign to element {name}"));
                     }
                     ElementStore::NotElement => {}
+                }
+                // **An index past the dense limit is a slot, but it is still an array index**:
+                // writing one at or past `length` grows `length` to index + 1 (recorded, D-329), and
+                // a non-writable `length` refuses the write. `x[2147483648] = 1` makes `x.length`
+                // 2147483649. Decided after the chain walk, so a write a setter took grows nothing.
+                if index < u32::MAX as usize
+                    && let Some(count) = with_runtime(|runtime| runtime.heap.element_count(handle))
+                {
+                    let logical = indexed_length(object).unwrap_or(count);
+                    if index >= logical {
+                        if own_flag(object, FIXED_LENGTH) || !is_extensible(object) {
+                            return refused::<STRICT>(|| format!("cannot add element {name}"));
+                        }
+                        with_runtime(|runtime| {
+                            runtime.define_hidden(
+                                handle,
+                                SPARSE_LENGTH,
+                                Value::number(index_as_f64(index + 1)),
+                            );
+                        });
+                    }
                 }
             }
         }
@@ -26942,6 +26955,24 @@ pub extern "C" fn crisol_array_initialize(array: u64, index: u64, value: u64) ->
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_computed_load(object: u64, key: u64) -> u64 {
+    // **An object key is converted with `ToPropertyKey` first**, as the store does: `x[new
+    // String("0")]` reads element 0 rather than `undefined`. Nullish receivers raise before the
+    // conversion runs, as `GetValue`'s `ToObject` does.
+    if Value::from_bits(key).kind() == crisol_value::Kind::Object
+        && !Value::from_bits(object).is_nullish()
+    {
+        let name = match with_rooted(&[object, key], || to_property_key(key)) {
+            Ok(Some(name)) => name,
+            Ok(None) => return Value::UNDEFINED.to_bits(),
+            Err(thrown) => return thrown,
+        };
+        if name.is_symbol() {
+            return symbol_property_load(object, &name);
+        }
+        let text = name.as_str().to_owned();
+        // SAFETY: `text` is a live Rust string, so its pointer and length describe readable UTF-8.
+        return unsafe { crisol_property_load(object, text.as_ptr(), text.len() as u64) };
+    }
     let Some(handle) = handle_of(object) else {
         // **A primitive has no elements but may have methods.** `n["toString"]` reaches the
         // same prototype `n.toString` does, so the named path handles it — this one only has
@@ -27006,6 +27037,24 @@ fn computed_store<const STRICT: bool>(object: u64, key: u64, value: u64) -> u64 
     }
     if handle_of(object).is_none() {
         return nullish_access(object);
+    }
+    // **An object key is converted with `ToPropertyKey` first** — `ToPrimitive` with the string
+    // hint, which may run user code — so `x[new String("0")] = 0` writes element 0 instead of being
+    // dropped for having no key. The receiver and the value are rooted across that call.
+    if Value::from_bits(key).kind() == crisol_value::Kind::Object {
+        let name = match with_rooted(&[object, key, value], || to_property_key(key)) {
+            Ok(Some(name)) => name,
+            Ok(None) => return Value::UNDEFINED.to_bits(),
+            Err(thrown) => return thrown,
+        };
+        if name.is_symbol() {
+            return symbol_property_store_with::<STRICT>(object, &name, value);
+        }
+        let text = name.as_str().to_owned();
+        // SAFETY: `text` is a live Rust string, so its pointer and length describe readable UTF-8.
+        return unsafe {
+            property_store::<STRICT>(object, text.as_ptr(), text.len() as u64, value)
+        };
     }
     let key = Value::from_bits(key);
 
