@@ -155,20 +155,85 @@ pub fn build_modules(entry: &Path, output: &Path, runtime: &Path) -> Result<(), 
 /// what `--dynamic-code` is for.
 #[must_use]
 pub fn needs_dynamic_code(lowered: &crisol_frontend::Lowered) -> bool {
-    use crisol_ir::Op;
+    use crisol_ir::{BinaryOp, Op};
     let dynamic = |name: &str| name == "eval" || name == "Function";
     lowered.functions.iter().any(|function| {
-        function.blocks.iter().any(|block| {
-            block
-                .instructions
-                .iter()
-                .any(|instruction| match &instruction.op {
-                    Op::GlobalLoad { name } | Op::GlobalLoadOptional { name } => {
-                        dynamic(name.as_str())
+        // The values in this function that *are* the global `eval`/`Function`.
+        let mut held = std::collections::HashSet::new();
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                match &instruction.op {
+                    Op::GlobalLoad { name } | Op::GlobalLoadOptional { name }
+                        if dynamic(name.as_str()) =>
+                    {
+                        if let Some(result) = instruction.result {
+                            held.insert(result);
+                        }
                     }
-                    Op::PropertyLoad { key, .. } => dynamic(key.as_str()),
-                    _ => false,
-                })
+                    // `globalThis.eval`, `window.Function`: the value is reached by name.
+                    Op::PropertyLoad { key, .. } if dynamic(key.as_str()) => return true,
+                    _ => {}
+                }
+            }
+        }
+        if held.is_empty() {
+            return false;
+        }
+        // **Only a use that can lead to a call counts.** Reading a property of it
+        // (`Function.prototype.call`), `x instanceof Function`, `typeof eval` or comparing it cannot
+        // compile anything; storing it, passing it, returning it or calling it can (D-383).
+        let harmless = |op: &Op, value: crisol_ir::ValueId| match op {
+            Op::PropertyLoad { object, .. } => *object == value,
+            Op::Binary {
+                op: BinaryOp::InstanceOf,
+                right,
+                ..
+            } => *right == value,
+            Op::Unary { .. } | Op::Compare { .. } => true,
+            _ => false,
+        };
+        // The unwind block of each `propagate` check on a held value: its `return` hands back the
+        // exception sentinel the load produced, not the function.
+        let mut checks = std::collections::HashSet::new();
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if let Op::Unary {
+                    op: crisol_ir::UnaryOp::IsException,
+                    operand,
+                } = &instruction.op
+                    && held.contains(operand)
+                    && let Some(result) = instruction.result
+                {
+                    checks.insert(result);
+                }
+            }
+        }
+        let mut unwinding = std::collections::HashSet::new();
+        for block in &function.blocks {
+            if let crisol_ir::Terminator::Branch {
+                condition,
+                then_block,
+                ..
+            } = &block.terminator
+                && checks.contains(condition)
+            {
+                unwinding.insert(then_block.index());
+            }
+        }
+        function.blocks.iter().enumerate().any(|(index, block)| {
+            let unwind = u32::try_from(index).is_ok_and(|index| unwinding.contains(&index));
+            block.instructions.iter().any(|instruction| {
+                instruction
+                    .op
+                    .operands()
+                    .into_iter()
+                    .any(|operand| held.contains(&operand) && !harmless(&instruction.op, operand))
+            }) || (!unwind
+                && block
+                    .terminator
+                    .operands()
+                    .into_iter()
+                    .any(|operand| held.contains(&operand)))
         })
     })
 }

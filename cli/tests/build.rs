@@ -1814,13 +1814,41 @@ fn the_run_time_compiler_is_linked_only_when_needed() {
         let lowered = crisol_frontend::lower("t", source).expect("parses");
         crisol::build::needs_dynamic_code(&lowered)
     };
-    assert!(detect("return eval('1');"));
-    assert!(detect("return new Function('return 1')();"));
+    // Static source is compiled at build time, so it needs no run-time compiler (D-383).
+    assert!(!detect("return eval('1');"));
+    assert!(!detect("return new Function('a', 'return a')(1);"));
+    // Reading `Function` without being able to call it compiles nothing.
+    assert!(!detect("return (function () {}) instanceof Function;"));
+    assert!(!detect(
+        "return typeof Function.prototype.call + typeof eval;"
+    ));
+    // Computed source, or a value that escapes, does.
+    assert!(detect("var s = '1'; return eval(s);"));
+    assert!(detect("var F = Function; return F('return 1')();"));
     assert!(detect("return globalThis.eval;"));
     assert!(!detect("return 1 + 2;"));
     assert!(!detect(
         "function f(Function) { return Function; } return f(1);"
     ));
+}
+
+/// `Function(…)`/`new Function(…)`/`eval(…)` with literal source is compiled at build time (D-383):
+/// it behaves exactly as the run-time path — `anonymous`, global scope, completion value, published
+/// `var`s, a `SyntaxError` thrown when the call runs — and a replaced global gets the original call.
+#[test]
+fn literal_dynamic_code_is_compiled_at_build_time() {
+    check(
+        "precompiled-dynamic-code",
+        "var f = new Function('a', 'b', 'return a * b;'); var g = Function('return this === globalThis'); \
+         var e = eval('var published = 7; 1 + 2'); \
+         var r = [f(6, 7), g(), e, globalThis.published, f.name, f.length, f instanceof Function]; \
+         try { new Function('return )'); } catch (x) { r.push(x.constructor.name); } \
+         try { eval('1 +'); } catch (x) { r.push(x.constructor.name); } \
+         var real = Function; Function = function () { return function () { return 'replaced'; }; }; \
+         r.push(new Function('return 1')()); Function = real; \
+         return r.join();",
+        "42,true,3,7,anonymous,2,true,SyntaxError,SyntaxError,replaced",
+    );
 }
 
 /// `@@match` on a global pattern propagates a throwing `Get(result, "0")` instead of treating the

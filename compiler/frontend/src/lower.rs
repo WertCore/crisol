@@ -233,6 +233,26 @@ pub fn lower_dynamic_function(
     Ok(lowering.finish())
 }
 
+/// A unit that throws the `SyntaxError` a build-time parse found (D-383): the error belongs to the
+/// moment the `Function`/`eval` call runs, not to the build, so the precompiled call throws it then —
+/// with no run-time compiler needed to rediscover it.
+fn throws_syntax_error(failed: &ParseFailed) -> Result<Lowered, ParseFailed> {
+    let message = failed
+        .errors
+        .first()
+        .map_or_else(|| "invalid source text".to_owned(), Clone::clone);
+    let quoted: String = message
+        .chars()
+        .flat_map(|ch| match ch {
+            '"' | '\\' => vec!['\\', ch],
+            '\n' => vec!['\\', 'n'],
+            '\r' => vec!['\\', 'r'],
+            ch => vec![ch],
+        })
+        .collect();
+    lower_eval("eval", &format!("throw new SyntaxError(\"{quoted}\");"))
+}
+
 /// Every regular-expression literal whose pattern the engine cannot compile.
 ///
 /// **Reported at parse, where the specification puts it** (D-367): a literal with an invalid pattern
@@ -3496,6 +3516,105 @@ impl Lowering {
         Some(self.slot(" newtarget"))
     }
 
+    /// **`Function(…)`/`new Function(…)`/`eval(…)` whose source text is known at build time is
+    /// compiled now, with the rest of the program** (D-383): no run-time compiler, no parse at run
+    /// time, native code from the first call. Applies when the callee is the global `Function` or
+    /// `eval` (not a local of that name) and every argument is a string literal (or a template with no
+    /// substitutions). The source goes through the same `lower_dynamic_function`/`lower_eval` the
+    /// run-time compiler uses; the unit's functions are appended to this program with their ids
+    /// renumbered, and the call becomes `Op::PrecompiledDynamic`, which runs the unit only if the
+    /// global is still the built-in. Source that does not parse, or uses something the lowering does
+    /// not handle, is left to the run-time path — so its error is the one it always was.
+    fn precompiled_dynamic(
+        &mut self,
+        callee: &Expression<'_>,
+        arguments: &[oxc_ast::ast::Argument<'_>],
+        construct: bool,
+    ) -> Option<ValueId> {
+        let Expression::Identifier(identifier) = callee else {
+            return None;
+        };
+        let name = identifier.name.as_str();
+        if !(name == "Function" || name == "eval") || self.resolves(name) {
+            return None;
+        }
+        let texts: Vec<String> = arguments
+            .iter()
+            .map(|argument| match argument.as_expression()? {
+                Expression::StringLiteral(literal) => Some(literal.value.to_string()),
+                Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
+                    template
+                        .quasis
+                        .first()
+                        .and_then(|quasi| quasi.value.cooked.as_ref())
+                        .map(ToString::to_string)
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<String>>>()?;
+        let (kind, unit) = if name == "eval" {
+            // `new eval(…)` is a TypeError and `eval()` is `undefined`; both stay on the ordinary path.
+            if construct || texts.is_empty() {
+                return None;
+            }
+            (
+                2_u8,
+                lower_eval("eval", &texts[0])
+                    .or_else(|failed| throws_syntax_error(&failed))
+                    .ok()?,
+            )
+        } else {
+            let (parameters, body) = match texts.split_last() {
+                Some((body, parameters)) => (parameters.join(","), body.clone()),
+                None => (String::new(), String::new()),
+            };
+            let unit = lower_dynamic_function(DynamicFunctionKind::Normal, &parameters, &body)
+                .or_else(|failed| throws_syntax_error(&failed))
+                .ok()?;
+            (u8::from(construct), unit)
+        };
+        if !unit.is_faithful() {
+            return None;
+        }
+        // Append the unit, renumbering every function id it uses past this program's own.
+        let base = u32::try_from(self.functions.len()).ok()?;
+        for mut function in unit.functions {
+            function.id = FunctionId(function.id.0 + base);
+            for block in &mut function.blocks {
+                for instruction in &mut block.instructions {
+                    if let Op::Closure {
+                        function: callee, ..
+                    } = &mut instruction.op
+                    {
+                        *callee = FunctionId(callee.0 + base);
+                    }
+                }
+            }
+            self.functions.push(function);
+        }
+        let entry = self.emit(
+            Type::Object(None),
+            Op::Closure {
+                function: FunctionId(base),
+                captures: Vec::new(),
+            },
+        );
+        let elements: Vec<ValueId> = texts
+            .into_iter()
+            .map(|text| self.emit(Type::String, Op::Const(Constant::String(text))))
+            .collect();
+        let arguments = self.emit(Type::Object(None), Op::CreateArray { elements });
+        let result = self.emit(
+            Type::Unknown,
+            Op::PrecompiledDynamic {
+                kind,
+                entry,
+                arguments,
+            },
+        );
+        Some(self.propagate(result))
+    }
+
     fn resolves(&self, name: &str) -> bool {
         self.scopes
             .iter()
@@ -3963,6 +4082,10 @@ impl Lowering {
                 self.propagate(value)
             }
             Expression::CallExpression(call) => {
+                if let Some(value) = self.precompiled_dynamic(&call.callee, &call.arguments, false)
+                {
+                    return value;
+                }
                 // A method call must pass its receiver. `o.m()` has `this === o` inside `m`,
                 // and losing that is **silent** — the call still happens and still returns
                 // something, it is only `this` that is wrong.
@@ -4316,6 +4439,9 @@ impl Lowering {
                 self.close_over(id, &names)
             }
             Expression::NewExpression(new) => {
+                if let Some(value) = self.precompiled_dynamic(&new.callee, &new.arguments, true) {
+                    return value;
+                }
                 let callee = self.expression(&new.callee);
                 let spread = new
                     .arguments

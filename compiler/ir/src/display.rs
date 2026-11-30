@@ -138,6 +138,11 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         ),
         Op::PropertyLoad { object, key } => write!(f, "get {object}.{key:?}"),
         Op::PropertyStore { object, key, value } => write!(f, "set {object}.{key:?} = {value}"),
+        Op::PrecompiledDynamic {
+            kind,
+            entry,
+            arguments,
+        } => write!(f, "precompiled-dynamic#{kind} {entry}(...{arguments})"),
         Op::PropertyDefine { object, key, value } => {
             write!(f, "define {object}.{key:?} = {value}")
         }

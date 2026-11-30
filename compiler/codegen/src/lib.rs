@@ -211,6 +211,7 @@ const SLOPPY_THIS_SYMBOL: &str = "crisol_sloppy_this";
 const SUPER_RESULT_SYMBOL: &str = "crisol_super_result";
 const HIDE_MEMBERS_SYMBOL: &str = "crisol_hide_members";
 const PROPERTY_DEFINE_SYMBOL: &str = "crisol_property_define";
+const PRECOMPILED_DYNAMIC_SYMBOL: &str = "crisol_precompiled_dynamic";
 const COMPUTED_DEFINE_SYMBOL: &str = "crisol_computed_define";
 const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
 const REST_FROM_SYMBOL: &str = "crisol_rest_from";
@@ -314,6 +315,8 @@ struct ObjectHelpers<T> {
     hide_members: T,
     /// `crisol_property_define(object, key, len, value)` — an object literal's `{ x: v }`
     property_define: T,
+    /// `crisol_precompiled_dynamic(kind, entry, arguments)` — build-time-compiled `Function`/`eval`
+    precompiled_dynamic: T,
     /// `crisol_computed_define(object, key, value)` — an object literal's `{ [k]: v }`
     computed_define: T,
     /// `crisol_create_arguments(argc, argv, callee, strict) -> arguments object`
@@ -633,6 +636,8 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         hide_members: declare(HIDE_MEMBERS_SYMBOL, &hide_members)?,
         // Same signatures as the store counterparts.
         property_define: declare(PROPERTY_DEFINE_SYMBOL, &store)?,
+        // (kind, entry, arguments) -> value: the computed-store shape.
+        precompiled_dynamic: declare(PRECOMPILED_DYNAMIC_SYMBOL, &computed_store)?,
         computed_define: declare(COMPUTED_DEFINE_SYMBOL, &computed_store)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
         rest_from: declare(REST_FROM_SYMBOL, &rest_from)?,
@@ -889,6 +894,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         HIDE_MEMBERS_SYMBOL,
         PROPERTY_DEFINE_SYMBOL,
         COMPUTED_DEFINE_SYMBOL,
+        PRECOMPILED_DYNAMIC_SYMBOL,
         CREATE_ARGUMENTS_SYMBOL,
         GLOBAL_LOAD_OPTIONAL_SYMBOL,
         RELATIONAL_SYMBOL,
@@ -1301,6 +1307,9 @@ impl Backend for Cranelift {
             property_define: self
                 .module
                 .declare_func_in_func(self.objects.property_define, &mut context.func),
+            precompiled_dynamic: self
+                .module
+                .declare_func_in_func(self.objects.precompiled_dynamic, &mut context.func),
             computed_define: self
                 .module
                 .declare_func_in_func(self.objects.computed_define, &mut context.func),
@@ -2273,6 +2282,20 @@ impl Lowering<'_> {
                     .call(self.objects.hide_members, &[object, lock]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::PrecompiledDynamic {
+                kind,
+                entry,
+                arguments,
+            } => {
+                let kind = self.builder.ins().iconst(types::I64, i64::from(*kind));
+                let entry = self.value(*entry);
+                let arguments = self.value(*arguments);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.precompiled_dynamic, &[kind, entry, arguments]);
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::PropertyDefine { object, key, value } => {
                 let object = self.value(*object);
                 let value = self.value(*value);
@@ -2856,6 +2879,9 @@ impl Jit {
             property_define: self
                 .module
                 .declare_func_in_func(self.objects.property_define, &mut context.func),
+            precompiled_dynamic: self
+                .module
+                .declare_func_in_func(self.objects.precompiled_dynamic, &mut context.func),
             computed_define: self
                 .module
                 .declare_func_in_func(self.objects.computed_define, &mut context.func),

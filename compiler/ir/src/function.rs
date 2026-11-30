@@ -632,6 +632,19 @@ pub enum Op {
         /// Its initial elements.
         elements: Vec<ValueId>,
     },
+    /// `Function(…)`, `new Function(…)` or `eval(…)` whose source text was compiled **at build time**
+    /// (D-383): `entry` is the precompiled unit's program function (it returns the new function, or
+    /// the eval's completion value). The runtime checks that the global `Function`/`eval` is still
+    /// the built-in — then it runs `entry` — and otherwise calls or constructs whatever the global now
+    /// is with `arguments`, the original strings.
+    PrecompiledDynamic {
+        /// 0 `Function(…)`, 1 `new Function(…)`, 2 `eval(…)`.
+        kind: u8,
+        /// A closure over the precompiled unit's entry function.
+        entry: ValueId,
+        /// The call's arguments, as an array.
+        arguments: ValueId,
+    },
     /// Allocates a closure.
     Closure {
         /// The function it runs.
@@ -712,6 +725,7 @@ impl Op {
                 | Self::PropertyLoad { .. }
                 | Self::PropertyStore { .. }
                 | Self::PropertyDefine { .. }
+                | Self::PrecompiledDynamic { .. }
                 | Self::ComputedDefine { .. }
                 | Self::DefineAccessor { .. }
                 | Self::ComputedDefineAccessor { .. }
@@ -782,6 +796,9 @@ impl Op {
             | Self::Iterate { object } => vec![*object],
             Self::PropertyStore { object, value, .. } => vec![*object, *value],
             Self::PropertyDefine { object, value, .. } => vec![*object, *value],
+            Self::PrecompiledDynamic {
+                entry, arguments, ..
+            } => vec![*entry, *arguments],
             Self::ComputedDefine { object, key, value } => vec![*object, *key, *value],
             Self::SetPrototype { object, prototype } => vec![*object, *prototype],
             Self::NameClosure {

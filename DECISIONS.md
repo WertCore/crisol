@@ -9824,3 +9824,33 @@ before D-381). Run-time compilation must cost nothing for a program that does no
 Measured (debug, macOS arm64): plain program **25.6 MB → 6.2 MB** (smaller than the 10.5 MB before D-381, because dead
 stripping now also drops unused runtime code); a program that uses `eval`/`new Function` stays 25.6 MB. Windows links
 without dead stripping and keeps the compiler (no change in behaviour, only size).
+
+## D-383
+
+**`Function`/`eval` with literal source is compiled at build time.**
+
+Status: Accepted
+
+D-382 made the run-time compiler cost nothing for programs that never use `eval`/`Function`, but a program that does
+use them still paid for it in full: oxc and Cranelift linked in (a 25.6 MB debug binary), and every call parsed and
+compiled its text while the program ran. Most such calls pass literal source, which the build can compile ahead of
+time like the rest of the program.
+
+- **Precompilation.** When the lowering meets `Function(…)`, `new Function(…)` or `eval(…)` whose callee is the global
+  (not a local of that name) and whose arguments are all string literals (or substitution-free templates), it runs the
+  same `lower_dynamic_function`/`lower_eval` the JIT would, appends the unit's functions to the program with their ids
+  renumbered past its own, and lowers the call to `Op::PrecompiledDynamic { kind, entry, arguments }`.
+- **Guarded, so never observable.** `crisol_precompiled_dynamic` looks the global up itself; if it is still `%Function%`
+  /`%eval%` (cached at bootstrap) it runs the precompiled entry with `this` the global object — exactly what the run-time
+  path would run — and otherwise calls or constructs whatever the global now holds with the original strings.
+- **Errors keep their timing.** Source that does not parse compiles to a unit that throws the parser's `SyntaxError`
+  when the call runs, as the specification requires — not at build time, and without a run-time compiler.
+- **Linking follows actual need.** The build's scan counts a read of the global `Function`/`eval` only if the value can
+  reach a call: a property read (`Function.prototype.call`), the right side of `instanceof`, `typeof`, a comparison, or
+  the unwind `return` of its own exception check compile nothing; storing, passing, returning or calling it does. A
+  program whose dynamic code is all literal links no compiler at all.
+
+Measured (debug, macOS arm64): a program using literal `new Function`/`eval` throughout is **6.3 MB** (was 25.6 MB), and
+2 000 iterations of `new Function("a", "return a + 1")(i)` take **0.04 s** against **0.97 s** through the JIT (~24×):
+the code is native from the first call, with no parse or compile at run time. Computed source still goes through the
+JIT, linked only when such a call is present.

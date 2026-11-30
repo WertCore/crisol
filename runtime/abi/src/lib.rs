@@ -240,6 +240,57 @@ pub extern "C" fn crisol_enable_dynamic_code() {
     });
 }
 
+/// `Function(…)`, `new Function(…)` or `eval(…)` whose source was compiled at build time (D-383).
+///
+/// `kind` is 0 for a call of `Function`, 1 for `new Function`, 2 for `eval`; `entry` closes over the
+/// precompiled unit's program function, which answers the new function (or the eval's completion
+/// value) when run with `this` the global object. **If the global no longer holds the built-in** —
+/// a program replaced `Function` or `eval` — the original strings in `arguments` go to whatever it
+/// holds now, called or constructed exactly as the source said, so the precompilation is never
+/// observable.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_precompiled_dynamic(kind: u64, entry: u64, arguments: u64) -> u64 {
+    with_rooted(&[entry, arguments], || {
+        let name = if kind == 2 { "eval" } else { "Function" };
+        let key = name.to_owned();
+        // SAFETY: `key` is a live Rust string.
+        let callee = unsafe { crisol_global_load(key.as_ptr(), key.len() as u64) };
+        if Value::from_bits(callee).is_exception() {
+            return callee;
+        }
+        let intrinsic = if kind == 2 {
+            EVAL_INTRINSIC.with(std::cell::Cell::get)
+        } else {
+            FUNCTION_INTRINSIC.with(std::cell::Cell::get)
+        };
+        if handle_of(callee).is_some() && handle_of(callee) == intrinsic {
+            // The built-in: run the code compiled ahead of time, exactly as the run-time compiler
+            // would have run what it compiled — `this` the global object, no arguments.
+            return call_value(entry, crisol_global_object(), &[]);
+        }
+        with_rooted(&[callee], || {
+            let args: Vec<u64> = match elements_of(arguments) {
+                Some((array, length)) => {
+                    (0..length).map(|index| element_at(array, index)).collect()
+                }
+                None => Vec::new(),
+            };
+            if kind == 1 {
+                let mut argv = args.clone();
+                let count = argv.len() as u64;
+                if argv.is_empty() {
+                    argv.push(Value::UNDEFINED.to_bits());
+                }
+                // SAFETY: `argv` holds `count` readable values (and at least one).
+                unsafe { construct_with(callee, callee, count, argv.as_ptr()) }
+            } else {
+                call_value(callee, Value::UNDEFINED.to_bits(), &args)
+            }
+        })
+    })
+}
+
 /// Why `eval`/`Function` cannot compile in this program: the compiler was not linked in.
 fn dynamic_code_absent() -> jit::Refusal {
     jit::Refusal::Unsupported(
@@ -997,6 +1048,8 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         roots.extend(MAP_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(PROMISE_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(PROMISE_CONSTRUCTOR.with(std::cell::Cell::get));
+        roots.extend(FUNCTION_INTRINSIC.with(std::cell::Cell::get));
+        roots.extend(EVAL_INTRINSIC.with(std::cell::Cell::get));
         roots.extend(ERROR_PROTOTYPE_HOME.with(std::cell::Cell::get));
         roots.extend(SET_PROTOTYPE.with(std::cell::Cell::get));
         roots.extend(SYMBOL_PROTOTYPE.with(std::cell::Cell::get));
@@ -1084,6 +1137,12 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// `%Error.prototype%`, the home object `set Error.prototype.stack` refuses to write.
     static ERROR_PROTOTYPE_HOME: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    /// `%Function%` and `%eval%`, against which a build-time-compiled `Function(…)`/`eval(…)` checks
+    /// that the global it was compiled for is still the built-in (D-383).
+    static FUNCTION_INTRINSIC: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    static EVAL_INTRINSIC: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
     /// `%Promise%` — the constructor `NewPromiseCapability` treats as the native fast path.
     static PROMISE_CONSTRUCTOR: std::cell::Cell<Option<GcRef>> =
@@ -21771,6 +21830,12 @@ impl Runtime {
             self.define_hidden(prototype, STRING_PRIMITIVE, Value::FALSE);
         }
         self.install_late_accessors(globals);
+        if let Some(function) = self.global_object(globals, "Function") {
+            FUNCTION_INTRINSIC.with(|cell| cell.set(Some(function)));
+        }
+        if let Some(eval) = self.global_object(globals, "eval") {
+            EVAL_INTRINSIC.with(|cell| cell.set(Some(eval)));
+        }
         if let Some(promise) = self.global_object(globals, "Promise") {
             PROMISE_CONSTRUCTOR.with(|cell| cell.set(Some(promise)));
         }
