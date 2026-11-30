@@ -210,6 +210,8 @@ const APPLY_NEW_TARGET_SYMBOL: &str = "crisol_apply_new_target";
 const SLOPPY_THIS_SYMBOL: &str = "crisol_sloppy_this";
 const SUPER_RESULT_SYMBOL: &str = "crisol_super_result";
 const HIDE_MEMBERS_SYMBOL: &str = "crisol_hide_members";
+const PROPERTY_DEFINE_SYMBOL: &str = "crisol_property_define";
+const COMPUTED_DEFINE_SYMBOL: &str = "crisol_computed_define";
 const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
 const GLOBAL_LOAD_OPTIONAL_SYMBOL: &str = "crisol_global_load_optional";
 const RELATIONAL_SYMBOL: &str = "crisol_relational";
@@ -309,6 +311,10 @@ struct ObjectHelpers<T> {
     super_result: T,
     /// `crisol_hide_members(object, lock_prototype) -> undefined` — finishes a class body
     hide_members: T,
+    /// `crisol_property_define(object, key, len, value)` — an object literal's `{ x: v }`
+    property_define: T,
+    /// `crisol_computed_define(object, key, value)` — an object literal's `{ [k]: v }`
+    computed_define: T,
     /// `crisol_create_arguments(argc, argv) -> array`
     create_arguments: T,
     /// `crisol_global_load_optional(name, length) -> value or undefined`
@@ -614,6 +620,9 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         sloppy_this: declare(SLOPPY_THIS_SYMBOL, &sloppy_this)?,
         super_result: declare(SUPER_RESULT_SYMBOL, &super_result)?,
         hide_members: declare(HIDE_MEMBERS_SYMBOL, &hide_members)?,
+        // Same signatures as the store counterparts.
+        property_define: declare(PROPERTY_DEFINE_SYMBOL, &store)?,
+        computed_define: declare(COMPUTED_DEFINE_SYMBOL, &computed_store)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
         global_load_optional: declare(GLOBAL_LOAD_OPTIONAL_SYMBOL, &global_load_optional)?,
         relational: declare(RELATIONAL_SYMBOL, &relational)?,
@@ -669,6 +678,7 @@ fn keys_of(function: &Function) -> Vec<String> {
             let key = match &instruction.op {
                 Op::PropertyLoad { key, .. }
                 | Op::PropertyStore { key, .. }
+                | Op::PropertyDefine { key, .. }
                 | Op::DefineAccessor { key, .. }
                 | Op::GlobalLoad { name: key }
                 | Op::GlobalLoadOptional { name: key } => key.as_str(),
@@ -1219,6 +1229,12 @@ impl Backend for Cranelift {
             hide_members: self
                 .module
                 .declare_func_in_func(self.objects.hide_members, &mut context.func),
+            property_define: self
+                .module
+                .declare_func_in_func(self.objects.property_define, &mut context.func),
+            computed_define: self
+                .module
+                .declare_func_in_func(self.objects.computed_define, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
@@ -2158,6 +2174,26 @@ impl Lowering<'_> {
                     .call(self.objects.hide_members, &[object, lock]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::PropertyDefine { object, key, value } => {
+                let object = self.value(*object);
+                let value = self.value(*value);
+                let (pointer, length) = self.key_operands(key)?;
+                let call = self.builder.ins().call(
+                    self.objects.property_define,
+                    &[object, pointer, length, value],
+                );
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::ComputedDefine { object, key, value } => {
+                let object = self.value(*object);
+                let key = self.value(*key);
+                let value = self.value(*value);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.computed_define, &[object, key, value]);
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::PropertyStore { object, key, value } => {
                 let object = self.value(*object);
                 let value = self.value(*value);
@@ -2640,6 +2676,12 @@ impl Jit {
             hide_members: self
                 .module
                 .declare_func_in_func(self.objects.hide_members, &mut context.func),
+            property_define: self
+                .module
+                .declare_func_in_func(self.objects.property_define, &mut context.func),
+            computed_define: self
+                .module
+                .declare_func_in_func(self.objects.computed_define, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),

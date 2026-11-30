@@ -534,7 +534,7 @@ function in-operator {
 bb0:  ; entry
     v0: object = object #0  ; safepoint []
     v1: number = const 1.0
-    set v0."a" = v1  ; safepoint []
+    define v0."a" = v1  ; safepoint []
     store $1, v0
     v2: string = const "a"
     v3: unknown = load $1
@@ -862,9 +862,9 @@ function object-with-properties {
 bb0:  ; entry
     v0: object = object #0  ; safepoint []
     v1: number = const 1.0
-    set v0."a" = v1  ; safepoint []
+    define v0."a" = v1  ; safepoint []
     v2: string = const "two"
-    set v0."b" = v2  ; safepoint []
+    define v0."b" = v2  ; safepoint []
     store $1, v0
     return
 }
@@ -877,7 +877,7 @@ function object-with-string-key {
 bb0:  ; entry
     v0: object = object #0  ; safepoint []
     v1: number = const 1.0
-    set v0."a b" = v1  ; safepoint []
+    define v0."a b" = v1  ; safepoint []
     store $1, v0
     return
 }
@@ -890,7 +890,7 @@ function property-read {
 bb0:  ; entry
     v0: object = object #0  ; safepoint []
     v1: number = const 1.0
-    set v0."a" = v1  ; safepoint []
+    define v0."a" = v1  ; safepoint []
     store $1, v0
     v2: unknown = load $1
     v3: unknown = get v2."a"  ; safepoint []
@@ -911,7 +911,7 @@ function property-chain {
 bb0:  ; entry
     v0: object = object #0  ; safepoint []
     v1: number = const 1.0
-    set v0."a" = v1  ; safepoint []
+    define v0."a" = v1  ; safepoint []
     store $1, v0
     v2: unknown = load $1
     v3: unknown = get v2."a"  ; safepoint []
@@ -982,7 +982,7 @@ function call-a-method {
 bb0:  ; entry
     v0: object = object #0  ; safepoint []
     v1: number = const 1.0
-    set v0."a" = v1  ; safepoint []
+    define v0."a" = v1  ; safepoint []
     store $1, v0
     v2: unknown = load $1
     v3: unknown = get v2."a"  ; safepoint []
@@ -1669,7 +1669,7 @@ function a-method-call-passes-its-receiver {
 bb0:  ; entry
     v0: object = object #0  ; safepoint []
     v1: number = const 1.0
-    set v0."a" = v1  ; safepoint []
+    define v0."a" = v1  ; safepoint []
     store $1, v0
     v2: unknown = load $1
     v3: unknown = get v2."a"  ; safepoint []

@@ -9708,3 +9708,19 @@ is the `name: message` header), `undefined` without it, and a `TypeError` for a 
 `SetterThatIgnoresPrototypeProperties` (string values only, never on `Error.prototype` itself). `InstallErrorCause` uses
 `HasProperty` and `Get`, so an inherited `cause` counts and a throwing proxy `has` trap or getter propagates. `Promise.try`
 is added.
+
+## D-379
+
+**Object literals define their properties.**
+
+Status: Accepted
+
+An object literal's `{ k: v }` and `{ [k]: v }` lowered to `Op::PropertyStore`/`Op::ComputedStore` — `[[Set]]` — so an
+inherited setter on `Object.prototype` ran instead of an own property being created, and an inherited non-writable
+property could refuse the literal. The specification's `PropertyDefinitionEvaluation` is `CreateDataPropertyOrThrow`. New
+`Op::PropertyDefine` (interned key, the same calling cost as a store) and `Op::ComputedDefine` lower to
+`crisol_property_define`/`crisol_computed_define`, which define an own enumerable, writable, configurable data property,
+replacing whatever the literal put under that key earlier (a getter included). The one exception is a plain (non-computed,
+non-shorthand) `__proto__: v`, which still stores and so sets the prototype (Annex B); `{ ["__proto__"]: v }` and the
+shorthand `{ __proto__ }` define an own property. The IR corpus snapshot changed only by `set` → `define` on literal
+properties.

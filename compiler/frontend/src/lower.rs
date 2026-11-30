@@ -7161,11 +7161,24 @@ impl Lowering {
                                                 length,
                                             });
                                         }
-                                        self.emit_effect(Op::PropertyStore {
-                                            object: result,
-                                            key: PropertyKey::new(&name),
-                                            value,
-                                        });
+                                        // `__proto__: v` sets the prototype (Annex B); every other
+                                        // literal property is defined, not assigned (D-379).
+                                        if name == "__proto__"
+                                            && !property.shorthand
+                                            && !property.computed
+                                        {
+                                            self.emit_effect(Op::PropertyStore {
+                                                object: result,
+                                                key: PropertyKey::new(&name),
+                                                value,
+                                            });
+                                        } else {
+                                            self.emit_effect(Op::PropertyDefine {
+                                                object: result,
+                                                key: PropertyKey::new(&name),
+                                                value,
+                                            });
+                                        }
                                     }
                                     oxc_ast::ast::PropertyKind::Get => {
                                         self.emit_effect(Op::DefineAccessor {
@@ -7216,7 +7229,7 @@ impl Lowering {
                                                 key,
                                             });
                                         }
-                                        self.emit_effect(Op::ComputedStore {
+                                        self.emit_effect(Op::ComputedDefine {
                                             object: result,
                                             key,
                                             value,
@@ -7295,11 +7308,24 @@ impl Lowering {
                                             length,
                                         });
                                     }
-                                    self.emit_effect(Op::PropertyStore {
-                                        object: result,
-                                        key: PropertyKey::new(&name),
-                                        value,
-                                    });
+                                    // `__proto__: v` sets the prototype (Annex B); every other
+                                    // literal property is defined, not assigned (D-379).
+                                    if name == "__proto__"
+                                        && !property.shorthand
+                                        && !property.computed
+                                    {
+                                        self.emit_effect(Op::PropertyStore {
+                                            object: result,
+                                            key: PropertyKey::new(&name),
+                                            value,
+                                        });
+                                    } else {
+                                        self.emit_effect(Op::PropertyDefine {
+                                            object: result,
+                                            key: PropertyKey::new(&name),
+                                            value,
+                                        });
+                                    }
                                 }
                                 oxc_ast::ast::PropertyKind::Get => {
                                     let absent = self.placeholder();
@@ -7340,7 +7366,7 @@ impl Lowering {
                                             key,
                                         });
                                     }
-                                    self.emit_effect(Op::ComputedStore {
+                                    self.emit_effect(Op::ComputedDefine {
                                         object: result,
                                         key,
                                         value,

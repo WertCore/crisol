@@ -15574,6 +15574,71 @@ pub extern "C" fn crisol_apply_new_target(
     })
 }
 
+/// An object literal's property (`Op::PropertyDefine`/`Op::ComputedDefine`, D-379):
+/// `CreateDataPropertyOrThrow` on the object being built — an own enumerable, writable, configurable
+/// data property, replacing whatever the literal defined under that key before (a getter included).
+/// **No inherited setter runs and an inherited non-writable property does not refuse it**, where the
+/// `[[Set]]` this used to be ran `Object.prototype`'s setters and stopped at read-only ones.
+fn define_literal_property(object: u64, key: &PropertyKey, value: u64) -> u64 {
+    let Some(handle) = handle_of(object) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let outcome = with_rooted(&[object, value], || {
+        define_keyed_ignoring_writability(handle, key, value)
+    });
+    if Value::from_bits(outcome).is_exception() {
+        return outcome;
+    }
+    if let Some((slot, _)) = own_property_keyed(object, key) {
+        with_runtime(|runtime| {
+            runtime.heap.set_deleted(handle, slot, false);
+            runtime.heap.set_attributes(
+                handle,
+                slot,
+                crisol_value::Attributes {
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                    accessor: false,
+                },
+            );
+        });
+    }
+    Value::UNDEFINED.to_bits()
+}
+
+/// `{ name: value }` in an object literal.
+///
+/// # Safety
+///
+/// `key` must point to `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_property_define(
+    object: u64,
+    key: *const u8,
+    length: u64,
+    value: u64,
+) -> u64 {
+    // SAFETY: the caller guarantees the bytes.
+    let Some(name) = (unsafe { key_text(key, length) }) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    define_literal_property(object, &PropertyKey::new(&name), value)
+}
+
+/// `{ [key]: value }` in an object literal — the key through `ToPropertyKey`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_computed_define(object: u64, key: u64, value: u64) -> u64 {
+    let property = match with_rooted(&[object, key, value], || to_property_key(key)) {
+        Ok(Some(property)) => property,
+        Ok(None) => return Value::UNDEFINED.to_bits(),
+        Err(thrown) => return thrown,
+    };
+    define_literal_property(object, &property, value)
+}
+
 /// Finishes a class body (`Op::HideMembers`, D-377): every own property of `object` becomes
 /// non-enumerable — class methods, accessors and `prototype.constructor` are not enumerable, where
 /// they had been stored as ordinary properties and `Object.keys(C.prototype)` listed them — and with

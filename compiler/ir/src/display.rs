@@ -138,6 +138,10 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         ),
         Op::PropertyLoad { object, key } => write!(f, "get {object}.{key:?}"),
         Op::PropertyStore { object, key, value } => write!(f, "set {object}.{key:?} = {value}"),
+        Op::PropertyDefine { object, key, value } => {
+            write!(f, "define {object}.{key:?} = {value}")
+        }
+        Op::ComputedDefine { object, key, value } => write!(f, "define {object}[{key}] = {value}"),
         Op::DefineAccessor {
             object,
             key,

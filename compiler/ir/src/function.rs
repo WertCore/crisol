@@ -527,6 +527,26 @@ pub enum Op {
         /// What to write.
         value: ValueId,
     },
+    /// Defines an own enumerable/writable/configurable data property — an object literal's
+    /// `{ x: v }` (`CreateDataPropertyOrThrow`). Unlike [`Op::PropertyStore`] it runs no inherited
+    /// setter and ignores an inherited non-writable property (D-379).
+    PropertyDefine {
+        /// The object being built.
+        object: ValueId,
+        /// The name.
+        key: PropertyKey,
+        /// The value.
+        value: ValueId,
+    },
+    /// [`Op::PropertyDefine`] with a computed key — `{ [k]: v }`.
+    ComputedDefine {
+        /// The object being built.
+        object: ValueId,
+        /// The key, coerced with `ToPropertyKey`.
+        key: ValueId,
+        /// The value.
+        value: ValueId,
+    },
     /// Defines an accessor property — `{get x() {…}}` and `{set x(v) {…}}`.
     ///
     /// **Not a `PropertyStore` of a function.** A getter is *called* on read and a data
@@ -691,6 +711,8 @@ impl Op {
                 | Self::Binary { op: BinaryOp::Add, .. }
                 | Self::PropertyLoad { .. }
                 | Self::PropertyStore { .. }
+                | Self::PropertyDefine { .. }
+                | Self::ComputedDefine { .. }
                 | Self::DefineAccessor { .. }
                 | Self::ComputedDefineAccessor { .. }
                 | Self::ComputedLoad { .. }
@@ -759,6 +781,8 @@ impl Op {
             | Self::Enumerate { object }
             | Self::Iterate { object } => vec![*object],
             Self::PropertyStore { object, value, .. } => vec![*object, *value],
+            Self::PropertyDefine { object, value, .. } => vec![*object, *value],
+            Self::ComputedDefine { object, key, value } => vec![*object, *key, *value],
             Self::SetPrototype { object, prototype } => vec![*object, *prototype],
             Self::NameClosure {
                 closure,

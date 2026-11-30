@@ -1747,6 +1747,25 @@ fn array_prototype_generic_algorithms_follow_the_specification() {
     );
 }
 
+/// An object literal defines its properties (`CreateDataPropertyOrThrow`): an inherited setter does
+/// not run and an inherited read-only property does not refuse, a later key replaces an earlier getter,
+/// and only a plain `__proto__: v` sets the prototype (a computed or shorthand one is an own property).
+#[test]
+fn object_literals_define_rather_than_assign() {
+    check(
+        "object-literal-defines",
+        "var hits = 0; \
+         Object.defineProperty(Object.prototype, 'zz', { set: function () { hits++; }, configurable: true }); \
+         Object.defineProperty(Object.prototype, 'ro', { value: 1, writable: false, configurable: true }); \
+         var o = { zz: 5, ro: 2, ['zz']: 6, get g() { return 1; }, g: 7, ['__proto__']: 3 }; \
+         var p = { __proto__: Array.prototype }; \
+         delete Object.prototype.zz; delete Object.prototype.ro; \
+         return [hits, o.zz, o.ro, o.g, o.hasOwnProperty('__proto__'), Object.getPrototypeOf(o) === Object.prototype, \
+                 p instanceof Array].join();",
+        "0,6,2,7,true,true,true",
+    );
+}
+
 /// `@@match` on a global pattern propagates a throwing `Get(result, "0")` instead of treating the
 /// exception as an empty match and looping for ever (`g-get-result-err`).
 #[test]
