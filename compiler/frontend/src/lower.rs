@@ -5799,7 +5799,20 @@ impl Lowering {
             other => return self.arithmetic(binary, other),
         };
         let (left, right) = self.binary_operands(&binary.left, &binary.right);
-        self.emit(Type::Bool, Op::Compare { op, left, right })
+        let both_numbers =
+            self.type_of(left) == Type::Number && self.type_of(right) == Type::Number;
+        let result = self.emit(Type::Bool, Op::Compare { op, left, right });
+        // **`<` and its kin can raise** unless both operands are proven Numbers: `ToPrimitive` runs
+        // user code, and a symbol meeting `ToNumeric` is a `TypeError`. The numeric case stays a
+        // plain instruction with no unwind branch.
+        let relational = matches!(
+            op,
+            CompareOp::Less | CompareOp::LessEqual | CompareOp::Greater | CompareOp::GreaterEqual
+        );
+        if relational && !both_numbers {
+            return self.propagate(result);
+        }
+        result
     }
 
     /// The operators that produce a value rather than a boolean.
@@ -8324,14 +8337,20 @@ impl Lowering {
 
         for (expression, quasi) in template.expressions.iter().zip(quasis) {
             let value = self.expression(expression);
+            // `ToString` of the substitution (D-398): an object is asked `toString` first, and a
+            // symbol or a throwing coercion raises — so anything not already a string is checked.
+            let proven_string = self.type_of(value) == Type::String;
             result = self.emit(
                 Type::String,
                 Op::Binary {
-                    op: BinaryOp::Add,
+                    op: BinaryOp::Concat,
                     left: result,
                     right: value,
                 },
             );
+            if !proven_string {
+                result = self.propagate(result);
+            }
             let text = piece(quasi);
             // An empty trailing piece adds nothing, so it is not emitted — `` `${a}${b}` ``
             // should not cost two concatenations with `""`.

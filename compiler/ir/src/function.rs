@@ -194,6 +194,11 @@ pub enum BinaryOp {
     LooseNotEqual,
     /// `in` — whether a property is on the object or anywhere up its chain.
     In,
+    /// A template literal's substitution: the string `left` followed by `ToString(right)` (D-398).
+    ///
+    /// Not [`BinaryOp::Add`], whose `ToPrimitive` takes the *default* hint — `valueOf` first —
+    /// where a substitution takes the string hint, `toString` first. Either can throw.
+    Concat,
 }
 
 impl BinaryOp {
@@ -251,6 +256,7 @@ impl BinaryOp {
             Self::LooseEqual => "==",
             Self::LooseNotEqual => "!=",
             Self::In => "in",
+            Self::Concat => "concat",
         }
     }
 }

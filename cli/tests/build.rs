@@ -17404,6 +17404,41 @@ fn object_statics_follow_the_internal_methods() {
 }
 
 #[test]
+fn symbol_built_ins_follow_the_specification() {
+    check(
+        "symbol-coercions-and-registry",
+        "var r = []; function c(f) { try { r.push(String(f())); } catch (e) { r.push(e.constructor.name); } } \
+         c(function () { return Symbol({ toString: null, valueOf: function () { return {}; } }); }); \
+         c(function () { return Symbol({ toString: function () { return 'd'; } }).description; }); \
+         c(function () { return Symbol.for({ toString: function () { throw new RangeError(); } }); }); \
+         c(function () { return Symbol.for(Symbol()); }); \
+         c(function () { return Symbol.keyFor(null); }); \
+         c(function () { return Symbol.keyFor(Object(Symbol.for('k'))); }); \
+         c(function () { return Symbol.keyFor(Symbol.for('k')); }); \
+         c(function () { return typeof Symbol.dispose + typeof Symbol.asyncDispose; }); \
+         return r.join();",
+        "TypeError,d,RangeError,TypeError,TypeError,TypeError,k,symbolsymbol",
+    );
+    check(
+        "symbol-prototype-members",
+        "var p = Symbol.prototype, tp = p[Symbol.toPrimitive], s = Symbol('x'), w = Object(s); \
+         var d = Object.getOwnPropertyDescriptor(p, Symbol.toPrimitive); \
+         var t = Object.getOwnPropertyDescriptor(p, Symbol.toStringTag); \
+         var first = [tp.length, tp.name, d.writable, d.configurable, tp.call(w) === s, w == s, \
+           p[Symbol.toStringTag], t.writable, t.configurable, p.valueOf.length, \
+           Object.prototype.hasOwnProperty.call(p.toString, 'length'), \
+           Object.prototype.toString.call(s)].join(); \
+         Object.defineProperty(p, Symbol.toPrimitive, { value: null }); \
+         var r = [Object(Symbol()) == 'Symbol()', `${Object(Symbol())}`]; \
+         try { +Object(Symbol()); } catch (e) { r.push(e.constructor.name); } \
+         try { Object(Symbol()) <= ''; } catch (e) { r.push(e.constructor.name); } \
+         return first + '|' + r.join();",
+        "1,[Symbol.toPrimitive],false,true,true,true,Symbol,false,true,0,true,[object Symbol]\
+         |false,Symbol(),TypeError,TypeError",
+    );
+}
+
+#[test]
 fn error_messages_follow_the_specification() {
     check(
         "error-message-coercion-and-descriptor",
@@ -17442,6 +17477,41 @@ fn promise_and_reflect_propagate_abrupt_completions() {
          c(function () { return Reflect.set(Object.freeze({ k: 1 }), 'k', 2); }); \
          return r.join();",
         "RangeError,TypeError,true,true,SyntaxError,SyntaxError,true:2,true:false,false",
+    );
+}
+
+#[test]
+fn coercing_operators_follow_the_specification() {
+    check(
+        "operators-coerce-objects-with-hints",
+        "var r = []; function c(f) { try { r.push(String(f())); } catch (e) { r.push(e.constructor.name); } } \
+         var both = { valueOf: function () { return 1; }, toString: function () { return 's'; } }; \
+         var boom = { valueOf: function () { throw new RangeError(); }, toString: function () { throw new SyntaxError(); } }; \
+         c(function () { return 'a' + both; }); \
+         c(function () { return 1 + both; }); \
+         c(function () { return `a${both}`; }); \
+         c(function () { return +both; }); \
+         c(function () { return 'a' + boom; }); \
+         c(function () { return `a${boom}`; }); \
+         c(function () { return boom < 1; }); \
+         c(function () { return Symbol() < 1; }); \
+         c(function () { return 'a' + Symbol(); }); \
+         c(function () { return 'str' + { valueOf: String.prototype.valueOf }; }); \
+         c(function () { return typeof (new Date(0) + 1); }); \
+         c(function () { return new Date(1) < new Date(2); }); \
+         return r.join();",
+        "a1,2,as,1,RangeError,SyntaxError,RangeError,TypeError,TypeError,TypeError,string,true",
+    );
+    check(
+        "builtin-tags-and-lengths",
+        "var d = Object.getOwnPropertyDescriptor(BigInt.prototype, Symbol.toStringTag); \
+         var r = [Object.prototype.toString.call(1n), d.writable, d.configurable]; \
+         Object.defineProperty(BigInt.prototype, Symbol.toStringTag, { value: undefined }); \
+         Object.defineProperty(BigInt.prototype, Symbol.toStringTag, { value: 86 }); \
+         r.push(Object.prototype.toString.call(Object(1n)), Boolean.prototype.toString.length, \
+           Boolean.prototype.valueOf.length); \
+         return r.join();",
+        "[object BigInt],false,true,[object Object],0,0",
     );
 }
 

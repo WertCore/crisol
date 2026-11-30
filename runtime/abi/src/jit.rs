@@ -61,6 +61,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
     }
     table![
         crisol_add,
+        crisol_concat,
         crisol_subtract,
         crisol_multiply,
         crisol_divide,

@@ -167,6 +167,7 @@ const HELPER_SYMBOLS: &[(BinaryOp, &str)] = &[
     (BinaryOp::LooseEqual, "crisol_loose_equal"),
     (BinaryOp::LooseNotEqual, "crisol_loose_not_equal"),
     (BinaryOp::In, "crisol_in"),
+    (BinaryOp::Concat, "crisol_concat"),
 ];
 
 /// The runtime symbols an object operation calls.
@@ -1981,20 +1982,44 @@ impl Lowering<'_> {
             } => {
                 let left = self.value(*left_id);
                 let right = self.value(*right_id);
-                let condition = match op {
-                    // **Only when both sides are known numbers.** Two strings compare
-                    // lexicographically, and coercing them to `f64` made every string
-                    // comparison a `NaN` comparison — false in both directions, so a sort
-                    // comparator written the ordinary way answered `0` for every pair.
+                let relational = matches!(
+                    op,
                     CompareOp::Less
-                    | CompareOp::LessEqual
-                    | CompareOp::Greater
-                    | CompareOp::GreaterEqual
-                        if self.is_number(*left_id) && self.is_number(*right_id) =>
-                    {
-                        let left = self.as_f64(left);
-                        let right = self.as_f64(right);
-                        let cc = match op {
+                        | CompareOp::LessEqual
+                        | CompareOp::Greater
+                        | CompareOp::GreaterEqual
+                );
+                // A relational comparison of anything but two known numbers is a call: the answer
+                // depends on both runtime types. Its result is already a boxed boolean — or the
+                // exception signal, when `ToPrimitive` threw or a symbol met `ToNumeric` — so it
+                // is handed on as it is, for the check the frontend placed after it.
+                if relational && !(self.is_number(*left_id) && self.is_number(*right_id)) {
+                    let which = match op {
+                        CompareOp::Less => 0,
+                        CompareOp::LessEqual => 1,
+                        CompareOp::Greater => 2,
+                        _ => 3,
+                    };
+                    let which = self.builder.ins().iconst(types::I64, which);
+                    let call = self
+                        .builder
+                        .ins()
+                        .call(self.objects.relational, &[left, right, which]);
+                    Some(self.builder.inst_results(call)[0])
+                } else {
+                    let condition =
+                        match op {
+                            // **Only when both sides are known numbers** — the case above took the rest.
+                            // Two strings compare lexicographically, and coercing them to `f64` made every
+                            // string comparison a `NaN` comparison — false in both directions, so a sort
+                            // comparator written the ordinary way answered `0` for every pair.
+                            CompareOp::Less
+                            | CompareOp::LessEqual
+                            | CompareOp::Greater
+                            | CompareOp::GreaterEqual => {
+                                let left = self.as_f64(left);
+                                let right = self.as_f64(right);
+                                let cc = match op {
                             CompareOp::Less => cranelift_codegen::ir::condcodes::FloatCC::LessThan,
                             CompareOp::LessEqual => {
                                 cranelift_codegen::ir::condcodes::FloatCC::LessThanOrEqual
@@ -2004,74 +2029,48 @@ impl Lowering<'_> {
                             }
                             _ => cranelift_codegen::ir::condcodes::FloatCC::GreaterThanOrEqual,
                         };
-                        self.builder.ins().fcmp(cc, left, right)
-                    }
-                    // Anything else is a call: the answer depends on both runtime types.
-                    CompareOp::Less
-                    | CompareOp::LessEqual
-                    | CompareOp::Greater
-                    | CompareOp::GreaterEqual => {
-                        let which = match op {
-                            CompareOp::Less => 0,
-                            CompareOp::LessEqual => 1,
-                            CompareOp::Greater => 2,
-                            _ => 3,
+                                self.builder.ins().fcmp(cc, left, right)
+                            }
+                            // On **numbers**, `===` is exactly `f64` equality: `NaN === NaN` is false
+                            // and `fcmp eq` on NaN is false; `+0 === -0` is true and `fcmp eq` on the
+                            // two zeroes is true. The IR's type lattice is what makes that reachable —
+                            // on boxed values of unknown type a bit comparison gets both of those
+                            // wrong, which is D-53's whole subject, so that case is still refused.
+                            CompareOp::StrictEqual | CompareOp::StrictNotEqual
+                                if self.is_number(*left_id) && self.is_number(*right_id) =>
+                            {
+                                let left = self.as_f64(left);
+                                let right = self.as_f64(right);
+                                let cc = if matches!(op, CompareOp::StrictEqual) {
+                                    cranelift_codegen::ir::condcodes::FloatCC::Equal
+                                } else {
+                                    cranelift_codegen::ir::condcodes::FloatCC::NotEqual
+                                };
+                                self.builder.ins().fcmp(cc, left, right)
+                            }
+                            // On values of unknown type this is a call, for D-53's reasons: `NaN` has
+                            // identical bits to itself and is not equal to itself, and `+0` and `-0`
+                            // have different bits and are. A bit comparison gets both wrong.
+                            CompareOp::StrictEqual | CompareOp::StrictNotEqual => {
+                                let call = self
+                                    .builder
+                                    .ins()
+                                    .call(self.objects.strict_equal, &[left, right]);
+                                let equal = self.builder.inst_results(call)[0];
+                                let boxed_true = self
+                                    .builder
+                                    .ins()
+                                    .iconst(types::I64, crisol_value::Value::TRUE.to_bits() as i64);
+                                let condition = if matches!(op, CompareOp::StrictEqual) {
+                                    cranelift_codegen::ir::condcodes::IntCC::Equal
+                                } else {
+                                    cranelift_codegen::ir::condcodes::IntCC::NotEqual
+                                };
+                                self.builder.ins().icmp(condition, equal, boxed_true)
+                            }
                         };
-                        let which = self.builder.ins().iconst(types::I64, which);
-                        let call = self
-                            .builder
-                            .ins()
-                            .call(self.objects.relational, &[left, right, which]);
-                        let answer = self.builder.inst_results(call)[0];
-                        let boxed_true = self
-                            .builder
-                            .ins()
-                            .iconst(types::I64, crisol_value::Value::TRUE.to_bits() as i64);
-                        self.builder.ins().icmp(
-                            cranelift_codegen::ir::condcodes::IntCC::Equal,
-                            answer,
-                            boxed_true,
-                        )
-                    }
-                    // On **numbers**, `===` is exactly `f64` equality: `NaN === NaN` is false
-                    // and `fcmp eq` on NaN is false; `+0 === -0` is true and `fcmp eq` on the
-                    // two zeroes is true. The IR's type lattice is what makes that reachable —
-                    // on boxed values of unknown type a bit comparison gets both of those
-                    // wrong, which is D-53's whole subject, so that case is still refused.
-                    CompareOp::StrictEqual | CompareOp::StrictNotEqual
-                        if self.is_number(*left_id) && self.is_number(*right_id) =>
-                    {
-                        let left = self.as_f64(left);
-                        let right = self.as_f64(right);
-                        let cc = if matches!(op, CompareOp::StrictEqual) {
-                            cranelift_codegen::ir::condcodes::FloatCC::Equal
-                        } else {
-                            cranelift_codegen::ir::condcodes::FloatCC::NotEqual
-                        };
-                        self.builder.ins().fcmp(cc, left, right)
-                    }
-                    // On values of unknown type this is a call, for D-53's reasons: `NaN` has
-                    // identical bits to itself and is not equal to itself, and `+0` and `-0`
-                    // have different bits and are. A bit comparison gets both wrong.
-                    CompareOp::StrictEqual | CompareOp::StrictNotEqual => {
-                        let call = self
-                            .builder
-                            .ins()
-                            .call(self.objects.strict_equal, &[left, right]);
-                        let equal = self.builder.inst_results(call)[0];
-                        let boxed_true = self
-                            .builder
-                            .ins()
-                            .iconst(types::I64, crisol_value::Value::TRUE.to_bits() as i64);
-                        let condition = if matches!(op, CompareOp::StrictEqual) {
-                            cranelift_codegen::ir::condcodes::IntCC::Equal
-                        } else {
-                            cranelift_codegen::ir::condcodes::IntCC::NotEqual
-                        };
-                        self.builder.ins().icmp(condition, equal, boxed_true)
-                    }
-                };
-                Some(self.box_condition(condition))
+                    Some(self.box_condition(condition))
+                }
             }
             Op::Closure { function, captures } => {
                 // The captures are written one at a time rather than passed to the allocation.

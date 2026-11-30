@@ -10211,3 +10211,23 @@ are not about `arguments`); no case that passed before fails now. A 3 000 000-it
 parameter (default profile, three runs each, noisy machine): mapped 3.3–3.4 s against 4.0–4.1 s for the same function
 unmapped before this change, and an unmapped twin 3.6–4.8 s against 4.0–4.2 s — the per-iteration `+` runtime calls
 dominate, and the parameter call does not show.
+## D-398
+
+**`+`, `<` and unary `+` run `ToPrimitive` and can throw; a template substitution is its own IR operator.**
+
+- `crisol_add` `ToPrimitive`s an Object operand with the **default** hint (`valueOf` first; a `Date` answers its
+  string), left then right, and re-enters on the primitives; a symbol operand is a `TypeError`. It used to stringify an
+  object string-hint-first and add one as `NaN`, so `"a" + {valueOf() {…}}` called `toString` and `1 + obj` was `NaN`.
+  The call site already checked `+`'s result for the exception signal.
+- **Template literals stop sharing `+`.** A substitution is `ToString` — the *string* hint, `toString` first — and
+  `+` with a string on the left could not tell the two apart once `+` asked `valueOf` first. `BinaryOp::Concat`
+  (`crisol_concat`) carries a substitution: a primitive goes straight to `crisol_add` (one allocation, as before), an
+  object through `ToString`. The frontend checks its result unless the substitution is a proven string, so a throwing
+  `toString` or a symbol now propagates instead of leaving a pending exception behind a `NaN`.
+- `crisol_relational` takes `ToPrimitive(number)` with propagation and refuses a symbol; codegen hands its boxed answer
+  on unchanged (it was re-boxed through an `icmp`), and the frontend checks it unless both operands are proven
+  Numbers. Numeric comparisons stay an inline `fcmp` with no branch. `crisol_to_number` coerces an object or a symbol
+  through the throwing `ToNumber`; its primitive path is unchanged.
+- Cost: on the non-numeric paths, one tag compare per operand in `+` and one compare-and-branch after a non-numeric
+  `<`. Deferred: `-`, `*`, `/` and the bitwise operators still read an object operand as `NaN`, and `==` still cannot
+  propagate a throwing `ToPrimitive`.

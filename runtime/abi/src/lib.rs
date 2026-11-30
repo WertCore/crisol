@@ -97,6 +97,7 @@ pub mod jit {
 /// in it.
 pub const SYMBOLS: &[&str] = &[
     "crisol_add",
+    "crisol_concat",
     "crisol_subtract",
     "crisol_multiply",
     "crisol_divide",
@@ -545,11 +546,32 @@ pub fn to_uint32(number: f64) -> u32 {
 pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
     // **`+` concatenates when either operand is a string**, and adds otherwise. The test is on
     // the operands rather than on both being numbers, because `1 + "2"` is `"12"` and not `3`.
-    //
-    // An object operand still gives `NaN`: `ToPrimitive` calls user code, and guessing at it
-    // would turn `{} + ""` into something that reads plausibly and is wrong.
-    let is_string = |bits: u64| Value::from_bits(bits).kind() == crisol_value::Kind::String;
-    if is_string(left) || is_string(right) {
+    let (left_kind, right_kind) = (
+        Value::from_bits(left).kind(),
+        Value::from_bits(right).kind(),
+    );
+    // **An object operand is `ToPrimitive`d first, with the default hint**, left then right — so
+    // `valueOf` is asked before `toString`, a `Date` answers its string, and a throw from either is
+    // the result (the call site checks for it). Then `+` runs again on the two primitives.
+    if left_kind == crisol_value::Kind::Object || right_kind == crisol_value::Kind::Object {
+        return with_rooted(&[left, right], || {
+            let left = match coerce_primitive_hinted(left, "default") {
+                Ok(primitive) => primitive,
+                Err(thrown) => return thrown,
+            };
+            with_rooted(&[left], || {
+                match coerce_primitive_hinted(right, "default") {
+                    Ok(right) => with_rooted(&[right], || crisol_add(left, right)),
+                    Err(thrown) => thrown,
+                }
+            })
+        });
+    }
+    // A symbol can be neither concatenated (`ToString`) nor added (`ToNumeric`).
+    if left_kind == crisol_value::Kind::Symbol || right_kind == crisol_value::Kind::Symbol {
+        return raise("a symbol cannot be converted", "TypeError");
+    }
+    if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
         // **Both operands are rooted across the conversion.** `to_text` of an object allocates —
         // an array joins its elements into a fresh string — and that allocation can collect. The
         // operands arrived as plain arguments, which the caller's stack map does not cover (an
@@ -575,6 +597,26 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
         return bits;
     }
     from_number(to_number(left) + to_number(right))
+}
+
+/// A template literal's substitution: the string `left` followed by `ToString(right)` (D-398).
+///
+/// Not `+`: an object substitution is asked `toString` first (the string hint) where `+` asks
+/// `valueOf` first, and a symbol or a throwing coercion is the result — the call site checks.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_concat(left: u64, right: u64) -> u64 {
+    // `left` is always a string, so for a primitive `right` this *is* `+` — which also refuses a
+    // symbol — and costs one allocation, not two.
+    if Value::from_bits(right).kind() != crisol_value::Kind::Object {
+        return crisol_add(left, right);
+    }
+    with_rooted(&[left, right], || match argument_contents(right) {
+        Ok(text) => {
+            let text = text.into_value();
+            with_rooted(&[text], || crisol_add(left, text))
+        }
+        Err(thrown) => thrown,
+    })
 }
 
 /// `left - right`, for callers that could not prove both operands numeric.
@@ -2801,10 +2843,15 @@ extern "C" fn make_symbol(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let given = unsafe { argument(argc, argv, 0) };
+    // `? ToString(description)`: an object is asked through `ToPrimitive` (string hint), and a
+    // throwing or non-primitive answer — or a symbol — propagates rather than reading as empty.
     let description = if Value::from_bits(given).kind() == crisol_value::Kind::Undefined {
         None
     } else {
-        to_text(given)
+        match string_argument(given) {
+            Ok(text) => Some(text),
+            Err(thrown) => return thrown,
+        }
     };
     new_symbol(description.as_deref())
 }
@@ -2851,8 +2898,12 @@ extern "C" fn symbol_for(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // `? ToString(key)`: a throwing coercion, or a symbol key, propagates.
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let key = to_text(unsafe { argument(argc, argv, 0) }).unwrap_or_default();
+    let key = match string_argument(unsafe { argument(argc, argv, 0) }) {
+        Ok(key) => key,
+        Err(thrown) => return thrown,
+    };
     if let Some(existing) = SYMBOL_REGISTRY.with(|registry| registry.borrow().get(&key).copied()) {
         return existing;
     }
@@ -2871,6 +2922,10 @@ extern "C" fn symbol_key_for(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let symbol = unsafe { argument(argc, argv, 0) };
+    // Anything but a symbol — a `Symbol` wrapper included — is a `TypeError`, not `undefined`.
+    if Value::from_bits(symbol).kind() != crisol_value::Kind::Symbol {
+        return raise("Symbol.keyFor requires a symbol", "TypeError");
+    }
     // **Only a registered symbol has a key.** One made by `Symbol("x")` answers `undefined`
     // even though its description is `"x"` — the description is not the key.
     let found = SYMBOL_REGISTRY.with(|registry| {
@@ -2926,6 +2981,18 @@ extern "C" fn symbol_value_of(
     match this_symbol_value(this_value) {
         Ok(symbol) | Err(symbol) => symbol,
     }
+}
+
+/// `Symbol.prototype[Symbol.toPrimitive](hint)` — `thisSymbolValue(this)` whatever the hint, so a
+/// wrapper's `ToPrimitive` answers its symbol rather than reaching `valueOf`/`toString`.
+extern "C" fn symbol_to_primitive_call(
+    closure: u64,
+    this_value: u64,
+    new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    symbol_value_of(closure, this_value, new_target, argc, argv)
 }
 
 /// `get Symbol.prototype.description` — the symbol's description, or `undefined`.
@@ -8541,6 +8608,10 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("BigInt", "asUintN", 2),
     ("Symbol", "for", 1),
     ("Symbol", "keyFor", 1),
+    ("Symbol.prototype", "toString", 0),
+    ("Symbol.prototype", "valueOf", 0),
+    ("Boolean.prototype", "toString", 0),
+    ("Boolean.prototype", "valueOf", 0),
     ("global", "Iterator", 0),
     ("Iterator", "from", 1),
     ("Iterator.prototype", "map", 1),
@@ -8619,12 +8690,15 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     throw_type_error_call,
     map_iterator_next,
     set_iterator_next,
+    symbol_to_primitive_call,
 ];
 
 /// The indices within [`ANONYMOUS_NATIVES`] of `%MapIteratorPrototype%.next` and
 /// `%SetIteratorPrototype%.next` (D-386), installed by hand on their prototypes.
 const MAP_ITERATOR_NEXT: usize = 28;
 const SET_ITERATOR_NEXT: usize = 29;
+/// The index within [`ANONYMOUS_NATIVES`] of `Symbol.prototype[Symbol.toPrimitive]`.
+const SYMBOL_TO_PRIMITIVE_CALL: usize = 30;
 
 /// The index within [`ANONYMOUS_NATIVES`] of `get Symbol.prototype.description`.
 const SYMBOL_DESCRIPTION_GET: usize = 24;
@@ -22294,10 +22368,13 @@ impl Runtime {
                 }
             }
             // `Map.prototype[Symbol.toStringTag]` and `Set.prototype[Symbol.toStringTag]`, and their
-            // iterators' (D-386) — data properties, non-writable but configurable.
+            // iterators' (D-386), `Symbol.prototype`'s and `BigInt.prototype`'s — data properties,
+            // non-writable but configurable.
             for (cell, name) in [
                 (&MAP_PROTOTYPE, "Map"),
                 (&SET_PROTOTYPE, "Set"),
+                (&SYMBOL_PROTOTYPE, "Symbol"),
+                (&BIGINT_PROTOTYPE, "BigInt"),
                 (&MAP_ITERATOR_PROTOTYPE, "Map Iterator"),
                 (&SET_ITERATOR_PROTOTYPE, "Set Iterator"),
             ] {
@@ -22819,6 +22896,9 @@ impl Runtime {
                 "split",
                 "isConcatSpreadable",
                 "unscopables",
+                // Explicit resource management's two; defined although no `using` consults them.
+                "dispose",
+                "asyncDispose",
             ] {
                 let value = self.symbol(Some(&format!("Symbol.{name}")));
                 // **Neither writable nor configurable**, which is what the specification says
@@ -23464,14 +23544,11 @@ impl Runtime {
         }
     }
 
-    /// `Date.prototype[Symbol.toPrimitive]` — `{ writable: false, enumerable: false,
-    /// configurable: true }`, named `[Symbol.toPrimitive]`, length 1. Runs after
-    /// `build_globals`, which is where the well-known symbols are made.
+    /// `Date.prototype[Symbol.toPrimitive]` and `Symbol.prototype[Symbol.toPrimitive]` — each
+    /// `{ writable: false, enumerable: false, configurable: true }`, named `[Symbol.toPrimitive]`,
+    /// length 1. Runs after `build_globals`, which is where the well-known symbols are made.
     fn install_date_to_primitive(&self) {
-        let (Some(globals), Some(prototype)) = (
-            GLOBALS.with(std::cell::Cell::get),
-            DATE_PROTOTYPE.with(std::cell::Cell::get),
-        ) else {
+        let Some(globals) = GLOBALS.with(std::cell::Cell::get) else {
             return;
         };
         let Some(symbol) = self.global_object(globals, "Symbol") else {
@@ -23493,42 +23570,53 @@ impl Runtime {
                 entries.insert(Value::symbol(address).to_bits());
             }
         });
-        let Some(position) = DATE_NATIVES
-            .iter()
-            .position(|(name, _)| *name == DATE_TO_PRIMITIVE)
-        else {
-            return;
-        };
-        let base = NATIVES.len()
+        let date_base = NATIVES.len()
             + GLOBAL_NATIVES.len()
             + NAMESPACE_NATIVES.len()
             + ANONYMOUS_NATIVES.len()
             + FUNCTION_NATIVES.len()
             + STRING_NATIVES.len()
             + REGEXP_NATIVES.len();
-        let function = self.native_function(base + position);
-        // Stored before anything else allocates: `native_function` answers an unrooted handle.
+        let date = DATE_NATIVES
+            .iter()
+            .position(|(name, _)| *name == DATE_TO_PRIMITIVE)
+            .map(|position| date_base + position);
+        let anonymous_base = NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len();
         let key = PropertyKey::symbol(address, "Symbol.toPrimitive");
-        self.define_keyed(prototype, &key, function.to_value());
-        if let Some(slot) = self
-            .heap
-            .shape_of(prototype)
-            .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
-        {
-            self.heap.set_attributes(
-                prototype,
-                slot.index(),
-                crisol_value::Attributes {
-                    writable: false,
-                    enumerable: false,
-                    configurable: true,
-                    accessor: false,
-                },
-            );
+        for (cell, index) in [
+            (&DATE_PROTOTYPE, date),
+            (
+                &SYMBOL_PROTOTYPE,
+                Some(anonymous_base + SYMBOL_TO_PRIMITIVE_CALL),
+            ),
+        ] {
+            let (Some(prototype), Some(index)) = (cell.with(std::cell::Cell::get), index) else {
+                continue;
+            };
+            let function = self.native_function(index);
+            // Stored before anything else allocates: `native_function` answers an unrooted handle.
+            self.define_keyed(prototype, &key, function.to_value());
+            if let Some(slot) = self
+                .heap
+                .shape_of(prototype)
+                .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
+            {
+                self.heap.set_attributes(
+                    prototype,
+                    slot.index(),
+                    crisol_value::Attributes {
+                        writable: false,
+                        enumerable: false,
+                        configurable: true,
+                        accessor: false,
+                    },
+                );
+            }
+            // `length` before `name`, the own-key order the specification fixes.
+            self.define_named(function, "length", Value::number(1.0));
+            let text = self.string("[Symbol.toPrimitive]");
+            self.define_named(function, "name", text);
         }
-        let text = self.string("[Symbol.toPrimitive]");
-        self.define_named(function, "name", text);
-        self.define_named(function, "length", Value::number(1.0));
     }
 
     /// Builds the prototypes `Map` and `Set` instances inherit from.
@@ -26226,14 +26314,20 @@ fn symbol_to_primitive(value: u64, hint: &str) -> Option<u64> {
 }
 
 fn coerce_primitive(value: u64, prefer_string: bool) -> Result<u64, u64> {
+    coerce_primitive_hinted(value, if prefer_string { "string" } else { "number" })
+}
+
+/// `ToPrimitive(value, hint)` with `hint` one of `"string"`, `"number"` or `"default"` — the last
+/// being what binary `+` passes, which a `Date`'s `@@toPrimitive` reads as `"string"`. The ordinary
+/// fallback order is `toString` first only for `"string"`.
+fn coerce_primitive_hinted(value: u64, hint: &str) -> Result<u64, u64> {
     if Value::from_bits(value).kind() != crisol_value::Kind::Object {
         return Ok(value);
     }
+    let prefer_string = hint == "string";
     // **`@@toPrimitive` comes first**, and when present it is the whole of `ToPrimitive` — the
     // `valueOf`/`toString` order below is only reached when an object does not define one (D-332).
-    if let Some(result) =
-        symbol_to_primitive(value, if prefer_string { "string" } else { "number" })
-    {
+    if let Some(result) = symbol_to_primitive(value, hint) {
         return if Value::from_bits(result).is_exception() {
             Err(result)
         } else {
@@ -26249,6 +26343,10 @@ fn coerce_primitive(value: u64, prefer_string: bool) -> Result<u64, u64> {
         let key = name.to_owned();
         // SAFETY: `key` is a live Rust string.
         let method = unsafe { crisol_property_load(value, key.as_ptr(), key.len() as u64) };
+        // `Get(O, name)` is abrupt when a getter throws, and that throw is the answer.
+        if Value::from_bits(method).is_exception() {
+            return Err(method);
+        }
         if !is_callable(method) {
             continue;
         }
@@ -28907,10 +29005,18 @@ pub extern "C" fn crisol_negate(value: u64) -> u64 {
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_to_number(value: u64) -> u64 {
-    if Value::from_bits(value).is_bigint() {
-        return raise("Cannot convert a BigInt to a number", "TypeError");
+    match Value::from_bits(value).kind() {
+        crisol_value::Kind::BigInt => raise("Cannot convert a BigInt to a number", "TypeError"),
+        // An object runs `ToPrimitive` (number hint) and a symbol refuses, both able to throw —
+        // which the call site checks for. `to_number` would read either as `NaN` without asking.
+        crisol_value::Kind::Object | crisol_value::Kind::Symbol => {
+            match with_rooted(&[value], || coerce_number_strict(value)) {
+                Ok(number) => from_number(number),
+                Err(thrown) => thrown,
+            }
+        }
+        _ => from_number(to_number(value)),
     }
-    from_number(to_number(value))
 }
 
 /// `!value` — `ToBoolean` then inverted, so it never fails.
@@ -35079,19 +35185,24 @@ fn loosely_equal(left: u64, right: u64, round: u32) -> bool {
         return bigint_loose_eq_primitive(right, left);
     }
 
-    // An object meeting a primitive becomes a primitive — a BigInt counts as one here, so
-    // `Object(1n) == 1n` coerces the wrapper and compares.
-    let objectish = |value: u64| {
-        handle_of(value).is_some() && Value::from_bits(value).kind() != crisol_value::Kind::String
+    // An object meeting a primitive becomes a primitive — a BigInt or a symbol counts as one
+    // here, so `Object(1n) == 1n` and `Object(sym) == sym` coerce the wrapper and compare. Only an
+    // Object is coerced: a symbol or a BigInt is a heap cell too, but already a primitive.
+    let objectish = |value: Value| value.kind() == crisol_value::Kind::Object;
+    let primitive = |value: Value| {
+        numeric(value)
+            || stringy(value)
+            || value.is_bigint()
+            || value.kind() == crisol_value::Kind::Symbol
     };
     // **The fresh primitive is rooted before the next round.** `toString` returns a new
     // string, and the round after this one may call *another* `valueOf` — which allocates,
     // with the string reachable from nothing.
-    if objectish(left) && (numeric(b) || stringy(b) || b.is_bigint()) {
+    if objectish(a) && primitive(b) {
         let primitive = to_primitive(left);
         return with_rooted(&[primitive], || loosely_equal(primitive, right, round + 1));
     }
-    if (numeric(a) || stringy(a) || a.is_bigint()) && objectish(right) {
+    if primitive(a) && objectish(b) {
         let primitive = to_primitive(right);
         return with_rooted(&[primitive], || loosely_equal(left, primitive, round + 1));
     }
@@ -35227,9 +35338,9 @@ fn to_primitive(value: u64) -> u64 {
             continue;
         }
         let result = call_value(method, value, &[]);
-        if handle_of(result).is_none()
-            || Value::from_bits(result).kind() == crisol_value::Kind::String
-        {
+        // Any non-object answers: a symbol or a BigInt is a heap cell, but a primitive all the
+        // same — taken for an object, `Object(sym) == "Symbol()"` went on to `toString`.
+        if Value::from_bits(result).kind() != crisol_value::Kind::Object {
             return result;
         }
     }
@@ -35801,9 +35912,24 @@ pub unsafe extern "C" fn crisol_global_load_optional(name: *const u8, length: u6
 #[must_use]
 pub extern "C" fn crisol_relational(left: u64, right: u64, which: u64) -> u64 {
     with_rooted(&[left, right], || {
-        let left = to_primitive(left);
+        // `ToPrimitive(…, number)`, left then right, and a throw from either is the answer (the call
+        // site checks for it). A primitive comes straight back without a call.
+        let left = match coerce_primitive(left, false) {
+            Ok(primitive) => primitive,
+            Err(thrown) => return thrown,
+        };
         with_rooted(&[left], || {
-            let right = to_primitive(right);
+            let right = match coerce_primitive(right, false) {
+                Ok(primitive) => primitive,
+                Err(thrown) => return thrown,
+            };
+            // A symbol cannot be compared: unless both are strings, each side goes through
+            // `ToNumeric`, which refuses one.
+            if Value::from_bits(left).kind() == crisol_value::Kind::Symbol
+                || Value::from_bits(right).kind() == crisol_value::Kind::Symbol
+            {
+                return raise("a symbol cannot be converted to a number", "TypeError");
+            }
             // A BigInt on either side compares by mathematical value against the other, whether
             // that is a BigInt, a Number or a numeric string — `1n < 2`, `2n > 1.5` and
             // `1n < "2"` all decide the ordinary way rather than after a lossy `ToNumber`.
