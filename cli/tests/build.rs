@@ -1954,6 +1954,55 @@ fn the_iterator_prototype_is_tagged() {
     );
 }
 
+/// Array destructuring steps its iterator once per element and closes it when it is left unfinished
+/// (D-393); `for-of` over a Map or Set sees the entries the body adds and deletes.
+#[test]
+fn destructuring_steps_lazily_and_closes() {
+    check(
+        "destructuring-lazy-close",
+        "var r = []; var log = []; \
+         function* g(t) { let i = 0; try { while (true) { log.push('y' + i); yield i++; } } \
+           finally { log.push('fin' + t); } } \
+         const [a, b] = g('a'); r.push(a + ',' + b, log.join()); \
+         log = []; const [, , c] = g('e'); r.push(c, log.join()); \
+         function* three() { yield 1; yield 2; yield 3; } const [p, ...q] = three(); r.push(p, q.join('+')); \
+         const [m = 5, n = 6] = [undefined]; r.push(m, n); \
+         var x, y; [x, y] = 'hé'; r.push(x + y); \
+         log = []; function* u() { try { yield undefined; yield 1; } finally { log.push('fin'); } } \
+         try { const [d = (() => { throw new Error('dflt'); })()] = u(); } catch (e) { r.push(e.message, log.join()); } \
+         var bad = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, \
+           return() { throw new Error('close'); } }; } }; \
+         try { const [z] = bad; r.push('no'); } catch (e) { r.push('close:' + e.message); } \
+         try { const [w] = null; } catch (e) { r.push(e.constructor.name); } \
+         var mp = new Map([[1, 'a'], [2, 'b'], [3, 'c']]); var seen = []; \
+         for (const [k] of mp) { seen.push(k); if (k === 1) { mp.delete(2); mp.set(4, 'd'); } } r.push(seen.join('+')); \
+         var st = new Set([1, 2, 3]); var ss = []; \
+         for (const v of st) { ss.push(v); if (v === 1 && ss.length < 3) { st.delete(1); st.add(1); } } r.push(ss.join('+')); \
+         return r.join(' | ');",
+        "0,1 | y0,y1,fina | 2 | y0,y1,y2,fine | 1 | 2+3 | 5 | 6 | hé | dflt | fin | close:close | TypeError | \
+         1+3+4 | 1+2+3+1",
+    );
+}
+
+/// `yield*` steps the inner iterator one value at a time, and closing the delegating generator
+/// closes the inner one (D-393).
+#[test]
+fn yield_star_delegates_lazily() {
+    check(
+        "yield-star-lazy",
+        "var r = [], log = []; \
+         function* inf() { let i = 0; try { while (true) yield i++; } finally { log.push('inner-fin'); } } \
+         function* outer() { try { yield 'start'; yield* inf(); } finally { log.push('outer-fin'); } } \
+         var got = []; for (const v of outer()) { got.push(v); if (got.length > 3) break; } \
+         r.push(got.join('+'), log.join()); \
+         function* d() { yield* [1, 2]; yield* 'ab'; yield* new Set([3]); } \
+         r.push([...d()].join('+')); \
+         var it = outer(); it.next(); it.next(); log = []; r.push(JSON.stringify(it.return(7)), log.join()); \
+         return r.join(' | ');",
+        "start+0+1+2 | inner-fin,outer-fin | 1+2+a+b+3 | {\"value\":7,\"done\":true} | inner-fin,outer-fin",
+    );
+}
+
 /// `Promise.allKeyed`/`allSettledKeyed` settle to a null-prototype object over the input's own
 /// enumerable keys (symbols included), and reject for a non-object.
 #[test]

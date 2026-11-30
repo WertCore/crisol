@@ -10050,3 +10050,20 @@ map)` over 3 000 entries ×100 5.0 s → 0.81 s (the drain no longer builds a sn
 ×100 0.80 s → 0.50 s; 4 000 deletes then re-adds 0.41 s → 0.17 s; `Set.prototype.forEach` unchanged at 0.28 s; 200 000
 set/delete pairs on a 1 000-entry Map 6.1 s → 2.7 s at peak RSS 41.7 MB → 43.5 MB, and 43.7 MB with a stale iterator held
 throughout. A program's binary grows ~40 KB.
+
+## D-393
+
+**Array destructuring steps its iterator once per element and closes it.** `[a, b] = it` drained `it` into an array
+first (`Op::Iterate`), so `const [first] = endless()` never finished, and an iterator left with values was never
+closed.
+
+- `destructure_iterable` serves binding patterns and assignment targets alike: `Op::IterateOpen`, then one
+  `Op::IterateStep` per element (an elision still steps), a rest element gathering the remainder in a loop, and
+  `Op::IterateClose` when the iterator was not run to the end — its error reported after a normal finish, suppressed
+  when a default or nested pattern threw. `[[Done]]` is set before each step and cleared when it produced a value, so a
+  throwing `next` and an exhausted iterator are both left unclosed, as the specification requires.
+- An array is still walked by index (D-392's fast path), so `[a, b] = [1, 2]` reads two elements and closes nothing.
+- **`yield*` shares `for-of`'s loop** (`iteration_loop` now takes the turn as a callback): `yield* inner` steps `inner`
+  lazily and yields each value, and a `return()` on the delegating generator closes `inner` through the loop's finally.
+  Recorded gaps: a sent value is not forwarded to `inner`, a `throw()` is raised at the delegating `yield` (closing
+  `inner`) rather than forwarded, and the expression's value (the inner return value) is not produced.

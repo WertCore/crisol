@@ -1698,10 +1698,9 @@ impl Lowering {
     /// each name it names. Recursive, because a pattern nests: `{a: [b, c]}` reads `a` and then
     /// destructures the array it holds. `span` is only for the notes the unsupported parts emit.
     ///
-    /// **Array elements are read through `Op::Iterate`**, the same list `for-of` walks, rather
-    /// than the specification's step-by-step iterator protocol — so it covers arrays and strings
-    /// and matches this engine's `for-of`, and a `.return()` on early completion is not observed.
-    /// Object properties are read by name (or through the computed path), left to right.
+    /// **Array elements are read through the iterator protocol, one step each**, and an iterator
+    /// left unfinished is closed ([`Lowering::destructure_iterable`], D-393). Object properties are
+    /// read by name (or through the computed path), left to right.
     fn bind_pattern(
         &mut self,
         pattern: &oxc_ast::ast::BindingPattern<'_>,
@@ -1759,56 +1758,302 @@ impl Lowering {
                 }
             }
             oxc_ast::ast::BindingPattern::ArrayPattern(array) => {
-                // `Op::Iterate` raises on a non-iterable, so `let [a] = null` throws as it must —
-                // the signal has to be honoured here or the reads below would run over it.
-                let iterated = self.emit(Type::Object(None), Op::Iterate { object: value });
-                let values = self.propagate(iterated);
-                for (index, element) in array.elements.iter().enumerate() {
-                    // A hole (`[, a]`) binds nothing but still advances the position.
-                    let Some(pattern) = element else {
-                        continue;
-                    };
-                    #[expect(clippy::cast_precision_loss, reason = "a destructuring arity")]
-                    let position = index as f64;
-                    let key = self.emit(Type::Number, Op::Const(Constant::Number(position)));
-                    let read = self.emit(
-                        Type::Unknown,
-                        Op::ComputedLoad {
-                            object: values,
-                            key,
-                        },
-                    );
-                    let read = self.propagate(read);
-                    self.bind_pattern(pattern, read, hoisted, span);
-                }
-                if let Some(rest) = &array.rest {
-                    // The rest binding gathers the remaining iterated values — `values.slice(n)`,
-                    // the same slice a rest parameter uses (D-260).
-                    #[expect(clippy::cast_precision_loss, reason = "a destructuring arity")]
-                    let from = self.emit(
-                        Type::Number,
-                        Op::Const(Constant::Number(array.elements.len() as f64)),
-                    );
-                    let slice = self.emit(
-                        Type::Unknown,
-                        Op::PropertyLoad {
-                            object: values,
-                            key: PropertyKey::new("slice"),
-                        },
-                    );
-                    let gathered = self.emit(
-                        Type::Object(None),
-                        Op::Call {
-                            callee: slice,
-                            this_value: values,
-                            args: vec![from],
-                        },
-                    );
-                    let gathered = self.propagate(gathered);
-                    self.bind_pattern(&rest.argument, gathered, hoisted, span);
-                }
+                let elements: Vec<ArrayElement<'_, '_>> = array
+                    .elements
+                    .iter()
+                    .map(|element| {
+                        element
+                            .as_ref()
+                            .map_or(ArrayElement::Hole, ArrayElement::Binding)
+                    })
+                    .collect();
+                let rest = array
+                    .rest
+                    .as_ref()
+                    .map(|rest| ArrayRest::Binding(&rest.argument));
+                self.destructure_iterable(value, &elements, rest, hoisted, span);
             }
         }
+    }
+
+    /// Array destructuring through the iterator protocol, **one step per element** (D-393): `[a] =
+    /// endless()` takes one value and stops, an elision still steps, a rest element gathers what is
+    /// left, and an iterator not run to the end is closed — with its error reported after a normal
+    /// finish, and suppressed when a default or a nested pattern threw. A `next` that throws, or an
+    /// iterator that finished, is not closed. An array is walked by index, as `for-of` walks it
+    /// (`Op::IterateOpen`, D-392).
+    fn destructure_iterable(
+        &mut self,
+        value: ValueId,
+        elements: &[ArrayElement<'_, '_>],
+        rest: Option<ArrayRest<'_, '_>>,
+        hoisted: bool,
+        span: u32,
+    ) {
+        let opened = self.emit(Type::Unknown, Op::IterateOpen { object: value });
+        let opened = self.propagate(opened);
+        let record = self.temporary();
+        self.write(record, opened);
+        // `[[Done]]`: set before each step, cleared when the step produced a value — so a throwing
+        // `next` and an exhausted iterator both leave it set, and neither is closed.
+        let done = self.temporary();
+        let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.write(done, no);
+        let land = self.new_block();
+        self.scope_mut().handlers.push(land);
+
+        for (index, element) in elements.iter().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "a destructuring arity")]
+            let position = index as f64;
+            let position = self.emit(Type::Number, Op::Const(Constant::Number(position)));
+            let read = self.destructure_step(record, done, position);
+            match element {
+                ArrayElement::Hole => {}
+                ArrayElement::Binding(pattern) => self.bind_pattern(pattern, read, hoisted, span),
+                ArrayElement::Assign(target) => self.assign_maybe_default(target, read, span),
+            }
+        }
+        if let Some(rest) = rest {
+            let gathered = self.emit(
+                Type::Object(None),
+                Op::CreateArray {
+                    elements: Vec::new(),
+                },
+            );
+            let gathered_slot = self.temporary();
+            self.write(gathered_slot, gathered);
+            let count = self.temporary();
+            let zero = self.emit(Type::Number, Op::Const(Constant::Number(0.0)));
+            self.write(count, zero);
+            let header = self.new_block();
+            let step = self.new_block();
+            let more = self.new_block();
+            let exit = self.new_block();
+            self.terminate(Terminator::Jump {
+                target: header,
+                args: Vec::new(),
+            });
+            self.switch_to(header);
+            let finished = self.read(done);
+            self.terminate(Terminator::Branch {
+                condition: finished,
+                then_block: exit,
+                then_args: Vec::new(),
+                else_block: step,
+                else_args: Vec::new(),
+            });
+            self.switch_to(step);
+            let yes = self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+            self.write(done, yes);
+            let held = self.read(record);
+            #[expect(clippy::cast_precision_loss, reason = "a destructuring arity")]
+            let base = self.emit(
+                Type::Number,
+                Op::Const(Constant::Number(elements.len() as f64)),
+            );
+            let at = self.read(count);
+            let index = self.emit(
+                Type::Unknown,
+                Op::Binary {
+                    op: BinaryOp::Add,
+                    left: base,
+                    right: at,
+                },
+            );
+            let next = self.emit(
+                Type::Unknown,
+                Op::IterateStep {
+                    record: held,
+                    index,
+                },
+            );
+            let next = self.propagate(next);
+            let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+            let ended = self.emit(
+                Type::Bool,
+                Op::Compare {
+                    op: CompareOp::StrictEqual,
+                    left: next,
+                    right: hole,
+                },
+            );
+            self.terminate(Terminator::Branch {
+                condition: ended,
+                then_block: exit,
+                then_args: Vec::new(),
+                else_block: more,
+                else_args: Vec::new(),
+            });
+            self.switch_to(more);
+            let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+            self.write(done, no);
+            let into = self.read(gathered_slot);
+            let at = self.read(count);
+            self.emit_effect(Op::ComputedStore {
+                object: into,
+                key: at,
+                value: next,
+                strict: false,
+            });
+            let one = self.emit(Type::Number, Op::Const(Constant::Number(1.0)));
+            let at = self.read(count);
+            let advanced = self.emit(
+                Type::Unknown,
+                Op::Binary {
+                    op: BinaryOp::Add,
+                    left: at,
+                    right: one,
+                },
+            );
+            self.write(count, advanced);
+            self.terminate(Terminator::Jump {
+                target: header,
+                args: Vec::new(),
+            });
+            self.switch_to(exit);
+            let gathered = self.read(gathered_slot);
+            match rest {
+                ArrayRest::Binding(pattern) => self.bind_pattern(pattern, gathered, hoisted, span),
+                ArrayRest::Assign(target) => self.assign_to(target, gathered, span),
+            }
+        }
+        self.scope_mut().handlers.pop();
+
+        // Finished normally: close an iterator that still has values, reporting its error.
+        let after = self.new_block();
+        if !self.scope().terminated {
+            let close = self.new_block();
+            let finished = self.read(done);
+            self.terminate(Terminator::Branch {
+                condition: finished,
+                then_block: after,
+                then_args: Vec::new(),
+                else_block: close,
+                else_args: Vec::new(),
+            });
+            self.switch_to(close);
+            let held = self.read(record);
+            let closed = self.emit(
+                Type::Unknown,
+                Op::IterateClose {
+                    record: held,
+                    suppress: false,
+                },
+            );
+            self.propagate(closed);
+            if !self.scope().terminated {
+                self.terminate(Terminator::Jump {
+                    target: after,
+                    args: Vec::new(),
+                });
+            }
+        }
+
+        // A throw while binding: close (suppressed) unless the iterator is done, then rethrow.
+        self.switch_to(land);
+        let caught = self.emit(Type::Unknown, Op::CaughtValue);
+        let caught_slot = self.temporary();
+        self.write(caught_slot, caught);
+        let close = self.new_block();
+        let rethrow = self.new_block();
+        let finished = self.read(done);
+        self.terminate(Terminator::Branch {
+            condition: finished,
+            then_block: rethrow,
+            then_args: Vec::new(),
+            else_block: close,
+            else_args: Vec::new(),
+        });
+        self.switch_to(close);
+        let held = self.read(record);
+        self.emit(
+            Type::Unknown,
+            Op::IterateClose {
+                record: held,
+                suppress: true,
+            },
+        );
+        self.terminate(Terminator::Jump {
+            target: rethrow,
+            args: Vec::new(),
+        });
+        self.switch_to(rethrow);
+        let thrown = self.read(caught_slot);
+        let signal = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::Throw,
+                operand: thrown,
+            },
+        );
+        self.propagate(signal);
+        if !self.scope().terminated {
+            self.terminate(Terminator::Return(Some(signal)));
+        }
+        self.switch_to(after);
+    }
+
+    /// One destructuring step: the next value, or `undefined` once the iterator is done (and every
+    /// step after it), keeping `done` as [`Lowering::destructure_iterable`] describes.
+    fn destructure_step(&mut self, record: u32, done: u32, position: ValueId) -> ValueId {
+        let result = self.temporary();
+        let finished = self.read(done);
+        let step = self.new_block();
+        let got = self.new_block();
+        let missing = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: finished,
+            then_block: missing,
+            then_args: Vec::new(),
+            else_block: step,
+            else_args: Vec::new(),
+        });
+        self.switch_to(step);
+        let yes = self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+        self.write(done, yes);
+        let held = self.read(record);
+        let next = self.emit(
+            Type::Unknown,
+            Op::IterateStep {
+                record: held,
+                index: position,
+            },
+        );
+        let next = self.propagate(next);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        let ended = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: next,
+                right: hole,
+            },
+        );
+        self.terminate(Terminator::Branch {
+            condition: ended,
+            then_block: missing,
+            then_args: Vec::new(),
+            else_block: got,
+            else_args: Vec::new(),
+        });
+        self.switch_to(got);
+        let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.write(done, no);
+        self.write(result, next);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(missing);
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.write(result, undefined);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(result)
     }
 
     /// Every identifier a binding pattern introduces, left to right. A generator's outer stub and
@@ -1964,49 +2209,20 @@ impl Lowering {
                 self.propagate(outcome);
             }
             Target::ArrayAssignmentTarget(array) => {
-                let iterated = self.emit(Type::Object(None), Op::Iterate { object: value });
-                let values = self.propagate(iterated);
-                for (index, element) in array.elements.iter().enumerate() {
-                    let Some(element) = element else {
-                        continue;
-                    };
-                    #[expect(clippy::cast_precision_loss, reason = "a destructuring arity")]
-                    let position = index as f64;
-                    let key = self.emit(Type::Number, Op::Const(Constant::Number(position)));
-                    let read = self.emit(
-                        Type::Unknown,
-                        Op::ComputedLoad {
-                            object: values,
-                            key,
-                        },
-                    );
-                    let read = self.propagate(read);
-                    self.assign_maybe_default(element, read, span);
-                }
-                if let Some(rest) = &array.rest {
-                    #[expect(clippy::cast_precision_loss, reason = "a destructuring arity")]
-                    let from = self.emit(
-                        Type::Number,
-                        Op::Const(Constant::Number(array.elements.len() as f64)),
-                    );
-                    let slice = self.emit(
-                        Type::Unknown,
-                        Op::PropertyLoad {
-                            object: values,
-                            key: PropertyKey::new("slice"),
-                        },
-                    );
-                    let gathered = self.emit(
-                        Type::Object(None),
-                        Op::Call {
-                            callee: slice,
-                            this_value: values,
-                            args: vec![from],
-                        },
-                    );
-                    let gathered = self.propagate(gathered);
-                    self.assign_to(&rest.target, gathered, span);
-                }
+                let elements: Vec<ArrayElement<'_, '_>> = array
+                    .elements
+                    .iter()
+                    .map(|element| {
+                        element
+                            .as_ref()
+                            .map_or(ArrayElement::Hole, ArrayElement::Assign)
+                    })
+                    .collect();
+                let rest = array
+                    .rest
+                    .as_ref()
+                    .map(|rest| ArrayRest::Assign(&rest.target));
+                self.destructure_iterable(value, &elements, rest, false, span);
             }
             Target::ObjectAssignmentTarget(object) => {
                 for property in &object.properties {
@@ -2216,7 +2432,12 @@ impl Lowering {
         let record = self.emit(Type::Unknown, Op::IterateOpen { object: subject });
         let record = self.propagate(record);
         let saved = self.enter_lexical(loop_head_names(&statement.left));
-        self.iteration_loop(record, &statement.left, &statement.body);
+        self.iteration_loop(record, &mut |this, value, exit, step| {
+            this.bind_loop_variable(&statement.left, value);
+            let labeled = this.enter_loop(exit, step);
+            this.statement(&statement.body);
+            this.leave_loop(labeled);
+        });
         self.leave_lexical(saved);
     }
 
@@ -2227,11 +2448,13 @@ impl Lowering {
     /// running — `break`, a labelled jump out, `return`, or a throw from the body or the binding —
     /// and not when the iterator finished or its own `next` threw. A throw keeps its exception
     /// whatever `return()` does; the other exits let `return()`'s error replace them.
+    ///
+    /// `body` lowers one turn given the value, the loop's exit and its continue target; `yield*`
+    /// shares the loop with a body that only yields (D-393).
     fn iteration_loop(
         &mut self,
         record_value: ValueId,
-        left: &oxc_ast::ast::ForStatementLeft<'_>,
-        body_statement: &Statement<'_>,
+        body: &mut dyn FnMut(&mut Self, ValueId, BlockId, BlockId),
     ) {
         // `self.write`/`self.read` throughout, so the loop's state survives a suspension in the body
         // of a generator (D-292).
@@ -2264,7 +2487,7 @@ impl Lowering {
         self.scope_mut().handlers.push(throw_land);
 
         let header = self.new_block();
-        let body = self.new_block();
+        let turn = self.new_block();
         let step = self.new_block();
         let exit = self.new_block();
         self.terminate(Terminator::Jump {
@@ -2297,18 +2520,15 @@ impl Lowering {
             condition: done,
             then_block: exit,
             then_args: Vec::new(),
-            else_block: body,
+            else_block: turn,
             else_args: Vec::new(),
         });
 
-        self.switch_to(body);
+        self.switch_to(turn);
         let yes = self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
         self.write(in_body, yes);
         let visiting = self.read(current);
-        self.bind_loop_variable(left, visiting);
-        let labeled = self.enter_loop(exit, step);
-        self.statement(body_statement);
-        self.leave_loop(labeled);
+        body(self, visiting, exit, step);
         if !self.scope().terminated {
             self.terminate(Terminator::Jump {
                 target: step,
@@ -6711,90 +6931,25 @@ impl Lowering {
         sent
     }
 
-    /// Lowers `yield* inner` at statement level (D-262): drains the iterable and yields each value.
+    /// Lowers `yield* inner` at statement level (D-262, D-393): steps the inner iterator and yields
+    /// each value, as `for (const v of inner) yield v` would.
     ///
-    /// The values are collected by `Op::Iterate` up front, so a `.next(v)` sent in is not forwarded
-    /// to the inner iterator and the inner's return value is not produced — the common delegation of
-    /// a sequence of values is what this covers. The loop's counter and the drained array are held
-    /// in generator-local slots so they survive each suspension.
+    /// Recorded gaps: a `.next(v)` sent in is not forwarded to the inner iterator, a `.throw(e)` is
+    /// raised at the delegating `yield` (closing the inner one) rather than forwarded to it, and the
+    /// inner's return value is not produced — statement-level delegation discards it anyway.
     fn lower_yield_delegate(&mut self, argument: Option<&Expression<'_>>) {
         let source = match argument {
             Some(argument) => self.expression(argument),
             None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
         };
-        let iterated = self.emit(Type::Object(None), Op::Iterate { object: source });
-        let values = self.propagate(iterated);
-        let values_slot = self.temporary();
-        self.write(values_slot, values);
-        let length = self.emit(
-            Type::Unknown,
-            Op::PropertyLoad {
-                object: values,
-                key: PropertyKey::new("length"),
-            },
-        );
-        let length_slot = self.temporary();
-        self.write(length_slot, length);
-        let index_slot = self.temporary();
-        let zero = self.emit(Type::Number, Op::Const(Constant::Number(0.0)));
-        self.write(index_slot, zero);
-
-        let header = self.new_block();
-        let body = self.new_block();
-        let exit = self.new_block();
-        self.terminate(Terminator::Jump {
-            target: header,
-            args: Vec::new(),
+        // Stepped one value at a time and closed when left early, through the `for-of` loop
+        // (D-393): `yield* endless()` no longer drains before yielding, and a `return()` on the
+        // delegating generator closes the inner iterator.
+        let record = self.emit(Type::Unknown, Op::IterateOpen { object: source });
+        let record = self.propagate(record);
+        self.iteration_loop(record, &mut |this, value, _exit, _step| {
+            this.yield_value(value, false);
         });
-
-        self.switch_to(header);
-        let index = self.read(index_slot);
-        let length = self.read(length_slot);
-        let more = self.emit(
-            Type::Bool,
-            Op::Compare {
-                op: CompareOp::Less,
-                left: index,
-                right: length,
-            },
-        );
-        self.terminate(Terminator::Branch {
-            condition: more,
-            then_block: body,
-            then_args: Vec::new(),
-            else_block: exit,
-            else_args: Vec::new(),
-        });
-
-        self.switch_to(body);
-        let index = self.read(index_slot);
-        let values = self.read(values_slot);
-        let element = self.emit(
-            Type::Unknown,
-            Op::ComputedLoad {
-                object: values,
-                key: index,
-            },
-        );
-        let element = self.propagate(element);
-        self.yield_value(element, false);
-        let index = self.read(index_slot);
-        let one = self.emit(Type::Number, Op::Const(Constant::Number(1.0)));
-        let next = self.emit(
-            Type::Number,
-            Op::Binary {
-                op: BinaryOp::Add,
-                left: index,
-                right: one,
-            },
-        );
-        self.write(index_slot, next);
-        self.terminate(Terminator::Jump {
-            target: header,
-            args: Vec::new(),
-        });
-
-        self.switch_to(exit);
     }
 
     /// Whether an expression is a `yield` that [`Self::lower_yield`] can handle here (not a
@@ -8453,6 +8608,21 @@ fn loop_head_names(left: &oxc_ast::ast::ForStatementLeft<'_>) -> Vec<String> {
         }
     }
     names
+}
+
+/// One element of an array destructuring (D-393): an elision, a binding pattern, or an assignment
+/// target with its default.
+enum ArrayElement<'p, 'a> {
+    Hole,
+    Binding(&'p oxc_ast::ast::BindingPattern<'a>),
+    Assign(&'p oxc_ast::ast::AssignmentTargetMaybeDefault<'a>),
+}
+
+/// The rest element of an array destructuring (D-393).
+#[derive(Clone, Copy)]
+enum ArrayRest<'p, 'a> {
+    Binding(&'p oxc_ast::ast::BindingPattern<'a>),
+    Assign(&'p oxc_ast::ast::AssignmentTarget<'a>),
 }
 
 /// The names a `catch (…)` parameter binds — a block-scoped binding of the catch clause.
