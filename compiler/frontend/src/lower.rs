@@ -1205,6 +1205,39 @@ impl Lowering {
 
     fn program(&mut self, program: &Program<'_>) {
         self.hoist(&program.body);
+        // **A script's top-level function declarations are properties of the global object**
+        // (`CreateGlobalFunctionBinding`, D-380): `globalThis.f` and `hasOwnProperty.call(globalThis,
+        // "f")` see them — test262's `asyncTest` checks for `$DONE` exactly that way. The binding itself
+        // stays a slot (reads are not routed through the global object), so a later reassignment of
+        // the name is not mirrored; a function declaration is rarely reassigned.
+        let declared: Vec<String> = program
+            .body
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::FunctionDeclaration(declaration) => {
+                    declaration.id.as_ref().map(|id| id.name.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        if !declared.is_empty() {
+            let global = self.emit(
+                Type::Unknown,
+                Op::GlobalLoad {
+                    name: PropertyKey::new("globalThis"),
+                },
+            );
+            let global = self.propagate(global);
+            for name in declared {
+                let slot = self.slot(&name);
+                let value = self.read(slot);
+                self.emit_effect(Op::PropertyDefine {
+                    object: global,
+                    key: PropertyKey::new(&name),
+                    value,
+                });
+            }
+        }
         for statement in &program.body {
             self.statement(statement);
         }

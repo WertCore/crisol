@@ -1415,7 +1415,8 @@ fn global_and_constructor_prototype_attributes() {
          return [d.writable, d.enumerable, d.configurable, n.writable, n.configurable, \
                  p.writable, p.configurable, RegExp.prototype === old, new F().a, \
                  Object.keys(globalThis).join('')].join();",
-        "true,false,true,false,false,false,false,true,1,zz",
+        // `F` is a top-level function declaration, an enumerable global property (D-380).
+        "true,false,true,false,false,false,false,true,1,Fzz",
     );
 }
 
@@ -1763,6 +1764,36 @@ fn object_literals_define_rather_than_assign() {
          return [hits, o.zz, o.ro, o.g, o.hasOwnProperty('__proto__'), Object.getPrototypeOf(o) === Object.prototype, \
                  p instanceof Array].join();",
         "0,6,2,7,true,true,true",
+    );
+}
+
+/// A script's top-level function declaration is a property of the global object
+/// (`CreateGlobalFunctionBinding`) — what test262's `asyncTest` checks `$DONE` with.
+#[test]
+fn top_level_functions_are_global_properties() {
+    check(
+        "top-level-function-global",
+        "function $DONE() {} \
+         return [Object.prototype.hasOwnProperty.call(globalThis, '$DONE'), typeof globalThis.$DONE].join();",
+        "true,function",
+    );
+}
+
+/// `Promise.allKeyed`/`allSettledKeyed` settle to a null-prototype object over the input's own
+/// enumerable keys (symbols included), and reject for a non-object.
+#[test]
+fn promise_keyed_combinators() {
+    check(
+        "promise-all-keyed",
+        "var s = Symbol('s'); var input = { a: Promise.resolve(1), b: 2 }; input[s] = { then: function (r) { r(3); } }; \
+         Object.defineProperty(input, 'hidden', { value: 9, enumerable: false }); \
+         Promise.allKeyed(input).then(function (r) { \
+           print([Object.getPrototypeOf(r) === null, Object.keys(r).join('|'), r.a, r.b, r[s]].join()); }); \
+         Promise.allSettledKeyed({ x: Promise.reject(4), y: 5 }).then(function (r) { \
+           print(r.x.status + r.x.reason + ',' + r.y.status + r.y.value); }); \
+         Promise.allKeyed(5).catch(function (e) { print(e.constructor.name); }); \
+         return 0;",
+        "TypeError\nrejected4,fulfilled5\ntrue,a|b,1,2,3\n0",
     );
 }
 

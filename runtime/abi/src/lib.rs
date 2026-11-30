@@ -7444,6 +7444,8 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Promise", "resolve", 1),
     ("Promise", "withResolvers", 0),
     ("Promise", "try", 1),
+    ("Promise", "allKeyed", 1),
+    ("Promise", "allSettledKeyed", 1),
     ("Promise.prototype", "catch", 1),
     ("Promise.prototype", "finally", 1),
     ("Promise.prototype", "then", 2),
@@ -9079,6 +9081,10 @@ enum Combine {
     Race,
     /// `any` — the first fulfilment, or an error when none arrive.
     Any,
+    /// `allKeyed` — `all` over an object's own enumerable keys, settling to a keyed object.
+    AllKeyed,
+    /// `allSettledKeyed` — `allSettled` over an object's own enumerable keys.
+    AllSettledKeyed,
 }
 
 /// The shared body of `Promise.all`, `allSettled`, `race` and `any` (§27.2.4.1–.5).
@@ -9273,6 +9279,29 @@ fn adjust_pending(pending: u64, by: f64) -> usize {
 /// `any` rejects with an `AggregateError` carrying them as `errors`.
 fn combine_finish(capability: u64, values: u64, how: Combine) -> u64 {
     match how {
+        // `CreateKeyedPromiseCombinatorResultObject`: a null-prototype object, each key defined to
+        // its value in key order. `values` holds the `[keys, values]` pair.
+        Combine::AllKeyed | Combine::AllSettledKeyed => {
+            let keys = indexed_get(values, 0);
+            let settled = indexed_get(values, 1);
+            let result = with_rooted(&[keys, settled], || crisol_create_object());
+            with_rooted(&[capability, keys, settled, result], || {
+                if let Some(handle) = handle_of(result) {
+                    with_runtime(|runtime| runtime.heap.set_prototype(handle, None));
+                }
+                let count = elements_of(keys).map_or(0, |(_, length)| length);
+                for index in 0..count {
+                    let key = indexed_get(keys, index);
+                    let value = indexed_get(settled, index);
+                    let outcome =
+                        with_rooted(&[key, value], || crisol_computed_define(result, key, value));
+                    if Value::from_bits(outcome).is_exception() {
+                        return outcome;
+                    }
+                }
+                capability_resolve(capability, result)
+            })
+        }
         Combine::Any => {
             let error = raise_value("All promises were rejected", "AggregateError");
             with_rooted(&[error, values], || {
@@ -9385,18 +9414,27 @@ extern "C" fn combine_call(
         1 => Combine::AllSettled,
         2 => Combine::Race,
         3 => Combine::Any,
+        4 => Combine::AllKeyed,
+        5 => Combine::AllSettledKeyed,
         _ => Combine::All,
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    with_rooted(&[capability, values, remaining, value], || {
-        let recorded = if how == Combine::AllSettled {
+    // A keyed combinator's slot holds `[keys, values]`; the element writes into the values half.
+    let keyed = matches!(how, Combine::AllKeyed | Combine::AllSettledKeyed);
+    let target = if keyed {
+        indexed_get(values, 1)
+    } else {
+        values
+    };
+    with_rooted(&[capability, values, remaining, value, target], || {
+        let recorded = if matches!(how, Combine::AllSettled | Combine::AllSettledKeyed) {
             combine_report(value, rejects)
         } else {
             value
         };
         with_rooted(&[recorded], || {
-            if let Some(array) = handle_of(values) {
+            if let Some(array) = handle_of(target) {
                 with_runtime(|runtime| {
                     runtime
                         .heap
@@ -9409,6 +9447,183 @@ extern "C" fn combine_call(
         } else {
             Value::UNDEFINED.to_bits()
         }
+    })
+}
+
+/// `Promise.allKeyed(promises)` / `Promise.allSettledKeyed(promises)` (await-dictionary): every own
+/// enumerable key of `promises`, in `[[OwnPropertyKeys]]` order, has its value passed through
+/// `C.resolve` and `then`-ed with element functions; the result is a null-prototype object with the
+/// same keys. A non-object argument, or any abrupt step, rejects.
+fn combine_keyed(this_value: u64, argc: u64, argv: *const u64, how: Combine) -> u64 {
+    // SAFETY: the caller guarantees `argc` readable values at `argv`.
+    let promises = unsafe { argument(argc, argv, 0) };
+    let constructor = this_value;
+    let capability = match with_rooted(&[promises, constructor], || {
+        new_promise_capability(constructor)
+    }) {
+        Ok(capability) => capability,
+        Err(thrown) => return thrown,
+    };
+    with_rooted(&[promises, constructor, capability], || {
+        let result = capability_promise(capability);
+        let reject_now = |reason: u64| {
+            with_rooted(&[reason], || capability_reject(capability, reason));
+            result
+        };
+        let pending_reason = || crisol_pending_exception();
+        let promise_resolve = property_of(constructor, "resolve");
+        if Value::from_bits(promise_resolve).is_exception() {
+            return reject_now(pending_reason());
+        }
+        if !is_callable(promise_resolve) {
+            return reject_now(raise_value(
+                "the constructor's resolve is not a function",
+                "TypeError",
+            ));
+        }
+        if Value::from_bits(promises).kind() != crisol_value::Kind::Object {
+            return reject_now(raise_value("the argument must be an object", "TypeError"));
+        }
+        let all_keys = with_rooted(&[promise_resolve], || {
+            reflect_own_keys(0, 0, 0, 1, [promises].as_ptr())
+        });
+        if Value::from_bits(all_keys).is_exception() {
+            return reject_now(pending_reason());
+        }
+        let (_, reject_fn) = with_rooted(&[promise_resolve, all_keys], || {
+            capability_functions(capability)
+        });
+        let keys = with_rooted(&[promise_resolve, all_keys, reject_fn], || {
+            crisol_create_array(0)
+        });
+        let values = with_rooted(&[promise_resolve, all_keys, reject_fn, keys], || {
+            crisol_create_array(0)
+        });
+        let pair = with_rooted(
+            &[promise_resolve, all_keys, reject_fn, keys, values],
+            || array_of_values(&[keys, values]),
+        );
+        let remaining = with_rooted(&[promise_resolve, all_keys, reject_fn, pair], || {
+            array_of_values(&[Value::number(1.0).to_bits()])
+        });
+        let live = [
+            promise_resolve,
+            all_keys,
+            reject_fn,
+            keys,
+            values,
+            pair,
+            remaining,
+        ];
+        with_rooted(&live, || {
+            let count = elements_of(all_keys).map_or(0, |(_, length)| length);
+            let mut index = 0usize;
+            for position in 0..count {
+                let key = indexed_get(all_keys, position);
+                let step = with_rooted(&[key], || {
+                    let descriptor = object_own_descriptor(0, 0, 0, 2, [promises, key].as_ptr());
+                    if Value::from_bits(descriptor).is_exception() {
+                        return Err(descriptor);
+                    }
+                    if Value::from_bits(descriptor).is_undefined() {
+                        return Ok(());
+                    }
+                    let enumerable =
+                        with_rooted(&[descriptor], || property_of(descriptor, "enumerable"));
+                    if !is_truthy(Value::from_bits(enumerable)) {
+                        return Ok(());
+                    }
+                    let value = crisol_computed_load(promises, key);
+                    if Value::from_bits(value).is_exception() {
+                        return Err(value);
+                    }
+                    with_rooted(&[value], || {
+                        if let (Some(k), Some(v)) = (handle_of(keys), handle_of(values)) {
+                            with_runtime(|runtime| {
+                                runtime.heap.set_element(k, index, Value::from_bits(key));
+                                runtime.heap.set_element(v, index, Value::UNDEFINED);
+                            });
+                        }
+                        let next_promise = call_value(promise_resolve, constructor, &[value]);
+                        if Value::from_bits(next_promise).is_exception() {
+                            return Err(next_promise);
+                        }
+                        let already = with_rooted(&[next_promise], || {
+                            array_of_values(&[Value::FALSE.to_bits()])
+                        });
+                        let outcome = with_rooted(&[next_promise, already], || {
+                            let make = |rejects: bool| {
+                                new_combiner_function(
+                                    capability, pair, remaining, already, index, how, rejects,
+                                )
+                            };
+                            adjust_pending(remaining, 1.0);
+                            if how == Combine::AllSettledKeyed {
+                                let on_fulfilled = make(false);
+                                let on_rejected = with_rooted(&[on_fulfilled], || make(true));
+                                with_rooted(&[on_fulfilled, on_rejected], || {
+                                    invoke_then(next_promise, &[on_fulfilled, on_rejected])
+                                })
+                            } else {
+                                let on_fulfilled = make(false);
+                                with_rooted(&[on_fulfilled], || {
+                                    invoke_then(next_promise, &[on_fulfilled, reject_fn])
+                                })
+                            }
+                        });
+                        if Value::from_bits(outcome).is_exception() {
+                            return Err(outcome);
+                        }
+                        Ok(())
+                    })
+                });
+                match step {
+                    Ok(()) => {}
+                    Err(_) => return reject_now(pending_reason()),
+                }
+                // The index advances only for the keys actually taken.
+                if elements_of(keys).is_some_and(|(_, length)| length > index) {
+                    index += 1;
+                }
+            }
+            if adjust_pending(remaining, -1.0) == 0 {
+                let outcome = combine_finish(capability, pair, how);
+                if Value::from_bits(outcome).is_exception() {
+                    return reject_now(pending_reason());
+                }
+            }
+            result
+        })
+    })
+}
+
+/// `Promise.allKeyed(promises)`.
+extern "C" fn promise_all_keyed(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        combine_keyed(this_value, argc, argv, Combine::AllKeyed)
+    })
+}
+
+/// `Promise.allSettledKeyed(promises)`.
+extern "C" fn promise_all_settled_keyed(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        combine_keyed(this_value, argc, argv, Combine::AllSettledKeyed)
     })
 }
 
@@ -15841,6 +16056,8 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Promise", "reject", promise_reject),
     ("Promise", "withResolvers", promise_with_resolvers),
     ("Promise", "try", promise_try),
+    ("Promise", "allKeyed", promise_all_keyed),
+    ("Promise", "allSettledKeyed", promise_all_settled_keyed),
     ("Reflect", "get", reflect_get),
     ("Reflect", "set", reflect_set),
     ("Reflect", "has", reflect_has),

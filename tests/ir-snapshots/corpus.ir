@@ -154,15 +154,23 @@ bb0:  ; entry
     v2: number = const 0.0
     name-closure v0 name=v1 length=v2  ; safepoint []
     store $1, v0
-    v3: unknown = load $1
-    v4: undefined = const undefined
-    v5: unknown = call v3(this=v4)  ; safepoint []
-    v6: bool = is-exception v5
-    branch v6 -> bb1, bb2
+    v3: unknown = global "globalThis"
+    v4: bool = is-exception v3
+    branch v4 -> bb1, bb2
 bb1:
-    return v5
+    return v3
 bb2:
-    store $2, v5
+    v5: unknown = load $1
+    define v3."f" = v5  ; safepoint []
+    v6: unknown = load $1
+    v7: undefined = const undefined
+    v8: unknown = call v6(this=v7)  ; safepoint []
+    v9: bool = is-exception v8
+    branch v9 -> bb3, bb4
+bb3:
+    return v8
+bb4:
+    store $2, v8
     return
 }
 function f {

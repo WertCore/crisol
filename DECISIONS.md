@@ -9724,3 +9724,21 @@ replacing whatever the literal put under that key earlier (a getter included). T
 non-shorthand) `__proto__: v`, which still stores and so sets the prototype (Annex B); `{ ["__proto__"]: v }` and the
 shorthand `{ __proto__ }` define an own property. The IR corpus snapshot changed only by `set` → `define` on literal
 properties.
+
+## D-380
+
+**Top-level script functions are global-object properties; `Promise.allKeyed`/`allSettledKeyed`.**
+
+Status: Accepted
+
+A script's top-level bindings live in slots, so nothing put them on the global object: `function $DONE() {}` at the top
+of a script was invisible to `Object.prototype.hasOwnProperty.call(globalThis, "$DONE")`, which is exactly how test262's
+`asyncHelpers.js` `asyncTest` checks for the async harness — so all ~150 built-ins cases using `asyncTest` failed with "async
+did not complete" before running. `program()` (scripts only; modules are strict and unaffected) now also defines each
+hoisted top-level function declaration on `globalThis` (`CreateGlobalFunctionBinding`). The binding stays a slot — reads are
+not routed through the global object — so reassigning the name later is not mirrored; `var` bindings are not mirrored at
+all. Full global-binding semantics (every top-level name a global-object property) is the remaining gap.
+
+`Promise.allKeyed` and `Promise.allSettledKeyed` (await-dictionary) reuse the combinator machinery: `C.resolve` and
+`Invoke(then)` over the input's own enumerable keys in `[[OwnPropertyKeys]]` order, with keyed element functions, settling to a
+null-prototype object (`CreateKeyedPromiseCombinatorResultObject`); a non-object input or any abrupt step rejects.
