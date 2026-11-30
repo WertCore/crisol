@@ -2321,9 +2321,9 @@ const ASYNC_ITERATOR_INTERNAL_NATIVES: &[Native] = &[
     async_helper_inner_step,
     async_iterator_from,
     from_async_step,
-    from_async_value,
-    from_async_mapped,
-    from_async_reject,
+    from_async_sync_fulfilled,
+    from_async_sync_rejected,
+    from_async_reject_slot,
 ];
 /// Index of [`async_drain_step`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
 const ASYNC_DRAIN_STEP: usize = 0;
@@ -2362,12 +2362,10 @@ const ASYNC_HELPER_INNER_STEP: usize = 15;
 const ASYNC_ITERATOR_FROM: usize = 16;
 /// Index of [`from_async_step`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
 const FROM_ASYNC_STEP: usize = 17;
-/// Index of [`from_async_value`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
-const FROM_ASYNC_VALUE: usize = 18;
-/// Index of [`from_async_mapped`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
-const FROM_ASYNC_MAPPED: usize = 19;
-/// Index of [`from_async_reject`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
-const FROM_ASYNC_REJECT: usize = 20;
+/// Index of [`from_async_sync_fulfilled`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
+const FROM_ASYNC_SYNC_FULFILLED: usize = 18;
+/// Index of [`from_async_sync_rejected`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
+const FROM_ASYNC_SYNC_REJECTED: usize = 19;
 const WEAKMAP_GET: usize = 0;
 const WEAKMAP_SET: usize = 1;
 const WEAKMAP_HAS: usize = 2;
@@ -6160,9 +6158,9 @@ fn async_drive(generator: u64, promise: u64, sent: u64) {
     let done = is_truthy(Value::from_bits(property_of(result, "done")));
     let value = property_of(result, "value");
     if done {
-        // The function returned `value`. (A bare `return aPromise` is fulfilled with the promise
-        // rather than adopting it; `return await aPromise` — the common form — resolves first.)
-        with_rooted(&[promise, value], || settle_promise(promise, value, false));
+        // The function returned `value`: `Call(resolve, value)`, so a returned promise or thenable is
+        // adopted (its `then` called in a job) rather than becoming the fulfilment value.
+        with_rooted(&[promise, value], || resolve_promise(promise, value));
         return;
     }
     // `await value`: normalise to a promise and resume the body when it settles.
@@ -20555,6 +20553,11 @@ impl Runtime {
         let scope = self.heap.scope();
         let cell = scope.alloc(shape, 0);
         self.heap.make_string(cell.handle(), text);
+        // As `new_string` does: a string reaches `String.prototype` through its cell, so one made
+        // here without it (a well-known symbol's description) had no `startsWith`.
+        if let Some(prototype) = STRING_PROTOTYPE.with(std::cell::Cell::get) {
+            self.heap.set_prototype(cell.handle(), Some(prototype));
+        }
         cell.handle()
             .to_value()
             .as_address()
@@ -23744,7 +23747,7 @@ fn indexed_length(value: u64) -> Result<usize, u64> {
         // A getter threw. Its exception is the answer, not a length of zero.
         return Err(asked);
     }
-    let asked = coerce_number(asked)?;
+    let asked = coerce_number_strict(asked)?;
     // `ToLength`: `NaN` and non-positive are 0; `+∞` clamps to 2^53 - 1 below, not to 0.
     if asked.is_nan() || asked <= 0.0 {
         return Ok(0);
@@ -30538,88 +30541,407 @@ extern "C" fn async_iterator_from(
     })
 }
 
-// `Array.fromAsync` (D-316): drains an async/sync iterable, awaiting each value (and, if given, the
-// mapper's result), and resolves with the array. State lives in a bag the reactions share, as the
-// async search/drain do. Array-like (non-iterable) sources are not handled yet.
+// `Array.fromAsync` (D-316): the proposal's `fromAsyncClosure` run as a state
+// machine over promise reactions. The state lives in a bag the reactions share; each `Await` is
+// `PromiseResolve(%Promise%, v)` plus `PerformPromiseThen` to a reaction carrying the bag and what to
+// do next, so the number of jobs between steps — which test262 counts with thenables — is the
+// specification's. Three sources, as the specification orders them: an async iterator
+// (`@@asyncIterator`), a sync iterator wrapped as `CreateAsyncFromSyncIterator` does (each value
+// awaited, the sync iterator closed when that await rejects), and an array-like (each element
+// awaited). A throw from the mapper or a define closes the iterator (`AsyncIteratorClose`, whose
+// `return()` result is awaited before the original error rejects the promise).
 
 /// `Array.fromAsync` state-bag slots.
 const AF_ITER: &str = "__afIter";
+const AF_NEXT: &str = "__afNext";
+/// Whether `AF_ITER` is a sync iterator, wrapped as `CreateAsyncFromSyncIterator` would.
+const AF_SYNC: &str = "__afSync";
+/// The array-like source (absent for an iterator source).
+const AF_SOURCE: &str = "__afSource";
+const AF_LEN: &str = "__afLen";
 const AF_MAP: &str = "__afMap";
-const AF_ACC: &str = "__afAcc";
+const AF_THIS_ARG: &str = "__afThisArg";
+/// The object being filled (`A`).
+const AF_TARGET: &str = "__afTarget";
 const AF_INDEX: &str = "__afIndex";
+/// The promise `Array.fromAsync` returned.
 const AF_RESULT: &str = "__afResult";
-/// The bag a `fromAsync` reaction carries.
+/// The error an `AsyncIteratorClose` in flight will reject with once `return()` settles.
+const AF_ERROR: &str = "__afError";
+/// The bag a `fromAsync` reaction carries, and which of the `AF_K_*` steps it runs.
 const AF_STATE: &str = "__afState";
+const AF_KIND: &str = "__afKind";
+/// An async-from-sync `onFulfilled`'s `done`, and an `onRejected`'s sync iterator.
+const AF_DONE: &str = "__afDone";
 
-/// Pulls `iterator.next()` for `Array.fromAsync`, routing the step to its step reaction.
-fn from_async_pull(bag: u64) {
-    let iterator = property_of(bag, AF_ITER);
+/// `nextResult` was awaited: inspect it.
+const AF_K_STEP: u8 = 0;
+/// An array-like element was awaited: map it (awaiting again) or define it.
+const AF_K_VALUE: u8 = 1;
+/// The mapped value was awaited: define it.
+const AF_K_MAPPED: u8 = 2;
+/// An await rejected with nothing to close: reject the result.
+const AF_K_REJECT: u8 = 3;
+/// The mapped value's await rejected: close the iterator, then reject.
+const AF_K_REJECT_CLOSE: u8 = 4;
+/// `return()`'s result settled during a close: reject with the original error.
+const AF_K_CLOSED: u8 = 5;
+
+/// A `fromAsync` reaction: the native at `index` in [`ASYNC_ITERATOR_INTERNAL_NATIVES`] carrying
+/// `slots`.
+fn from_async_closure(index: usize, slots: &[(&str, u64)]) -> u64 {
+    let held: Vec<u64> = slots.iter().map(|(_, value)| *value).collect();
+    let base = async_iterator_internal_natives_base();
+    let function = with_rooted(&held, || {
+        with_runtime(|runtime| runtime.native_function(base + index).to_value().to_bits())
+    });
+    let mut live = held;
+    live.push(function);
+    with_rooted(&live, || {
+        for (name, value) in slots {
+            set_bag(function, name, *value);
+        }
+    });
+    function
+}
+
+/// A reaction to the bag's state machine, running step `kind`.
+fn from_async_reaction(bag: u64, kind: u8) -> u64 {
+    from_async_closure(
+        FROM_ASYNC_STEP,
+        &[
+            (AF_STATE, bag),
+            (AF_KIND, Value::number(f64::from(kind)).to_bits()),
+        ],
+    )
+}
+
+/// The current `k`.
+fn from_async_index(bag: u64) -> usize {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a count this code wrote"
+    )]
+    let index = Value::from_bits(property_of(bag, AF_INDEX))
+        .as_number()
+        .unwrap_or(0.0) as usize;
+    index
+}
+
+/// Rejects the result promise with `reason`.
+fn from_async_reject(bag: u64, reason: u64) {
     let result = property_of(bag, AF_RESULT);
-    with_rooted(&[bag, iterator, result], || {
-        let base = async_iterator_internal_natives_base();
-        let step = with_rooted(&[bag, iterator, result], || {
-            with_runtime(|runtime| {
-                runtime
-                    .native_function(base + FROM_ASYNC_STEP)
-                    .to_value()
-                    .to_bits()
-            })
-        });
-        let reject = with_rooted(&[bag, iterator, result, step], || {
-            with_runtime(|runtime| {
-                runtime
-                    .native_function(base + FROM_ASYNC_REJECT)
-                    .to_value()
-                    .to_bits()
-            })
-        });
-        with_rooted(&[bag, iterator, result, step, reject], || {
-            set_bag(step, AF_STATE, bag);
-            set_bag(reject, AF_STATE, bag);
-            let advance = property_of(iterator, "next");
-            if !is_callable(advance) {
-                let reason = raise_value("an async iterator needs a `next` method", "TypeError");
-                with_rooted(&[result, reason], || settle_promise(result, reason, true));
-                return;
-            }
-            let outcome = with_rooted(&[iterator, advance], || call_value(advance, iterator, &[]));
-            if Value::from_bits(outcome).is_exception() {
+    with_rooted(&[result, reason], || settle_promise(result, reason, true));
+}
+
+/// Rejects with the pending exception `thrown` signalled.
+fn from_async_reject_pending(bag: u64) {
+    let reason = crisol_pending_exception();
+    with_rooted(&[bag, reason], || from_async_reject(bag, reason));
+}
+
+/// `Await(value)`: `PromiseResolve(%Promise%, value)`, then step `fulfilled` or `rejected` when it
+/// settles. A throwing `PromiseResolve` (a `constructor` getter) runs `rejected` at once.
+fn from_async_await(bag: u64, value: u64, fulfilled: u8, rejected: u8) {
+    with_rooted(&[bag, value], || {
+        let promise = match promise_resolve_with(promise_intrinsic(), value) {
+            Ok(promise) => promise,
+            Err(_) => {
                 let reason = crisol_pending_exception();
-                with_rooted(&[result, reason], || settle_promise(result, reason, true));
+                with_rooted(&[bag, reason], || from_async_run(bag, rejected, reason));
                 return;
             }
-            with_rooted(&[result, step, reject, outcome], || {
-                let awaited = as_promise(outcome);
-                with_rooted(&[awaited, step, reject], || {
-                    promise_then(awaited, step, reject, false);
+        };
+        with_rooted(&[promise], || {
+            let on_fulfilled = from_async_reaction(bag, fulfilled);
+            with_rooted(&[on_fulfilled], || {
+                let on_rejected = from_async_reaction(bag, rejected);
+                with_rooted(&[on_rejected], || {
+                    promise_then(promise, on_fulfilled, on_rejected, false);
                 });
             });
         });
     });
 }
 
-/// Appends `value` to a `fromAsync` accumulator and pulls the next source value.
-fn from_async_collect(bag: u64, value: u64) {
-    let acc = property_of(bag, AF_ACC);
-    with_rooted(&[bag, acc, value], || {
-        if let Some(handle) = handle_of(acc) {
-            let count = indexed_length(acc).unwrap_or(0);
-            with_runtime(|runtime| {
-                runtime
-                    .heap
-                    .set_element(handle, count, Value::from_bits(value))
-            });
+/// `IteratorNext` + `Await` for the iterator source. A sync iterator goes through the
+/// `%AsyncFromSyncIteratorPrototype%.next` steps: its `{ value, done }` becomes a promise for an
+/// iterator result whose value has been awaited — a rejection closing the sync iterator when not
+/// done.
+fn from_async_next(bag: u64) {
+    let iterator = property_of(bag, AF_ITER);
+    let next = property_of(bag, AF_NEXT);
+    with_rooted(&[bag, iterator, next], || {
+        let result = call_value(next, iterator, &[]);
+        if Value::from_bits(result).is_exception() {
+            from_async_reject_pending(bag);
+            return;
         }
-        let index = Value::from_bits(property_of(bag, AF_INDEX))
-            .as_number()
-            .unwrap_or(0.0);
-        set_bag(bag, AF_INDEX, Value::number(index + 1.0).to_bits());
-        with_rooted(&[bag], || from_async_pull(bag));
+        if !is_truthy(Value::from_bits(property_of(bag, AF_SYNC))) {
+            with_rooted(&[result], || {
+                from_async_await(bag, result, AF_K_STEP, AF_K_REJECT);
+            });
+            return;
+        }
+        let wrapped = with_rooted(&[result], || {
+            let capability = new_promise_object();
+            with_rooted(&[capability], || {
+                async_from_sync_continuation(iterator, result, capability, true);
+            });
+            capability
+        });
+        with_rooted(&[wrapped], || {
+            from_async_await(bag, wrapped, AF_K_STEP, AF_K_REJECT);
+        });
     });
 }
 
-/// `Array.fromAsync`'s step reaction: a resolved `{ value, done }`. Awaits the value (then the
-/// mapper, if any), or resolves with the array when done.
+/// `AsyncFromSyncIteratorContinuation(result, capability, syncIteratorRecord, closeOnRejection)`:
+/// settles `capability` with `{ value: await value, done }`.
+fn async_from_sync_continuation(iterator: u64, result: u64, capability: u64, close: bool) {
+    with_rooted(&[iterator, result, capability], || {
+        if Value::from_bits(result).kind() != crisol_value::Kind::Object {
+            let reason = raise_value("an iterator result must be an object", "TypeError");
+            with_rooted(&[reason], || settle_promise(capability, reason, true));
+            return;
+        }
+        let done = property_of(result, "done");
+        if Value::from_bits(done).is_exception() {
+            let reason = crisol_pending_exception();
+            with_rooted(&[reason], || settle_promise(capability, reason, true));
+            return;
+        }
+        let done = is_truthy(Value::from_bits(done));
+        let value = property_of(result, "value");
+        if Value::from_bits(value).is_exception() {
+            let reason = crisol_pending_exception();
+            with_rooted(&[reason], || settle_promise(capability, reason, true));
+            return;
+        }
+        with_rooted(&[value], || {
+            let wrapper = match promise_resolve_with(promise_intrinsic(), value) {
+                Ok(wrapper) => wrapper,
+                Err(_) => {
+                    let reason = crisol_pending_exception();
+                    with_rooted(&[reason], || {
+                        if !done && close {
+                            let _ = iterator_close(iterator);
+                        }
+                        settle_promise(capability, reason, true);
+                    });
+                    return;
+                }
+            };
+            with_rooted(&[wrapper], || {
+                let on_fulfilled = from_async_closure(
+                    FROM_ASYNC_SYNC_FULFILLED,
+                    &[(AF_DONE, boolean(done).to_bits())],
+                );
+                with_rooted(&[on_fulfilled], || {
+                    let on_rejected = if done || !close {
+                        Value::UNDEFINED.to_bits()
+                    } else {
+                        from_async_closure(FROM_ASYNC_SYNC_REJECTED, &[(AF_DONE, iterator)])
+                    };
+                    with_rooted(&[on_rejected], || {
+                        perform_promise_then(wrapper, on_fulfilled, on_rejected, false, capability);
+                    });
+                });
+            });
+        });
+    });
+}
+
+/// `CreateDataPropertyOrThrow(A, k, value)`, `k += 1`, then the next element.
+fn from_async_define(bag: u64, value: u64) {
+    let target = property_of(bag, AF_TARGET);
+    let index = from_async_index(bag);
+    with_rooted(&[bag, value, target], || {
+        if create_index_or_throw(target, index, value).is_err() {
+            let reason = crisol_pending_exception();
+            with_rooted(&[reason], || from_async_abrupt(bag, reason));
+            return;
+        }
+        set_bag(bag, AF_INDEX, index_value(index + 1));
+        from_async_continue(bag);
+    });
+}
+
+/// The next element: `IteratorNext` for an iterator source, `Get(arrayLike, k)` for an array-like
+/// one — or, past its length, the final `Set(A, "length", len, true)` and resolution.
+fn from_async_continue(bag: u64) {
+    let source = property_of(bag, AF_SOURCE);
+    if Value::from_bits(source).is_undefined() {
+        from_async_next(bag);
+        return;
+    }
+    with_rooted(&[bag, source], || {
+        let index = from_async_index(bag);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a length this code wrote"
+        )]
+        let length = Value::from_bits(property_of(bag, AF_LEN))
+            .as_number()
+            .unwrap_or(0.0) as usize;
+        if index >= length {
+            from_async_finish(bag, length);
+            return;
+        }
+        match indexed_get_checked(source, index) {
+            Ok(value) => from_async_await(bag, value, AF_K_VALUE, AF_K_REJECT),
+            Err(_) => from_async_reject_pending(bag),
+        }
+    });
+}
+
+/// `Set(A, "length", len, true)` and resolve with `A`.
+fn from_async_finish(bag: u64, length: usize) {
+    let target = property_of(bag, AF_TARGET);
+    let result = property_of(bag, AF_RESULT);
+    with_rooted(&[bag, target, result], || {
+        if set_length_or_throw(target, length).is_err() {
+            from_async_reject_pending(bag);
+            return;
+        }
+        let _ = capability_resolve(result, target);
+    });
+}
+
+/// An abrupt completion mid-iteration: `AsyncIteratorClose` for an iterator source (the result
+/// rejects once `return()` has been awaited), a plain rejection for an array-like one.
+fn from_async_abrupt(bag: u64, reason: u64) {
+    with_rooted(&[bag, reason], || {
+        if !Value::from_bits(property_of(bag, AF_SOURCE)).is_undefined() {
+            from_async_reject(bag, reason);
+            return;
+        }
+        set_bag(bag, AF_ERROR, reason);
+        let iterator = property_of(bag, AF_ITER);
+        with_rooted(&[iterator], || {
+            let ret = property_of(iterator, "return");
+            if Value::from_bits(ret).is_exception() {
+                let _ = crisol_pending_exception();
+                from_async_reject(bag, reason);
+                return;
+            }
+            if Value::from_bits(ret).is_nullish() {
+                if is_truthy(Value::from_bits(property_of(bag, AF_SYNC))) {
+                    // `%AsyncFromSyncIteratorPrototype%.return` with no `return`: a promise for a
+                    // done result, awaited.
+                    let settled = new_promise_object();
+                    with_rooted(&[settled], || {
+                        let done = iterator_result(Value::UNDEFINED.to_bits(), true);
+                        with_rooted(&[done], || settle_promise(settled, done, false));
+                        from_async_await(bag, settled, AF_K_CLOSED, AF_K_CLOSED);
+                    });
+                } else {
+                    from_async_reject(bag, reason);
+                }
+                return;
+            }
+            if !is_callable(ret) {
+                from_async_reject(bag, reason);
+                return;
+            }
+            let inner = with_rooted(&[ret], || call_value(ret, iterator, &[]));
+            if Value::from_bits(inner).is_exception() {
+                let _ = crisol_pending_exception();
+                from_async_reject(bag, reason);
+                return;
+            }
+            with_rooted(&[inner], || {
+                if is_truthy(Value::from_bits(property_of(bag, AF_SYNC))) {
+                    // The wrapper's `return` settles its own promise from the sync result (not
+                    // closing on rejection), and `AsyncIteratorClose` awaits that.
+                    let wrapped = new_promise_object();
+                    with_rooted(&[wrapped], || {
+                        async_from_sync_continuation(iterator, inner, wrapped, false);
+                        from_async_await(bag, wrapped, AF_K_CLOSED, AF_K_CLOSED);
+                    });
+                } else {
+                    from_async_await(bag, inner, AF_K_CLOSED, AF_K_CLOSED);
+                }
+            });
+        });
+    });
+}
+
+/// `Call(mapfn, thisArg, « value, k »)`, its result awaited before `fulfilled` defines it.
+fn from_async_map(bag: u64, value: u64, rejected: u8) {
+    let mapper = property_of(bag, AF_MAP);
+    let this_arg = property_of(bag, AF_THIS_ARG);
+    let index = from_async_index(bag);
+    with_rooted(&[bag, value, mapper, this_arg], || {
+        let mapped = call_value(mapper, this_arg, &[value, index_value(index)]);
+        if Value::from_bits(mapped).is_exception() {
+            let reason = crisol_pending_exception();
+            with_rooted(&[reason], || {
+                if rejected == AF_K_REJECT_CLOSE {
+                    from_async_abrupt(bag, reason);
+                } else {
+                    from_async_reject(bag, reason);
+                }
+            });
+            return;
+        }
+        with_rooted(&[mapped], || {
+            from_async_await(bag, mapped, AF_K_MAPPED, rejected);
+        });
+    });
+}
+
+/// Runs step `kind` of the bag's state machine on `argument` (what the awaited value settled to).
+fn from_async_run(bag: u64, kind: u8, argument: u64) {
+    with_rooted(&[bag, argument], || match kind {
+        AF_K_STEP => {
+            if Value::from_bits(argument).kind() != crisol_value::Kind::Object {
+                let reason = raise_value("an iterator result must be an object", "TypeError");
+                with_rooted(&[reason], || from_async_reject(bag, reason));
+                return;
+            }
+            let done = property_of(argument, "done");
+            if Value::from_bits(done).is_exception() {
+                from_async_reject_pending(bag);
+                return;
+            }
+            if is_truthy(Value::from_bits(done)) {
+                from_async_finish(bag, from_async_index(bag));
+                return;
+            }
+            let value = property_of(argument, "value");
+            if Value::from_bits(value).is_exception() {
+                from_async_reject_pending(bag);
+                return;
+            }
+            with_rooted(&[value], || {
+                if is_callable(property_of(bag, AF_MAP)) {
+                    from_async_map(bag, value, AF_K_REJECT_CLOSE);
+                } else {
+                    from_async_define(bag, value);
+                }
+            });
+        }
+        AF_K_VALUE => {
+            if is_callable(property_of(bag, AF_MAP)) {
+                from_async_map(bag, argument, AF_K_REJECT);
+            } else {
+                from_async_define(bag, argument);
+            }
+        }
+        AF_K_MAPPED => from_async_define(bag, argument),
+        AF_K_REJECT_CLOSE => from_async_abrupt(bag, argument),
+        AF_K_CLOSED => {
+            let reason = property_of(bag, AF_ERROR);
+            with_rooted(&[reason], || from_async_reject(bag, reason));
+        }
+        _ => from_async_reject(bag, argument),
+    });
+}
+
+/// The reaction every `fromAsync` await settles into: step `AF_KIND` of the bag's state machine.
 extern "C" fn from_async_step(
     closure: u64,
     _this_value: u64,
@@ -30628,53 +30950,22 @@ extern "C" fn from_async_step(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let step = unsafe { argument(argc, argv, 0) };
+    let argument = unsafe { argument(argc, argv, 0) };
     let bag = property_of(closure, AF_STATE);
-    let result = property_of(bag, AF_RESULT);
-    with_rooted(&[bag, step, result], || {
-        if handle_of(step).is_none() {
-            let reason = raise_value("an async iterator step must be an object", "TypeError");
-            with_rooted(&[result, reason], || settle_promise(result, reason, true));
-            return Value::UNDEFINED.to_bits();
-        }
-        if is_truthy(Value::from_bits(property_of(step, "done"))) {
-            let acc = property_of(bag, AF_ACC);
-            with_rooted(&[result, acc], || settle_promise(result, acc, false));
-            return Value::UNDEFINED.to_bits();
-        }
-        let value = with_rooted(&[bag, step], || property_of(step, "value"));
-        // Await the value, then route to the value reaction (which maps or collects).
-        let base = async_iterator_internal_natives_base();
-        let on_value = with_rooted(&[bag, result, value], || {
-            with_runtime(|runtime| {
-                runtime
-                    .native_function(base + FROM_ASYNC_VALUE)
-                    .to_value()
-                    .to_bits()
-            })
-        });
-        let reject = with_rooted(&[bag, result, value, on_value], || {
-            with_runtime(|runtime| {
-                runtime
-                    .native_function(base + FROM_ASYNC_REJECT)
-                    .to_value()
-                    .to_bits()
-            })
-        });
-        with_rooted(&[bag, result, value, on_value, reject], || {
-            set_bag(on_value, AF_STATE, bag);
-            set_bag(reject, AF_STATE, bag);
-            let awaited = as_promise(value);
-            with_rooted(&[awaited, on_value, reject], || {
-                promise_then(awaited, on_value, reject, false);
-            });
-        });
-        Value::UNDEFINED.to_bits()
-    })
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a step tag this code wrote"
+    )]
+    let kind = Value::from_bits(property_of(closure, AF_KIND))
+        .as_number()
+        .unwrap_or(0.0) as u8;
+    from_async_run(bag, kind, argument);
+    Value::UNDEFINED.to_bits()
 }
 
-/// `Array.fromAsync`'s value reaction: the awaited value. Applies the mapper (awaited) or collects.
-extern "C" fn from_async_value(
+/// An async-from-sync `onFulfilled`: `CreateIteratorResultObject(value, done)`.
+extern "C" fn from_async_sync_fulfilled(
     closure: u64,
     _this_value: u64,
     _new_target: u64,
@@ -30683,78 +30974,13 @@ extern "C" fn from_async_value(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    let bag = property_of(closure, AF_STATE);
-    let mapper = property_of(bag, AF_MAP);
-    with_rooted(&[bag, value, mapper], || {
-        if !is_callable(mapper) {
-            from_async_collect(bag, value);
-            return Value::UNDEFINED.to_bits();
-        }
-        let result = property_of(bag, AF_RESULT);
-        let index = Value::from_bits(property_of(bag, AF_INDEX))
-            .as_number()
-            .unwrap_or(0.0);
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a step index"
-        )]
-        let args = [value, index_value(index as usize)];
-        let mapped = with_rooted(&[bag, value, mapper], || {
-            call_value(mapper, Value::UNDEFINED.to_bits(), &args)
-        });
-        if Value::from_bits(mapped).is_exception() {
-            let reason = crisol_pending_exception();
-            with_rooted(&[result, reason], || settle_promise(result, reason, true));
-            return Value::UNDEFINED.to_bits();
-        }
-        // The mapper's result is awaited before collection.
-        let base = async_iterator_internal_natives_base();
-        let on_mapped = with_rooted(&[bag, result, mapped], || {
-            with_runtime(|runtime| {
-                runtime
-                    .native_function(base + FROM_ASYNC_MAPPED)
-                    .to_value()
-                    .to_bits()
-            })
-        });
-        let reject = with_rooted(&[bag, result, mapped, on_mapped], || {
-            with_runtime(|runtime| {
-                runtime
-                    .native_function(base + FROM_ASYNC_REJECT)
-                    .to_value()
-                    .to_bits()
-            })
-        });
-        with_rooted(&[bag, result, mapped, on_mapped, reject], || {
-            set_bag(on_mapped, AF_STATE, bag);
-            set_bag(reject, AF_STATE, bag);
-            let awaited = as_promise(mapped);
-            with_rooted(&[awaited, on_mapped, reject], || {
-                promise_then(awaited, on_mapped, reject, false);
-            });
-        });
-        Value::UNDEFINED.to_bits()
-    })
+    let done = is_truthy(Value::from_bits(property_of(closure, AF_DONE)));
+    iterator_result(value, done)
 }
 
-/// `Array.fromAsync`'s post-map reaction: collect the awaited mapped value.
-extern "C" fn from_async_mapped(
-    closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let mapped = unsafe { argument(argc, argv, 0) };
-    let bag = property_of(closure, AF_STATE);
-    with_rooted(&[bag, mapped], || from_async_collect(bag, mapped));
-    Value::UNDEFINED.to_bits()
-}
-
-/// `Array.fromAsync`'s rejection reaction.
-extern "C" fn from_async_reject(
+/// An async-from-sync `onRejected`: `IteratorClose(syncIteratorRecord, ThrowCompletion(error))` —
+/// the sync iterator is closed and the rejection passes on unchanged.
+extern "C" fn from_async_sync_rejected(
     closure: u64,
     _this_value: u64,
     _new_target: u64,
@@ -30763,17 +30989,115 @@ extern "C" fn from_async_reject(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let reason = unsafe { argument(argc, argv, 0) };
-    let bag = property_of(closure, AF_STATE);
-    let result = property_of(bag, AF_RESULT);
-    with_rooted(&[result, reason], || settle_promise(result, reason, true));
+    let iterator = property_of(closure, AF_DONE);
+    with_rooted(&[reason, iterator], || {
+        let _ = iterator_close(iterator);
+        crisol_throw(reason)
+    })
+}
+
+/// Unused slot of the `fromAsync` reactions (kept so later table indices do not move).
+extern "C" fn from_async_reject_slot(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
     Value::UNDEFINED.to_bits()
 }
 
-/// `Array.fromAsync(items, mapFn?)` — a promise for the array of `items`' values, each awaited (and
-/// mapped, awaiting the mapper) (D-316). Iterable sources only; array-like is not handled yet.
+/// `GetMethod(items, symbol)`: `undefined` for a nullish property, a `TypeError` for one that is
+/// not callable.
+fn from_async_method(items: u64, symbol: &str) -> Result<u64, u64> {
+    let Some(symbol) = well_known_symbol(symbol) else {
+        return Ok(Value::UNDEFINED.to_bits());
+    };
+    let method = with_rooted(&[items, symbol], || crisol_computed_load(items, symbol));
+    if Value::from_bits(method).is_exception() {
+        return Err(method);
+    }
+    if Value::from_bits(method).is_nullish() {
+        return Ok(Value::UNDEFINED.to_bits());
+    }
+    if !is_callable(method) {
+        return Err(raise(
+            "Array.fromAsync: an iterator method is not a function",
+            "TypeError",
+        ));
+    }
+    Ok(method)
+}
+
+/// The synchronous head of `fromAsyncClosure`: validates `mapfn`, picks the source, builds `A`, and
+/// fills the bag. Anything it throws rejects the returned promise.
+fn from_async_start(
+    this_value: u64,
+    items: u64,
+    mapper: u64,
+    this_arg: u64,
+    bag: u64,
+) -> Result<(), u64> {
+    if !Value::from_bits(mapper).is_undefined() && !is_callable(mapper) {
+        return Err(raise(
+            "Array.fromAsync: the map function is not callable",
+            "TypeError",
+        ));
+    }
+    set_bag(bag, AF_MAP, mapper);
+    set_bag(bag, AF_THIS_ARG, this_arg);
+    set_bag(bag, AF_INDEX, index_value(0));
+    if Value::from_bits(items).is_nullish() {
+        return Err(raise(
+            "Array.fromAsync requires an iterable or array-like",
+            "TypeError",
+        ));
+    }
+    let async_method = from_async_method(items, "asyncIterator")?;
+    let (method, sync) = if Value::from_bits(async_method).is_undefined() {
+        (from_async_method(items, "iterator")?, true)
+    } else {
+        (async_method, false)
+    };
+    if !Value::from_bits(method).is_undefined() {
+        let iterator = with_rooted(&[method], || call_value(method, items, &[]));
+        if Value::from_bits(iterator).is_exception() {
+            return Err(iterator);
+        }
+        if Value::from_bits(iterator).kind() != crisol_value::Kind::Object {
+            return Err(raise("an iterator must be an object", "TypeError"));
+        }
+        return with_rooted(&[iterator], || {
+            let next = property_of(iterator, "next");
+            if Value::from_bits(next).is_exception() {
+                return Err(next);
+            }
+            with_rooted(&[next], || {
+                let target = construct_or_array(this_value, None)?;
+                set_bag(bag, AF_TARGET, target);
+                set_bag(bag, AF_ITER, iterator);
+                set_bag(bag, AF_NEXT, next);
+                set_bag(bag, AF_SYNC, boolean(sync).to_bits());
+                Ok(())
+            })
+        });
+    }
+    let source = object_receiver(items)?;
+    with_rooted(&[source], || {
+        let length = indexed_length(source)?;
+        let target = construct_or_array(this_value, Some(length))?;
+        set_bag(bag, AF_TARGET, target);
+        set_bag(bag, AF_SOURCE, source);
+        set_bag(bag, AF_LEN, index_value(length));
+        Ok(())
+    })
+}
+
+/// `Array.fromAsync(asyncItems, mapfn?, thisArg?)` — a promise for the array (or `this`-constructed
+/// object) of the items' values, each awaited (and mapped, awaiting the mapper) (D-316).
 extern "C" fn array_from_async(
     _closure: u64,
-    _this_value: u64,
+    this_value: u64,
     _new_target: u64,
     argc: u64,
     argv: *const u64,
@@ -30782,33 +31106,20 @@ extern "C" fn array_from_async(
     let items = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
     let mapper = unsafe { argument(argc, argv, 1) };
-    if !Value::from_bits(mapper).is_undefined() && !is_callable(mapper) {
-        return rejected_promise(
-            "Array.fromAsync: the map function is not callable",
-            "TypeError",
-        );
-    }
-    with_rooted(&[items, mapper], || {
-        let iterator = match async_from_iterator(items) {
-            Ok(iterator) => iterator,
-            Err(_) => {
-                return rejected_promise(
-                    "Array.fromAsync requires an async or sync iterable",
-                    "TypeError",
-                );
-            }
-        };
-        with_rooted(&[iterator, mapper], || {
-            let result = new_promise_object();
-            let acc = with_rooted(&[iterator, mapper, result], || crisol_create_array(0));
-            let bag = with_rooted(&[iterator, mapper, result, acc], || crisol_create_object());
-            with_rooted(&[iterator, mapper, result, acc, bag], || {
-                set_bag(bag, AF_ITER, iterator);
-                set_bag(bag, AF_MAP, mapper);
-                set_bag(bag, AF_ACC, acc);
-                set_bag(bag, AF_INDEX, Value::number(0.0).to_bits());
+    // SAFETY: as above.
+    let this_arg = unsafe { argument(argc, argv, 2) };
+    // SAFETY: as above.
+    let live = unsafe { live_values(this_value, argc, argv) };
+    with_rooted(&live, || {
+        let result = new_promise_object();
+        with_rooted(&[result], || {
+            let bag = crisol_create_object();
+            with_rooted(&[bag], || {
                 set_bag(bag, AF_RESULT, result);
-                from_async_pull(bag);
+                match from_async_start(this_value, items, mapper, this_arg, bag) {
+                    Ok(()) => from_async_continue(bag),
+                    Err(_) => from_async_reject_pending(bag),
+                }
             });
             result
         })

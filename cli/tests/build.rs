@@ -10008,6 +10008,76 @@ fn async_iterators_have_toarray() {
              .then(function (a) { print(\"fam:\" + a.join(\",\")); }); return 0;",
         "fam:2,4,6\n0",
     );
+    // An array-like (no iterator) is read by `length` and index, each element awaited.
+    check(
+        "array-fromasync-arraylike",
+        "Array.fromAsync({ length: 3, 0: 'a', 1: Promise.resolve('b'), 2: 'c' }) \
+             .then(function (a) { print(\"fal:\" + a.join(\",\")); }); return 0;",
+        "fal:a,b,c\n0",
+    );
+    // `this` as a constructor builds the result; `thisArg` is the mapper's receiver.
+    check(
+        "array-fromasync-this-constructor",
+        "function C() { this.made = true; } \
+         Array.fromAsync.call(C, [1, 2], function (x) { return x + this.d; }, { d: 10 }) \
+             .then(function (r) { print(\"fac:\" + (r instanceof C) + \",\" + r.length + \",\" + r[0] + \",\" + r[1]); }); \
+         return 0;",
+        "fac:true,2,11,12\n0",
+    );
+    // A non-callable mapper, and nullish input, reject rather than throw.
+    check(
+        "array-fromasync-rejects",
+        "var p = Array.fromAsync([1], 5); \
+         p.then(null, function (e) { print(\"far1:\" + e.name); }); \
+         Array.fromAsync(null).then(null, function (e) { print(\"far2:\" + e.name); }); \
+         return 0;",
+        "far1:TypeError\nfar2:TypeError\n0",
+    );
+    // A throwing mapper closes the iterator before the promise rejects.
+    check(
+        "array-fromasync-mapper-throw-closes",
+        "var it = { i: 0, next: function () { return { value: this.i++, done: false }; }, \
+                    return: function () { print(\"closed\"); return {}; } }; \
+         it[Symbol.iterator] = function () { return it; }; \
+         Array.fromAsync(it, function () { throw new RangeError(\"m\"); }) \
+             .then(null, function (e) { print(\"fat:\" + e.name); }); return 0;",
+        "closed\nfat:RangeError\n0",
+    );
+    // A thenable value from a sync iterable is awaited exactly once.
+    check(
+        "array-fromasync-thenable-once",
+        "var n = 0; var t = { then: function (r) { n++; r(7); } }; \
+         Array.fromAsync([t].values()).then(function (a) { print(\"fa1:\" + a[0] + \",\" + n); }); \
+         return 0;",
+        "fa1:7,1\n0",
+    );
+    // An async function's returned thenable is adopted, not handed out as the value.
+    check(
+        "async-function-return-adopts-thenable",
+        "async function f() { return Promise.resolve(3); } \
+         f().then(function (v) { print(\"afr:\" + v); }); return 0;",
+        "afr:3\n0",
+    );
+    // A well-known symbol's description is a string with `String.prototype` methods.
+    check(
+        "well-known-symbol-description-methods",
+        "return Symbol.iterator.description.startsWith(\"Symbol.\");",
+        "true",
+    );
+    // `LengthOfArrayLike` is `ToLength(ToNumber(...))`, and a BigInt length is a TypeError.
+    check(
+        "array-like-bigint-length-throws",
+        "try { Array.from({ length: 1n }); return \"no-throw\"; } catch (e) { return e.name; }",
+        "TypeError",
+    );
+    // A script's top-level function declaration is a property of the global object.
+    check(
+        "global-function-declaration-property",
+        "function topLevelFn() {} \
+         return Object.prototype.hasOwnProperty.call(globalThis, \"topLevelFn\") \
+             && globalThis.topLevelFn === topLevelFn;",
+        "true",
+    );
 }
 
 #[test]
