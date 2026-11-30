@@ -886,6 +886,9 @@ const GEN_SENT_KEY: &str = "__genSent";
 /// `generator.throw()`. The resume point raises the sent value instead of returning it, so an inner
 /// `try`/`catch` catches it (D-293). Must match `GEN_THROW` in the runtime.
 const GEN_THROW_KEY: &str = "__genThrow";
+/// Set by a generator's `return(v)` around the resume it makes: the suspended `yield` becomes a
+/// `return v`, so the body's `finally` blocks run (D-392). Must match `GEN_RETURNING` in the runtime.
+const GEN_RETURNING_KEY: &str = "__genReturning";
 const GEN_YIELDED_KEY: &str = "__genYielded";
 const GEN_RETURN_KEY: &str = "__genReturn";
 /// The caller's `this`, kept on the generator object because the body's own `this` is the object.
@@ -2169,13 +2172,197 @@ impl Lowering {
             return;
         }
         let subject = self.expression(&statement.right);
-        let values = self.emit(Type::Object(None), Op::Iterate { object: subject });
-        // `crisol_iterate` raises on a non-iterable, so the signal has to be honoured here or
-        // the loop would run over the signal itself.
-        let values = self.propagate(values);
+        // `GetIterator` — raises on a non-iterable, so the signal is honoured before the loop.
+        let record = self.emit(Type::Unknown, Op::IterateOpen { object: subject });
+        let record = self.propagate(record);
         let saved = self.enter_lexical(loop_head_names(&statement.left));
-        self.indexed_loop(values, &statement.left, &statement.body);
+        self.iteration_loop(record, &statement.left, &statement.body);
         self.leave_lexical(saved);
+    }
+
+    /// A `for-of` loop over what `Op::IterateOpen` answered, one `Op::IterateStep` per turn (D-392).
+    ///
+    /// **Lazy, and closed when left early.** The loop sits inside the same finalizer scaffolding a
+    /// `try … finally` builds (D-253), whose finally block runs `IteratorClose` when the body was
+    /// running — `break`, a labelled jump out, `return`, or a throw from the body or the binding —
+    /// and not when the iterator finished or its own `next` threw. A throw keeps its exception
+    /// whatever `return()` does; the other exits let `return()`'s error replace them.
+    fn iteration_loop(
+        &mut self,
+        record_value: ValueId,
+        left: &oxc_ast::ast::ForStatementLeft<'_>,
+        body_statement: &Statement<'_>,
+    ) {
+        // `self.write`/`self.read` throughout, so the loop's state survives a suspension in the body
+        // of a generator (D-292).
+        let record = self.temporary();
+        self.write(record, record_value);
+        let position = self.temporary();
+        let zero = self.emit(Type::Number, Op::Const(Constant::Number(0.0)));
+        self.write(position, zero);
+        let current = self.temporary();
+        let in_body = self.temporary();
+        let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.write(in_body, no);
+
+        let completion = self.temporary();
+        let value = self.temporary();
+        let finally_entry = self.new_block();
+        let after = self.new_block();
+        let throw_land = self.new_block();
+        let breaks_len = self.scope().breaks.len();
+        let continues_len = self.scope().continues.len();
+        self.scope_mut().finalizers.push(Finalizer {
+            entry: finally_entry,
+            completion,
+            value,
+            breaks_len,
+            continues_len,
+            pending: Vec::new(),
+            next_code: 3.0,
+        });
+        self.scope_mut().handlers.push(throw_land);
+
+        let header = self.new_block();
+        let body = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Jump {
+            target: header,
+            args: Vec::new(),
+        });
+
+        self.switch_to(header);
+        let held = self.read(record);
+        let at = self.read(position);
+        let next = self.emit(
+            Type::Unknown,
+            Op::IterateStep {
+                record: held,
+                index: at,
+            },
+        );
+        let next = self.propagate(next);
+        self.write(current, next);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        let done = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: next,
+                right: hole,
+            },
+        );
+        self.terminate(Terminator::Branch {
+            condition: done,
+            then_block: exit,
+            then_args: Vec::new(),
+            else_block: body,
+            else_args: Vec::new(),
+        });
+
+        self.switch_to(body);
+        let yes = self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+        self.write(in_body, yes);
+        let visiting = self.read(current);
+        self.bind_loop_variable(left, visiting);
+        let labeled = self.enter_loop(exit, step);
+        self.statement(body_statement);
+        self.leave_loop(labeled);
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: step,
+                args: Vec::new(),
+            });
+        }
+
+        self.switch_to(step);
+        let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.write(in_body, no);
+        let at = self.read(position);
+        let one = self.emit(Type::Number, Op::Const(Constant::Number(1.0)));
+        let advanced = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op: BinaryOp::Add,
+                left: at,
+                right: one,
+            },
+        );
+        self.write(position, advanced);
+        self.terminate(Terminator::Jump {
+            target: header,
+            args: Vec::new(),
+        });
+
+        // Done, or left by this loop's own `break`: both arrive here and run the finally, which
+        // closes only in the second case (the body flag is still set).
+        self.switch_to(exit);
+        self.set_completion(completion, 0.0);
+        self.terminate(Terminator::Jump {
+            target: finally_entry,
+            args: Vec::new(),
+        });
+
+        self.scope_mut().handlers.pop();
+        let finalizer = self.scope_mut().finalizers.pop().expect("just pushed");
+
+        self.switch_to(throw_land);
+        let caught = self.emit(Type::Unknown, Op::CaughtValue);
+        self.write(value, caught);
+        self.set_completion(completion, 2.0);
+        self.terminate(Terminator::Jump {
+            target: finally_entry,
+            args: Vec::new(),
+        });
+
+        self.switch_to(finally_entry);
+        let close = self.new_block();
+        let dispatch = self.new_block();
+        let running = self.read(in_body);
+        self.terminate(Terminator::Branch {
+            condition: running,
+            then_block: close,
+            then_args: Vec::new(),
+            else_block: dispatch,
+            else_args: Vec::new(),
+        });
+        self.switch_to(close);
+        let suppressed = self.new_block();
+        let reported = self.new_block();
+        self.branch_if_completion(completion, 2.0, suppressed, reported);
+        self.switch_to(suppressed);
+        let held = self.read(record);
+        self.emit(
+            Type::Unknown,
+            Op::IterateClose {
+                record: held,
+                suppress: true,
+            },
+        );
+        self.terminate(Terminator::Jump {
+            target: dispatch,
+            args: Vec::new(),
+        });
+        self.switch_to(reported);
+        let held = self.read(record);
+        let closed = self.emit(
+            Type::Unknown,
+            Op::IterateClose {
+                record: held,
+                suppress: false,
+            },
+        );
+        self.propagate(closed);
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: dispatch,
+                args: Vec::new(),
+            });
+        }
+        self.switch_to(dispatch);
+        self.emit_finally_dispatch(&finalizer, after);
+        self.switch_to(after);
     }
 
     /// `for await (x of iterable)` (D-267): walk through the iterator protocol, `await`-ing each
@@ -2988,20 +3175,32 @@ impl Lowering {
         } else {
             self.scope().breaks.len()
         };
-        // The finallys pushed at this loop's depth are exactly the ones between the jump and its
-        // target loop, innermost last.
+        // The finallys between the jump and its target, innermost last: every one pushed after the
+        // target loop was entered. **A labelled jump can leave several loops**, so this is by the
+        // target's position, not the current depth — which crossed only the finallys of the
+        // innermost loop, so `continue outer` from inside a `try … finally` (or a `for-of`, whose
+        // iterator a finally closes, D-392) in an inner loop skipped them. A target that is not a
+        // loop (a labelled block) keeps the depth rule.
+        let target_index = {
+            let targets = if is_continue {
+                &self.scope().continues
+            } else {
+                &self.scope().breaks
+            };
+            targets.iter().rposition(|candidate| *candidate == target)
+        };
         let crossed: Vec<usize> = self
             .scope()
             .finalizers
             .iter()
             .enumerate()
             .filter(|(_, finalizer)| {
-                depth
-                    == if is_continue {
-                        finalizer.continues_len
-                    } else {
-                        finalizer.breaks_len
-                    }
+                let pushed_at = if is_continue {
+                    finalizer.continues_len
+                } else {
+                    finalizer.breaks_len
+                };
+                target_index.map_or(depth == pushed_at, |index| pushed_at > index)
             })
             .map(|(index, _)| index)
             .collect();
@@ -6361,6 +6560,38 @@ impl Lowering {
             args: Vec::new(),
         });
         self.switch_to(cont);
+        // **A `yield` can also be resumed as a `return`** — the generator's `return(v)`, which a
+        // `for-of` left early calls to close it (D-392). The suspension becomes `return v` right here,
+        // routed through every `finally` around it. Only a yield: an await is never resumed that way.
+        // The runtime sets and clears the flag around the resume, so reading it is all this costs.
+        if !is_await {
+            let this = self.read(this_slot);
+            let returning = self.emit(
+                Type::Unknown,
+                Op::PropertyLoad {
+                    object: this,
+                    key: PropertyKey::new(GEN_RETURNING_KEY),
+                },
+            );
+            let finish = self.new_block();
+            let resume = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: returning,
+                then_block: finish,
+                then_args: Vec::new(),
+                else_block: resume,
+                else_args: Vec::new(),
+            });
+            self.switch_to(finish);
+            self.emit_return(Some(sent));
+            if !self.scope().terminated {
+                self.terminate(Terminator::Jump {
+                    target: resume,
+                    args: Vec::new(),
+                });
+            }
+            self.switch_to(resume);
+        }
         sent
     }
 

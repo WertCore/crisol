@@ -1852,18 +1852,6 @@ fn array_literals_define_their_elements() {
     );
 }
 
-/// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
-/// `[object Iterator]`.
-#[test]
-fn the_iterator_prototype_is_tagged() {
-    check(
-        "iterator-tag",
-        "return [Object.prototype.toString.call(Iterator.prototype), \
-                 Object.prototype.toString.call(Object.create(Iterator.prototype))].join();",
-        "[object Iterator],[object Iterator]",
-    );
-}
-
 /// An async generator awaits what it yields and returns, and a rejected await is thrown into its body
 /// where its own `try` catches it (D-389).
 #[test]
@@ -1921,6 +1909,48 @@ fn the_global_object_and_regexp_source_round_trip() {
          var re = eval('/' + new RegExp('/').source + '/'); r.push(re.test('/'), re.test('\\\\')); \
          return r.join(' ');",
         "true true true \\/ (?:) \\/ [/] a\\nb /\\//g true false",
+    );
+}
+
+/// `for-of` steps its iterator lazily and closes it when left early; a generator's `return()` runs
+/// its `finally` blocks; a labelled jump runs every `finally` it leaves (D-392).
+#[test]
+fn for_of_is_lazy_and_closes_its_iterator() {
+    check(
+        "for-of-lazy-close",
+        "var r = []; var log = []; \
+         function* g(t) { let i = 0; try { while (true) { log.push('y' + i); yield i++; } } \
+           finally { log.push('fin' + t); } } \
+         for (const x of g('a')) { log.push('b' + x); if (x > 1) break; } r.push(log.join()); \
+         log = []; function early() { for (const x of g('r')) { return x; } } r.push(early(), log.join()); \
+         log = []; try { for (const x of g('t')) { throw new Error('t'); } } catch (e) { r.push(e.message, log.join()); } \
+         log = []; outer: for (const i of [1, 2]) { for (const x of g(i)) { continue outer; } } r.push(log.join()); \
+         var a = [1, 2, 3], seen = []; for (const v of a) { seen.push(v); a.pop(); } r.push(seen.join('+')); \
+         var holes = []; for (const v of [1, , 3]) holes.push(String(v)); r.push(holes.join('+')); \
+         var bad = { [Symbol.iterator]() { return { next() { return { value: 1, done: false }; }, \
+           return() { throw new Error('close'); } }; } }; \
+         try { for (const x of bad) break; } catch (e) { r.push('brk:' + e.message); } \
+         try { for (const x of bad) throw new Error('body'); } catch (e) { r.push('thr:' + e.message); } \
+         function* c() { try { yield 1; yield 2; } finally { yield 'cleanup'; } } \
+         var it = c(); it.next(); r.push(JSON.stringify(it.return(9)), JSON.stringify(it.next())); \
+         log = []; o: for (var i = 0; i < 2; i++) { for (;;) { try { continue o; } finally { log.push('f' + i); } } } \
+         r.push(log.join()); \
+         try { for (const x of 5) {} } catch (e) { r.push(e.constructor.name); } \
+         return r.join(' | ');",
+        "y0,b0,y1,b1,y2,b2,fina | 0 | y0,finr | t | y0,fint | y0,fin1,y0,fin2 | 1+2 | 1+undefined+3 | \
+         brk:close | thr:body | {\"value\":\"cleanup\",\"done\":false} | {\"value\":9,\"done\":true} | f0,f1 | TypeError",
+    );
+}
+
+/// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
+/// `[object Iterator]`.
+#[test]
+fn the_iterator_prototype_is_tagged() {
+    check(
+        "iterator-tag",
+        "return [Object.prototype.toString.call(Iterator.prototype), \
+                 Object.prototype.toString.call(Object.create(Iterator.prototype))].join();",
+        "[object Iterator],[object Iterator]",
     );
 }
 

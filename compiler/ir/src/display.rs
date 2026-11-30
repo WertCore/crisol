@@ -163,6 +163,11 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         Op::Delete { object, key } => write!(f, "delete {object}[{key}]"),
         Op::Enumerate { object } => write!(f, "enumerate {object}"),
         Op::Iterate { object } => write!(f, "iterate {object}"),
+        Op::IterateOpen { object } => write!(f, "iterate_open {object}"),
+        Op::IterateStep { record, index } => write!(f, "iterate_step {record}, {index}"),
+        Op::IterateClose { record, suppress } => {
+            write!(f, "iterate_close {record}, suppress={suppress}")
+        }
         Op::ArrayExtend {
             array,
             value,

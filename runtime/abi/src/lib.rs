@@ -6625,6 +6625,9 @@ const GEN_SENT: &str = "__genSent";
 /// `generator.throw()`. The body's resume point reads it, raises `GEN_SENT`, and clears it, so an
 /// inner `try`/`catch` catches the throw (D-293). Must match `GEN_THROW_KEY` in the frontend.
 const GEN_THROW: &str = "__genThrow";
+/// Set around the resume a generator's `return(v)` makes: the suspended `yield` becomes `return v`,
+/// so the body's `finally` blocks run (D-392). Must match `GEN_RETURNING_KEY` in the frontend.
+const GEN_RETURNING: &str = "__genReturning";
 const GEN_YIELDED: &str = "__genYielded";
 const GEN_RETURN: &str = "__genReturn";
 const GEN_THIS: &str = "__genThis";
@@ -6746,10 +6749,10 @@ extern "C" fn generator_next(
     generator_resume(this_value)
 }
 
-/// `%GeneratorPrototype%.return(value)` — finishes the generator and answers `{ value, done: true }`.
-///
-/// **The `finally` blocks a real `return` would run are not run** (that needs the body resumed in a
-/// return mode); this is the abrupt form, which is what a generator with no `try`/`finally` does.
+/// `%GeneratorPrototype%.return(value)` — resumes a suspended generator **as a `return value` at its
+/// `yield`** (D-392), so its `finally` blocks run: one that yields answers `{ value, done: false }`
+/// and leaves the generator suspended there, one that returns or throws replaces the completion.
+/// A generator not started, or finished, has no `finally` to run: it completes with `value`.
 extern "C" fn generator_return(
     _closure: u64,
     this_value: u64,
@@ -6762,8 +6765,34 @@ extern "C" fn generator_return(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    set_generator_done(this_value);
-    iterator_result(value, true)
+    let done = is_truthy(Value::from_bits(property_of(this_value, GEN_DONE)));
+    let started = Value::from_bits(property_of(this_value, GEN_STATE))
+        .as_number()
+        .is_some_and(|state| state != 0.0);
+    if done || !started {
+        set_generator_done(this_value);
+        return iterator_result(value, true);
+    }
+    with_rooted(&[this_value, value], || {
+        set_generator_returning(this_value, value, true);
+        let result = generator_resume(this_value);
+        with_rooted(&[result], || {
+            set_generator_returning(this_value, Value::UNDEFINED.to_bits(), false)
+        });
+        result
+    })
+}
+
+/// Flags (or unflags) the next resume of `generator` as a `return`, handing it `value`.
+fn set_generator_returning(generator: u64, value: u64, returning: bool) {
+    if let Some(handle) = handle_of(generator) {
+        with_runtime(|runtime| {
+            runtime.define_hidden(handle, GEN_RETURNING, boolean(returning));
+            if returning {
+                runtime.define_hidden(handle, GEN_SENT, Value::from_bits(value));
+            }
+        });
+    }
 }
 
 /// `%GeneratorPrototype%.throw(value)` — resumes the generator with `value` thrown at the point it
@@ -27603,6 +27632,167 @@ pub extern "C" fn crisol_iterate(value: u64) -> u64 {
         return items;
     }
     raise("value is not iterable", "TypeError")
+}
+
+/// Marks a `for-of` iteration record (D-392); holds the iterator.
+const ITERATION_RECORD_ITERATOR: &str = "[[Iterator]]";
+/// The `next` method `GetIterator` read once, as the specification caches it.
+const ITERATION_RECORD_NEXT: &str = "[[NextMethod]]";
+
+/// `for-of`'s `GetIterator` (D-392). **Lazy**: the loop asks for one value per turn through
+/// [`crisol_iterate_step`], so a generator's side effects interleave with the body, an endless one
+/// can be left with `break`, and `break`/`return`/`throw` close it ([`crisol_iterate_close`]) —
+/// where the eager [`crisol_iterate`] drained every iterator into an array before the first turn.
+///
+/// An array is answered as itself and walked by index (the D-194 fast path: no iterator object, one
+/// element read per turn, length re-read each turn), and a string as the array of its code points.
+/// Anything else gets an iteration record: the iterator and its `next`, read once.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_iterate_open(value: u64) -> u64 {
+    let own_iterator = iterator_key().is_some_and(|key| symbol_own_slot(value, &key).is_some());
+    if !own_iterator && elements_of(value).is_some() {
+        return value;
+    }
+    if !own_iterator && Value::from_bits(value).kind() == crisol_value::Kind::String {
+        return crisol_iterate(value);
+    }
+    let Some(key) = iterator_key() else {
+        return raise("value is not iterable", "TypeError");
+    };
+    with_rooted(&[value], || {
+        let method = symbol_property_load(value, &key);
+        if Value::from_bits(method).is_exception() {
+            return method;
+        }
+        if !is_callable(method) {
+            return raise("value is not iterable", "TypeError");
+        }
+        let iterator = with_rooted(&[method], || call_value(method, value, &[]));
+        if Value::from_bits(iterator).is_exception() {
+            return iterator;
+        }
+        if Value::from_bits(iterator).kind() != crisol_value::Kind::Object {
+            return raise("Symbol.iterator must return an object", "TypeError");
+        }
+        with_rooted(&[iterator], || {
+            let next = property_of(iterator, "next");
+            if Value::from_bits(next).is_exception() {
+                return next;
+            }
+            with_rooted(&[next], || {
+                let record = crisol_create_object();
+                if let Some(handle) = handle_of(record) {
+                    with_runtime(|runtime| {
+                        runtime.define_hidden(
+                            handle,
+                            ITERATION_RECORD_ITERATOR,
+                            Value::from_bits(iterator),
+                        );
+                        runtime.define_hidden(
+                            handle,
+                            ITERATION_RECORD_NEXT,
+                            Value::from_bits(next),
+                        );
+                    });
+                }
+                record
+            })
+        })
+    })
+}
+
+/// One `for-of` turn (D-392): the next value, or the hole marker when the walk is done. An array
+/// answers element `index` while `index` is below its current length; a record calls the cached
+/// `next`, which must answer an object, and reads `done` then `value`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_iterate_step(record: u64, index: u64) -> u64 {
+    let Some((iterator, next)) = iteration_record(record) else {
+        let length = match indexed_length(record) {
+            Ok(length) => length,
+            Err(thrown) => return thrown,
+        };
+        let at = Value::from_bits(index).as_number().unwrap_or(f64::INFINITY);
+        #[expect(clippy::cast_precision_loss, reason = "an element count")]
+        if at >= length as f64 {
+            return Value::EMPTY.to_bits();
+        }
+        return crisol_computed_load(record, index);
+    };
+    with_rooted(&[record, iterator, next], || {
+        if !is_callable(next) {
+            return raise("an iterator needs a `next` method", "TypeError");
+        }
+        let result = call_value(next, iterator, &[]);
+        if Value::from_bits(result).is_exception() {
+            return result;
+        }
+        if Value::from_bits(result).kind() != crisol_value::Kind::Object {
+            return raise("an iterator result must be an object", "TypeError");
+        }
+        with_rooted(&[result], || {
+            let done = property_of(result, "done");
+            if Value::from_bits(done).is_exception() {
+                return done;
+            }
+            if is_truthy(Value::from_bits(done)) {
+                return Value::EMPTY.to_bits();
+            }
+            property_of(result, "value")
+        })
+    })
+}
+
+/// `IteratorClose` for a `for-of` left early (D-392): calls the iterator's `return`, if it has one.
+/// For a throw completion (`suppress`), nothing `return` does — throwing, answering a non-object —
+/// replaces the exception already in flight. An array walk has nothing to close.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_iterate_close(record: u64, suppress: u64) -> u64 {
+    let suppress = suppress != 0;
+    let Some((iterator, _)) = iteration_record(record) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    with_rooted(&[record, iterator], || {
+        let method = property_of(iterator, "return");
+        if Value::from_bits(method).is_exception() {
+            return if suppress {
+                Value::UNDEFINED.to_bits()
+            } else {
+                method
+            };
+        }
+        if Value::from_bits(method).is_nullish() {
+            return Value::UNDEFINED.to_bits();
+        }
+        if !is_callable(method) {
+            return if suppress {
+                Value::UNDEFINED.to_bits()
+            } else {
+                raise("an iterator's return must be a function", "TypeError")
+            };
+        }
+        let result = with_rooted(&[method], || call_value(method, iterator, &[]));
+        if suppress {
+            return Value::UNDEFINED.to_bits();
+        }
+        if Value::from_bits(result).is_exception() {
+            return result;
+        }
+        if Value::from_bits(result).kind() != crisol_value::Kind::Object {
+            return raise("an iterator's return must answer an object", "TypeError");
+        }
+        Value::UNDEFINED.to_bits()
+    })
+}
+
+/// The iterator and cached `next` of a `for-of` iteration record, or `None` for an array walk.
+fn iteration_record(record: u64) -> Option<(u64, u64)> {
+    let (_, iterator) = own_property(record, ITERATION_RECORD_ITERATOR)?;
+    let next =
+        own_property(record, ITERATION_RECORD_NEXT).map_or(Value::UNDEFINED, |(_, next)| next);
+    Some((iterator.to_bits(), next.to_bits()))
 }
 
 /// What internal slot zero holds on a proxy.

@@ -430,6 +430,29 @@ pub enum Op {
         /// What to iterate.
         object: ValueId,
     },
+    /// `for-of`'s `GetIterator` (D-392): the subject itself when it is an array walked by index, a
+    /// string's code points as an array, otherwise an iteration record holding the iterator and its
+    /// `next`. Raises on a non-iterable.
+    IterateOpen {
+        /// What to iterate.
+        object: ValueId,
+    },
+    /// One `for-of` step over what [`Op::IterateOpen`] answered: the next value, or the hole marker
+    /// when the walk is done. `index` counts the steps taken, which an array walk reads.
+    IterateStep {
+        /// The array or iteration record.
+        record: ValueId,
+        /// Steps taken so far.
+        index: ValueId,
+    },
+    /// `IteratorClose` for a `for-of` left before its iterator was done. `suppress` for a throw
+    /// completion, whose own exception wins over anything `return()` does.
+    IterateClose {
+        /// The array or iteration record.
+        record: ValueId,
+        /// Whether the loop is being left by a throw.
+        suppress: bool,
+    },
     /// `/source/flags` — a regular expression object.
     ///
     /// The pattern and flags are constants, so they ride in the operation rather than as
@@ -734,6 +757,9 @@ impl Op {
                 | Self::Delete { .. }
                 | Self::Enumerate { .. }
                 | Self::Iterate { .. }
+                | Self::IterateOpen { .. }
+                | Self::IterateStep { .. }
+                | Self::IterateClose { .. }
                 | Self::CreateRegExp { .. }
                 | Self::ArrayExtend { .. }
                 | Self::ObjectExtend { .. }
@@ -793,7 +819,10 @@ impl Op {
             Self::HideMembers { object, .. } => vec![*object],
             Self::PropertyLoad { object, .. }
             | Self::Enumerate { object }
-            | Self::Iterate { object } => vec![*object],
+            | Self::Iterate { object }
+            | Self::IterateOpen { object } => vec![*object],
+            Self::IterateStep { record, index } => vec![*record, *index],
+            Self::IterateClose { record, .. } => vec![*record],
             Self::PropertyStore { object, value, .. } => vec![*object, *value],
             Self::PropertyDefine { object, value, .. } => vec![*object, *value],
             Self::PrecompiledDynamic {

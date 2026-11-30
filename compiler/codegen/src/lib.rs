@@ -202,6 +202,9 @@ const NAME_COMPUTED_SYMBOL: &str = "crisol_name_computed";
 const MAKE_GENERATOR_SYMBOL: &str = "crisol_make_generator";
 const ENUMERATE_SYMBOL: &str = "crisol_enumerate";
 const ITERATE_SYMBOL: &str = "crisol_iterate";
+const ITERATE_OPEN_SYMBOL: &str = "crisol_iterate_open";
+const ITERATE_STEP_SYMBOL: &str = "crisol_iterate_step";
+const ITERATE_CLOSE_SYMBOL: &str = "crisol_iterate_close";
 const CREATE_REGEXP_SYMBOL: &str = "crisol_create_regexp";
 const ARRAY_EXTEND_SYMBOL: &str = "crisol_array_extend";
 const OBJECT_SPREAD_SYMBOL: &str = "crisol_object_spread";
@@ -298,6 +301,12 @@ struct ObjectHelpers<T> {
     enumerate: T,
     /// `crisol_iterate(value) -> something indexable`
     iterate: T,
+    /// `crisol_iterate_open(value) -> record` — `for-of`'s `GetIterator` (D-392)
+    iterate_open: T,
+    /// `crisol_iterate_step(record, index) -> value | hole`
+    iterate_step: T,
+    /// `crisol_iterate_close(record, suppress)`
+    iterate_close: T,
     /// `crisol_create_regexp(source, source_len, flags, flags_len) -> object`
     create_regexp: T,
     /// `crisol_array_extend(array, value, spread) -> exception or undefined`
@@ -629,6 +638,9 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         make_generator: declare(MAKE_GENERATOR_SYMBOL, &make_generator)?,
         enumerate: declare(ENUMERATE_SYMBOL, &enumerate)?,
         iterate: declare(ITERATE_SYMBOL, &iterate)?,
+        iterate_open: declare(ITERATE_OPEN_SYMBOL, &iterate)?,
+        iterate_step: declare(ITERATE_STEP_SYMBOL, &computed_load)?,
+        iterate_close: declare(ITERATE_CLOSE_SYMBOL, &computed_load)?,
         create_regexp: declare(CREATE_REGEXP_SYMBOL, &create_regexp)?,
         array_extend: declare(ARRAY_EXTEND_SYMBOL, &array_extend)?,
         object_spread: declare(OBJECT_SPREAD_SYMBOL, &object_spread)?,
@@ -888,6 +900,9 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         MAKE_GENERATOR_SYMBOL,
         ENUMERATE_SYMBOL,
         ITERATE_SYMBOL,
+        ITERATE_OPEN_SYMBOL,
+        ITERATE_STEP_SYMBOL,
+        ITERATE_CLOSE_SYMBOL,
         CREATE_REGEXP_SYMBOL,
         ARRAY_EXTEND_SYMBOL,
         OBJECT_SPREAD_SYMBOL,
@@ -1286,6 +1301,15 @@ impl Backend for Cranelift {
             iterate: self
                 .module
                 .declare_func_in_func(self.objects.iterate, &mut context.func),
+            iterate_open: self
+                .module
+                .declare_func_in_func(self.objects.iterate_open, &mut context.func),
+            iterate_step: self
+                .module
+                .declare_func_in_func(self.objects.iterate_step, &mut context.func),
+            iterate_close: self
+                .module
+                .declare_func_in_func(self.objects.iterate_close, &mut context.func),
             create_regexp: self
                 .module
                 .declare_func_in_func(self.objects.create_regexp, &mut context.func),
@@ -2176,6 +2200,32 @@ impl Lowering<'_> {
                 let call = self.builder.ins().call(self.objects.iterate, &[object]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::IterateOpen { object } => {
+                let object = self.value(*object);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.iterate_open, &[object]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::IterateStep { record, index } => {
+                let record = self.value(*record);
+                let index = self.value(*index);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.iterate_step, &[record, index]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::IterateClose { record, suppress } => {
+                let record = self.value(*record);
+                let suppress = self.builder.ins().iconst(types::I64, i64::from(*suppress));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.iterate_close, &[record, suppress]);
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::Enumerate { object } => {
                 let object = self.value(*object);
                 let call = self.builder.ins().call(self.objects.enumerate, &[object]);
@@ -2858,6 +2908,15 @@ impl Jit {
             iterate: self
                 .module
                 .declare_func_in_func(self.objects.iterate, &mut context.func),
+            iterate_open: self
+                .module
+                .declare_func_in_func(self.objects.iterate_open, &mut context.func),
+            iterate_step: self
+                .module
+                .declare_func_in_func(self.objects.iterate_step, &mut context.func),
+            iterate_close: self
+                .module
+                .declare_func_in_func(self.objects.iterate_close, &mut context.func),
             create_regexp: self
                 .module
                 .declare_func_in_func(self.objects.create_regexp, &mut context.func),

@@ -9944,3 +9944,27 @@ parsing put there. A reviver that replaces or adds a value gets an empty context
 - `source` now applies `EscapeRegExpPattern`: `(?:)` for the empty pattern, `\/` for a `/` that is neither escaped nor
   in a class, and escapes for line terminators, so `eval("/" + re.source + "/")` is the same regular expression.
   Patterns from literals never need it, and the getter then returns the stored text without allocating.
+
+## D-392
+
+**`for-of` is lazy and closes its iterator; a generator's `return()` runs its `finally` blocks; a labelled jump runs every
+`finally` it leaves.** `for-of` over anything but an array drained the iterator into an array before the first turn
+(`crisol_iterate`, D-194): an endless generator never let the loop start, a generator's side effects all ran before the
+body, and `break` never called `return()`.
+
+- **Three operations instead of one.** `Op::IterateOpen` is `GetIterator`: an array is answered as itself (the D-194
+  index walk, unchanged in cost: one runtime call and one element read per turn, length re-read each turn), a string as
+  its code points, anything else as an iteration record holding the iterator and its `next`, read once.
+  `Op::IterateStep` answers the next value or the hole marker when done. `Op::IterateClose` is `IteratorClose`.
+- **Closed through the finally machinery (D-253).** The loop sits in the scaffolding a `try … finally` builds; its
+  finally block closes the iterator when the body was running — `break`, a labelled jump out, `return`, a throw from the
+  body or from binding the value — and not when the iterator finished or its own `next` threw. A throw keeps its
+  exception whatever `return()` does; any other exit lets `return()`'s error, or a non-object result, replace it.
+- **`return()` resumes the generator as a `return`.** The runtime flags the resume (`__genReturning`) and the `yield` it
+  stopped at becomes `return v`, routed through every enclosing `finally`; a `finally` that yields suspends there. A
+  generator not started or already finished completes with `v`, as before. The check is one property load per `yield`
+  resume, none per `await`.
+- **Labelled jumps cross every finally between them and their target.** `exit_loop` picked the finallys pushed at the
+  current loop depth, which is right only for the innermost loop; `continue outer` from inside an inner loop's
+  `try … finally` skipped it. It now crosses every finally pushed after the target loop was entered.
+- Destructuring and `yield*` still drain through `Op::Iterate`.
