@@ -2182,6 +2182,20 @@ fn string_iterators_have_their_own_prototype() {
     );
 }
 
+/// `"4294967295"` is not an array index: it is listed in insertion order and survives a shrinking
+/// `length`; defining a high array index grows `length` as a store does.
+#[test]
+fn the_largest_array_index_is_2_32_minus_2() {
+    check(
+        "array-index-bound",
+        "var src = { 1: 2, length: 2 }; src['-0'] = -1; src['4294967295'] = -3; \
+         var t = [7, 8, 9]; Object.assign(t, src); \
+         var a = []; Object.defineProperty(a, 4294967294, { value: 100 }); \
+         return [Object.keys(src).join('|'), t.length, t['4294967295'], a.length, a[4294967294]].join();",
+        "1|length|-0|4294967295,2,-3,4294967295,100",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.

@@ -20099,6 +20099,22 @@ fn ordinary_define_own_property_unmapped(
             }
         }
     }
+    // **An index past the dense limit still grows `length`** (`ArrayDefineOwnProperty` step 3.k):
+    // it lives in a named slot, so the element store cannot, and the logical length is recorded
+    // (D-329) — `defineProperty(a, 4294967294, …)` makes `a.length` 4294967295, as a store does.
+    if let Some(index) = index
+        && element.is_none()
+        && index < u32::MAX as usize
+        && index >= indexed_length(target).unwrap_or(0)
+    {
+        with_runtime(|runtime| {
+            runtime.define_hidden(
+                handle,
+                SPARSE_LENGTH,
+                Value::number(index_as_f64(index + 1)),
+            );
+        });
+    }
     Ok(true)
 }
 
@@ -20773,9 +20789,13 @@ fn own_keys(object: u64) -> Vec<String> {
                 }
                 let name = key.as_str().to_owned();
                 // The canonical spelling only: `"01"` is not an index, so it stays where it was
-                // written.
+                // written. And only an **array index** — below 2^32 - 1: `"4294967295"` is an
+                // ordinary string key, listed in insertion order with the others.
                 match name.parse::<usize>() {
-                    Ok(index) if number_text(index_as_f64(index)) == name => {
+                    Ok(index)
+                        if index < u32::MAX as usize
+                            && number_text(index_as_f64(index)) == name =>
+                    {
                         indices.push((index, name));
                     }
                     _ => strings.push(name),
@@ -27564,7 +27584,8 @@ fn drop_named_indices(handle: GcRef, floor: usize) {
         };
         for (key, slot) in runtime.shapes.borrow().properties(shape) {
             if key.is_symbol()
-                || canonical_index(key.as_str()).is_none_or(|index| index < floor)
+                || canonical_index(key.as_str())
+                    .is_none_or(|index| index < floor || index >= u32::MAX as usize)
                 || runtime.heap.is_deleted(handle, slot.index())
                 || !runtime
                     .heap
