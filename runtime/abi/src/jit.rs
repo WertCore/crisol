@@ -41,6 +41,11 @@ thread_local! {
     /// Every run-time-compiled function's entry, indexed by its function index minus
     /// [`JIT_FUNCTION_BASE`].
     static CODE: RefCell<Vec<*const u8>> = const { RefCell::new(Vec::new()) };
+    /// The realm each run-time-compiled function was compiled in, parallel to `CODE` (D-400): a
+    /// closure over one belongs to that realm, so `new other.Function()` makes a function of
+    /// `other`'s realm. Filled only once a later realm compiles something; an index past its end
+    /// is the first realm's.
+    static REALMS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
     /// Every run-time safepoint: return address → `(frame_offset, frame_size)` for each live slot.
     ///
     /// Keyed by the return address rather than scanned like the program's table, because the
@@ -232,6 +237,17 @@ fn compile(lowered: &crisol_frontend::Lowered) -> Result<*const u8, Refusal> {
         code.borrow_mut()
             .extend(compiled.iter().map(|function| function.address));
     });
+    // Only a function of a later realm is recorded; one missing from the table is the first realm's,
+    // so a program that never makes a realm keeps the table empty.
+    let realm = super::current_realm();
+    if realm != 0 {
+        let first = (base - JIT_FUNCTION_BASE) as usize;
+        REALMS.with(|realms| {
+            let mut realms = realms.borrow_mut();
+            realms.resize(first, 0);
+            realms.extend(std::iter::repeat_n(realm, compiled.len()));
+        });
+    }
     compiled
         .first()
         .map(|function| function.address)
@@ -307,6 +323,20 @@ pub fn run(lowered: &crisol_frontend::Lowered) -> Result<u64, Refusal> {
 pub fn code(index: usize) -> Option<*const u8> {
     let offset = index.checked_sub(JIT_FUNCTION_BASE as usize)?;
     CODE.with(|code| code.try_borrow().ok()?.get(offset).copied())
+}
+
+/// The realm run-time-compiled function `index` (counted from [`JIT_FUNCTION_BASE`]) belongs to, if
+/// it is one (D-400) — the first realm unless the table records a later one.
+#[must_use]
+pub fn realm(index: usize) -> Option<u32> {
+    let offset = index.checked_sub(JIT_FUNCTION_BASE as usize)?;
+    Some(REALMS.with(|realms| {
+        realms
+            .try_borrow()
+            .ok()
+            .and_then(|realms| realms.get(offset).copied())
+            .unwrap_or(0)
+    }))
 }
 
 /// Every `(frame_offset, frame_size)` live at `return_address` in run-time-compiled code.

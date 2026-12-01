@@ -149,14 +149,16 @@ pub fn build_modules(entry: &Path, output: &Path, runtime: &Path) -> Result<(), 
 }
 
 /// Whether a lowered program can reach the run-time compiler: it reads the global `eval` or
-/// `Function`, or a property of that name (`globalThis.eval`, `window.Function`). Reading the IR
-/// rather than the text means a local binding that shadows either name is correctly not counted.
+/// `Function`, or a property of that name (`globalThis.eval`, `window.Function`) — or a realm's
+/// `evalScript` (`$262.createRealm().evalScript(…)`, D-400), which is that realm's `eval`.
+/// Reading the IR rather than the text means a local binding that shadows either name is
+/// correctly not counted.
 /// Indirect routes (`(function () {}).constructor`, a computed key) are invisible here, which is
 /// what `--dynamic-code` is for.
 #[must_use]
 pub fn needs_dynamic_code(lowered: &crisol_frontend::Lowered) -> bool {
     use crisol_ir::{BinaryOp, Op};
-    let dynamic = |name: &str| name == "eval" || name == "Function";
+    let dynamic = |name: &str| matches!(name, "eval" | "Function" | "evalScript");
     lowered.functions.iter().any(|function| {
         // The values in this function that *are* the global `eval`/`Function`.
         let mut held = std::collections::HashSet::new();
@@ -238,6 +240,25 @@ pub fn needs_dynamic_code(lowered: &crisol_frontend::Lowered) -> bool {
     })
 }
 
+/// Whether a lowered program can make a realm: it reads a property named `createRealm`
+/// (`$262.createRealm()`). Only then does the entry point install the realm machinery (D-400), so
+/// every other program leaves it to dead stripping. A program that can compile source at run time
+/// gets it too, since that source may name `createRealm` where this cannot see it.
+#[must_use]
+pub fn needs_realms(lowered: &crisol_frontend::Lowered) -> bool {
+    use crisol_ir::Op;
+    lowered.functions.iter().any(|function| {
+        function.blocks.iter().any(|block| {
+            block.instructions.iter().any(|instruction| {
+                matches!(
+                    &instruction.op,
+                    Op::PropertyLoad { key, .. } if key.as_str() == "createRealm"
+                )
+            })
+        })
+    })
+}
+
 /// Verifies, generates code for, and links a lowered program — shared by the single-file and module
 /// paths, which differ only in how they produce the [`crisol_frontend::Lowered`] and whether the
 /// entry prints the program's result (a script's last value; a module has none).
@@ -283,7 +304,8 @@ fn compile_and_link(
         message: error.to_string(),
     })?;
 
-    link(&object, output, runtime, print_result, dynamic_code)
+    let realms = dynamic_code || needs_realms(lowered);
+    link(&object, output, runtime, print_result, dynamic_code, realms)
 }
 
 /// The triple this build is running on.
@@ -306,6 +328,7 @@ fn link(
     runtime: &Path,
     print_result: bool,
     dynamic_code: bool,
+    realms: bool,
 ) -> Result<(), BuildError> {
     let directory = output.parent().unwrap_or(Path::new(".")).to_path_buf();
     let object_path = directory.join("crisol-program.o");
@@ -354,11 +377,13 @@ fn link(
              extern unsigned long long crisol_global_object(void);\n\
              extern unsigned long long crisol_run_microtasks(unsigned long long keep);\n\
              {dynamic_decl}\
+             {realms_decl}\
              int main(void) {{\n\
                  unsigned long long argv[{slots}] = {{ {undefined}ULL }};\n\
                  crisol_register_stack_maps(&crisol_stack_maps[1], crisol_stack_maps[0]);\n\
                  crisol_register_functions(&crisol_functions[1], crisol_functions[0]);\n\
                  {dynamic_call}\
+                 {realms_call}\
                  unsigned long long result =\n\
                      crisol_program(0ULL, crisol_global_object(), {undefined}ULL, 0ULL, argv);\n\
                  result = crisol_run_microtasks(result);\n\
@@ -380,6 +405,18 @@ fn link(
             },
             dynamic_call = if dynamic_code {
                 "crisol_enable_dynamic_code();\n                 "
+            } else {
+                ""
+            },
+            // **The realm machinery likewise** (D-400): installed only for a program that can
+            // make a realm, and otherwise unreferenced and stripped.
+            realms_decl = if realms {
+                "extern void crisol_enable_realms(void);\n"
+            } else {
+                ""
+            },
+            realms_call = if realms {
+                "crisol_enable_realms();\n                 "
             } else {
                 ""
             },

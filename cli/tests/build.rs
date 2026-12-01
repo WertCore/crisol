@@ -7125,6 +7125,127 @@ fn detaching_a_buffer_empties_its_views() {
     );
 }
 
+/// `$262.createRealm()` (D-400): a realm has intrinsics and a global object of its own, and
+/// `GetPrototypeFromConstructor` falls back to **`new.target`'s realm** — not the constructor's —
+/// when `new.target.prototype` is not an object: for `Array`, an error type, `Promise` and an
+/// ordinary function.
+#[test]
+fn a_realm_supplies_the_default_prototype_of_its_new_target() {
+    check(
+        "realm-proto-from-new-target",
+        "let other = $262.createRealm().global; \
+         let C = new other.Function(); C.prototype = null; \
+         let a = Reflect.construct(Array, [], C); \
+         let e = Reflect.construct(TypeError, [], C); \
+         let p = Reflect.construct(Promise, [function () {}], C); \
+         let o = Reflect.construct(function () {}, [], C); \
+         return [Object.getPrototypeOf(a) === other.Array.prototype, \
+                 Object.getPrototypeOf(e) === other.TypeError.prototype, \
+                 Object.getPrototypeOf(p) === other.Promise.prototype, \
+                 Object.getPrototypeOf(o) === other.Object.prototype, \
+                 Array.isArray(a)].join();",
+        "true,true,true,true,true",
+    );
+    // `GetFunctionRealm` looks through a proxy and a bound function to their target, and a revoked
+    // proxy is a `TypeError` of the realm that asked.
+    check(
+        "realm-function-realm-through-proxy",
+        "let other = $262.createRealm().global; \
+         let C = new other.Function(); C.prototype = null; \
+         let viaProxy = Reflect.construct(Array, [], new Proxy(C, {})); \
+         let viaBound = Reflect.construct(Boolean, [], C.bind(null)); \
+         let { proxy, revoke } = Proxy.revocable(C, {}); revoke(); \
+         let revoked; \
+         try { Reflect.construct(Array, [], proxy); revoked = 'none'; } \
+         catch (e) { revoked = e.constructor === TypeError; } \
+         return [Object.getPrototypeOf(viaProxy) === other.Array.prototype, \
+                 Object.getPrototypeOf(viaBound) === other.Boolean.prototype, revoked].join();",
+        "true,true,true",
+    );
+}
+
+/// A built-in runs in its own realm (D-400): the errors it throws and the objects it makes are
+/// that realm's, a callback from the caller's realm runs in the caller's, and `ArraySpeciesCreate`
+/// treats another realm's `Array` as no constructor at all.
+#[test]
+fn a_realm_built_in_throws_and_allocates_in_its_own_realm() {
+    check(
+        "realm-built-in-errors",
+        "let other = $262.createRealm().global; \
+         let r = []; \
+         try { other.Array.prototype.map.call([1], 5); } \
+         catch (e) { r.push(e instanceof other.TypeError, e instanceof TypeError); } \
+         try { new other.Array(-1); } catch (e) { r.push(e.constructor === other.RangeError); } \
+         try { other.Object.defineProperty(1, 'x', {}); } \
+         catch (e) { r.push(Object.getPrototypeOf(e) === other.TypeError.prototype); } \
+         let made = other.Array.prototype.map.call([1], function () { return []; }); \
+         r.push(Object.getPrototypeOf(made) === other.Array.prototype, \
+                Object.getPrototypeOf(made[0]) === Array.prototype); \
+         return r.join();",
+        "true,false,true,true,true,true",
+    );
+    check(
+        "realm-species-and-functions",
+        "let host = $262.createRealm(); let other = host.global; \
+         let f = new other.Function('return [];'); \
+         let arr = []; arr.constructor = other.Array; \
+         let mapped = arr.map(function (x) { return x; }); \
+         return [host.global === other, other.globalThis === other, \
+                 Object.getPrototypeOf(f()) === other.Array.prototype, \
+                 Object.getPrototypeOf(f) === other.Function.prototype, \
+                 host.evalScript('Object') === other.Object, \
+                 Object.getPrototypeOf(mapped) === Array.prototype].join();",
+        "true,true,true,true,true,true",
+    );
+}
+
+/// The realm machinery is linked only into a program that names `createRealm` (D-400): one that
+/// reaches it indirectly gets a `TypeError` saying so, and the build's detection reads the IR.
+#[test]
+fn the_realm_machinery_is_linked_only_when_needed() {
+    check(
+        "realm-not-linked",
+        "var make = $262['create' + 'Realm']; \
+         try { make(); return 'made'; } \
+         catch (e) { return e.constructor.name + ':' + (e.message.indexOf('createRealm') >= 0); }",
+        "TypeError:true",
+    );
+    let detect = |source: &str| {
+        let lowered = crisol_frontend::lower("t", source).expect("parses");
+        crisol::build::needs_realms(&lowered)
+    };
+    assert!(detect("return $262.createRealm().global;"));
+    assert!(detect("var make = $262.createRealm; return typeof make;"));
+    assert!(!detect("return $262.detachArrayBuffer;"));
+    assert!(!detect("var createRealm = 1; return createRealm;"));
+}
+
+/// What realms share and what they do not (D-400): the well-known symbols and the `Symbol.for`
+/// registry are one per program, every constructor and prototype one per realm — so `Array.isArray`
+/// holds across realms and `instanceof` does not.
+#[test]
+fn realms_share_symbols_and_nothing_else() {
+    check(
+        "realm-shared-symbols",
+        "let other = $262.createRealm().global; \
+         return [other.Symbol.iterator === Symbol.iterator, \
+                 other.Symbol.species === Symbol.species, \
+                 other.Symbol.for('k') === Symbol.for('k'), other.Symbol.keyFor(Symbol.for('k')), \
+                 other.Symbol === Symbol].join();",
+        "true,true,true,k,false",
+    );
+    check(
+        "realm-is-array-and-instanceof",
+        "let other = $262.createRealm().global; \
+         let a = new other.Array(1, 2); \
+         return [Array.isArray(a), a instanceof Array, a instanceof other.Array, \
+                 other.Array.isArray([]), [] instanceof other.Object, \
+                 Object.getPrototypeOf(other.Array.prototype) === other.Object.prototype, \
+                 other.Array === Array, $262.createRealm().global.Array === other.Array].join();",
+        "true,false,true,true,false,true,false,false",
+    );
+}
+
 /// A resizable `ArrayBuffer` (ES2024): `maxByteLength`, `resize`, length-tracking typed arrays and
 /// `DataView`s that follow the buffer, fixed-length views that go out of bounds when it shrinks
 /// and come back when it grows, and `transfer`/`transferToFixedLength`.

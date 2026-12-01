@@ -394,6 +394,8 @@ extern "C" fn function_constructor(
             && let (Some(handle), Some(prototype)) = (handle_of(closure), handle_of(prototype))
         {
             with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(prototype)));
+        } else if let Err(thrown) = relink_to_realm_of(closure, new_target, &FUNCTION_PROTOTYPE) {
+            return thrown;
         }
         closure
     })
@@ -1177,6 +1179,8 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         // `Cell`s rather than through `with_runtime` because this runs *during* a collection, which
         // may have been triggered inside a borrow of the runtime's shape table.
         roots.extend(RealmRecord::capture().objects());
+        // Every other realm's, which live only in their records while another is current.
+        other_realm_roots(&mut roots);
         roots.extend(pending_root());
         // The microtask queue. It is data rather than closures precisely so this walk is
         // possible — a queue of `Box<dyn FnOnce>` hides its captures from the collector, and
@@ -1474,6 +1478,368 @@ impl RealmRecord {
             .chain(self.typed.iter())
             .filter_map(|held| *held)
     }
+
+    /// Makes the cells hold this record's values.
+    fn install(&self) {
+        for (held, cell) in self.cells.iter().zip(REALM_CELLS.iter()) {
+            cell.with(|slot| slot.set(*held));
+        }
+        TYPED_ARRAY_PROTOTYPES.with(|protos| {
+            for (held, cell) in self.typed.iter().zip(protos.iter()) {
+                cell.set(*held);
+            }
+        });
+    }
+}
+
+/// Whether any realm beyond a program's own has been made (D-400).
+///
+/// **The gate every per-call realm check sits behind.** Until `$262.createRealm()` runs this is
+/// `false`, and a call, a construction or a new built-in function costs one relaxed load and a
+/// branch that is never taken. A process-wide atomic rather than a thread-local because a plain
+/// load of a global is cheaper than a thread-local access on every target; a realm made on one
+/// thread only makes the others take the slow path, which answers the same thing for them.
+static MULTI_REALM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// The realm whose intrinsics the cells hold now — 0 for the program's own (D-400).
+    static CURRENT_REALM: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Every realm's intrinsics, indexed by realm. Empty until the first `createRealm`; from then
+    /// the entry for the current realm is stale until it is switched away from, because the cells
+    /// themselves are its authoritative copy.
+    static REALMS: RefCell<Vec<RealmRecord>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether a second realm exists — see [`MULTI_REALM`].
+#[inline]
+fn multi_realm() -> bool {
+    MULTI_REALM.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The current realm.
+fn current_realm() -> u32 {
+    if multi_realm() {
+        CURRENT_REALM.with(std::cell::Cell::get)
+    } else {
+        0
+    }
+}
+
+/// The realm operations the runtime reaches only once a realm has been made (D-400), installed
+/// by [`crisol_enable_realms`].
+///
+/// **Reached only through this table**, the way the run-time compiler is reached only through
+/// [`DYNAMIC_CODE`] (D-382): the realm machinery — building a realm, switching on a call,
+/// `GetFunctionRealm`, the cross-realm prototype fallback — is referenced from nowhere else, so a
+/// program that never names `createRealm` leaves all of it to the linker's dead stripping and
+/// carries none of it. Every call site sits behind [`multi_realm`], which nothing can make true
+/// without the table having been installed.
+struct RealmHooks {
+    /// `$262.createRealm()`'s body.
+    create: fn() -> u64,
+    /// [`realm_checked_code`].
+    checked_code: fn(u64, *const u8) -> *const u8,
+    /// [`function_realm_now`].
+    function_realm: fn(u64) -> Result<u32, u64>,
+    /// [`callee_realm_now`].
+    callee_realm: fn(u64) -> Option<u32>,
+    /// [`default_prototype_now`].
+    default_prototype: fn(u64, u64) -> Result<Option<GcRef>, u64>,
+    /// [`intrinsic_in_realm_now`].
+    intrinsic_in_realm: fn(u32, &'static IntrinsicCell) -> Option<GcRef>,
+    /// [`relink_now`].
+    relink: fn(u64, u64, &'static IntrinsicCell) -> Result<(), u64>,
+}
+
+static REALM_HOOKS: std::sync::OnceLock<RealmHooks> = std::sync::OnceLock::new();
+
+/// Installs the realm machinery (D-400). Called from the entry point of a program that names
+/// `createRealm`; idempotent. Until it runs, `$262.createRealm()` is a `TypeError` and no other
+/// realm can exist.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_enable_realms() {
+    let _ = REALM_HOOKS.set(RealmHooks {
+        create: create_realm,
+        checked_code: realm_checked_code,
+        function_realm: function_realm_now,
+        callee_realm: callee_realm_now,
+        default_prototype: default_prototype_now,
+        intrinsic_in_realm: intrinsic_in_realm_now,
+        relink: relink_now,
+    });
+}
+
+/// The installed realm machinery, once a program has asked for it.
+fn realm_hooks() -> Option<&'static RealmHooks> {
+    REALM_HOOKS.get()
+}
+
+/// `GetFunctionRealm(value)` — realm 0 while there is only one.
+fn function_realm(value: u64) -> Result<u32, u64> {
+    match realm_hooks() {
+        Some(hooks) if multi_realm() => (hooks.function_realm)(value),
+        _ => Ok(0),
+    }
+}
+
+/// The realm `callee` was made in — see [`callee_realm_now`].
+fn callee_realm(callee: u64) -> Option<u32> {
+    match realm_hooks() {
+        Some(hooks) if multi_realm() => (hooks.callee_realm)(callee),
+        _ => Some(0),
+    }
+}
+
+/// `cell` as realm `realm` has it — see [`intrinsic_in_realm_now`].
+fn intrinsic_in_realm(realm: u32, cell: &'static IntrinsicCell) -> Option<GcRef> {
+    match realm_hooks() {
+        Some(hooks) if multi_realm() => (hooks.intrinsic_in_realm)(realm, cell),
+        _ => cell.with(std::cell::Cell::get),
+    }
+}
+
+/// `GetPrototypeFromConstructor`'s fallback — see [`default_prototype_now`]. `None` while there
+/// is only one realm, where the constructor's body supplies its own.
+fn default_prototype(callee: u64, new_target: u64) -> Result<Option<GcRef>, u64> {
+    match realm_hooks() {
+        Some(hooks) if multi_realm() => (hooks.default_prototype)(callee, new_target),
+        _ => Ok(None),
+    }
+}
+
+/// `$262.createRealm()` through [`with_runtime`].
+fn create_realm() -> u64 {
+    match with_runtime(Runtime::build_realm) {
+        Some(host) => host.to_value().to_bits(),
+        None => raise("cannot create a realm", "TypeError"),
+    }
+}
+
+/// Makes `realm` current, answering the realm it replaces.
+///
+/// **A realm switch swaps the cells' contents** rather than redirecting every read: the current
+/// realm's values are saved to its record and the target's installed. That keeps every intrinsic
+/// read in the runtime the single cell read it was — a program that never makes a realm pays
+/// nothing for realms existing — and puts the whole cost on the switch, which only a program
+/// with two realms ever makes. Allocates nothing, so no collection can see a half-swapped set.
+fn enter_realm(realm: u32) -> u32 {
+    let previous = CURRENT_REALM.with(std::cell::Cell::get);
+    if realm == previous {
+        return previous;
+    }
+    REALMS.with(|realms| {
+        let mut realms = realms.borrow_mut();
+        if let Some(record) = realms.get_mut(previous as usize) {
+            *record = RealmRecord::capture();
+        }
+        if let Some(record) = realms.get(realm as usize) {
+            record.install();
+        }
+    });
+    CURRENT_REALM.with(|current| current.set(realm));
+    previous
+}
+
+/// `cell` as realm `realm` has it.
+fn intrinsic_in_realm_now(realm: u32, cell: &'static IntrinsicCell) -> Option<GcRef> {
+    if realm == current_realm() {
+        return cell.with(std::cell::Cell::get);
+    }
+    let index = REALM_CELLS
+        .iter()
+        .position(|known| std::ptr::eq(*known, cell))?;
+    REALMS.with(|realms| {
+        realms.try_borrow().ok().and_then(|realms| {
+            realms
+                .get(realm as usize)
+                .and_then(|record| record.cells[index])
+        })
+    })
+}
+
+/// Every object the realms other than the current one hold, for the collector. `try_borrow`
+/// because a collection may run anywhere — though nothing allocates while the table is borrowed.
+fn other_realm_roots(roots: &mut Vec<GcRef>) {
+    REALMS.with(|realms| {
+        if let Ok(realms) = realms.try_borrow() {
+            for record in realms.iter() {
+                roots.extend(record.objects());
+            }
+        }
+    });
+}
+
+/// How many internal slots a built-in function made in `realm` has: its index, and — only outside
+/// the first realm — the realm it belongs to. A program with one realm makes every built-in
+/// exactly as it did before realms existed.
+fn native_internals(realm: u32) -> usize {
+    if realm == 0 { 1 } else { 2 }
+}
+
+/// The realm a function was made in, when it records one: a built-in's second internal slot, or
+/// the realm a run-time-compiled function was compiled in. `None` for a proxy or anything that is
+/// not a function — those have no realm of their own and run in their caller's.
+fn callee_realm_now(callee: u64) -> Option<u32> {
+    let handle = handle_of(callee)?;
+    let (index, realm) = with_runtime(|runtime| {
+        let index = runtime.heap.internal(handle, 0).and_then(|v| v.as_number());
+        let realm = runtime.heap.internal(handle, 1).and_then(|v| v.as_number());
+        (index, realm)
+    });
+    let index = index?;
+    if index < 0.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "a realm number this runtime wrote, a small non-negative integer"
+        )]
+        return Some(realm.map_or(0, |realm| realm as u32));
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a function index is a small non-negative integer by construction"
+    )]
+    let index = index as usize;
+    Some(jit::realm(index).unwrap_or(0))
+}
+
+/// `GetFunctionRealm(obj)` (§7.3.24): a function's own realm; a bound function's target's; a
+/// proxy's target's, and a `TypeError` for a revoked one; the current realm for anything else.
+fn function_realm_now(value: u64) -> Result<u32, u64> {
+    let mut value = value;
+    for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+        if let Some((target, handler)) = proxy_parts(value) {
+            if Value::from_bits(handler).is_null() {
+                return Err(revoked_proxy());
+            }
+            value = target;
+            continue;
+        }
+        if is_bound_function(value) {
+            value = property_of(value, BOUND_TARGET);
+            continue;
+        }
+        return Ok(callee_realm(value).unwrap_or_else(current_realm));
+    }
+    Ok(current_realm())
+}
+
+/// Whether `value` is a function `bind` made.
+fn is_bound_function(value: u64) -> bool {
+    let Some(handle) = handle_of(value) else {
+        return false;
+    };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "there are a handful of built-ins"
+    )]
+    let encoded = -((NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len() + BOUND_CALL)
+        as f64
+        + 1.0);
+    with_runtime(|runtime| {
+        runtime
+            .heap
+            .internal(handle, 0)
+            .and_then(|slot| slot.as_number())
+            == Some(encoded)
+    })
+}
+
+/// The body a call of a function from another realm runs: it makes the callee's realm current for
+/// the call and restores the caller's afterwards — on a throw too, which is a returned signal here
+/// rather than an unwind (D-400). Reached only through [`crisol_closure_code`]'s multi-realm path.
+extern "C" fn cross_realm_call(
+    closure: u64,
+    this_value: u64,
+    new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    let code = closure_code(closure);
+    let realm = callee_realm(closure).unwrap_or_else(current_realm);
+    // SAFETY: `closure_code` answers either a compiled function or a built-in, and every one of
+    // them has exactly the uniform signature.
+    let function: Native = unsafe { std::mem::transmute::<*const u8, Native>(code) };
+    let previous = enter_realm(realm);
+    let result = function(closure, this_value, new_target, argc, argv);
+    enter_realm(previous);
+    result
+}
+
+/// [`crisol_closure_code`] once a second realm exists: a callee from a realm other than the current
+/// one is reached through [`cross_realm_call`], which switches realms around it.
+#[cold]
+#[inline(never)]
+fn realm_checked_code(closure: u64, code: *const u8) -> *const u8 {
+    let fallback: Native = crisol_not_a_function;
+    if std::ptr::eq(code, fallback as *const u8) {
+        return code;
+    }
+    match callee_realm(closure) {
+        Some(realm) if realm != CURRENT_REALM.with(std::cell::Cell::get) => {
+            let switch: Native = cross_realm_call;
+            switch as *const u8
+        }
+        _ => code,
+    }
+}
+
+/// `realm`'s version of the built-in constructor `constructor` — the same native, found among that
+/// realm's globals — or `None` if it has none there.
+fn constructor_in_realm(constructor: u64, realm: u32) -> Option<GcRef> {
+    let handle = handle_of(constructor)?;
+    let globals = intrinsic_in_realm(realm, &GLOBALS)?;
+    with_runtime(|runtime| {
+        let index = runtime.heap.internal(handle, 0)?.as_number()?;
+        let shape = runtime.heap.shape_of(globals)?;
+        let properties = runtime.shapes.borrow().properties(shape);
+        properties.into_iter().find_map(|(_, slot)| {
+            let candidate = runtime
+                .heap
+                .get(globals, slot.index())?
+                .as_address()
+                .map(GcRef::from_address)?;
+            (runtime
+                .heap
+                .internal(candidate, 0)
+                .and_then(|value| value.as_number())
+                == Some(index))
+            .then_some(candidate)
+        })
+    })
+}
+
+/// `GetPrototypeFromConstructor`'s fallback (§10.1.14 step 4) for a constructor whose `new.target`
+/// has no object `prototype`: the intrinsic default prototype of `callee`, taken from **the realm
+/// of `new_target`** — `callee`'s own `prototype` when that is its own realm, the matching
+/// constructor's in another, and `%Object.prototype%` for a compiled function. `Err` is the
+/// `TypeError` of a revoked proxy in the `new.target` chain.
+fn default_prototype_now(callee: u64, new_target: u64) -> Result<Option<GcRef>, u64> {
+    let realm = function_realm(new_target)?;
+    let native = handle_of(callee).is_some_and(|handle| {
+        with_runtime(|runtime| {
+            runtime
+                .heap
+                .internal(handle, 0)
+                .and_then(|value| value.as_number())
+                .is_some_and(|index| index < 0.0)
+        })
+    });
+    if !native {
+        return Ok(intrinsic_in_realm(realm, &OBJECT_PROTOTYPE));
+    }
+    let owner = if realm == callee_realm(callee).unwrap_or(0) {
+        handle_of(callee)
+    } else {
+        constructor_in_realm(callee, realm)
+    };
+    let prototype = owner.and_then(|owner| {
+        own_property(owner.to_value().to_bits(), "prototype")
+            .and_then(|(_, value)| value.as_address())
+            .map(GcRef::from_address)
+    });
+    Ok(prototype.or_else(|| intrinsic_in_realm(realm, &OBJECT_PROTOTYPE)))
 }
 
 /// A function implemented here rather than compiled, called through the uniform convention.
@@ -5610,6 +5976,26 @@ extern "C" fn host_detach_array_buffer(
     Value::NULL.to_bits()
 }
 
+/// `$262.createRealm()` — the test262 host hook that makes a new realm: a fresh set of intrinsics
+/// and a global object of their own, answered as that realm's `$262` with `global` (its global
+/// object) and `evalScript` (its indirect `eval`) on it (D-400).
+extern "C" fn host_create_realm(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    match realm_hooks() {
+        Some(hooks) => (hooks.create)(),
+        None => raise(
+            "$262.createRealm is not enabled for this program: the build links the realm \
+             machinery only when the program names `createRealm`",
+            "TypeError",
+        ),
+    }
+}
+
 /// `get ArrayBuffer.prototype.byteLength`.
 extern "C" fn array_buffer_byte_length(
     _closure: u64,
@@ -9091,7 +9477,7 @@ extern "C" fn construct_array(
     // **`GetPrototypeFromConstructor(newTarget, %Array.prototype%)`** — `Reflect.construct(Array,
     // [], Other)` answers an array inheriting from `Other.prototype`.
     if Value::from_bits(new_target).kind() == crisol_value::Kind::Object
-        && !is_intrinsic_array_constructor(new_target)
+        && !is_realm_array_constructor(new_target)
     {
         let prototype = with_rooted(&[made, new_target], || property_of(new_target, "prototype"));
         if Value::from_bits(prototype).is_exception() {
@@ -9101,9 +9487,36 @@ extern "C" fn construct_array(
             && let (Some(array), Some(parent)) = (handle_of(made), handle_of(prototype))
         {
             with_runtime(|runtime| runtime.heap.set_prototype(array, Some(parent)));
+        } else if let Err(thrown) = relink_to_realm_of(made, new_target, &ARRAY_PROTOTYPE) {
+            return thrown;
         }
     }
     made
+}
+
+/// `GetPrototypeFromConstructor`'s fallback for a built-in that made `made` from the current
+/// realm's `cell` and found no object `new_target.prototype`: the default comes from **`new_target`'s
+/// realm** (§10.1.14 step 4.a), so `made` is re-linked to that realm's `cell` when it is another one
+/// (D-400). Nothing to do — one never-taken branch — while there is one realm. `Err` is the
+/// `TypeError` of a revoked proxy in the `new_target` chain.
+fn relink_to_realm_of(made: u64, new_target: u64, cell: &'static IntrinsicCell) -> Result<(), u64> {
+    match realm_hooks() {
+        Some(hooks) if multi_realm() => (hooks.relink)(made, new_target, cell),
+        _ => Ok(()),
+    }
+}
+
+/// [`relink_to_realm_of`] once a second realm exists. Allocates nothing — `GetFunctionRealm` only
+/// reads, and a revoked proxy's error is the last thing it does — so nothing here needs rooting.
+fn relink_now(made: u64, new_target: u64, cell: &'static IntrinsicCell) -> Result<(), u64> {
+    let realm = function_realm(new_target)?;
+    if realm == current_realm() {
+        return Ok(());
+    }
+    if let (Some(handle), Some(prototype)) = (handle_of(made), intrinsic_in_realm(realm, cell)) {
+        with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(prototype)));
+    }
+    Ok(())
 }
 
 /// Where a bound function keeps what it was bound to.
@@ -17926,6 +18339,7 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Map", "groupBy", map_group_by),
     ("Error", "isError", error_is_error),
     ("$262", "detachArrayBuffer", host_detach_array_buffer),
+    ("$262", "createRealm", host_create_realm),
 ];
 
 /// Whether `value` is the exception signal, **clearing the pending throw if it is**.
@@ -21136,7 +21550,7 @@ extern "C" fn array_from(
 /// The object `Array.from` and `Array.of` build into: `Construct(C, «length»)` (or no argument
 /// when `length` is `None`) when `C` is a constructor, and `ArrayCreate` otherwise. Unrooted.
 fn construct_or_array(constructor: u64, length: Option<usize>) -> Result<u64, u64> {
-    if !is_constructor(constructor) || is_intrinsic_array_constructor(constructor) {
+    if !is_constructor(constructor) || is_realm_array_constructor(constructor) {
         return array_create(index_as_f64(length.unwrap_or(0)));
     }
     let arguments = [index_value(length.unwrap_or(0))];
@@ -21882,27 +22296,72 @@ impl Runtime {
             heap,
             shapes: RefCell::new(Shapes::new()),
         };
+        runtime.build_intrinsics();
+        runtime
+    }
+
+    /// Builds every intrinsic of the current realm into the cells, ending with its global object.
+    ///
+    /// The program's realm runs this once, at start-up; `$262.createRealm()` runs it again with
+    /// the cells emptied, for a realm of its own (D-400).
+    fn build_intrinsics(&self) {
         // The object at the end of every chain has to exist before anything links to it, but
         // its methods are functions, so they cannot be made until `Function.prototype` does.
-        runtime.allocate_object_prototype();
+        self.allocate_object_prototype();
         // This next, because every function made afterwards links to it — including the ones
         // that live on it, and the ones on `Object.prototype` below.
-        runtime.build_function_prototype();
-        runtime.build_object_prototype();
-        runtime.build_string_prototype();
-        runtime.build_regexp_prototype();
-        runtime.build_date_prototype();
-        runtime.build_collection_prototypes();
-        runtime.build_array_prototype();
+        self.build_function_prototype();
+        self.build_object_prototype();
+        self.build_string_prototype();
+        self.build_regexp_prototype();
+        self.build_date_prototype();
+        self.build_collection_prototypes();
+        self.build_array_prototype();
         // Before `build_globals`: it points each constructor's `prototype` at the shared object
         // these fill, and the cells must hold something by then.
-        runtime.build_typed_array_prototypes();
-        runtime.build_globals();
+        self.build_typed_array_prototypes();
+        self.build_globals();
         // **Last, because it needs both halves.** A symbol-keyed method needs the prototypes
         // *and* the well-known symbols, and the symbols are made inside `build_globals`.
-        runtime.build_symbol_keyed_methods();
-        runtime.install_date_to_primitive();
-        runtime
+        self.build_symbol_keyed_methods();
+        self.install_date_to_primitive();
+    }
+
+    /// `$262.createRealm()`: builds a fresh realm — every intrinsic and a global object of its own
+    /// — and answers that realm's `$262`, carrying `global` and `evalScript` (D-400).
+    ///
+    /// The current realm's cells are saved to its record, emptied, filled by the same
+    /// [`Runtime::build_intrinsics`] the program's realm ran, saved as the new realm's record, and
+    /// the caller's realm put back. Throughout, the realm being built is rooted through the cells
+    /// and every other through its record, so a collection on any allocation of the build — every
+    /// allocation, under `CRISOL_GC_STRESS` — loses nothing.
+    fn build_realm(&self) -> Option<GcRef> {
+        let previous = CURRENT_REALM.with(std::cell::Cell::get);
+        let realm = REALMS.with(|realms| {
+            let mut realms = realms.borrow_mut();
+            if realms.is_empty() {
+                realms.push(RealmRecord::EMPTY);
+            }
+            if let Some(record) = realms.get_mut(previous as usize) {
+                *record = RealmRecord::capture();
+            }
+            realms.push(RealmRecord::EMPTY);
+            u32::try_from(realms.len() - 1).ok()
+        })?;
+        MULTI_REALM.store(true, std::sync::atomic::Ordering::Relaxed);
+        RealmRecord::EMPTY.install();
+        CURRENT_REALM.with(|current| current.set(realm));
+        self.build_intrinsics();
+        let host = GLOBALS.with(std::cell::Cell::get).and_then(|globals| {
+            let host = self.global_object(globals, "$262")?;
+            self.define_linking(host, "global", globals.to_value());
+            if let Some(eval) = self.global_object(globals, "eval") {
+                self.define_linking(host, "evalScript", eval.to_value());
+            }
+            Some(host)
+        });
+        enter_realm(previous);
+        host
     }
 
     /// Hangs the well-known-symbol methods on the prototypes that answer to them.
@@ -22709,7 +23168,9 @@ impl Runtime {
         // One internal slot for a callable, holding the index of the built-in it runs; none
         // at all for a namespace, because internal zero is exactly what makes an object a
         // function (see `is_callable`).
-        let object = scope.alloc_with_internals(shape, 0, usize::from(callable));
+        let realm = current_realm();
+        let internals = if callable { native_internals(realm) } else { 0 };
+        let object = scope.alloc_with_internals(shape, 0, internals);
         // **A namespace is an ordinary object**, and nothing linked it to one. `Math`, `JSON`,
         // `Reflect`, `Object` and `Array` all reached the end of their chain immediately, so
         // `Math.hasOwnProperty(…)` was not a function — on the objects a program is most
@@ -22727,6 +23188,7 @@ impl Runtime {
                 + 1.0);
             self.heap
                 .set_internal(object.handle(), 0, Value::number(encoded));
+            self.stamp_realm(object.handle(), realm);
             // A function's own name and arity. A namespace has neither: `Math.name` is
             // `undefined`, and a `length` on it would be a property the specification does
             // not give it.
@@ -22751,12 +23213,14 @@ impl Runtime {
         let globals = scope.alloc(shape, 0);
         GLOBALS.with(|cell| cell.set(Some(globals.handle())));
 
+        let realm = current_realm();
         for (index, (name, _)) in GLOBAL_NATIVES.iter().enumerate() {
             #[expect(clippy::cast_precision_loss, reason = "there are a handful of globals")]
             let encoded = -((NATIVES.len() + index) as f64 + 1.0);
-            let function = scope.alloc_with_internals(shape, 0, 1);
+            let function = scope.alloc_with_internals(shape, 0, native_internals(realm));
             self.heap
                 .set_internal(function.handle(), 0, Value::number(encoded));
+            self.stamp_realm(function.handle(), realm);
             // A constructor needs a `prototype` for `instanceof` to find, exactly as a compiled
             // function does — and not enumerable, exactly as a compiled function's is not.
             // `define_hidden` gives the attribute set the specification names here: writable,
@@ -23029,7 +23493,11 @@ impl Runtime {
                 "dispose",
                 "asyncDispose",
             ] {
-                let value = self.symbol(Some(&format!("Symbol.{name}")));
+                // **The well-known symbols are shared by every realm** (§6.1.5.1): a realm made by
+                // `createRealm` takes the first realm's rather than making its own (D-400).
+                let value = self
+                    .first_realm_symbol(name)
+                    .unwrap_or_else(|| self.symbol(Some(&format!("Symbol.{name}"))));
                 // **Neither writable nor configurable**, which is what the specification says
                 // and what `Object.getOwnPropertyDescriptor(Symbol, "iterator")` checks.
                 self.define_frozen(symbol, name, value);
@@ -23289,7 +23757,8 @@ impl Runtime {
     fn native_function(&self, index: usize) -> GcRef {
         let shape = self.shapes.borrow().root();
         let scope = self.heap.scope();
-        let function = scope.alloc_with_internals(shape, 0, 1);
+        let realm = current_realm();
+        let function = scope.alloc_with_internals(shape, 0, native_internals(realm));
         #[expect(
             clippy::cast_precision_loss,
             reason = "there are a handful of built-ins"
@@ -23297,10 +23766,35 @@ impl Runtime {
         let encoded = -((index as f64) + 1.0);
         self.heap
             .set_internal(function.handle(), 0, Value::number(encoded));
+        self.stamp_realm(function.handle(), realm);
         if let Some(prototype) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) {
             self.heap.set_prototype(function.handle(), Some(prototype));
         }
         function.handle()
+    }
+
+    /// The well-known symbol `Symbol[name]` of the first realm, when a later realm is being built.
+    /// `None` while building the first realm, which makes them.
+    fn first_realm_symbol(&self, name: &str) -> Option<Value> {
+        if current_realm() == 0 {
+            return None;
+        }
+        let symbol = intrinsic_in_realm(0, &SYMBOL_INTRINSIC)?;
+        let key = PropertyKey::new(name);
+        let shape = self.heap.shape_of(symbol)?;
+        let slot = self.shapes.borrow().lookup(shape, &key)?;
+        self.heap
+            .get(symbol, slot.index())
+            .filter(|value| value.kind() == crisol_value::Kind::Symbol)
+    }
+
+    /// Records `realm` in a built-in function's second internal slot, when it is not the first
+    /// realm — the slot [`native_internals`] made room for (D-400).
+    fn stamp_realm(&self, function: GcRef, realm: u32) {
+        if realm != 0 {
+            self.heap
+                .set_internal(function, 1, Value::number(f64::from(realm)));
+        }
     }
 
     /// Defines a built-in method, which is **not enumerable**.
@@ -25093,7 +25587,7 @@ pub extern "C" fn crisol_construct_this(callee: u64) -> u64 {
 /// That is wrong for a real constructor and right for the only way to reach it here — a
 /// `new` on something that is not a class — and it beats returning nothing at all.
 fn allocate_receiver(callee: u64) -> u64 {
-    allocate_receiver_reading(callee, true)
+    allocate_receiver_reading(callee, callee, true)
 }
 
 /// The own `prototype` slot of `callee` — its value and whether it is an accessor — read directly.
@@ -25112,7 +25606,13 @@ fn own_prototype_slot(callee: u64) -> Option<(Option<Value>, bool)> {
 /// [`allocate_receiver`], with the choice of whether an accessor `prototype`'s getter runs here.
 /// A built-in that validates its arguments *before* `OrdinaryCreateFromConstructor` (`Promise`
 /// checks its executor first) passes `false` and makes that `[[Get]]` itself, in its own order.
-fn allocate_receiver_reading(callee: u64, run_getter: bool) -> u64 {
+///
+/// `constructor` is the function being constructed and `callee` the `new.target` the prototype
+/// is read from. When that `prototype` is not an object, a second realm makes the fallback
+/// observable: it is `constructor`'s default prototype **in `new.target`'s realm**
+/// ([`default_prototype`], D-400). With one realm the receiver is left unlinked, as it always
+/// was, and the constructor's body supplies its own default.
+fn allocate_receiver_reading(constructor: u64, callee: u64, run_getter: bool) -> u64 {
     // The ordinary case, a data property, needs no `[[Get]]`.
     let own = own_prototype_slot(callee);
     let accessor = own.is_some_and(|(_, accessor)| accessor);
@@ -25126,11 +25626,23 @@ fn allocate_receiver_reading(callee: u64, run_getter: bool) -> u64 {
         if Value::from_bits(prototype).is_exception() {
             return prototype;
         }
+        let fallback =
+            if multi_realm() && Value::from_bits(prototype).kind() != crisol_value::Kind::Object {
+                // Allocates nothing (it only reads), so nothing held here needs rooting across it.
+                match default_prototype(constructor, callee) {
+                    Ok(fallback) => fallback,
+                    Err(thrown) => return thrown,
+                }
+            } else {
+                None
+            };
         return with_rooted(&[callee, prototype], || {
             let object = crisol_create_object();
             if let (Some(handle), Some(parent)) = (handle_of(object), handle_of(prototype))
                 && Value::from_bits(prototype).kind() == crisol_value::Kind::Object
             {
+                with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(parent)));
+            } else if let (Some(handle), Some(parent)) = (handle_of(object), fallback) {
                 with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(parent)));
             }
             object
@@ -25138,15 +25650,31 @@ fn allocate_receiver_reading(callee: u64, run_getter: bool) -> u64 {
     }
     // A deferred accessor leaves the object unlinked: its accessor pair is not a prototype.
     let prototype = own.and_then(|(value, accessor)| value.filter(|_| !accessor));
+    let linked = prototype.is_some_and(|value| value.kind() == crisol_value::Kind::Object);
+    let fallback = if !linked && multi_realm() && !accessor {
+        match default_prototype(constructor, callee) {
+            Ok(fallback) => fallback,
+            Err(thrown) => return thrown,
+        }
+    } else {
+        None
+    };
 
     with_runtime(|runtime| {
         let shape = runtime.shapes.borrow().root();
         let scope = runtime.heap.scope();
         let object = scope.alloc(shape, 0);
-        if let Some(prototype) = prototype.and_then(|value| value.as_address()) {
+        // Only an object is a prototype: a string or a symbol is a heap cell too, and linking one
+        // made `newTarget.prototype = ""` a chain through a string.
+        if let Some(prototype) = prototype
+            .filter(|_| linked)
+            .and_then(|value| value.as_address())
+        {
             runtime
                 .heap
                 .set_prototype(object.handle(), Some(GcRef::from_address(prototype)));
+        } else if let Some(fallback) = fallback {
+            runtime.heap.set_prototype(object.handle(), Some(fallback));
         }
         object.to_value().to_bits()
     })
@@ -25233,7 +25761,8 @@ unsafe fn construct_with(callee: u64, new_target: u64, argc: u64, argv: *const u
         let _target = handle_of(new_target).map(|handle| scope.root(handle));
         // `Promise` checks its executor before reading `new_target.prototype`, so an accessor
         // there is read by `make_promise`, not here.
-        let this_value = allocate_receiver_reading(new_target, callee != promise_intrinsic());
+        let this_value =
+            allocate_receiver_reading(callee, new_target, callee != promise_intrinsic());
         if Value::from_bits(this_value).is_exception() {
             return this_value;
         }
@@ -25668,6 +26197,13 @@ fn is_intrinsic_array_constructor(value: u64) -> bool {
     index == Some(encoded)
 }
 
+/// Whether `value` is **the current realm's** `%Array%` — the one an `ArrayCreate` here makes the
+/// same object as. Another realm's is constructed like any other function (D-400).
+fn is_realm_array_constructor(value: u64) -> bool {
+    is_intrinsic_array_constructor(value)
+        && (!multi_realm() || callee_realm(value) == Some(current_realm()))
+}
+
 /// `ArraySpeciesCreate(originalArray, length)` — the object a species-aware method builds into.
 ///
 /// **The species result is used**, not discarded: a custom `constructor[Symbol.species]` answers
@@ -25689,6 +26225,15 @@ fn species_create(original: u64, length: f64) -> Result<u64, u64> {
     if Value::from_bits(c).is_exception() {
         return Err(c);
     }
+    // **Another realm's `%Array%` is no constructor at all** (step 6.c): an array made in one realm
+    // and handed to another's methods builds a plain array of the current realm, without its
+    // species ever being read (D-400). Only reachable once a second realm exists.
+    if multi_realm() && is_constructor(c) {
+        let realm = with_rooted(&[original, c], || function_realm(c))?;
+        if realm != current_realm() && is_intrinsic_array_constructor(c) {
+            c = Value::UNDEFINED.to_bits();
+        }
+    }
     if Value::from_bits(c).kind() == crisol_value::Kind::Object {
         let Some(symbol) = well_known_symbol("species") else {
             return array_create(length);
@@ -25701,7 +26246,7 @@ fn species_create(original: u64, length: f64) -> Result<u64, u64> {
             c = Value::UNDEFINED.to_bits();
         }
     }
-    if Value::from_bits(c).is_undefined() || is_intrinsic_array_constructor(c) {
+    if Value::from_bits(c).is_undefined() || is_realm_array_constructor(c) {
         return array_create(length);
     }
     if !is_constructor(c) {
@@ -27907,9 +28452,25 @@ fn is_truthy(value: Value) -> bool {
 /// table, yields [`crisol_not_a_function`] — so the caller can jump to whatever this returns
 /// without checking, and a wrong callee is a defined outcome rather than a segmentation fault.
 /// Putting the check here rather than at every call site costs nothing at all on the hot path.
+///
+/// Once a second realm exists, a callee from a realm other than the current one answers a body
+/// that switches to its realm for the call (D-400); until then that check is one never-taken
+/// branch.
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_closure_code(closure: u64) -> *const u8 {
+    let code = closure_code(closure);
+    if multi_realm()
+        && let Some(hooks) = realm_hooks()
+    {
+        return (hooks.checked_code)(closure, code);
+    }
+    code
+}
+
+/// [`crisol_closure_code`] without the realm check: the machine code `closure` runs.
+#[inline]
+fn closure_code(closure: u64) -> *const u8 {
     let fallback: extern "C" fn(u64, u64, u64, u64, *const u64) -> u64 = crisol_not_a_function;
     let fallback = fallback as *const u8;
 
