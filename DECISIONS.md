@@ -10324,3 +10324,11 @@ was `Function`.
   stack map only in functions that make a generator) and links the generator to its `prototype` when that is an object
   (`OrdinaryCreateFromConstructor`), so `Object.getPrototypeOf(g()) === g.prototype`.
 
+## D-402
+
+**A string iterator inherits `%StringIteratorPrototype%`.** `"…"[Symbol.iterator]()` was an Array Iterator over the
+code points (D-232), so it read `[object Array Iterator]` and shared `%ArrayIteratorPrototype%`. It is still walked
+the same way, but is branded and inherits a realm intrinsic `%StringIteratorPrototype%` on `%Iterator.prototype%`,
+with its own `next` (length 0, a `TypeError` for anything that is not a string iterator) and the `"String Iterator"`
+tag. `for-of` and spread over a string keep their fast path.
+

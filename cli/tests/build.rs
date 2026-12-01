@@ -2167,6 +2167,21 @@ fn generator_and_async_functions_have_their_own_prototypes() {
     );
 }
 
+/// A string's iterator inherits `%StringIteratorPrototype%`, whose `next` refuses other iterators
+/// (D-402).
+#[test]
+fn string_iterators_have_their_own_prototype() {
+    check(
+        "string-iterator-prototype",
+        "var t = Object.prototype.toString; var it = 'a😀'[Symbol.iterator](); var P = Object.getPrototypeOf(it); \
+         var r = [t.call(it), P === Object.getPrototypeOf(''[Symbol.iterator]()), P.next.length, P.next.name, \
+                  it.next().value, it.next().value, it.next().done, [...'xy'].join('')]; \
+         try { P.next.call([][Symbol.iterator]()); r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         return r.join();",
+        "[object String Iterator],true,0,next,a,😀,true,xy,TypeError",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.

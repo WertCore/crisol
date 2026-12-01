@@ -1387,6 +1387,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     static ASYNC_GENERATOR_FUNCTION_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
+    /// `%StringIteratorPrototype%` (D-402) — what `"…"[Symbol.iterator]()` inherits: its own `next`
+    /// and the `"String Iterator"` tag, on `%Iterator.prototype%`.
+    static STRING_ITERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
     /// `%AsyncGeneratorPrototype%` (D-267) — where an async generator's `next`/`return`/`throw`
     /// (each answering a promise) and its `[Symbol.asyncIterator]` live.
     static ASYNC_GENERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
@@ -1458,7 +1462,7 @@ type IntrinsicCell = std::thread::LocalKey<std::cell::Cell<Option<GcRef>>>;
 /// **The one list of what a realm is.** The collector roots each of these, and a realm's record
 /// is exactly their values: adding an intrinsic means adding it here, or a second realm would
 /// share it with the first and the collector would not see it.
-static REALM_CELLS: [&IntrinsicCell; 41] = [
+static REALM_CELLS: [&IntrinsicCell; 42] = [
     &ARRAY_PROTOTYPE,
     &GLOBALS,
     &FUNCTION_PROTOTYPE,
@@ -1500,13 +1504,14 @@ static REALM_CELLS: [&IntrinsicCell; 41] = [
     &GENERATOR_FUNCTION_PROTOTYPE,
     &ASYNC_FUNCTION_PROTOTYPE,
     &ASYNC_GENERATOR_FUNCTION_PROTOTYPE,
+    &STRING_ITERATOR_PROTOTYPE,
 ];
 
 /// The values of every intrinsic cell at one moment — what one realm's intrinsics are (D-400).
 #[derive(Clone, Copy)]
 struct RealmRecord {
     /// [`REALM_CELLS`], in order.
-    cells: [Option<GcRef>; 41],
+    cells: [Option<GcRef>; 42],
     /// [`TYPED_ARRAY_PROTOTYPES`], in [`ELEMENT_KINDS`] order.
     typed: [Option<GcRef>; 11],
 }
@@ -1514,7 +1519,7 @@ struct RealmRecord {
 impl RealmRecord {
     /// A realm with nothing built yet.
     const EMPTY: Self = Self {
-        cells: [None; 41],
+        cells: [None; 42],
         typed: [None; 11],
     };
 
@@ -9056,6 +9061,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Date.prototype", "toLocaleString", 0),
     ("Date.prototype", "toISOString", 0),
     ("Date.prototype", "toTemporalInstant", 0),
+    ("String Iterator", "next", 0),
     ("Date.prototype", "toJSON", 1),
     ("Date.prototype", "toString", 0),
     ("Date.prototype", "toUTCString", 0),
@@ -9343,6 +9349,7 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     generator_function_constructor,
     async_function_constructor,
     async_generator_function_constructor,
+    string_iterator_next,
 ];
 
 /// The indices within [`ANONYMOUS_NATIVES`] of `%MapIteratorPrototype%.next` and
@@ -9356,6 +9363,8 @@ const SYMBOL_TO_PRIMITIVE_CALL: usize = 30;
 const GENERATOR_FUNCTION_CALL: usize = 31;
 const ASYNC_FUNCTION_CALL: usize = 32;
 const ASYNC_GENERATOR_FUNCTION_CALL: usize = 33;
+/// The index within [`ANONYMOUS_NATIVES`] of `%StringIteratorPrototype%.next` (D-402).
+const STRING_ITERATOR_NEXT: usize = 34;
 
 /// The index within [`ANONYMOUS_NATIVES`] of `get Symbol.prototype.description`.
 const SYMBOL_DESCRIPTION_GET: usize = 24;
@@ -11686,8 +11695,39 @@ extern "C" fn string_iterator(
     };
     with_rooted(&[this_value], || {
         let array = code_point_array(&text);
-        with_rooted(&[array], || new_array_iterator(array, 1.0))
+        let iterator = with_rooted(&[array], || new_array_iterator(array, 1.0));
+        // Walked like an array iterator over the code points, but a *string* iterator: branded and
+        // inheriting `%StringIteratorPrototype%` (D-402).
+        if let Some(handle) = handle_of(iterator) {
+            with_rooted(&[iterator], || {
+                with_runtime(|runtime| {
+                    runtime.define_hidden(handle, STRING_ITERATOR_BRAND, Value::TRUE);
+                    if let Some(prototype) = STRING_ITERATOR_PROTOTYPE.with(std::cell::Cell::get) {
+                        runtime.heap.set_prototype(handle, Some(prototype));
+                    }
+                });
+            });
+        }
+        iterator
     })
+}
+
+/// The mark a string iterator carries, which `%StringIteratorPrototype%.next` requires (D-402).
+const STRING_ITERATOR_BRAND: &str = "[[IteratedString]]";
+
+/// `%StringIteratorPrototype%.next` — the next code point; a `TypeError` for anything that is not a
+/// string iterator (D-402).
+extern "C" fn string_iterator_next(
+    closure: u64,
+    this_value: u64,
+    new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if !own_flag(this_value, STRING_ITERATOR_BRAND) {
+        return raise("this is not a string iterator", "TypeError");
+    }
+    array_iterator_next(closure, this_value, new_target, argc, argv)
 }
 
 /// `%IteratorPrototype%[Symbol.iterator]` — an iterator is its own iterable.
@@ -23102,6 +23142,7 @@ impl Runtime {
             // iterators' (D-386), `Symbol.prototype`'s and `BigInt.prototype`'s — data properties,
             // non-writable but configurable.
             for (cell, name) in [
+                (&STRING_ITERATOR_PROTOTYPE, "String Iterator"),
                 (&GENERATOR_FUNCTION_PROTOTYPE, "GeneratorFunction"),
                 (&ASYNC_FUNCTION_PROTOTYPE, "AsyncFunction"),
                 (
@@ -23775,6 +23816,24 @@ impl Runtime {
     fn build_function_kind_prototypes(&self) {
         let function_prototype = FUNCTION_PROTOTYPE.with(std::cell::Cell::get);
         let anonymous_base = NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len();
+        // `%StringIteratorPrototype%` (D-402): on `%Iterator.prototype%`, with its own `next`.
+        {
+            let shape = self.shapes.borrow().root();
+            let scope = self.heap.scope();
+            let prototype = scope.alloc(shape, 0);
+            STRING_ITERATOR_PROTOTYPE.with(|held| held.set(Some(prototype.handle())));
+            self.heap.set_prototype(
+                prototype.handle(),
+                ITERATOR_PROTOTYPE.with(std::cell::Cell::get),
+            );
+            let next = self.native_function(anonymous_base + STRING_ITERATOR_NEXT);
+            self.define_method(
+                prototype.handle(),
+                "String Iterator",
+                "next",
+                next.to_value(),
+            );
+        }
         for (cell, instances, constructor, name) in [
             (
                 &GENERATOR_FUNCTION_PROTOTYPE,
