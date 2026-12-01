@@ -10239,3 +10239,68 @@ using it failed to compile — and is now `crisol_bit_not` (`ToInt32` complement
 convert with the default hint through the throwing `ToPrimitive`, and an unproven comparison checks for the exception.
 Every one of these operators carries a safepoint (`Op::can_collect`), since each can run user code or allocate.
 
+## D-400
+
+**Realms: `$262.createRealm()` builds a second set of intrinsics, a function runs in the realm that made it, and `GetPrototypeFromConstructor` falls back to `new.target`'s realm.**
+
+- **Realm model.** A realm is a full set of intrinsics plus a global object, built by `Runtime::build_intrinsics` — the
+  same sequence the program's own realm (realm 0) runs at start-up. `$262.createRealm()` builds realm N with the cells
+  emptied and answers realm N's own `$262`, carrying `global` and `evalScript` (realm N's `%eval%`). Shared by every
+  realm, as §6.1.5.1 and §20.4.2.2 require: the well-known symbols (a later realm reads them off realm 0's `%Symbol%`
+  instead of making its own) and the `Symbol.for` registry, which was already one thread-local table. The heap, the
+  shape tree and the microtask queue stay one per thread.
+- **Intrinsic storage: the cells are swapped, not indexed.** The 38 intrinsic cells and the 11 typed-array prototype
+  cells (`REALM_CELLS`, `RealmRecord`) always hold *the current realm's* intrinsics, and `REALMS` holds a record per
+  realm. `enter_realm` saves the cells to the current realm's record and installs the target's: 49 copies each way.
+  Rejected: a `RealmCell` reading `cells[CURRENT_REALM]` on every access. That puts a thread-local read on every `[]`,
+  `{}` and thrown error of every program for a feature almost none use. With swapping, an intrinsic read is the
+  single cell read it was, and the cost falls on the switch, which only a multi-realm program makes.
+- **A function knows its realm.** A built-in made while realm N ≠ 0 is current gets a second internal slot holding N
+  (`native_internals`, `stamp_realm`). Realm 0's built-ins keep exactly one slot, as before. A run-time-compiled
+  function records the realm it was compiled in (`jit::REALMS`, filled only once a later realm compiles anything), so
+  `new other.Function(…)` and `other.eval(…)` make functions of `other`. Build-time-compiled functions are realm 0's.
+- **Current-realm switching.** `crisol_closure_code` resolves the callee of every call and construction (compiled code,
+  `call_value`, `construct_with`). When the callee's realm is not the current one, it answers `cross_realm_call`. That
+  body switches to the callee's realm, runs the callee, and switches back. A throw comes back as a returned signal, so
+  the restore always runs. Built-ins therefore allocate with their own realm's prototypes and throw their own realm's
+  errors, and a callback from the caller's realm runs in the caller's realm. A proxy has no realm and runs in its
+  caller's realm, so a proxy invariant `TypeError` belongs to the realm that made the call; a trap's own call
+  switches to the trap's realm as usual.
+- **GetFunctionRealm** (`function_realm_now`): a function's recorded realm; for a bound function or a proxy, its target's
+  realm, followed recursively; a `TypeError` for a revoked proxy; otherwise the current realm.
+  `allocate_receiver_reading` serves every `new` and `Reflect.construct`, and now takes the constructor as well. When
+  `new.target.prototype` is not an object, it links the receiver to `default_prototype_now(constructor, new.target)`:
+  the constructor's `prototype` in `new.target`'s realm (the matching built-in is found there by native index), or
+  that realm's `%Object.prototype%` for a compiled function. `Array` and `Function` build a fresh object instead of
+  filling the receiver, so they re-link it (`relink_to_realm_of`). `ArraySpeciesCreate` implements step 6.c: another
+  realm's `%Array%` counts as `undefined`, and its `@@species` is never read. The `ArrayCreate` fast paths
+  (`is_realm_array_constructor`) take only the *current* realm's `%Array%`. Only an object is linked as a prototype
+  now: `newTarget.prototype = ""` used to link the string cell.
+- **GC.** The collector roots the current cells (`RealmRecord::capture`) and every record in `REALMS`
+  (`other_realm_roots`). While realm N is being built, every other realm sits in its record and realm N's objects in
+  the cells, so all of them are rooted on every allocation. Nothing allocates while `REALMS` is borrowed. The realm
+  cases pass under `CRISOL_GC_STRESS=1` exactly as without it, including one that builds three realms over a 20 000-object
+  live heap.
+- **Cost model.** The realm machinery is reached only through `REALM_HOOKS`. The program's entry point installs it
+  with `crisol_enable_realms()` only when the build sees a `createRealm` property read (`needs_realms`) or the program
+  can compile source at run time. Without it, `$262.createRealm()` is a `TypeError` naming the reason, and dead
+  stripping removes building, switching, `GetFunctionRealm` and the cross-realm fallbacks, as D-382 does for the JIT.
+  Until a realm exists, `MULTI_REALM` (a process-wide `AtomicBool`) is false. A call or construction then pays one
+  relaxed load and a branch that is never taken. Creating a built-in pays one more. The prototype fallback, the
+  species check and the `Array` fast paths pay one each, and only on their rare paths. No intrinsic read changed. Once
+  a realm exists, every call looks up the callee's realm (two internal-slot reads), and a cross-realm call adds two
+  49-cell swaps.
+- **Deferred.** `evalScript` is the realm's indirect `eval`, not ScriptEvaluation: a top-level `let` does not persist
+  between calls. A primitive reaches the wrapper prototype of the realm that allocated its cell, so a string made in
+  realm 0 reaches realm 0's `String.prototype` even when realm N code reads a property of it. With one realm, a
+  receiver whose `new.target.prototype` is not an object stays unlinked unless the constructor's body supplies a
+  default (unchanged; `Reflect.construct(Error, [], f)` with `f.prototype = null` still answers a null-prototype
+  error). `Promise`'s run-time-ordered prototype read only recognises the current realm's `%Promise%`.
+
+Measured: test262 (local corpus, scripts built and run one by one): the 101 `built-ins` files naming `createRealm` 0 → 100,
+also 100 under `CRISOL_GC_STRESS=1`. The one left (`RegExp/prototype/Symbol.split/splitter-proto-from-ctor-realm`) needs a
+sloppy `shared = this` in a `new Function` body to write the global, and run-time-compiled code makes a local there
+in every realm. A 1003-file sample of `Array`, `Object`, `Promise`, `Proxy`, `Error`, `Reflect`, `Symbol`, `Boolean` and
+`Map` gives 989 passing before and after, with no file changing state. A trivial program grows 2.5 KB of `__text`
+(+0.1%, +9.6 KB on disk, debug-profile runtime); 1e6 `push`, `new Error`, `Object.keys` and `Math.max` run within noise
+(12 alternating runs, median total 5.00 s before, 5.08 s after, minimum 4.82 s against 4.81 s), and start-up is unchanged.
