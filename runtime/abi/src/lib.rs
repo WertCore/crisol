@@ -1172,51 +1172,12 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
             .into_iter()
             .filter_map(|value| value.as_address().map(GcRef::from_address))
             .collect();
-        // `Array.prototype` is reachable from every array, but nothing holds it while no array
-        // exists — and it is built before the first one. It is read from a `Cell` rather than
-        // through `with_runtime` because this runs *during* a collection, which may have been
-        // triggered inside a borrow of the runtime's shape table.
-        roots.extend(ARRAY_PROTOTYPE.with(std::cell::Cell::get));
+        // Every intrinsic: `Array.prototype` is reachable from every array, but nothing holds it
+        // while no array exists — and it is built before the first one. They are read from their
+        // `Cell`s rather than through `with_runtime` because this runs *during* a collection, which
+        // may have been triggered inside a borrow of the runtime's shape table.
+        roots.extend(RealmRecord::capture().objects());
         roots.extend(pending_root());
-        roots.extend(GLOBALS.with(std::cell::Cell::get));
-        roots.extend(FUNCTION_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(STRING_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(REGEXP_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(DATE_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(OBJECT_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(MAP_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(PROMISE_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(PROMISE_CONSTRUCTOR.with(std::cell::Cell::get));
-        roots.extend(FUNCTION_INTRINSIC.with(std::cell::Cell::get));
-        roots.extend(SYMBOL_INTRINSIC.with(std::cell::Cell::get));
-        roots.extend(EVAL_INTRINSIC.with(std::cell::Cell::get));
-        roots.extend(ERROR_PROTOTYPE_HOME.with(std::cell::Cell::get));
-        roots.extend(SET_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(SYMBOL_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(ARRAY_VALUES_INTRINSIC.with(std::cell::Cell::get));
-        roots.extend(THROW_TYPE_ERROR.with(std::cell::Cell::get));
-        roots.extend(ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(ITERATOR_HELPER_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(REGEXP_STRING_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(MAP_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(SET_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(ASYNC_ITERATOR_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(ASYNC_ITERATOR_HELPER_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(NUMBER_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(BOOLEAN_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(ARRAY_BUFFER_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(TYPED_ARRAY_PROTOTYPE.with(std::cell::Cell::get));
-        TYPED_ARRAY_PROTOTYPES
-            .with(|protos| roots.extend(protos.iter().filter_map(std::cell::Cell::get)));
-        roots.extend(DATA_VIEW_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(GENERATOR_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(ASYNC_GENERATOR_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(BIGINT_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(WEAKMAP_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(WEAKSET_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(WEAKREF_PROTOTYPE.with(std::cell::Cell::get));
-        roots.extend(FINALIZATION_REGISTRY_PROTOTYPE.with(std::cell::Cell::get));
         // The microtask queue. It is data rather than closures precisely so this walk is
         // possible — a queue of `Box<dyn FnOnce>` hides its captures from the collector, and
         // a settled value reachable only from one would be freed under it. Everything *else*
@@ -1424,6 +1385,95 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
     static PATTERNS: RefCell<std::collections::HashMap<(String, String), crisol_builtins::JsRegExp>> =
         RefCell::new(std::collections::HashMap::new());
+}
+
+/// An intrinsic cell: one of the thread-locals above holding a built-in object.
+type IntrinsicCell = std::thread::LocalKey<std::cell::Cell<Option<GcRef>>>;
+
+/// Every intrinsic cell that belongs to a realm (D-400), apart from the per-kind typed-array
+/// prototypes, which are an array of cells of their own.
+///
+/// **The one list of what a realm is.** The collector roots each of these, and a realm's record
+/// is exactly their values: adding an intrinsic means adding it here, or a second realm would
+/// share it with the first and the collector would not see it.
+static REALM_CELLS: [&IntrinsicCell; 38] = [
+    &ARRAY_PROTOTYPE,
+    &GLOBALS,
+    &FUNCTION_PROTOTYPE,
+    &STRING_PROTOTYPE,
+    &REGEXP_PROTOTYPE,
+    &DATE_PROTOTYPE,
+    &OBJECT_PROTOTYPE,
+    &MAP_PROTOTYPE,
+    &PROMISE_PROTOTYPE,
+    &PROMISE_CONSTRUCTOR,
+    &FUNCTION_INTRINSIC,
+    &SYMBOL_INTRINSIC,
+    &EVAL_INTRINSIC,
+    &ERROR_PROTOTYPE_HOME,
+    &SET_PROTOTYPE,
+    &SYMBOL_PROTOTYPE,
+    &ARRAY_VALUES_INTRINSIC,
+    &THROW_TYPE_ERROR,
+    &ARRAY_ITERATOR_PROTOTYPE,
+    &ITERATOR_PROTOTYPE,
+    &ITERATOR_HELPER_PROTOTYPE,
+    &REGEXP_STRING_ITERATOR_PROTOTYPE,
+    &MAP_ITERATOR_PROTOTYPE,
+    &SET_ITERATOR_PROTOTYPE,
+    &ASYNC_ITERATOR_PROTOTYPE,
+    &ASYNC_ITERATOR_HELPER_PROTOTYPE,
+    &NUMBER_PROTOTYPE,
+    &BOOLEAN_PROTOTYPE,
+    &ARRAY_BUFFER_PROTOTYPE,
+    &TYPED_ARRAY_PROTOTYPE,
+    &DATA_VIEW_PROTOTYPE,
+    &GENERATOR_PROTOTYPE,
+    &ASYNC_GENERATOR_PROTOTYPE,
+    &BIGINT_PROTOTYPE,
+    &WEAKMAP_PROTOTYPE,
+    &WEAKSET_PROTOTYPE,
+    &WEAKREF_PROTOTYPE,
+    &FINALIZATION_REGISTRY_PROTOTYPE,
+];
+
+/// The values of every intrinsic cell at one moment — what one realm's intrinsics are (D-400).
+#[derive(Clone, Copy)]
+struct RealmRecord {
+    /// [`REALM_CELLS`], in order.
+    cells: [Option<GcRef>; 38],
+    /// [`TYPED_ARRAY_PROTOTYPES`], in [`ELEMENT_KINDS`] order.
+    typed: [Option<GcRef>; 11],
+}
+
+impl RealmRecord {
+    /// A realm with nothing built yet.
+    const EMPTY: Self = Self {
+        cells: [None; 38],
+        typed: [None; 11],
+    };
+
+    /// What the cells hold now.
+    fn capture() -> Self {
+        let mut record = Self::EMPTY;
+        for (slot, cell) in record.cells.iter_mut().zip(REALM_CELLS.iter()) {
+            *slot = cell.with(std::cell::Cell::get);
+        }
+        TYPED_ARRAY_PROTOTYPES.with(|protos| {
+            for (slot, cell) in record.typed.iter_mut().zip(protos.iter()) {
+                *slot = cell.get();
+            }
+        });
+        record
+    }
+
+    /// Every object the record names, for the collector.
+    fn objects(&self) -> impl Iterator<Item = GcRef> + '_ {
+        self.cells
+            .iter()
+            .chain(self.typed.iter())
+            .filter_map(|held| *held)
+    }
 }
 
 /// A function implemented here rather than compiled, called through the uniform convention.
