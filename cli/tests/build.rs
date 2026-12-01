@@ -2196,6 +2196,23 @@ fn the_largest_array_index_is_2_32_minus_2() {
     );
 }
 
+/// A sloppy assignment to an undeclared name creates a global (the implicit global); a strict one is
+/// a `ReferenceError` (D-403).
+#[test]
+fn sloppy_assignment_to_an_undeclared_name_makes_a_global() {
+    check(
+        "implicit-global",
+        "var r = []; \
+         function f() { implicitG = 5; } f(); r.push(implicitG, globalThis.implicitG); \
+         function g() { counter = 0; for (var i = 0; i < 3; i++) counter++; } g(); r.push(counter); \
+         (function () { 'use strict'; try { notDeclared = 1; r.push('no'); } catch (e) { r.push(e.constructor.name); } })(); \
+         (function () { var local; local = 3; r.push(typeof globalThis.local); })(); \
+         function h() { shared = this; } h(); r.push(shared === globalThis); \
+         return r.join();",
+        "5,5,3,ReferenceError,undefined,true",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.

@@ -10332,3 +10332,13 @@ the same way, but is branded and inherits a realm intrinsic `%StringIteratorProt
 with its own `next` (length 0, a `TypeError` for anything that is not a string iterator) and the `"String Iterator"`
 tag. `for-of` and spread over a string keep their fast path.
 
+## D-403
+
+**A sloppy assignment to an undeclared name creates a global.** `PutValue` on an unresolvable reference in sloppy code
+sets the global object's property, creating it; crisol made a hidden local of the assigning function instead (D-385
+kept that for sloppy code), so `function f() { x = 5 } f(); x` threw and `new Function("shared = this")()` wrote
+nothing visible. `Op::GlobalStore` now carries `strict`: strict code keeps D-385's `ReferenceError` for a missing
+global, sloppy code calls `crisol_global_store`, a plain `[[Set]]` on the global object. Reads of the name were already
+global loads, so they now see the write. An implicit global costs a property store, as the specification's model does;
+declared variables are unaffected.
+

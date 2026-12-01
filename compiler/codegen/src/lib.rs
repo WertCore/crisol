@@ -232,6 +232,7 @@ const PROPERTY_STORE_STRICT_SYMBOL: &str = "crisol_property_store_strict";
 const COMPUTED_STORE_STRICT_SYMBOL: &str = "crisol_computed_store_strict";
 const DELETE_STRICT_SYMBOL: &str = "crisol_delete_strict";
 const GLOBAL_STORE_STRICT_SYMBOL: &str = "crisol_global_store_strict";
+const GLOBAL_STORE_SYMBOL: &str = "crisol_global_store";
 
 /// The runtime symbol each unary operator calls when its operand's type is not known.
 ///
@@ -366,6 +367,9 @@ struct ObjectHelpers<T> {
     delete_strict: T,
     /// `crisol_global_store_strict(name, length, value)` — a strict assignment to an unresolved name
     global_store_strict: T,
+    /// `crisol_global_store(name, length, value)` — a sloppy assignment to an unresolved name: the
+    /// implicit global (D-403)
+    global_store: T,
 }
 
 /// Declares the object helpers as imports in `module`.
@@ -701,6 +705,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         computed_store_strict: declare(COMPUTED_STORE_STRICT_SYMBOL, &computed_store)?,
         delete_strict: declare(DELETE_STRICT_SYMBOL, &delete)?,
         global_store_strict: declare(GLOBAL_STORE_STRICT_SYMBOL, &global_store)?,
+        global_store: declare(GLOBAL_STORE_SYMBOL, &global_store)?,
         unary,
     })
 }
@@ -969,6 +974,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         COMPUTED_STORE_STRICT_SYMBOL,
         DELETE_STRICT_SYMBOL,
         GLOBAL_STORE_STRICT_SYMBOL,
+        GLOBAL_STORE_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -1429,6 +1435,9 @@ impl Backend for Cranelift {
             global_store_strict: self
                 .module
                 .declare_func_in_func(self.objects.global_store_strict, &mut context.func),
+            global_store: self
+                .module
+                .declare_func_in_func(self.objects.global_store, &mut context.func),
             unary: self
                 .objects
                 .unary
@@ -2460,13 +2469,19 @@ impl Lowering<'_> {
                     .call(self.objects.global_load, &[pointer, length]);
                 Some(self.builder.inst_results(call)[0])
             }
-            Op::GlobalStore { name, value } => {
+            Op::GlobalStore {
+                name,
+                value,
+                strict,
+            } => {
                 let value = self.value(*value);
                 let (pointer, length) = self.key_operands(name)?;
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.objects.global_store_strict, &[pointer, length, value]);
+                let helper = if *strict {
+                    self.objects.global_store_strict
+                } else {
+                    self.objects.global_store
+                };
+                let call = self.builder.ins().call(helper, &[pointer, length, value]);
                 Some(self.builder.inst_results(call)[0])
             }
             Op::GlobalLoadOptional { name } => {
@@ -3164,6 +3179,9 @@ impl Jit {
             global_store_strict: self
                 .module
                 .declare_func_in_func(self.objects.global_store_strict, &mut context.func),
+            global_store: self
+                .module
+                .declare_func_in_func(self.objects.global_store, &mut context.func),
             unary: self
                 .objects
                 .unary

@@ -30289,6 +30289,26 @@ pub unsafe extern "C" fn crisol_global_store_strict(
     })
 }
 
+/// A **sloppy** assignment to a name that resolves to no binding (D-403): `PutValue` on an
+/// unresolvable reference sets the global object's property, creating it — the implicit global
+/// `function f() { x = 5 } f(); x` makes. It was a hidden local of the assigning function.
+///
+/// # Safety
+///
+/// `name` must point at `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_global_store(name: *const u8, length: u64, value: u64) -> u64 {
+    let global = crisol_global_object();
+    if Value::from_bits(global).is_undefined() {
+        return Value::UNDEFINED.to_bits();
+    }
+    with_rooted(&[global, value], || {
+        // SAFETY: the caller's promise, passed on.
+        unsafe { property_store::<false>(global, name, length, value) }
+    })
+}
+
 /// `delete object[key]`.
 ///
 /// **Answers `true` for a property that was never there.** `delete` asks whether the property

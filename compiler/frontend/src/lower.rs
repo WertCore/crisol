@@ -4481,14 +4481,13 @@ impl Lowering {
         Some(self.read(result))
     }
 
-    /// Whether assigning to `name` here is a **strict-mode assignment to an unresolvable
-    /// reference** (D-385): no binding in any scope, not `arguments` about to be bound, not a
-    /// module import. Such an assignment writes the global object's property, or throws a
-    /// `ReferenceError` when there is none. Sloppy code answers `false` and keeps the local an
-    /// unresolved assignment has always made.
+    /// Whether assigning to `name` here is an **assignment to an unresolvable reference**: no
+    /// binding in any scope, not `arguments` about to be bound, not a module import. Such an
+    /// assignment writes the global object's property — in strict code only when it exists, else a
+    /// `ReferenceError` (D-385); in sloppy code creating it, the implicit global (D-403). Sloppy code
+    /// made a hidden local of the assigning function instead.
     fn strict_unresolved(&self, name: &str) -> bool {
-        self.strict
-            && !self.resolves(name)
+        !self.resolves(name)
             && !(name == "arguments" && !self.binds_arguments.is_empty())
             && !self.module_imports.contains_key(name)
     }
@@ -4521,6 +4520,7 @@ impl Lowering {
             Op::GlobalStore {
                 name: PropertyKey::new(name),
                 value,
+                strict: self.strict,
             },
         );
         self.propagate(stored);

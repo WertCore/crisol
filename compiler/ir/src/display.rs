@@ -229,7 +229,14 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         Op::CaughtValue => write!(f, "caught"),
         Op::GlobalLoad { name } => write!(f, "global {name:?}"),
         Op::GlobalLoadOptional { name } => write!(f, "global? {name:?}"),
-        Op::GlobalStore { name, value } => write!(f, "set-global.strict {name:?} = {value}"),
+        Op::GlobalStore {
+            name,
+            value,
+            strict,
+        } => {
+            let mode = if *strict { ".strict" } else { "" };
+            write!(f, "set-global{mode} {name:?} = {value}")
+        }
         Op::Construct { callee, args } => {
             let args: Vec<String> = args.iter().map(ToString::to_string).collect();
             write!(f, "new {callee}({})", args.join(", "))

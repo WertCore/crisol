@@ -517,14 +517,17 @@ pub enum Op {
         /// different runtime entry point instead of being asked at run time.
         strict: bool,
     },
-    /// Assigns to a name that resolves to no binding, **in strict code** (D-385): the global's
-    /// property when the global object has one, and a `ReferenceError` when it does not. Sloppy code
-    /// never emits it — an unresolved sloppy assignment keeps the local it has always made.
+    /// Assigns to a name that resolves to no binding (`PutValue` on an unresolvable reference).
+    /// Strict code (D-385) writes the global's property when the global object has one and throws a
+    /// `ReferenceError` when it does not; sloppy code (D-403) creates or writes the global object's
+    /// property — the implicit global.
     GlobalStore {
         /// The name.
         name: PropertyKey,
         /// What to write.
         value: ValueId,
+        /// Whether the assignment is strict code.
+        strict: bool,
     },
     /// Reads a name that resolves to no binding: a global, answering `undefined` when it is
     /// absent instead of raising.
