@@ -204,6 +204,7 @@ const MAKE_GENERATOR_SYMBOL: &str = "crisol_make_generator";
 const ENUMERATE_SYMBOL: &str = "crisol_enumerate";
 const ITERATE_SYMBOL: &str = "crisol_iterate";
 const ITERATE_OPEN_SYMBOL: &str = "crisol_iterate_open";
+const FUNCTION_KIND_SYMBOL: &str = "crisol_function_kind";
 const ITERATE_STEP_SYMBOL: &str = "crisol_iterate_step";
 const ITERATE_CLOSE_SYMBOL: &str = "crisol_iterate_close";
 const CREATE_REGEXP_SYMBOL: &str = "crisol_create_regexp";
@@ -306,7 +307,7 @@ struct ObjectHelpers<T> {
     name_closure: T,
     /// `crisol_name_computed(closure, key)`
     name_computed: T,
-    /// `crisol_make_generator(body, this) -> generator object`
+    /// `crisol_make_generator(body, this, function) -> generator object`
     make_generator: T,
     /// `crisol_enumerate(object) -> array of names`
     enumerate: T,
@@ -314,6 +315,8 @@ struct ObjectHelpers<T> {
     iterate: T,
     /// `crisol_iterate_open(value) -> record` — `for-of`'s `GetIterator` (D-392)
     iterate_open: T,
+    /// `crisol_function_kind(closure, kind)` — a generator/async function's prototype (D-401)
+    function_kind: T,
     /// `crisol_iterate_step(record, index) -> value | hole`
     iterate_step: T,
     /// `crisol_iterate_close(record, suppress)`
@@ -521,6 +524,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     let mut make_generator = module.make_signature();
     make_generator.params.push(AbiParam::new(types::I64));
     make_generator.params.push(AbiParam::new(types::I64));
+    make_generator.params.push(AbiParam::new(types::I64));
     make_generator.returns.push(AbiParam::new(types::I64));
 
     let mut enumerate = module.make_signature();
@@ -669,6 +673,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         enumerate: declare(ENUMERATE_SYMBOL, &enumerate)?,
         iterate: declare(ITERATE_SYMBOL, &iterate)?,
         iterate_open: declare(ITERATE_OPEN_SYMBOL, &iterate)?,
+        function_kind: declare(FUNCTION_KIND_SYMBOL, &computed_load)?,
         iterate_step: declare(ITERATE_STEP_SYMBOL, &computed_load)?,
         iterate_close: declare(ITERATE_CLOSE_SYMBOL, &computed_load)?,
         create_regexp: declare(CREATE_REGEXP_SYMBOL, &create_regexp)?,
@@ -939,6 +944,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         ENUMERATE_SYMBOL,
         ITERATE_SYMBOL,
         ITERATE_OPEN_SYMBOL,
+        FUNCTION_KIND_SYMBOL,
         ITERATE_STEP_SYMBOL,
         ITERATE_CLOSE_SYMBOL,
         CREATE_REGEXP_SYMBOL,
@@ -1348,6 +1354,9 @@ impl Backend for Cranelift {
             iterate_open: self
                 .module
                 .declare_func_in_func(self.objects.iterate_open, &mut context.func),
+            function_kind: self
+                .module
+                .declare_func_in_func(self.objects.function_kind, &mut context.func),
             iterate_step: self
                 .module
                 .declare_func_in_func(self.objects.iterate_step, &mut context.func),
@@ -1445,6 +1454,7 @@ impl Backend for Cranelift {
             builder,
             slots: HashMap::new(),
             values: HashMap::new(),
+            closure: None,
             types: HashMap::new(),
             blocks: HashMap::new(),
             helpers,
@@ -1522,6 +1532,9 @@ struct Lowering<'a> {
     types: HashMap<u32, crisol_ir::Type>,
     /// IR block to Cranelift block.
     blocks: HashMap<u32, cranelift_codegen::ir::Block>,
+    /// The function's own closure, as it arrived — what a generator's outer stub hands
+    /// `crisol_make_generator` so the generator inherits the function's `prototype` (D-401).
+    closure: Option<ClifValue>,
     /// The declared helpers, resolved into this function.
     helpers: HashMap<BinaryOp, cranelift_codegen::ir::FuncRef>,
     /// The object helpers, resolved into this function.
@@ -1562,6 +1575,17 @@ impl Lowering<'_> {
         // The five fixed operands arrive as block parameters; everything else is unpacked.
         let incoming: Vec<ClifValue> = self.builder.block_params(prologue).to_vec();
         let closure = incoming[0];
+        // A generator's outer stub reads its own closure again at `MakeGenerator`, after
+        // allocations, so the collector has to see it there.
+        if function.blocks.iter().any(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|instruction| matches!(instruction.op, Op::MakeGenerator { .. }))
+        }) {
+            self.builder.declare_value_needs_stack_map(closure);
+        }
+        self.closure = Some(closure);
         let argc = incoming[3];
         let argv = incoming[4];
         // `this` goes to the slot the function says holds it. An arrow has none: it captures
@@ -2280,6 +2304,14 @@ impl Lowering<'_> {
                 let call = self.builder.ins().call(self.objects.iterate, &[object]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::FunctionKind { closure, kind } => {
+                let closure = self.value(*closure);
+                let kind = self.builder.ins().iconst(types::I64, i64::from(*kind));
+                self.builder
+                    .ins()
+                    .call(self.objects.function_kind, &[closure, kind]);
+                None
+            }
             Op::IterateOpen { object } => {
                 let object = self.value(*object);
                 let call = self
@@ -2381,10 +2413,17 @@ impl Lowering<'_> {
             Op::MakeGenerator { body, this_value } => {
                 let body = self.value(*body);
                 let this_value = self.value(*this_value);
+                let function = match self.closure {
+                    Some(closure) => closure,
+                    None => self
+                        .builder
+                        .ins()
+                        .iconst(types::I64, crisol_value::Value::UNDEFINED.to_bits() as i64),
+                };
                 let call = self
                     .builder
                     .ins()
-                    .call(self.objects.make_generator, &[body, this_value]);
+                    .call(self.objects.make_generator, &[body, this_value, function]);
                 Some(self.builder.inst_results(call)[0])
             }
             Op::ComputedLoad { object, key } => {
@@ -3050,6 +3089,9 @@ impl Jit {
             iterate_open: self
                 .module
                 .declare_func_in_func(self.objects.iterate_open, &mut context.func),
+            function_kind: self
+                .module
+                .declare_func_in_func(self.objects.function_kind, &mut context.func),
             iterate_step: self
                 .module
                 .declare_func_in_func(self.objects.iterate_step, &mut context.func),
@@ -3147,6 +3189,7 @@ impl Jit {
             builder,
             slots: HashMap::new(),
             values: HashMap::new(),
+            closure: None,
             types: HashMap::new(),
             blocks: HashMap::new(),
             helpers,

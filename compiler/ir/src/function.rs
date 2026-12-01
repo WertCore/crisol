@@ -440,6 +440,14 @@ pub enum Op {
         /// What to iterate.
         object: ValueId,
     },
+    /// Gives a generator (1), async (2) or async generator (3) function its `[[Prototype]]`
+    /// (`%GeneratorFunction.prototype%` and its siblings, D-401), right after its closure is made.
+    FunctionKind {
+        /// The closure just made.
+        closure: ValueId,
+        /// 1 generator, 2 async, 3 async generator.
+        kind: u8,
+    },
     /// `for-of`'s `GetIterator` (D-392): the subject itself when it is an array walked by index, a
     /// string's code points as an array, otherwise an iteration record holding the iterator and its
     /// `next`. Raises on a non-iterable.
@@ -895,6 +903,7 @@ impl Op {
             | Self::Iterate { object }
             | Self::IterateOpen { object } => vec![*object],
             Self::IterateStep { record, index } => vec![*record, *index],
+            Self::FunctionKind { closure, .. } => vec![*closure],
             Self::IterateClose { record, .. } => vec![*record],
             Self::PropertyStore { object, value, .. } => vec![*object, *value],
             Self::PropertyDefine { object, value, .. } => vec![*object, *value],

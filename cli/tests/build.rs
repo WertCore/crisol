@@ -2145,6 +2145,28 @@ fn bitwise_not_and_loose_equality_convert() {
     );
 }
 
+/// Generator, async and async generator functions inherit `%GeneratorFunction.prototype%` and its
+/// siblings, a generator inherits its function's `prototype`, and an async function has none (D-401).
+#[test]
+fn generator_and_async_functions_have_their_own_prototypes() {
+    check(
+        "function-kind-prototypes",
+        "var t = Object.prototype.toString; \
+         function* g() { yield 1; } async function a() {} async function* ag() {} var arrow = async () => 1; \
+         var GP = Object.getPrototypeOf(g), GF = GP.constructor; \
+         var r = [t.call(g), t.call(a), t.call(ag), t.call(arrow), t.call({ *m() {} }.m), \
+                  Object.getPrototypeOf(GP) === Function.prototype, GF.name, GF.length, GF === Function, \
+                  Object.getPrototypeOf(GF) === Function, GP.prototype === Object.getPrototypeOf(g.prototype), \
+                  Object.getPrototypeOf(g()) === g.prototype, Object.getOwnPropertyNames(g.prototype).length, \
+                  'prototype' in a, Object.getPrototypeOf(ag()) === ag.prototype, t.call(ag()), [...g()].join(), \
+                  t.call(new Proxy(g, {}))]; \
+         return r.join();",
+        "[object GeneratorFunction],[object AsyncFunction],[object AsyncGeneratorFunction],[object AsyncFunction],\
+         [object GeneratorFunction],true,GeneratorFunction,1,false,true,true,true,0,false,true,[object AsyncGenerator],1,\
+         [object GeneratorFunction]",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.

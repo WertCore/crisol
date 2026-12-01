@@ -63,7 +63,7 @@ pub mod jit {
     /// # Errors
     ///
     /// Always [`Refusal::Unsupported`].
-    pub fn dynamic_function(_parameters: &str, _body: &str) -> Result<u64, Refusal> {
+    pub fn dynamic_function(_kind: u8, _parameters: &str, _body: &str) -> Result<u64, Refusal> {
         Err(absent())
     }
     /// There is no run-time code.
@@ -227,7 +227,7 @@ extern "C" fn global_eval(
 /// source at run time.
 struct DynamicCode {
     eval: fn(&str) -> Result<u64, jit::Refusal>,
-    function: fn(&str, &str) -> Result<u64, jit::Refusal>,
+    function: fn(u8, &str, &str) -> Result<u64, jit::Refusal>,
 }
 
 static DYNAMIC_CODE: std::sync::OnceLock<DynamicCode> = std::sync::OnceLock::new();
@@ -321,9 +321,9 @@ fn dynamic_eval(source: &str) -> Result<u64, jit::Refusal> {
 }
 
 /// `jit::dynamic_function` through the hook.
-fn dynamic_function(parameters: &str, body: &str) -> Result<u64, jit::Refusal> {
+fn dynamic_function(kind: u8, parameters: &str, body: &str) -> Result<u64, jit::Refusal> {
     match DYNAMIC_CODE.get() {
-        Some(code) => (code.function)(parameters, body),
+        Some(code) => (code.function)(kind, parameters, body),
         None => Err(dynamic_code_absent()),
     }
 }
@@ -353,6 +353,46 @@ extern "C" fn function_constructor(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    create_dynamic_function(0, new_target, argc, argv)
+}
+
+/// `%GeneratorFunction%` (D-401) — `Function` for generators: compiles at run time, so it needs the
+/// run-time compiler, and answers the same `EvalError` as `Function` without it.
+extern "C" fn generator_function_constructor(
+    _closure: u64,
+    _this_value: u64,
+    new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    create_dynamic_function(1, new_target, argc, argv)
+}
+
+/// `%AsyncFunction%` (D-401).
+extern "C" fn async_function_constructor(
+    _closure: u64,
+    _this_value: u64,
+    new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    create_dynamic_function(2, new_target, argc, argv)
+}
+
+/// `%AsyncGeneratorFunction%` (D-401).
+extern "C" fn async_generator_function_constructor(
+    _closure: u64,
+    _this_value: u64,
+    new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    create_dynamic_function(3, new_target, argc, argv)
+}
+
+/// `CreateDynamicFunction(constructor, newTarget, kind, args)`: `kind` 0 `Function`, 1 generator,
+/// 2 async, 3 async generator.
+fn create_dynamic_function(kind: u8, new_target: u64, argc: u64, argv: *const u64) -> u64 {
     let arguments: Vec<u64> = (0..usize::try_from(argc).unwrap_or(0))
         .map(|index| {
             // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -376,7 +416,7 @@ extern "C" fn function_constructor(
         None => (String::new(), ""),
     };
     let closure = with_rooted(&[new_target], || {
-        completed(dynamic_function(&parameters, body))
+        completed(dynamic_function(kind, &parameters, body))
     });
     if Value::from_bits(closure).is_exception()
         || Value::from_bits(new_target).kind() != crisol_value::Kind::Object
@@ -394,7 +434,16 @@ extern "C" fn function_constructor(
             && let (Some(handle), Some(prototype)) = (handle_of(closure), handle_of(prototype))
         {
             with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(prototype)));
-        } else if let Err(thrown) = relink_to_realm_of(closure, new_target, &FUNCTION_PROTOTYPE) {
+        } else if let Err(thrown) = relink_to_realm_of(
+            closure,
+            new_target,
+            match kind {
+                1 => &GENERATOR_FUNCTION_PROTOTYPE,
+                2 => &ASYNC_FUNCTION_PROTOTYPE,
+                3 => &ASYNC_GENERATOR_FUNCTION_PROTOTYPE,
+                _ => &FUNCTION_PROTOTYPE,
+            },
+        ) {
             return thrown;
         }
         closure
@@ -1329,6 +1378,15 @@ thread_local! {
     /// live.
     static GENERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
+    /// `%GeneratorFunction.prototype%`, `%AsyncFunction.prototype%` and
+    /// `%AsyncGeneratorFunction.prototype%` (D-401) — the `[[Prototype]]` of every generator, async
+    /// and async generator function, each inheriting `%Function.prototype%`.
+    static GENERATOR_FUNCTION_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    static ASYNC_FUNCTION_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    static ASYNC_GENERATOR_FUNCTION_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
     /// `%AsyncGeneratorPrototype%` (D-267) — where an async generator's `next`/`return`/`throw`
     /// (each answering a promise) and its `[Symbol.asyncIterator]` live.
     static ASYNC_GENERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
@@ -1400,7 +1458,7 @@ type IntrinsicCell = std::thread::LocalKey<std::cell::Cell<Option<GcRef>>>;
 /// **The one list of what a realm is.** The collector roots each of these, and a realm's record
 /// is exactly their values: adding an intrinsic means adding it here, or a second realm would
 /// share it with the first and the collector would not see it.
-static REALM_CELLS: [&IntrinsicCell; 38] = [
+static REALM_CELLS: [&IntrinsicCell; 41] = [
     &ARRAY_PROTOTYPE,
     &GLOBALS,
     &FUNCTION_PROTOTYPE,
@@ -1439,13 +1497,16 @@ static REALM_CELLS: [&IntrinsicCell; 38] = [
     &WEAKSET_PROTOTYPE,
     &WEAKREF_PROTOTYPE,
     &FINALIZATION_REGISTRY_PROTOTYPE,
+    &GENERATOR_FUNCTION_PROTOTYPE,
+    &ASYNC_FUNCTION_PROTOTYPE,
+    &ASYNC_GENERATOR_FUNCTION_PROTOTYPE,
 ];
 
 /// The values of every intrinsic cell at one moment — what one realm's intrinsics are (D-400).
 #[derive(Clone, Copy)]
 struct RealmRecord {
     /// [`REALM_CELLS`], in order.
-    cells: [Option<GcRef>; 38],
+    cells: [Option<GcRef>; 41],
     /// [`TYPED_ARRAY_PROTOTYPES`], in [`ELEMENT_KINDS`] order.
     typed: [Option<GcRef>; 11],
 }
@@ -1453,7 +1514,7 @@ struct RealmRecord {
 impl RealmRecord {
     /// A realm with nothing built yet.
     const EMPTY: Self = Self {
-        cells: [None; 38],
+        cells: [None; 41],
         typed: [None; 11],
     };
 
@@ -7495,11 +7556,77 @@ fn iterator_result(value: u64, done: bool) -> u64 {
     })
 }
 
+/// `crisol_function_kind(closure, kind)` — gives a generator (1), async (2) or async generator (3)
+/// function its `[[Prototype]]`: `%GeneratorFunction.prototype%` and its siblings, instead of the
+/// `%Function.prototype%` every closure starts with (D-401). Emitted once, right after the closure
+/// is made; a plain function is never stamped.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_function_kind(closure: u64, kind: u64) -> u64 {
+    let cell = match kind {
+        1 => &GENERATOR_FUNCTION_PROTOTYPE,
+        2 => &ASYNC_FUNCTION_PROTOTYPE,
+        _ => &ASYNC_GENERATOR_FUNCTION_PROTOTYPE,
+    };
+    if let (Some(handle), Some(prototype)) = (handle_of(closure), cell.with(std::cell::Cell::get)) {
+        with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(prototype)));
+    }
+    // The function's own `prototype`, made eagerly with every closure: a generator's is an object
+    // with no own properties inheriting `%GeneratorPrototype%` (or its async sibling); an async
+    // function has none at all.
+    let own = own_property(closure, "prototype").map(|(_, value)| value.to_bits());
+    with_rooted(&[closure], || match (kind, own) {
+        (2, Some(_)) => {
+            // Removed at the heap, not through `[[Delete]]`: a function's `prototype` is
+            // non-configurable, and an async function is simply never meant to have had one.
+            if let Some(handle) = handle_of(closure) {
+                with_runtime(|runtime| {
+                    let key = PropertyKey::new("prototype");
+                    if let Some(slot) = runtime
+                        .heap
+                        .shape_of(handle)
+                        .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key))
+                    {
+                        runtime.heap.set_deleted(handle, slot.index(), true);
+                    }
+                });
+            }
+        }
+        (_, Some(instances)) => {
+            let inherited = if kind == 1 {
+                GENERATOR_PROTOTYPE.with(std::cell::Cell::get)
+            } else {
+                ASYNC_GENERATOR_PROTOTYPE.with(std::cell::Cell::get)
+            };
+            if let Some(handle) = handle_of(instances) {
+                with_runtime(|runtime| runtime.heap.set_prototype(handle, inherited));
+            }
+            if own_property(instances, "constructor").is_some() {
+                let key = new_string("constructor");
+                let _ = with_rooted(&[instances, key], || crisol_delete(instances, key));
+            }
+        }
+        _ => {}
+    });
+    Value::UNDEFINED.to_bits()
+}
+
 /// `crisol_make_generator(body, this)` — the object a `function*` returns. The outer function
 /// stores the parameters on it and returns it; the body runs only on the first `next`.
 #[unsafe(no_mangle)]
 #[must_use]
-pub extern "C" fn crisol_make_generator(body: u64, this_value: u64) -> u64 {
+pub extern "C" fn crisol_make_generator(body: u64, this_value: u64, function: u64) -> u64 {
+    // `OrdinaryCreateFromConstructor(function, "%GeneratorPrototype%")` (D-401): the generator
+    // inherits the generator function's own `prototype` when that is an object — which is what makes
+    // `Object.getPrototypeOf(g()) === g.prototype` — and `%GeneratorPrototype%` otherwise.
+    let inherited = with_rooted(&[body, this_value, function], || {
+        if Value::from_bits(function).kind() != crisol_value::Kind::Object {
+            return None;
+        }
+        let prototype = property_of(function, "prototype");
+        handle_of(prototype)
+            .filter(|_| Value::from_bits(prototype).kind() == crisol_value::Kind::Object)
+    });
     // **`body` and `this_value` are rooted before the allocation below.** They arrive in registers,
     // which the collector does not scan (D-208), and the caller holds the body closure only in an
     // SSA value, which is not on the stack map either — so allocating the object first collects the
@@ -7514,7 +7641,9 @@ pub extern "C" fn crisol_make_generator(body: u64, this_value: u64) -> u64 {
                     runtime.define_hidden(handle, GEN_DONE, Value::FALSE);
                     runtime.define_hidden(handle, GEN_BODY, Value::from_bits(body));
                     runtime.define_hidden(handle, GEN_THIS, Value::from_bits(this_value));
-                    if let Some(prototype) = GENERATOR_PROTOTYPE.with(std::cell::Cell::get) {
+                    if let Some(prototype) =
+                        inherited.or_else(|| GENERATOR_PROTOTYPE.with(std::cell::Cell::get))
+                    {
                         runtime.heap.set_prototype(handle, Some(prototype));
                     }
                 });
@@ -7815,7 +7944,12 @@ pub extern "C" fn crisol_async_generator(generator: u64) -> u64 {
         with_rooted(&[generator], || {
             with_runtime(|runtime| {
                 runtime.define_hidden(handle, ASYNC_GENERATOR_BRAND, Value::TRUE);
-                if let Some(prototype) = ASYNC_GENERATOR_PROTOTYPE.with(std::cell::Cell::get) {
+                // Only the default is replaced: an async generator function's own `prototype`, which
+                // `crisol_make_generator` already linked, inherits `%AsyncGeneratorPrototype%` (D-401).
+                let default = GENERATOR_PROTOTYPE.with(std::cell::Cell::get);
+                if runtime.heap.prototype_of(handle) == default
+                    && let Some(prototype) = ASYNC_GENERATOR_PROTOTYPE.with(std::cell::Cell::get)
+                {
                     runtime.heap.set_prototype(handle, Some(prototype));
                 }
             });
@@ -9206,6 +9340,9 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     map_iterator_next,
     set_iterator_next,
     symbol_to_primitive_call,
+    generator_function_constructor,
+    async_function_constructor,
+    async_generator_function_constructor,
 ];
 
 /// The indices within [`ANONYMOUS_NATIVES`] of `%MapIteratorPrototype%.next` and
@@ -9214,6 +9351,11 @@ const MAP_ITERATOR_NEXT: usize = 28;
 const SET_ITERATOR_NEXT: usize = 29;
 /// The index within [`ANONYMOUS_NATIVES`] of `Symbol.prototype[Symbol.toPrimitive]`.
 const SYMBOL_TO_PRIMITIVE_CALL: usize = 30;
+/// The indices within [`ANONYMOUS_NATIVES`] of `%GeneratorFunction%`, `%AsyncFunction%` and
+/// `%AsyncGeneratorFunction%` (D-401), reached only through their prototypes' `constructor`.
+const GENERATOR_FUNCTION_CALL: usize = 31;
+const ASYNC_FUNCTION_CALL: usize = 32;
+const ASYNC_GENERATOR_FUNCTION_CALL: usize = 33;
 
 /// The index within [`ANONYMOUS_NATIVES`] of `get Symbol.prototype.description`.
 const SYMBOL_DESCRIPTION_GET: usize = 24;
@@ -22886,6 +23028,7 @@ impl Runtime {
         // `Object.prototype.toString.call(Math)` is `"[object Math]"` rather than `"[object
         // Object]"`. The tag is read by `object_to_text`; defining it here is what gives it
         // something to read.
+        self.build_function_kind_prototypes();
         let tag = {
             let named = PropertyKey::new("toStringTag");
             self.heap
@@ -22959,6 +23102,12 @@ impl Runtime {
             // iterators' (D-386), `Symbol.prototype`'s and `BigInt.prototype`'s — data properties,
             // non-writable but configurable.
             for (cell, name) in [
+                (&GENERATOR_FUNCTION_PROTOTYPE, "GeneratorFunction"),
+                (&ASYNC_FUNCTION_PROTOTYPE, "AsyncFunction"),
+                (
+                    &ASYNC_GENERATOR_FUNCTION_PROTOTYPE,
+                    "AsyncGeneratorFunction",
+                ),
                 (&MAP_PROTOTYPE, "Map"),
                 (&SET_PROTOTYPE, "Set"),
                 (&SYMBOL_PROTOTYPE, "Symbol"),
@@ -23619,6 +23768,102 @@ impl Runtime {
     /// fully locked. They were installed as ordinary data properties, so `Object.keys(globalThis)`
     /// listed fifty-odd names, `for (k in this)` walked them, `NaN = 1` stuck, and every
     /// `<Constructor>/prop-desc` case failed on `enumerable`.
+    /// Builds `%GeneratorFunction.prototype%`, `%AsyncFunction.prototype%` and
+    /// `%AsyncGeneratorFunction.prototype%` (D-401): each inherits `%Function.prototype%`, and the
+    /// generator ones link to the prototype their functions' instances inherit through
+    /// `prototype`/`constructor` — `{ !writable, !enumerable, configurable }` both ways.
+    fn build_function_kind_prototypes(&self) {
+        let function_prototype = FUNCTION_PROTOTYPE.with(std::cell::Cell::get);
+        let anonymous_base = NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len();
+        for (cell, instances, constructor, name) in [
+            (
+                &GENERATOR_FUNCTION_PROTOTYPE,
+                GENERATOR_PROTOTYPE.with(std::cell::Cell::get),
+                GENERATOR_FUNCTION_CALL,
+                "GeneratorFunction",
+            ),
+            (
+                &ASYNC_FUNCTION_PROTOTYPE,
+                None,
+                ASYNC_FUNCTION_CALL,
+                "AsyncFunction",
+            ),
+            (
+                &ASYNC_GENERATOR_FUNCTION_PROTOTYPE,
+                ASYNC_GENERATOR_PROTOTYPE.with(std::cell::Cell::get),
+                ASYNC_GENERATOR_FUNCTION_CALL,
+                "AsyncGeneratorFunction",
+            ),
+        ] {
+            let shape = self.shapes.borrow().root();
+            let scope = self.heap.scope();
+            let prototype = scope.alloc(shape, 0);
+            cell.with(|held| held.set(Some(prototype.handle())));
+            self.heap
+                .set_prototype(prototype.handle(), function_prototype);
+            // The constructor: `Function`'s sibling, inheriting `%Function%`, `length` 1, its
+            // `prototype` fixed `{ !writable, !enumerable, !configurable }` and pointed back at by a
+            // `constructor` that is `{ !writable, !enumerable, configurable }`.
+            let function = self.native_function(anonymous_base + constructor);
+            let _function_root = scope.root(function);
+            self.heap
+                .set_prototype(function, FUNCTION_INTRINSIC.with(std::cell::Cell::get));
+            self.define_named(function, "length", Value::number(1.0));
+            let text = self.string(name);
+            self.define_named(function, "name", text);
+            self.define_named(function, "prototype", prototype.to_value());
+            self.define_named(prototype.handle(), "constructor", function.to_value());
+            for (object, key, configurable) in [
+                (function, "prototype", false),
+                (prototype.handle(), "constructor", true),
+            ] {
+                let key = PropertyKey::new(key);
+                if let Some(slot) = self
+                    .heap
+                    .shape_of(object)
+                    .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
+                {
+                    self.heap.set_attributes(
+                        object,
+                        slot.index(),
+                        crisol_value::Attributes {
+                            writable: false,
+                            enumerable: false,
+                            configurable,
+                            accessor: false,
+                        },
+                    );
+                }
+            }
+            if let Some(instances) = instances {
+                self.define_named(prototype.handle(), "prototype", instances.to_value());
+                self.define_named(instances, "constructor", prototype.to_value());
+                for (object, name) in [
+                    (prototype.handle(), "prototype"),
+                    (instances, "constructor"),
+                ] {
+                    let key = PropertyKey::new(name);
+                    if let Some(slot) = self
+                        .heap
+                        .shape_of(object)
+                        .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
+                    {
+                        self.heap.set_attributes(
+                            object,
+                            slot.index(),
+                            crisol_value::Attributes {
+                                writable: false,
+                                enumerable: false,
+                                configurable: true,
+                                accessor: false,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     fn settle_global_attributes(&self, globals: GcRef) {
         // `Number.prototype` is itself a Number object whose `[[NumberData]]` is `+0`, and
         // `Boolean.prototype` a Boolean object holding `false` — so `Number.prototype.toString()` is
@@ -35120,7 +35365,10 @@ fn is_constructor(value: u64) -> bool {
     // the first of them and no longer do — see `ensure_global_object` — so reaching it here
     // means one of those two rather than `Math`.
     let anonymous = global.wrapping_sub(GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len());
-    if anonymous == CONSTRUCT_PLAIN_OBJECT || anonymous == CONSTRUCT_ARRAY {
+    if anonymous == CONSTRUCT_PLAIN_OBJECT
+        || anonymous == CONSTRUCT_ARRAY
+        || (GENERATOR_FUNCTION_CALL..=ASYNC_GENERATOR_FUNCTION_CALL).contains(&anonymous)
+    {
         return true;
     }
     // **A bound function is constructable exactly when what it was bound to is.**

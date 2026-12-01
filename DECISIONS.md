@@ -10304,3 +10304,23 @@ in every realm. A 1003-file sample of `Array`, `Object`, `Promise`, `Proxy`, `Er
 `Map` gives 989 passing before and after, with no file changing state. A trivial program grows 2.5 KB of `__text`
 (+0.1%, +9.6 KB on disk, debug-profile runtime); 1e6 `push`, `new Error`, `Object.keys` and `Math.max` run within noise
 (12 alternating runs, median total 5.00 s before, 5.08 s after, minimum 4.82 s against 4.81 s), and start-up is unchanged.
+
+## D-401
+
+**Generator, async and async generator functions have their own prototypes and constructors.** Every closure inherited
+`%Function.prototype%`, so `[object GeneratorFunction]` read `[object Function]` and `Object.getPrototypeOf(g).constructor`
+was `Function`.
+
+- `%GeneratorFunction.prototype%`, `%AsyncFunction.prototype%` and `%AsyncGeneratorFunction.prototype%` inherit
+  `%Function.prototype%`, carry their tags, and are realm intrinsics (`REALM_CELLS`, D-400). The generator ones link to
+  `%GeneratorPrototype%`/`%AsyncGeneratorPrototype%` through `prototype`/`constructor`. Their constructors
+  (`GeneratorFunction` and siblings, reached only through `constructor`) compile through the run-time compiler like
+  `Function`, and answer the same `EvalError` in a program that does not link it.
+- The frontend records each generator/async function's kind; right after its closure is made, `Op::FunctionKind`
+  (`crisol_function_kind`) sets the closure's `[[Prototype]]`, gives a generator's own `prototype` object a
+  `%GeneratorPrototype%` parent and no `constructor`, and removes an async function's `prototype`. Plain functions emit
+  nothing.
+- `crisol_make_generator` takes the generator function itself (codegen passes the stub's incoming closure, kept on the
+  stack map only in functions that make a generator) and links the generator to its `prototype` when that is an object
+  (`OrdinaryCreateFromConstructor`), so `Object.getPrototypeOf(g()) === g.prototype`.
+

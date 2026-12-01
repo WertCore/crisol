@@ -138,6 +138,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_global_store_strict,
         crisol_negate,
         crisol_bit_not,
+        crisol_function_kind,
         crisol_to_number,
         crisol_not,
         crisol_typeof,
@@ -281,13 +282,18 @@ pub fn eval(source: &str) -> Result<u64, Refusal> {
 /// # Errors
 ///
 /// [`Refusal`] when the text is not one function's parameters and body, or cannot be compiled.
-pub fn dynamic_function(parameters: &str, body: &str) -> Result<u64, Refusal> {
-    let lowered = crisol_frontend::lower_dynamic_function(
-        crisol_frontend::DynamicFunctionKind::Normal,
-        parameters,
-        body,
-    )
-    .map_err(|failed| syntax(&failed))?;
+///
+/// `kind` is 0 for `Function`, 1 `GeneratorFunction`, 2 `AsyncFunction`, 3
+/// `AsyncGeneratorFunction` (D-401).
+pub fn dynamic_function(kind: u8, parameters: &str, body: &str) -> Result<u64, Refusal> {
+    let kind = match kind {
+        1 => crisol_frontend::DynamicFunctionKind::Generator,
+        2 => crisol_frontend::DynamicFunctionKind::Async,
+        3 => crisol_frontend::DynamicFunctionKind::AsyncGenerator,
+        _ => crisol_frontend::DynamicFunctionKind::Normal,
+    };
+    let lowered = crisol_frontend::lower_dynamic_function(kind, parameters, body)
+        .map_err(|failed| syntax(&failed))?;
     run(&lowered)
 }
 

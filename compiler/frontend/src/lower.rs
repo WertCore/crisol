@@ -911,6 +911,9 @@ struct Lowering {
     unsupported: Vec<Unsupported>,
     /// Names a closure must share rather than copy, from [`crate::escape`].
     shared: std::collections::HashSet<String>,
+    /// The functions that are generators (1), async (2) or async generators (3), by id — stamped
+    /// with their `[[Prototype]]` when their closure is made (D-401).
+    function_kinds: HashMap<u32, u8>,
     /// Whether the code being lowered is strict — a module, a class body, or under a `"use strict"`
     /// directive. Lexical: a nested function inherits it. A non-strict function that binds its own
     /// `this` is marked `sloppy_this`, so its incoming `this` is coerced on entry.
@@ -1031,6 +1034,7 @@ impl Lowering {
         let mut lowering = Self {
             functions: vec![function],
             shared: std::collections::HashSet::new(),
+            function_kinds: HashMap::new(),
             strict: false,
             derived_constructor_pending: false,
             completion: None,
@@ -6690,6 +6694,14 @@ impl Lowering {
             binds_this,
         );
         self.strict = was;
+        let kind = if is_async_generator {
+            3
+        } else if is_async {
+            2
+        } else {
+            1
+        };
+        self.function_kinds.insert(lowered.0.0, kind);
         // The outer stub binds the caller's `this`; the body's `this` is the generator object.
         if binds_this && !strict {
             self.functions[lowered.0.0 as usize].sloppy_this = true;
@@ -7695,6 +7707,9 @@ impl Lowering {
             name,
             length,
         });
+        if let Some(&kind) = self.function_kinds.get(&function.0) {
+            self.emit_effect(Op::FunctionKind { closure, kind });
+        }
         closure
     }
 
