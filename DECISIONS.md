@@ -10466,3 +10466,13 @@ async function or async generator mentions `arguments`, the stub builds the argu
 parameter; the body declares `arguments` as a generator local, so reads, suspensions and arrows in the body all see it.
 It is unmapped — the parameters live on the generator object — with `callee` callable in sloppy simple lists. Bodies
 that never mention it are unchanged.
+
+## D-413
+
+**`%TypedArray%` exists.** Each typed-array constructor inherited from `Function.prototype` and carried its own `of`
+and `from`, so `Object.getPrototypeOf(Int8Array)` — how test262's harness reaches `%TypedArray%` — was
+`Function.prototype`, and every case reading `TypedArray.prototype.<method>` failed on `undefined`. `%TypedArray%` is
+now an abstract constructor (a `TypeError` when called or constructed) named `TypedArray`, length 0, with
+`prototype` (the shared `%TypedArray%.prototype`, which links back through `constructor`), `of`, `from` and
+`get [Symbol.species]`; the nine constructors inherit from it. It is linked after the pass that gives every global
+function `Function.prototype`, which would otherwise undo it.

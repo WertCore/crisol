@@ -1364,6 +1364,8 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     /// `%TypedArray%.prototype` — where every typed array's shared methods and getters live, and
     /// what each per-kind prototype below inherits from.
+    static TYPED_ARRAY_CONSTRUCTOR: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
     static TYPED_ARRAY_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
     /// The eleven per-kind prototypes (`Int8Array.prototype`, …, `BigUint64Array.prototype`), in
@@ -9381,6 +9383,7 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     string_iterator_next,
     global_binding_get,
     global_binding_set,
+    typed_array_abstract,
 ];
 
 /// The indices within [`ANONYMOUS_NATIVES`] of `%MapIteratorPrototype%.next` and
@@ -9400,6 +9403,8 @@ const STRING_ITERATOR_NEXT: usize = 34;
 /// object (D-406).
 const GLOBAL_BINDING_GET: usize = 35;
 const GLOBAL_BINDING_SET: usize = 36;
+/// The index within [`ANONYMOUS_NATIVES`] of `%TypedArray%` itself (D-413).
+const TYPED_ARRAY_ABSTRACT: usize = 37;
 
 /// The index within [`ANONYMOUS_NATIVES`] of `get Symbol.prototype.description`.
 const SYMBOL_DESCRIPTION_GET: usize = 24;
@@ -23144,9 +23149,13 @@ impl Runtime {
         // The same getter on every constructor the specification gives one (`Promise`, `Array`,
         // `Map`, `Set`), each its own function object: `then` on a `Promise` subclass needs
         // `Promise[@@species]` to find the subclass, and without it every derived promise was a base one.
-        for constructor_name in ["RegExp", "Promise", "Array", "Map", "Set"] {
-            if let Some(globals) = GLOBALS.with(std::cell::Cell::get)
-                && let Some(constructor) = self.global_object(globals, constructor_name)
+        let global_table = GLOBALS.with(std::cell::Cell::get);
+        let species_holders = ["RegExp", "Promise", "Array", "Map", "Set"]
+            .into_iter()
+            .filter_map(|name| global_table.and_then(|table| self.global_object(table, name)))
+            .chain(TYPED_ARRAY_CONSTRUCTOR.with(std::cell::Cell::get))
+            .collect::<Vec<_>>();
+        for constructor in species_holders {
             {
                 let named = PropertyKey::new("species");
                 let address = self
@@ -23723,10 +23732,6 @@ impl Runtime {
                     TA_CTOR_KIND,
                     Value::number(index_number(kind.tag())),
                 );
-                for (name, offset) in [("of", TA_OF_METHOD), ("from", TA_FROM_METHOD)] {
-                    let method = self.native_function(typed_natives_base() + offset);
-                    self.define_method(constructor, name, name, method.to_value());
-                }
             }
         }
         if let (Some(constructor), Some(prototype)) = (
@@ -23758,6 +23763,7 @@ impl Runtime {
                 }
             }
         }
+        self.build_typed_array_constructor(globals.handle());
 
         // **An error subclass constructor inherits the `Error` constructor** (D-350), set *after* the
         // `Function.prototype` pass above — which sets every global constructor's `[[Prototype]]` and
@@ -24920,6 +24926,42 @@ impl Runtime {
     /// `prototype` at the shared object rather than the fresh one every global otherwise gets. The
     /// symbol-keyed members (`Symbol.iterator`, `Symbol.toStringTag`) wait for
     /// `build_symbol_keyed_methods`, because the well-known symbols do not exist yet.
+    /// `%TypedArray%` (D-413): the abstract constructor every typed-array constructor inherits from
+    /// — `Object.getPrototypeOf(Int8Array)`. It carries `prototype` (the shared
+    /// `%TypedArray%.prototype`), `from`, `of` and `get [Symbol.species]`, and throws when called or
+    /// constructed. Runs after the pass that gives every global function `Function.prototype`, so
+    /// the nine constructors' re-linking to it is not undone.
+    fn build_typed_array_constructor(&self, globals: GcRef) {
+        let Some(shared) = TYPED_ARRAY_PROTOTYPE.with(std::cell::Cell::get) else {
+            return;
+        };
+        let index =
+            NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len() + TYPED_ARRAY_ABSTRACT;
+        let constructor = self.native_function(index);
+        // Linked to the global object straight away, so it is reachable before anything else here
+        // allocates — `native_function` hands back an unrooted handle.
+        let scope = self.heap.scope();
+        let _held = scope.root(constructor);
+        if let Some(functions) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) {
+            self.heap.set_prototype(constructor, Some(functions));
+        }
+        let name = self.string("TypedArray");
+        self.define_named(constructor, "name", name);
+        self.define_named(constructor, "length", Value::number(0.0));
+        self.define_frozen(constructor, "prototype", shared.to_value());
+        self.define_linking(shared, "constructor", constructor.to_value());
+        for (name, offset) in [("of", TA_OF_METHOD), ("from", TA_FROM_METHOD)] {
+            let method = self.native_function(typed_natives_base() + offset);
+            self.define_method(constructor, "TypedArray", name, method.to_value());
+        }
+        TYPED_ARRAY_CONSTRUCTOR.with(|cell| cell.set(Some(constructor)));
+        for kind in ELEMENT_KINDS {
+            if let Some(each) = self.global_object(globals, TYPED_ARRAY_NAMES[kind.tag()]) {
+                self.heap.set_prototype(each, Some(constructor));
+            }
+        }
+    }
+
     fn build_typed_array_prototypes(&self) {
         let base = typed_natives_base();
 
@@ -33336,6 +33378,21 @@ extern "C" fn iterator_helper_return(
         }
         iterator_result(Value::UNDEFINED.to_bits(), true)
     })
+}
+
+/// `%TypedArray%` called or constructed directly (§23.2.1.1, D-413): it is abstract, so always a
+/// `TypeError`; a concrete constructor reaches the shared machinery through its own body.
+extern "C" fn typed_array_abstract(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    raise(
+        "Abstract class TypedArray not directly constructable",
+        "TypeError",
+    )
 }
 
 /// `Iterator()` — the abstract constructor: it exists so `Iterator.prototype` and the helpers are
