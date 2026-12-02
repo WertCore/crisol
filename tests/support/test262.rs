@@ -109,8 +109,14 @@ pub fn suite_root() -> Option<PathBuf> {
 /// them would inflate the denominator, which is the wrong direction to be wrong in for a
 /// percentage-based acceptance.
 pub fn discover(root: &Path) -> Vec<PathBuf> {
+    discover_under(&root.join("test/built-ins"))
+}
+
+/// Every `.js` case under `directory` (the whole of `test/` for a full-corpus run), excluding
+/// fixtures.
+pub fn discover_under(directory: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
-    let mut stack = vec![root.join("test/built-ins")];
+    let mut stack = vec![directory.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;

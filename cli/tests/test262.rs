@@ -30,7 +30,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use support::{Metadata, discover, parse, skip_or_root};
+use std::io::Write as _;
+
+use support::{Metadata, discover, discover_under, parse, skip_or_root};
 
 /// How many cases to attempt unless told otherwise.
 ///
@@ -163,8 +165,27 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
     let is_module = metadata.flags.iter().any(|flag| flag == "module");
     let source = assemble(root, case, &metadata)?;
 
+    // A `negative: { phase: runtime }` case passes by throwing the named error, uncaught.
+    let runtime_negative = metadata
+        .negative
+        .as_ref()
+        .filter(|(phase, _)| phase == "runtime")
+        .map(|(_, kind)| kind.as_str());
     if is_module {
-        return Some(attempt_module(case, &source, is_async, work, index));
+        // A module case can also fail at `resolution` — an import that names nothing — which is
+        // as much a refusal to load as a parse error is.
+        let load_negative = metadata.negative.as_ref().is_some_and(|(phase, _)| {
+            phase == "parse" || phase == "early" || phase == "resolution"
+        });
+        return Some(attempt_module(
+            case,
+            &source,
+            is_async,
+            work,
+            index,
+            load_negative,
+            runtime_negative,
+        ));
     }
 
     let directory = work.join(format!("case{index}"));
@@ -184,17 +205,15 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
         .as_ref()
         .is_some_and(|(phase, _)| phase == "parse" || phase == "early");
     let outcome = match crisol::build::build(&file, &binary, &runtime_archive()?) {
-        Err(error) => {
-            if parse_negative {
-                Outcome::Ran
-            } else {
-                Outcome::Refused(stage_of(&error))
-            }
-        }
+        // **Only a parse error is the pass.** A construct the compiler does not handle yet is a gap,
+        // not the `SyntaxError` the case asks for — crediting it counted every refusal of an
+        // unimplemented feature as a conformance pass.
+        Err(crisol::build::BuildError::Parse { .. }) if parse_negative => Outcome::Ran,
+        Err(error) => Outcome::Refused(stage_of(&error)),
         Ok(()) if parse_negative => {
             Outcome::Failed("compiled, but the case is a negative parse test".to_owned())
         }
-        Ok(()) => judge(&binary, is_async),
+        Ok(()) => judge(&binary, is_async, runtime_negative),
     };
     let _ = std::fs::remove_dir_all(&directory);
     Some(outcome)
@@ -205,7 +224,30 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
 /// not enough: a case that scheduled nothing, or reported `$DONE(error)`, also exits 0); a sync case
 /// passes on a clean exit; exit 1 is the entry reporting an uncaught throw, which is how a failed
 /// assertion signals; anything else — a signal, a panic — is ours.
-fn judge(binary: &Path, is_async: bool) -> Outcome {
+fn judge(binary: &Path, is_async: bool, runtime_negative: Option<&str>) -> Outcome {
+    if let Some(kind) = runtime_negative {
+        return match run_with_timeout(binary) {
+            Ok(output) if output.status.code() == Some(1) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let thrown = stderr
+                    .lines()
+                    .find_map(|line| line.strip_prefix("uncaught: "))
+                    .unwrap_or_default();
+                if thrown == kind || thrown.starts_with(&format!("{kind}:")) {
+                    Outcome::Ran
+                } else {
+                    Outcome::Failed(format!(
+                        "expected a {kind}, threw {}",
+                        thrown_reason(&stderr)
+                    ))
+                }
+            }
+            Ok(output) if output.status.success() => {
+                Outcome::Failed(format!("expected a {kind}, but nothing was thrown"))
+            }
+            _ => Outcome::Crashed,
+        };
+    }
     match run_with_timeout(binary) {
         Ok(output) if is_async => {
             let out = String::from_utf8_lossy(&output.stdout);
@@ -227,7 +269,15 @@ fn judge(binary: &Path, is_async: bool) -> Outcome {
 /// so its relative `import`s resolve to the sibling fixtures, and compiled with `build_modules`; the
 /// build artifacts (object, entry, binary) go under the work directory instead, so the checkout is left
 /// as it was but for the single temp entry, which is removed after.
-fn attempt_module(case: &Path, source: &str, is_async: bool, work: &Path, index: usize) -> Outcome {
+fn attempt_module(
+    case: &Path,
+    source: &str,
+    is_async: bool,
+    work: &Path,
+    index: usize,
+    load_negative: bool,
+    runtime_negative: Option<&str>,
+) -> Outcome {
     let Some(directory) = case.parent() else {
         return Outcome::Crashed;
     };
@@ -255,8 +305,15 @@ fn attempt_module(case: &Path, source: &str, is_async: bool, work: &Path, index:
         let runtime = runtime_archive()?;
         Some(
             match crisol::build::build_modules(&entry, &binary, &runtime) {
+                Err(
+                    crisol::build::BuildError::Parse { .. }
+                    | crisol::build::BuildError::Module { .. },
+                ) if load_negative => Outcome::Ran,
                 Err(error) => Outcome::Refused(stage_of(&error)),
-                Ok(()) => judge(&binary, is_async),
+                Ok(()) if load_negative => Outcome::Failed(
+                    "compiled, but the case is a negative parse or resolution test".to_owned(),
+                ),
+                Ok(()) => judge(&binary, is_async, runtime_negative),
             },
         )
     })()
@@ -396,8 +453,32 @@ fn the_suite_is_attempted_and_the_result_reported() {
         return;
     }
 
-    let mut cases = discover(&root);
+    // `CRISOL_TEST262_SCOPE=all` walks the whole of `test/` — `language`, `annexB`, `intl402` and
+    // `staging` as well as `built-ins` — which is the corpus a conformance number means.
+    let whole = std::env::var("CRISOL_TEST262_SCOPE").is_ok_and(|scope| scope == "all");
+    let mut cases = if whole {
+        discover_under(&root.join("test"))
+    } else {
+        discover(&root)
+    };
     assert!(!cases.is_empty(), "the suite root has no cases");
+    // `CRISOL_TEST262_SHARD=i/n` keeps every n-th case starting at i, so n CI jobs split the corpus
+    // between them with no case run twice and none skipped.
+    if let Some((index, count)) = std::env::var("CRISOL_TEST262_SHARD")
+        .ok()
+        .and_then(|shard| {
+            let (index, count) = shard.split_once('/')?;
+            Some((index.parse::<usize>().ok()?, count.parse::<usize>().ok()?))
+        })
+        .filter(|(index, count)| *count > 0 && index < count)
+    {
+        cases = cases
+            .into_iter()
+            .enumerate()
+            .filter(|(position, _)| position % count == index)
+            .map(|(_, case)| case)
+            .collect();
+    }
     // **A path filter narrows the run to one area.** Driving a single feature to zero — say the
     // RegExp property escapes — means running every case under that directory and nothing else, so
     // the signal is not diluted by a sample of the whole corpus. A substring match on the case path
@@ -437,10 +518,36 @@ fn the_suite_is_attempted_and_the_result_reported() {
     let mut examples: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let mut by_case: Vec<(PathBuf, String)> = Vec::new();
 
+    // `CRISOL_TEST262_RESULTS=<file>`: one tab-separated line per case — outcome, path, reason — so
+    // sharded runs can be added up and every case's fate read, not just the capped report.
+    let mut results = std::env::var("CRISOL_TEST262_RESULTS")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .and_then(|path| std::fs::File::create(path).ok())
+        .map(std::io::BufWriter::new);
+    let relative = |case: &Path| {
+        case.strip_prefix(root.join("test"))
+            .unwrap_or(case)
+            .display()
+            .to_string()
+    };
     for (index, case) in cases.iter().step_by(step).enumerate() {
         let Some(outcome) = attempt(&root, case, &work, index) else {
+            if let Some(results) = results.as_mut() {
+                let _ = writeln!(results, "UNREADABLE\t{}\t", relative(case));
+            }
             continue;
         };
+        if let Some(results) = results.as_mut() {
+            let (kind, reason) = match &outcome {
+                Outcome::Ran => ("PASS", String::new()),
+                Outcome::Failed(reason) => ("FAIL", reason.clone()),
+                Outcome::Crashed => ("CRASH", String::new()),
+                Outcome::Refused(reason) => ("REFUSED", reason.clone()),
+            };
+            let reason = reason.replace(['\t', '\n'], " ");
+            let _ = writeln!(results, "{kind}\t{}\t{reason}", relative(case));
+        }
         attempted += 1;
         match outcome {
             Outcome::Ran => {
@@ -542,10 +649,14 @@ fn the_suite_is_attempted_and_the_result_reported() {
         println!("crashed: {}", case.display());
     }
 
+    if let Some(results) = results.as_mut() {
+        let _ = results.flush();
+    }
     // **A case that built and then died is a bug here**, not a missing feature, and is the one
-    // outcome that must not be allowed to accumulate quietly.
+    // outcome that must not be allowed to accumulate quietly. A whole-corpus shard reports its
+    // crashes through the results file instead, so one crash does not hide the shard's numbers.
     assert!(
-        crashed.is_empty(),
+        whole || crashed.is_empty(),
         "{} case(s) compiled and then crashed",
         crashed.len()
     );
