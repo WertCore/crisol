@@ -11372,6 +11372,79 @@ fn iterators_have_their_helpers() {
     );
 }
 
+/// The rest of the iterator surface (D-412): `includes`/`join`/`chunks`/`windows`, the statics
+/// `concat`/`zip`/`zipKeyed`, `[Symbol.dispose]`, `next` read once, re-entrancy refused, argument
+/// failures closing the receiver, and the `Iterator.from` wrapper's own prototype.
+#[test]
+fn iterator_helpers_cover_the_full_surface() {
+    check(
+        "iterator-includes-and-join",
+        "function* g(n) { for (let i = 0; i < n; i++) yield i; } \
+         return [g(5).includes(3), g(5).includes(3, 4), g(3).includes(NaN), [NaN].values().includes(NaN), \
+                 g(4).join('-'), ['a', null, undefined, 1].values().join()].join();",
+        "true,false,false,true,0-1-2-3,a,,,1",
+    );
+    check(
+        "iterator-chunks-and-windows",
+        "function* g(n) { for (let i = 0; i < n; i++) yield i; } \
+         var s = function (it) { return it.toArray().map(function (a) { return '[' + a + ']'; }).join(''); }; \
+         return [s(g(7).chunks(3)), s(g(5).windows(3)), s(g(2).windows(3)), \
+                 s(g(2).windows(3, 'allow-partial'))].join(' ');",
+        "[0,1,2][3,4,5][6] [0,1,2][1,2,3][2,3,4]  [0,1]",
+    );
+    check(
+        "iterator-concat-zip-zipkeyed",
+        "var s = function (it) { return it.toArray().map(function (a) { return '[' + a + ']'; }).join(''); }; \
+         var k = Iterator.zipKeyed({ x: [1, 2], y: [3, 4, 5] }).toArray(); \
+         var strict; try { Iterator.zip([[1], [1, 2]], { mode: 'strict' }).toArray(); strict = 'no'; } \
+         catch (e) { strict = e.name; } \
+         return [Iterator.concat([1, 2], new Set([3])).toArray().join(), \
+                 s(Iterator.zip([[1, 2, 3], 'ab'.split('')])), \
+                 s(Iterator.zip([[1, 2, 3], ['a']], { mode: 'longest', padding: [0, 'z'] })), \
+                 k.map(function (o) { return o.x + ':' + o.y; }).join(), \
+                 Object.getPrototypeOf(k[0]) === null, strict].join(' ');",
+        "1,2,3 [1,a][2,b] [1,a][2,z][3,z] 1:3,2:4 true TypeError",
+    );
+    check(
+        "iterator-next-read-once-and-reentrancy",
+        "var reads = 0; \
+         var it = { get next() { reads++; var i = 0; return function () { return { done: i >= 3, value: i++ }; }; } }; \
+         var mapped = Iterator.prototype.map.call(it, function (x) { return x; }).toArray().join(); \
+         var h = [1, 2].values().map(function () { return h.next(); }); var running; \
+         try { h.next(); running = 'no'; } catch (e) { running = e.name; } \
+         return [mapped, reads, running].join(' ');",
+        "0,1,2 1 TypeError",
+    );
+    check(
+        "iterator-argument-failure-closes",
+        "var closed = 0; var it = { next: function () { return { done: true }; }, \
+                                    return: function () { closed++; return {}; } }; \
+         var names = []; \
+         [function () { Iterator.prototype.map.call(it, 1); }, \
+          function () { Iterator.prototype.take.call(it, -1); }, \
+          function () { Iterator.prototype.chunks.call(it, 0); }, \
+          function () { Iterator.prototype.includes.call(it, 0, 1.5); }].forEach(function (f) { \
+           try { f(); names.push('no'); } catch (e) { names.push(e.name); } }); \
+         return names.join() + ' ' + closed;",
+        "TypeError,RangeError,RangeError,TypeError 4",
+    );
+    check(
+        "iterator-dispose-from-wrapper-accessors",
+        "var returned = 0; var raw = { next: function () { return { done: false, value: 7 }; }, \
+                                       return: function () { returned++; return { done: true }; } }; \
+         var w = Iterator.from(raw); \
+         var proto = Object.getPrototypeOf(w); \
+         var helper = Object.getPrototypeOf([].values().map(function (x) { return x; })); \
+         w[Symbol.dispose](); \
+         var o = Object.create(Iterator.prototype); o.constructor = 1; \
+         var d = Object.getOwnPropertyDescriptor(Iterator.prototype, Symbol.toStringTag); \
+         return [w.next().value, returned, proto !== helper, \
+                 Object.getPrototypeOf(proto) === Iterator.prototype, Iterator.prototype.constructor === Iterator, \
+                 o.hasOwnProperty('constructor'), typeof d.set, Iterator.prototype[Symbol.dispose].name].join();",
+        "7,1,true,true,true,true,function,[Symbol.dispose]",
+    );
+}
+
 /// The async iterator helpers (D-309): a shared `%AsyncIterator.prototype%` that async generators
 /// inherit, carrying (so far) the eager `toArray`, which answers a promise for every yielded value.
 #[test]

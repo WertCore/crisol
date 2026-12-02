@@ -10646,3 +10646,34 @@ and a block's `this` are the class — after the class's inner name is bound (it
 so `static z = C.#x` hit the dead zone). The escape pass walks static fields and blocks one level deep, as instance
 initialisers already were (D-272). `super.x` inside a static element still reads the parent's prototype rather than
 the parent class, the same gap static methods have.
+## D-412
+
+**The rest of the iterator surface, `next` read once, and helpers that refuse re-entry.**
+
+Status: Accepted
+
+`built-ins/Iterator` hung or failed on half its cases. Three causes, all fixed here. *Missing methods:*
+`Iterator.prototype.includes`/`join`/`chunks`/`windows`, `Iterator.concat`/`zip`/`zipKeyed` and
+`%Iterator.prototype%[Symbol.dispose]` now exist, each following its specification steps — argument validation in
+order, a validation failure closing the receiver (`IteratorClose` with the error, which wins over anything `return`
+does), no coercion where the proposal forbids it (`includes`' `skippedElements`, the `chunks`/`windows` sizes,
+`windows`' `undersized`, `zip`'s `mode`). *`next` re-read each step:* every helper and eager method now runs
+`GetIteratorDirect` once and steps the cached function (`iterator_step_value`/`iterator_step_record`, a hidden
+`__ihNext` slot on a lazy helper), so a `next` getter that answers a fresh closure no longer loops forever.
+*Re-entrancy:* a helper's `__ihState` slot records the generator state (start / suspended / running / done); a
+`next` or `return` while it runs is a `TypeError` instead of unbounded recursion, and `return` before the first step
+closes the underlying iterators without resuming (none for `concat`), at a yield closes whatever the closure holds
+open (a `flatMap`'s inner first, then the outer), and is inert once done. `IteratorClose` comes in its two forms:
+`close_on_throw` saves the pending exception, runs `return` discarding everything, and rethrows; `close_normal`
+surfaces `return`'s throw and a non-object answer. `zip`'s open iterators are the non-`null` entries of an engine
+array, so `IteratorCloseAll` is a reverse walk; `zipKeyed` results are null-prototype objects over the own enumerable
+keys (proxy traps honoured). `chunks`/`windows` clear their source slot when it runs dry, so `return` at the final
+short chunk does not close an exhausted iterator; `windows` keeps a ring buffer and copies it per window.
+`Iterator.from` now wraps in a real `%WrapForValidIteratorPrototype%` (a new realm cell) whose `next`/`return`
+forward the wrapped iterator's results unchanged — retiring D-306's reuse of the helper prototype.
+`Iterator.prototype.constructor` and `[Symbol.toStringTag]` are the specification's get/set accessors whose setter is
+`SetterThatIgnoresPrototypeProperties` (retiring D-308's get-only deviation; `%Iterator%` is a second new realm cell
+so the getter ignores a reassigned global), `%IteratorHelperPrototype%[Symbol.toStringTag]` is the data property, and
+`Iterator.prototype` is non-writable. New natives are appended to `ITERATOR_PROTOTYPE_NATIVES` and
+`ITERATOR_STATIC_NATIVES`; every base is `.len()`-computed, so later tables shift consistently. Confirmed by acceptance
+(`iterator_helpers_cover_the_full_surface`) under GC stress, and by test262 `built-ins/Iterator`.

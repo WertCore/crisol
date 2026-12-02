@@ -1349,6 +1349,14 @@ thread_local! {
     /// holds the single `next`/`return` that step a `map`/`filter`/`take`/`drop`/`flatMap` chain.
     static ITERATOR_HELPER_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
+    /// `%WrapForValidIteratorPrototype%` (D-412) — the prototype of the wrapper `Iterator.from`
+    /// makes around a foreign iterator; inherits `%Iterator.prototype%` and forwards `next`/`return`.
+    static WRAP_FOR_VALID_ITERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
+    /// `%Iterator%` (D-412) — what `Iterator.prototype.constructor`'s getter answers, whatever the
+    /// global `Iterator` has been reassigned to.
+    static ITERATOR_CONSTRUCTOR: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
     /// `%RegExpStringIteratorPrototype%` (D-354) — the prototype of the lazy iterator
     /// `RegExp.prototype[Symbol.matchAll]` returns; inherits `%Iterator.prototype%` (so it is its
     /// own iterable and reaches the helpers) and carries the one `next` that drives `RegExpExec` a
@@ -1483,7 +1491,7 @@ type IntrinsicCell = std::thread::LocalKey<std::cell::Cell<Option<GcRef>>>;
 /// **The one list of what a realm is.** The collector roots each of these, and a realm's record
 /// is exactly their values: adding an intrinsic means adding it here, or a second realm would
 /// share it with the first and the collector would not see it.
-static REALM_CELLS: [&IntrinsicCell; 43] = [
+static REALM_CELLS: [&IntrinsicCell; 45] = [
     &ARRAY_PROTOTYPE,
     &GLOBALS,
     &FUNCTION_PROTOTYPE,
@@ -1505,6 +1513,8 @@ static REALM_CELLS: [&IntrinsicCell; 43] = [
     &ARRAY_ITERATOR_PROTOTYPE,
     &ITERATOR_PROTOTYPE,
     &ITERATOR_HELPER_PROTOTYPE,
+    &WRAP_FOR_VALID_ITERATOR_PROTOTYPE,
+    &ITERATOR_CONSTRUCTOR,
     &REGEXP_STRING_ITERATOR_PROTOTYPE,
     &MAP_ITERATOR_PROTOTYPE,
     &SET_ITERATOR_PROTOTYPE,
@@ -1533,7 +1543,7 @@ static REALM_CELLS: [&IntrinsicCell; 43] = [
 #[derive(Clone, Copy)]
 struct RealmRecord {
     /// [`REALM_CELLS`], in order.
-    cells: [Option<GcRef>; 43],
+    cells: [Option<GcRef>; 45],
     /// [`TYPED_ARRAY_PROTOTYPES`], in [`ELEMENT_KINDS`] order.
     typed: [Option<GcRef>; 11],
 }
@@ -1541,7 +1551,7 @@ struct RealmRecord {
 impl RealmRecord {
     /// A realm with nothing built yet.
     const EMPTY: Self = Self {
-        cells: [None; 43],
+        cells: [None; 45],
         typed: [None; 11],
     };
 
@@ -3294,23 +3304,46 @@ const ITERATOR_PROTOTYPE_NATIVES: &[(&str, Native)] = &[
     ("some", iterator_some),
     ("every", iterator_every),
     ("find", iterator_find),
+    ("includes", iterator_includes),
+    ("join", iterator_join),
+    ("chunks", iterator_chunks),
+    ("windows", iterator_windows),
 ];
 /// `%IteratorHelperPrototype%`'s `next`/`return` (D-305).
 const ITERATOR_HELPER_NATIVES: &[(&str, Native)] = &[
     ("next", iterator_helper_next),
     ("return", iterator_helper_return),
 ];
-/// The `Iterator` constructor's static (D-306) plus the two `[Symbol.toStringTag]` getters the
-/// prototypes carry (D-308) — one dispatch bucket, appended last so no earlier index moves.
+/// The `Iterator` constructor's statics (D-306, D-412), the accessors `%Iterator.prototype%`
+/// carries (D-308, D-412), and `%WrapForValidIteratorPrototype%`'s methods — one dispatch bucket,
+/// appended last so no earlier index moves; addressed by the `ITERATOR_*` indices below.
 const ITERATOR_STATIC_NATIVES: &[(&str, Native)] = &[
     ("from", iterator_from),
     ("get [Symbol.toStringTag]", iterator_tag_getter),
-    ("get [Symbol.toStringTag]", iterator_helper_tag_getter),
+    ("set [Symbol.toStringTag]", iterator_tag_setter),
+    ("get constructor", iterator_constructor_getter),
+    ("set constructor", iterator_constructor_setter),
+    ("next", wrap_iterator_next),
+    ("return", wrap_iterator_return),
+    ("concat", iterator_concat),
+    ("zip", iterator_zip),
+    ("zipKeyed", iterator_zip_keyed),
+    ("[Symbol.dispose]", iterator_dispose),
 ];
 /// Index of [`iterator_tag_getter`] within [`ITERATOR_STATIC_NATIVES`].
 const ITERATOR_TAG_GETTER: usize = 1;
-/// Index of [`iterator_helper_tag_getter`] within [`ITERATOR_STATIC_NATIVES`].
-const ITERATOR_HELPER_TAG_GETTER: usize = 2;
+/// Index of [`iterator_tag_setter`] within [`ITERATOR_STATIC_NATIVES`].
+const ITERATOR_TAG_SETTER: usize = 2;
+/// Index of [`iterator_constructor_getter`] within [`ITERATOR_STATIC_NATIVES`].
+const ITERATOR_CONSTRUCTOR_GETTER: usize = 3;
+/// Index of [`iterator_constructor_setter`] within [`ITERATOR_STATIC_NATIVES`].
+const ITERATOR_CONSTRUCTOR_SETTER: usize = 4;
+/// Index of [`wrap_iterator_next`] within [`ITERATOR_STATIC_NATIVES`]; `return` follows it.
+const ITERATOR_WRAP_NEXT: usize = 5;
+/// Index of [`iterator_concat`] within [`ITERATOR_STATIC_NATIVES`]; `zip` and `zipKeyed` follow.
+const ITERATOR_CONCAT: usize = 7;
+/// Index of [`iterator_dispose`] within [`ITERATOR_STATIC_NATIVES`].
+const ITERATOR_DISPOSE: usize = 10;
 /// `%AsyncIterator.prototype%`'s helper methods (D-309) — only the eager `toArray` so far.
 const ASYNC_ITERATOR_NATIVES: &[(&str, Native)] = &[
     ("toArray", async_iterator_to_array),
@@ -9045,6 +9078,15 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Iterator.prototype", "some", 1),
     ("Iterator.prototype", "every", 1),
     ("Iterator.prototype", "find", 1),
+    ("Iterator.prototype", "includes", 1),
+    ("Iterator.prototype", "join", 1),
+    ("Iterator.prototype", "chunks", 1),
+    ("Iterator.prototype", "windows", 1),
+    ("Iterator", "concat", 0),
+    ("Iterator", "zip", 1),
+    ("Iterator", "zipKeyed", 1),
+    ("Wrap For Valid Iterator", "next", 0),
+    ("Wrap For Valid Iterator", "return", 0),
     ("Iterator Helper", "next", 0),
     ("Iterator Helper", "return", 0),
     ("global", "AsyncIterator", 0),
@@ -22845,6 +22887,9 @@ impl Runtime {
                 NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len() + ITERATOR_SELF;
             let iterator_self = self.native_function(self_index);
             self.define_keyed(iterator_prototype.handle(), &key, iterator_self.to_value());
+            self.define_named(iterator_self, "length", Value::number(0.0));
+            let text = self.string("[Symbol.iterator]");
+            self.define_named(iterator_self, "name", text);
 
             // `%IteratorHelperPrototype%` inherits from `%Iterator.prototype%` and holds the one
             // `next`/`return` that step every lazy helper.
@@ -22863,8 +22908,9 @@ impl Runtime {
                 );
             }
 
-            // `[Symbol.toStringTag]` getters so `Object.prototype.toString.call(...)` names an
-            // iterator `"[object Iterator]"` and a helper `"[object Iterator Helper]"` (D-308).
+            // `%Iterator.prototype%[Symbol.toStringTag]` is a get/set accessor whose setter ignores
+            // prototype properties (D-308, D-412); `%IteratorHelperPrototype%`'s is the data
+            // property `"Iterator Helper"`, defined with the other tags below.
             let tag = {
                 let named = PropertyKey::new("toStringTag");
                 self.heap
@@ -22880,11 +22926,54 @@ impl Runtime {
                     }
                 });
                 let tag_key = PropertyKey::symbol(tag, "Symbol.toStringTag");
-                let base = iterator_static_natives_base();
-                let iterator_tag = self.native_function(base + ITERATOR_TAG_GETTER);
-                self.install_accessor_keyed(iterator_prototype.handle(), &tag_key, iterator_tag);
-                let helper_tag = self.native_function(base + ITERATOR_HELPER_TAG_GETTER);
-                self.install_accessor_keyed(helper_prototype.handle(), &tag_key, helper_tag);
+                self.install_named_accessor_pair(
+                    iterator_prototype.handle(),
+                    &tag_key,
+                    iterator_static_natives_base() + ITERATOR_TAG_GETTER,
+                    iterator_static_natives_base() + ITERATOR_TAG_SETTER,
+                    "[Symbol.toStringTag]",
+                );
+            }
+
+            // `%Iterator.prototype%[Symbol.dispose]` calls `this.return()` (D-412).
+            let dispose = {
+                let named = PropertyKey::new("dispose");
+                self.heap
+                    .shape_of(symbol)
+                    .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
+                    .and_then(|slot| self.heap.get(symbol, slot.index()))
+                    .and_then(|value| value.as_address())
+            };
+            if let Some(dispose) = dispose {
+                KEY_SYMBOLS.with(|symbols| {
+                    if let Ok(mut entries) = symbols.try_borrow_mut() {
+                        entries.insert(Value::symbol(dispose).to_bits());
+                    }
+                });
+                let key = PropertyKey::symbol(dispose, "Symbol.dispose");
+                let function =
+                    self.native_function(iterator_static_natives_base() + ITERATOR_DISPOSE);
+                self.define_keyed(iterator_prototype.handle(), &key, function.to_value());
+                self.define_named(function, "length", Value::number(0.0));
+                let text = self.string("[Symbol.dispose]");
+                self.define_named(function, "name", text);
+            }
+
+            // `%WrapForValidIteratorPrototype%` — what `Iterator.from` wraps a foreign iterator in:
+            // it inherits `%Iterator.prototype%` and forwards `next`/`return` (D-412).
+            let wrap_prototype = scope.alloc(shape, 0);
+            WRAP_FOR_VALID_ITERATOR_PROTOTYPE.with(|cell| cell.set(Some(wrap_prototype.handle())));
+            self.heap
+                .set_prototype(wrap_prototype.handle(), Some(iterator_prototype.handle()));
+            for (offset, name) in ["next", "return"].into_iter().enumerate() {
+                let method = self
+                    .native_function(iterator_static_natives_base() + ITERATOR_WRAP_NEXT + offset);
+                self.define_method(
+                    wrap_prototype.handle(),
+                    "Wrap For Valid Iterator",
+                    name,
+                    method.to_value(),
+                );
             }
 
             // **Reparent the built-in iterator prototypes onto `%Iterator.prototype%`** — where the
@@ -22904,19 +22993,29 @@ impl Runtime {
             if let Some(globals) = GLOBALS.with(std::cell::Cell::get)
                 && let Some(constructor) = self.global_object(globals, "Iterator")
             {
-                self.define_hidden(
+                self.define_internal(
                     constructor,
                     "prototype",
                     iterator_prototype.handle().to_value(),
                 );
-                self.define_linking(
+                ITERATOR_CONSTRUCTOR.with(|cell| cell.set(Some(constructor)));
+                // `constructor` is a get/set accessor like the tag (D-412).
+                self.install_named_accessor_pair(
                     iterator_prototype.handle(),
+                    &PropertyKey::new("constructor"),
+                    iterator_static_natives_base() + ITERATOR_CONSTRUCTOR_GETTER,
+                    iterator_static_natives_base() + ITERATOR_CONSTRUCTOR_SETTER,
                     "constructor",
-                    constructor.to_value(),
                 );
-                // `Iterator.from` — a static on the constructor (D-306).
+                // `Iterator.from` — a static on the constructor (D-306) — and `concat`/`zip`/
+                // `zipKeyed` (D-412).
                 let from = self.native_function(iterator_static_natives_base());
                 self.define_method(constructor, "Iterator", "from", from.to_value());
+                for (offset, name) in ["concat", "zip", "zipKeyed"].into_iter().enumerate() {
+                    let method = self
+                        .native_function(iterator_static_natives_base() + ITERATOR_CONCAT + offset);
+                    self.define_method(constructor, "Iterator", name, method.to_value());
+                }
             }
 
             // **`%RegExpStringIteratorPrototype%` (D-354).** The prototype of the iterator
@@ -23266,10 +23365,11 @@ impl Runtime {
                 .chain(promise_prototype.map(|prototype| (prototype, "Promise")))
                 // `%Iterator.prototype%[@@toStringTag]` is "Iterator", so an iterator whose own
                 // prototype's tag was removed still reads `[object Iterator]`.
+                // `%Iterator.prototype%`'s tag is an accessor (D-412); a helper's is data.
                 .chain(
-                    ITERATOR_PROTOTYPE
+                    ITERATOR_HELPER_PROTOTYPE
                         .with(std::cell::Cell::get)
-                        .map(|prototype| (prototype, "Iterator")),
+                        .map(|prototype| (prototype, "Iterator Helper")),
                 )
                 // Each built-in iterator prototype names itself, so the `"Iterator"` inherited above
                 // shows only once an own tag is deleted.
@@ -24921,6 +25021,31 @@ impl Runtime {
         setter: Option<GcRef>,
     ) {
         self.install_accessor_pair_keyed(object, &PropertyKey::new(name), getter, setter);
+    }
+
+    /// An accessor whose getter and setter are the natives at `getter` and `setter`, named
+    /// `get <name>`/`set <name>` with lengths 0 and 1 (D-412). The getter is rooted while the
+    /// setter is made, since `native_function` hands back an unrooted handle.
+    fn install_named_accessor_pair(
+        &self,
+        object: GcRef,
+        key: &PropertyKey,
+        getter: usize,
+        setter: usize,
+        name: &str,
+    ) {
+        let scope = self.heap.scope();
+        let getter = self.native_function(getter);
+        let _getter = scope.root(getter);
+        let setter = self.native_function(setter);
+        let _setter = scope.root(setter);
+        self.install_accessor_pair_keyed(object, key, getter, Some(setter));
+        self.define_named(getter, "length", Value::number(0.0));
+        let text = self.string(&format!("get {name}"));
+        self.define_named(getter, "name", text);
+        self.define_named(setter, "length", Value::number(1.0));
+        let text = self.string(&format!("set {name}"));
+        self.define_named(setter, "name", text);
     }
 
     /// [`Runtime::install_accessor_pair`] for a key that may be a symbol.
@@ -32792,15 +32917,16 @@ fn drain_iterator(iterator: u64) -> u64 {
     })
 }
 
-// ============================== Iterator helpers (D-305) ==============================
+// ============================== Iterator helpers (D-305, D-412) ==============================
 //
 // The ES2025 `Iterator` object: a shared `%Iterator.prototype%` carrying the helper methods, which
 // every built-in iterator prototype (array iterator, generator) inherits from — so `[].values()`,
-// a generator, and a helper's own result all answer `map`/`filter`/`take`/`drop`/`flatMap`
-// (lazy) and `reduce`/`toArray`/`forEach`/`some`/`every`/`find` (eager). The lazy helpers return
-// an object inheriting `%IteratorHelperPrototype%`, whose single `next` steps a chain recorded in
-// the object's own non-enumerable slots — state the collector sees because it lives in properties.
-// `Iterator.from` and the async helpers are not implemented yet.
+// a generator, and a helper's own result all answer `map`/`filter`/`take`/`drop`/`flatMap`/
+// `chunks`/`windows` (lazy) and `reduce`/`toArray`/`forEach`/`some`/`every`/`find`/`includes`/`join`
+// (eager). The lazy helpers — and `Iterator.concat`/`zip`/`zipKeyed` — return an object inheriting
+// `%IteratorHelperPrototype%`, whose single `next`/`return` step a closure recorded in the object's
+// own non-enumerable slots — state the collector sees because it lives in properties. Every method
+// reads the receiver's `next` once (`GetIteratorDirect`) and steps that cached function (D-412).
 
 /// A lazy helper's kind, stored on the helper as a number but dispatched as a small integer tag.
 const IH_MAP: u8 = 0;
@@ -32808,23 +32934,55 @@ const IH_FILTER: u8 = 1;
 const IH_TAKE: u8 = 2;
 const IH_DROP: u8 = 3;
 const IH_FLATMAP: u8 = 4;
-/// A passthrough wrapper — `Iterator.from` over a foreign iterator yields its values unchanged (D-306).
+/// `Iterator.from`'s wrapper over a foreign iterator — `%WrapForValidIteratorPrototype%` (D-306,
+/// D-412): its `next`/`return` forward to the wrapped iterator's.
 const IH_WRAP: u8 = 5;
+/// `chunks(size)` — arrays of `size` values, the last possibly short (D-412).
+const IH_CHUNKS: u8 = 6;
+/// `windows(size, undersized)` — sliding arrays of `size` values (D-412).
+const IH_WINDOWS: u8 = 7;
+/// `Iterator.concat(...items)` — each iterable's values in turn (D-412).
+const IH_CONCAT: u8 = 8;
+/// `Iterator.zip`/`zipKeyed` — one result per step across several iterators (D-412).
+const IH_ZIP: u8 = 9;
 
 /// Which transform a helper applies.
 const IH_KIND: &str = "__ihKind";
-/// The iterator a helper pulls from.
+/// The iterator a helper pulls from (`concat`: the current inner one; `zip`: the array of open
+/// iterators, `null` where one finished). `undefined` once a `chunks`/`windows` source ran dry.
 const IH_SOURCE: &str = "__ihSource";
-/// The callback a `map`/`filter`/`flatMap` helper runs (`undefined` for `take`/`drop`).
+/// The source's `next`, read once when the helper was made (`zip`: an array of them).
+const IH_NEXT: &str = "__ihNext";
+/// The callback a `map`/`filter`/`flatMap` helper runs; `windows`' allow-partial flag; `concat`'s
+/// `[method, iterable, …]` list; `zip`'s padding array.
 const IH_FUNC: &str = "__ihFunc";
-/// The remaining count for `take`, or the still-to-skip count for `drop`.
+/// The remaining count for `take`/`drop`, the size for `chunks`/`windows`, the mode for `zip`.
 const IH_LIMIT: &str = "__ihLimit";
-/// The zero-based index handed to the callback.
+/// The zero-based index handed to the callback (`windows`: the ring buffer's head; `concat`: the
+/// next iterable to open).
 const IH_COUNTER: &str = "__ihCounter";
 /// A `flatMap` helper's current inner iterator, or `undefined` between inners.
 const IH_INNER: &str = "__ihInner";
-/// Set once a helper is exhausted or closed, so a later `next` is inert.
-const IH_DONE: &str = "__ihDone";
+/// The inner iterator's `next`.
+const IH_INNER_NEXT: &str = "__ihInnerNext";
+/// The generator state: one of the `HS_*` numbers.
+const IH_STATE: &str = "__ihState";
+/// `windows`' ring buffer; `zipKeyed`'s keys.
+const IH_BUFFER: &str = "__ihBuffer";
+
+/// Not started: `return` closes the underlying iterators without resuming.
+const HS_START: f64 = 0.0;
+/// Suspended at a yield.
+const HS_YIELD: f64 = 1.0;
+/// Inside `next`/`return` — a re-entrant call is a `TypeError`.
+const HS_RUNNING: f64 = 2.0;
+/// Finished: every later `next` is `{ done: true }`.
+const HS_DONE: f64 = 3.0;
+
+/// `zip`'s modes, in [`IH_LIMIT`].
+const ZIP_SHORTEST: f64 = 0.0;
+const ZIP_LONGEST: f64 = 1.0;
+const ZIP_STRICT: f64 = 2.0;
 
 /// One step of the iterator protocol: calls `iterator.next()` and reads the result (D-305).
 ///
@@ -32839,7 +32997,7 @@ fn iterator_step(iterator: u64) -> Result<Option<u64>, u64> {
     if Value::from_bits(outcome).is_exception() {
         return Err(outcome);
     }
-    if handle_of(outcome).is_none() {
+    if !is_object(outcome) {
         return Err(raise("an iterator step must be an object", "TypeError"));
     }
     let done = with_rooted(&[iterator, outcome], || property_of(outcome, "done"));
@@ -32867,9 +33025,187 @@ fn iterator_close(iterator: u64) -> Option<u64> {
     Value::from_bits(outcome).is_exception().then_some(outcome)
 }
 
+/// Whether `bits` is an object — not a string, symbol or BigInt, which also live on the heap.
+fn is_object(bits: u64) -> bool {
+    Value::from_bits(bits).kind() == crisol_value::Kind::Object
+}
+
+/// `GetIteratorDirect` — reads `iterator.next` **once**; every later step calls the cached
+/// function, so a `next` getter runs a single time however long the iteration (D-412).
+fn iterator_next_method(iterator: u64) -> Result<u64, u64> {
+    let next = with_rooted(&[iterator], || property_of(iterator, "next"));
+    if Value::from_bits(next).is_exception() {
+        return Err(next);
+    }
+    Ok(next)
+}
+
+/// `IteratorStep` with a cached `next`: the result object while not done, `Ok(None)` once done.
+/// The `value` is not read — `drop` and `zip`'s strict check skip it (D-412).
+fn iterator_step_record(iterator: u64, next: u64) -> Result<Option<u64>, u64> {
+    if !is_callable(next) {
+        return Err(raise("an iterator's `next` is not a function", "TypeError"));
+    }
+    let outcome = with_rooted(&[iterator, next], || call_value(next, iterator, &[]));
+    if Value::from_bits(outcome).is_exception() {
+        return Err(outcome);
+    }
+    if !is_object(outcome) {
+        return Err(raise("an iterator step must be an object", "TypeError"));
+    }
+    let done = with_rooted(&[outcome], || property_of(outcome, "done"));
+    if Value::from_bits(done).is_exception() {
+        return Err(done);
+    }
+    if is_truthy(Value::from_bits(done)) {
+        return Ok(None);
+    }
+    Ok(Some(outcome))
+}
+
+/// `IteratorStepValue` with a cached `next` (D-412): `Ok(None)` is exhaustion, `Err` a throw.
+fn iterator_step_value(iterator: u64, next: u64) -> Result<Option<u64>, u64> {
+    let Some(outcome) = iterator_step_record(iterator, next)? else {
+        return Ok(None);
+    };
+    let value = with_rooted(&[outcome], || property_of(outcome, "value"));
+    if Value::from_bits(value).is_exception() {
+        return Err(value);
+    }
+    Ok(Some(value))
+}
+
+/// Calls `iterator.return()` if there is one, discarding whatever it does — the body of
+/// `IteratorClose` under a throw completion, where the original throw wins.
+fn close_silently(iterator: u64) {
+    with_rooted(&[iterator], || {
+        let method = property_of(iterator, "return");
+        if Value::from_bits(method).is_exception() {
+            let _ = crisol_pending_exception();
+        } else if is_callable(method) {
+            let outcome = with_rooted(&[method], || call_value(method, iterator, &[]));
+            if Value::from_bits(outcome).is_exception() {
+                let _ = crisol_pending_exception();
+            }
+        }
+    });
+}
+
+/// `IteratorClose(iterator, throwCompletion)` for the throw just raised: runs `return`, ignores
+/// anything it does, and re-raises the original reason (D-412).
+fn close_on_throw(iterator: u64) -> u64 {
+    let reason = crisol_pending_exception();
+    with_rooted(&[reason], || close_silently(iterator));
+    crisol_throw(reason)
+}
+
+/// Raises a `kind` error and closes `iterator` for it — an argument-validation failure, which
+/// the specification answers with `IteratorClose(iterated, error)` (D-412).
+fn reject_and_close(iterator: u64, message: &str, kind: &str) -> u64 {
+    let _ = raise(message, kind);
+    close_on_throw(iterator)
+}
+
+/// `IteratorClose(iterator, normalCompletion)`: `return`'s lookup, call and a non-object answer
+/// are all errors here, which the caller surfaces (D-412).
+fn close_normal(iterator: u64) -> Option<u64> {
+    with_rooted(&[iterator], || {
+        let method = property_of(iterator, "return");
+        if Value::from_bits(method).is_exception() {
+            return Some(method);
+        }
+        if Value::from_bits(method).is_nullish() {
+            return None;
+        }
+        if !is_callable(method) {
+            return Some(raise(
+                "an iterator's `return` is not a function",
+                "TypeError",
+            ));
+        }
+        let outcome = with_rooted(&[method], || call_value(method, iterator, &[]));
+        if Value::from_bits(outcome).is_exception() {
+            return Some(outcome);
+        }
+        if !is_object(outcome) {
+            return Some(raise(
+                "an iterator's `return` must answer an object",
+                "TypeError",
+            ));
+        }
+        None
+    })
+}
+
+/// The iterators held in an engine-made array, in order (`null` marks one already closed).
+fn iterator_list(list: u64) -> Vec<u64> {
+    handle_of(list)
+        .and_then(|handle| {
+            with_runtime(|runtime| {
+                runtime.heap.with_elements(handle, |elements| {
+                    elements.iter().map(|value| value.to_bits()).collect()
+                })
+            })
+        })
+        .unwrap_or_default()
+}
+
+/// One element of an engine-made array, `undefined` past its end.
+fn list_element(list: u64, index: usize) -> u64 {
+    handle_of(list)
+        .and_then(|handle| with_runtime(|runtime| runtime.heap.element(handle, index)))
+        .map_or(Value::UNDEFINED.to_bits(), Value::to_bits)
+}
+
+/// Writes one element of an engine-made array.
+fn set_list_element(list: u64, index: usize, value: u64) {
+    if let Some(handle) = handle_of(list) {
+        with_runtime(|runtime| {
+            runtime
+                .heap
+                .set_element(handle, index, Value::from_bits(value))
+        });
+    }
+}
+
+/// `IteratorCloseAll(iters, throwCompletion)` over the first `below` entries of `list`, in reverse,
+/// then `extra` (when an object) — for the throw just raised, which is re-raised (D-412).
+fn close_all_on_throw(list: u64, below: usize, extra: u64) -> u64 {
+    let reason = crisol_pending_exception();
+    with_rooted(&[reason, list, extra], || {
+        let iterators = iterator_list(list);
+        for iterator in iterators.iter().take(below).rev() {
+            if is_object(*iterator) {
+                close_silently(*iterator);
+            }
+        }
+        if is_object(extra) {
+            close_silently(extra);
+        }
+    });
+    crisol_throw(reason)
+}
+
+/// `IteratorCloseAll(iters, normalCompletion)`: closes every open iterator in `list` in reverse;
+/// the first failure becomes a throw the remaining closes cannot replace (D-412).
+fn close_all_normal(list: u64) -> Option<u64> {
+    with_rooted(&[list], || {
+        let iterators = iterator_list(list);
+        for (index, iterator) in iterators.iter().enumerate().rev() {
+            if !is_object(*iterator) {
+                continue;
+            }
+            if close_normal(*iterator).is_some() {
+                return Some(close_all_on_throw(list, index, Value::UNDEFINED.to_bits()));
+            }
+        }
+        None
+    })
+}
+
 /// Whether `this_value` can be the receiver of an iterator-helper method: it must be an object.
 fn require_iterator_receiver(this_value: u64, method: &str) -> Option<u64> {
-    if handle_of(this_value).is_none() {
+    if !is_object(this_value) {
         return Some(raise(
             &format!("Iterator.prototype.{method} requires an object receiver"),
             "TypeError",
@@ -32878,11 +33214,93 @@ fn require_iterator_receiver(this_value: u64, method: &str) -> Option<u64> {
     None
 }
 
+/// Steps 1–5 shared by every helper taking a callback: an object receiver, a callable callback
+/// (else the receiver is closed with the `TypeError`), then `GetIteratorDirect` (D-412).
+fn receiver_with_callback(this_value: u64, callback: u64, method: &str) -> Result<u64, u64> {
+    if let Some(thrown) = require_iterator_receiver(this_value, method) {
+        return Err(thrown);
+    }
+    if !is_callable(callback) {
+        return Err(reject_and_close(
+            this_value,
+            &format!("Iterator.prototype.{method} needs a function"),
+            "TypeError",
+        ));
+    }
+    with_rooted(&[this_value, callback], || iterator_next_method(this_value))
+}
+
+/// One of a helper's own hidden slots, `undefined` when absent.
+fn helper_slot(helper: u64, name: &str) -> u64 {
+    own_property(helper, name).map_or(Value::UNDEFINED.to_bits(), |(_, value)| value.to_bits())
+}
+
+/// A numeric helper slot.
+fn helper_number(helper: u64, name: &str) -> f64 {
+    Value::from_bits(helper_slot(helper, name))
+        .as_number()
+        .unwrap_or(0.0)
+}
+
 /// Sets one of a helper's non-enumerable state slots, overwriting in place.
 fn set_helper_slot(helper: u64, name: &str, value: u64) {
-    if let Some(handle) = handle_of(helper) {
+    let Some(handle) = handle_of(helper) else {
+        return;
+    };
+    if let Some((index, _)) = own_property(helper, name) {
+        with_runtime(|runtime| runtime.heap.set(handle, index, Value::from_bits(value)));
+    } else {
         with_runtime(|runtime| runtime.define_hidden(handle, name, Value::from_bits(value)));
     }
+}
+
+/// A helper's kind, when `object` is one this engine made — the brand check standing in for
+/// `RequireInternalSlot` (D-412).
+fn helper_kind(object: u64) -> Option<u8> {
+    let (_, kind) = own_property(object, IH_KIND)?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the kind is a small tag this engine wrote"
+    )]
+    kind.as_number().map(|kind| kind as u8)
+}
+
+/// Builds a lazy iterator-helper object: an object inheriting `%IteratorHelperPrototype%` (or
+/// `%WrapForValidIteratorPrototype%` for [`IH_WRAP`]) whose non-enumerable slots record the
+/// closure its `next` will step.
+fn make_iterator_helper(kind: u8, source: u64, next: u64, func: u64, limit: f64) -> u64 {
+    with_rooted(&[source, next, func], || {
+        let helper = crisol_create_object();
+        with_rooted(&[helper], || {
+            if let Some(handle) = handle_of(helper) {
+                with_runtime(|runtime| {
+                    let prototype = if kind == IH_WRAP {
+                        WRAP_FOR_VALID_ITERATOR_PROTOTYPE.with(std::cell::Cell::get)
+                    } else {
+                        ITERATOR_HELPER_PROTOTYPE.with(std::cell::Cell::get)
+                    };
+                    if let Some(prototype) = prototype {
+                        runtime.heap.set_prototype(handle, Some(prototype));
+                    }
+                    runtime.define_hidden(handle, IH_KIND, Value::number(f64::from(kind)));
+                    runtime.define_hidden(handle, IH_SOURCE, Value::from_bits(source));
+                    runtime.define_hidden(handle, IH_NEXT, Value::from_bits(next));
+                    if kind == IH_WRAP {
+                        return;
+                    }
+                    runtime.define_hidden(handle, IH_STATE, Value::number(HS_START));
+                    runtime.define_hidden(handle, IH_FUNC, Value::from_bits(func));
+                    runtime.define_hidden(handle, IH_LIMIT, Value::number(limit));
+                    runtime.define_hidden(handle, IH_COUNTER, Value::number(0.0));
+                    runtime.define_hidden(handle, IH_INNER, Value::UNDEFINED);
+                    runtime.define_hidden(handle, IH_INNER_NEXT, Value::UNDEFINED);
+                    runtime.define_hidden(handle, IH_BUFFER, Value::UNDEFINED);
+                });
+            }
+            helper
+        })
+    })
 }
 
 /// `Iterator.prototype.toArray` — drains the iterator into an array (D-305).
@@ -32896,20 +33314,22 @@ extern "C" fn iterator_to_array(
     if let Some(thrown) = require_iterator_receiver(this_value, "toArray") {
         return thrown;
     }
-    with_rooted(&[this_value], || {
+    let next = match iterator_next_method(this_value) {
+        Ok(next) => next,
+        Err(thrown) => return thrown,
+    };
+    with_rooted(&[this_value, next], || {
         with_new_array(0, |array| {
             let mut count = 0usize;
             loop {
-                match with_rooted(&[this_value], || iterator_step(this_value)) {
+                match iterator_step_value(this_value, next) {
                     Err(thrown) => return thrown,
                     Ok(None) => break,
                     Ok(Some(value)) => {
-                        with_rooted(&[this_value, value], || {
-                            with_runtime(|runtime| {
-                                runtime
-                                    .heap
-                                    .set_element(array, count, Value::from_bits(value));
-                            });
+                        with_runtime(|runtime| {
+                            runtime
+                                .heap
+                                .set_element(array, count, Value::from_bits(value));
                         });
                         count += 1;
                     }
@@ -32928,28 +33348,25 @@ extern "C" fn iterator_for_each(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_iterator_receiver(this_value, "forEach") {
-        return thrown;
-    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let callback = unsafe { argument(argc, argv, 0) };
-    if !is_callable(callback) {
-        return raise("Iterator.prototype.forEach needs a function", "TypeError");
-    }
-    with_rooted(&[this_value, callback], || {
+    let next = match receiver_with_callback(this_value, callback, "forEach") {
+        Ok(next) => next,
+        Err(thrown) => return thrown,
+    };
+    with_rooted(&[this_value, callback, next], || {
         let mut index = 0usize;
         loop {
-            match with_rooted(&[this_value, callback], || iterator_step(this_value)) {
+            match iterator_step_value(this_value, next) {
                 Err(thrown) => return thrown,
                 Ok(None) => return Value::UNDEFINED.to_bits(),
                 Ok(Some(value)) => {
                     let args = [value, index_value(index)];
-                    let outcome = with_rooted(&[this_value, callback, value], || {
+                    let outcome = with_rooted(&[value], || {
                         call_value(callback, Value::UNDEFINED.to_bits(), &args)
                     });
                     if Value::from_bits(outcome).is_exception() {
-                        iterator_close(this_value);
-                        return outcome;
+                        return close_on_throw(this_value);
                     }
                     index += 1;
                 }
@@ -32966,22 +33383,22 @@ extern "C" fn iterator_reduce(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_iterator_receiver(this_value, "reduce") {
-        return thrown;
-    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let reducer = unsafe { argument(argc, argv, 0) };
-    if !is_callable(reducer) {
-        return raise("Iterator.prototype.reduce needs a function", "TypeError");
-    }
     let has_initial = argc >= 2;
     // SAFETY: as above.
     let initial = unsafe { argument(argc, argv, 1) };
-    with_rooted(&[this_value, reducer, initial], || {
+    let next = match with_rooted(&[initial], || {
+        receiver_with_callback(this_value, reducer, "reduce")
+    }) {
+        Ok(next) => next,
+        Err(thrown) => return thrown,
+    };
+    with_rooted(&[this_value, reducer, initial, next], || {
         let mut accumulator = initial;
         let mut index = 0usize;
         if !has_initial {
-            match with_rooted(&[this_value, reducer], || iterator_step(this_value)) {
+            match iterator_step_value(this_value, next) {
                 Err(thrown) => return thrown,
                 Ok(None) => {
                     return raise(
@@ -32996,19 +33413,16 @@ extern "C" fn iterator_reduce(
             }
         }
         loop {
-            match with_rooted(&[this_value, reducer, accumulator], || {
-                iterator_step(this_value)
-            }) {
+            match with_rooted(&[accumulator], || iterator_step_value(this_value, next)) {
                 Err(thrown) => return thrown,
                 Ok(None) => return accumulator,
                 Ok(Some(value)) => {
                     let args = [accumulator, value, index_value(index)];
-                    let outcome = with_rooted(&[this_value, reducer, accumulator, value], || {
+                    let outcome = with_rooted(&[accumulator, value], || {
                         call_value(reducer, Value::UNDEFINED.to_bits(), &args)
                     });
                     if Value::from_bits(outcome).is_exception() {
-                        iterator_close(this_value);
-                        return outcome;
+                        return close_on_throw(this_value);
                     }
                     accumulator = outcome;
                     index += 1;
@@ -33030,36 +33444,29 @@ fn iterator_search(
     on_hit: impl Fn(u64) -> u64,
     exhausted: u64,
 ) -> u64 {
-    if let Some(thrown) = require_iterator_receiver(this_value, method) {
-        return thrown;
-    }
-    if !is_callable(predicate) {
-        return raise(
-            &format!("Iterator.prototype.{method} needs a function"),
-            "TypeError",
-        );
-    }
-    with_rooted(&[this_value, predicate], || {
+    let next = match receiver_with_callback(this_value, predicate, method) {
+        Ok(next) => next,
+        Err(thrown) => return thrown,
+    };
+    with_rooted(&[this_value, predicate, next], || {
         let mut index = 0usize;
         loop {
-            match with_rooted(&[this_value, predicate], || iterator_step(this_value)) {
+            match iterator_step_value(this_value, next) {
                 Err(thrown) => return thrown,
                 Ok(None) => return exhausted,
                 Ok(Some(value)) => {
                     let args = [value, index_value(index)];
-                    let verdict = with_rooted(&[this_value, predicate, value], || {
+                    let verdict = with_rooted(&[value], || {
                         call_value(predicate, Value::UNDEFINED.to_bits(), &args)
                     });
                     if Value::from_bits(verdict).is_exception() {
-                        iterator_close(this_value);
-                        return verdict;
+                        return close_on_throw(this_value);
                     }
                     if is_truthy(Value::from_bits(verdict)) == want {
                         let answer = on_hit(value);
-                        if let Some(thrown) = iterator_close(this_value) {
-                            return thrown;
-                        }
-                        return answer;
+                        return with_rooted(&[answer], || {
+                            close_normal(this_value).unwrap_or(answer)
+                        });
                     }
                     index += 1;
                 }
@@ -33128,27 +33535,128 @@ extern "C" fn iterator_find(
     )
 }
 
-/// Builds a lazy iterator-helper object: an object inheriting `%IteratorHelperPrototype%` whose
-/// non-enumerable slots record the chain its `next` will step.
-fn make_iterator_helper(source: u64, kind: u8, func: u64, limit: f64) -> u64 {
-    with_rooted(&[source, func], || {
-        let helper = crisol_create_object();
-        with_rooted(&[helper, source, func], || {
-            if let Some(handle) = handle_of(helper) {
-                with_runtime(|runtime| {
-                    if let Some(prototype) = ITERATOR_HELPER_PROTOTYPE.with(std::cell::Cell::get) {
-                        runtime.heap.set_prototype(handle, Some(prototype));
-                    }
-                    runtime.define_hidden(handle, IH_KIND, Value::number(f64::from(kind)));
-                    runtime.define_hidden(handle, IH_SOURCE, Value::from_bits(source));
-                    runtime.define_hidden(handle, IH_FUNC, Value::from_bits(func));
-                    runtime.define_hidden(handle, IH_LIMIT, Value::number(limit));
-                    runtime.define_hidden(handle, IH_COUNTER, Value::number(0.0));
-                    runtime.define_hidden(handle, IH_INNER, Value::UNDEFINED);
-                    runtime.define_hidden(handle, IH_DONE, Value::FALSE);
-                });
+/// `Iterator.prototype.includes(searchElement[, skippedElements])` — whether a value after the
+/// first `skippedElements` is `SameValueZero` to `searchElement`; closes the iterator on a match
+/// (D-412). `skippedElements` is not coerced: it must be an integral Number or ±∞.
+extern "C" fn iterator_includes(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if let Some(thrown) = require_iterator_receiver(this_value, "includes") {
+        return thrown;
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let search = unsafe { argument(argc, argv, 0) };
+    // SAFETY: as above.
+    let skipped = unsafe { argument(argc, argv, 1) };
+    with_rooted(&[this_value, search], || {
+        let to_skip = if Value::from_bits(skipped).is_undefined() {
+            0.0
+        } else {
+            let Some(number) = Value::from_bits(skipped).as_number() else {
+                return reject_and_close(
+                    this_value,
+                    "Iterator.prototype.includes: skippedElements must be a number",
+                    "TypeError",
+                );
+            };
+            if number.is_nan() || (number.is_finite() && number.trunc() != number) {
+                return reject_and_close(
+                    this_value,
+                    "Iterator.prototype.includes: skippedElements must be an integer",
+                    "TypeError",
+                );
             }
-            helper
+            if number < 0.0 || (number.is_finite() && number > MAX_SAFE_INTEGER_F64) {
+                return reject_and_close(
+                    this_value,
+                    "Iterator.prototype.includes: skippedElements is out of range",
+                    "RangeError",
+                );
+            }
+            number
+        };
+        let next = match iterator_next_method(this_value) {
+            Ok(next) => next,
+            Err(thrown) => return thrown,
+        };
+        with_rooted(&[next], || {
+            let mut seen = 0.0;
+            loop {
+                match iterator_step_value(this_value, next) {
+                    Err(thrown) => return thrown,
+                    Ok(None) => return Value::FALSE.to_bits(),
+                    Ok(Some(value)) => {
+                        if seen < to_skip {
+                            seen += 1.0;
+                        } else if same_value_zero(value, search) {
+                            return close_normal(this_value).unwrap_or(Value::TRUE.to_bits());
+                        }
+                    }
+                }
+            }
+        })
+    })
+}
+
+/// `2^53 - 1`, the largest `skippedElements` `includes` accepts.
+const MAX_SAFE_INTEGER_F64: f64 = 9_007_199_254_740_991.0;
+
+/// `Iterator.prototype.join([separator])` — the values' strings joined by `separator` (default
+/// `","`), `null`/`undefined` as empty (D-412). A separator or value whose `ToString` throws closes
+/// the iterator; a fault of the iterator itself does not.
+extern "C" fn iterator_join(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if let Some(thrown) = require_iterator_receiver(this_value, "join") {
+        return thrown;
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let given = unsafe { argument(argc, argv, 0) };
+    with_rooted(&[this_value, given], || {
+        let separator = if Value::from_bits(given).is_undefined() {
+            Contents::Text(",".to_owned())
+        } else {
+            match argument_contents(given) {
+                Ok(separator) => separator,
+                Err(_) => return close_on_throw(this_value),
+            }
+        };
+        let next = match iterator_next_method(this_value) {
+            Ok(next) => next,
+            Err(thrown) => return thrown,
+        };
+        with_rooted(&[next], || {
+            let mut out = Contents::default();
+            let mut first = true;
+            loop {
+                let value = match iterator_step_value(this_value, next) {
+                    Err(thrown) => return thrown,
+                    Ok(None) => return out.into_value(),
+                    Ok(Some(value)) => value,
+                };
+                if !first {
+                    out.push(&separator);
+                }
+                first = false;
+                if !Value::from_bits(value).is_nullish() {
+                    match with_rooted(&[value], || argument_contents(value)) {
+                        Ok(text) => out.push(&text),
+                        Err(_) => return close_on_throw(this_value),
+                    }
+                }
+                if out.bytes().len() > MAX_STRING_UNITS {
+                    let _ = raise("joined string is too long", "RangeError");
+                    return close_on_throw(this_value);
+                }
+            }
         })
     })
 }
@@ -33157,35 +33665,68 @@ fn make_iterator_helper(source: u64, kind: u8, func: u64, limit: f64) -> u64 {
 /// negative, or it is a `RangeError`. Returns the integer part (or `f64::INFINITY`).
 fn helper_limit(argument: u64, method: &str) -> Result<f64, u64> {
     let number = coerce_number(argument)?;
-    if number.is_nan() {
+    if number.is_nan() || number.trunc() < 0.0 {
         return Err(raise(
             &format!("Iterator.prototype.{method} needs a non-negative limit"),
             "RangeError",
         ));
     }
-    let integer = number.trunc();
-    if integer < 0.0 {
-        return Err(raise(
-            &format!("Iterator.prototype.{method} needs a non-negative limit"),
-            "RangeError",
-        ));
-    }
-    Ok(integer)
+    Ok(number.trunc())
 }
 
-/// The shared body of `map`/`filter`/`flatMap`: validate the receiver and callback, then build the
-/// lazy helper of the right `kind`.
-fn iterator_lazy_with_callback(this_value: u64, callback: u64, method: &str, kind: u8) -> u64 {
-    if let Some(thrown) = require_iterator_receiver(this_value, method) {
-        return thrown;
+/// [`helper_limit`] for the sync helpers, where a failure closes the receiver (D-412).
+fn closing_limit(this_value: u64, argument: u64, method: &str) -> Result<f64, u64> {
+    let number = match with_rooted(&[this_value], || coerce_number(argument)) {
+        Ok(number) => number,
+        Err(_) => return Err(close_on_throw(this_value)),
+    };
+    if number.is_nan()
+        || number.trunc() < 0.0
+        || (number.is_finite() && number > MAX_SAFE_INTEGER_F64)
+    {
+        return Err(reject_and_close(
+            this_value,
+            &format!("Iterator.prototype.{method} needs a non-negative limit"),
+            "RangeError",
+        ));
     }
-    if !is_callable(callback) {
-        return raise(
-            &format!("Iterator.prototype.{method} needs a function"),
+    Ok(number.trunc())
+}
+
+/// The size argument of `chunks`/`windows`: an integral Number in `[1, 2^32 - 1]`, uncoerced.
+/// A failure closes the receiver (D-412).
+fn helper_size(this_value: u64, argument: u64, method: &str) -> Result<f64, u64> {
+    let Some(number) = Value::from_bits(argument).as_number() else {
+        return Err(reject_and_close(
+            this_value,
+            &format!("Iterator.prototype.{method} needs a number"),
             "TypeError",
-        );
+        ));
+    };
+    if !number.is_finite() || number.trunc() != number {
+        return Err(reject_and_close(
+            this_value,
+            &format!("Iterator.prototype.{method} needs an integer"),
+            "TypeError",
+        ));
     }
-    make_iterator_helper(this_value, kind, callback, 0.0)
+    if !(1.0..=4_294_967_295.0).contains(&number) {
+        return Err(reject_and_close(
+            this_value,
+            &format!("Iterator.prototype.{method} size is out of range"),
+            "RangeError",
+        ));
+    }
+    Ok(number)
+}
+
+/// The shared body of `map`/`filter`/`flatMap`: validate the receiver and callback, read `next`,
+/// then build the lazy helper of the right `kind`.
+fn iterator_lazy_with_callback(this_value: u64, callback: u64, method: &str, kind: u8) -> u64 {
+    match receiver_with_callback(this_value, callback, method) {
+        Ok(next) => make_iterator_helper(kind, this_value, next, callback, 0.0),
+        Err(thrown) => thrown,
+    }
 }
 
 /// `Iterator.prototype.map` (D-305).
@@ -33227,6 +33768,25 @@ extern "C" fn iterator_flat_map(
     iterator_lazy_with_callback(this_value, callback, "flatMap", IH_FLATMAP)
 }
 
+/// The shared body of `take`/`drop`: validate, coerce the limit, read `next`, build the helper.
+fn iterator_counted(this_value: u64, limit: u64, method: &str, kind: u8) -> u64 {
+    if let Some(thrown) = require_iterator_receiver(this_value, method) {
+        return thrown;
+    }
+    with_rooted(&[this_value], || {
+        let limit = match closing_limit(this_value, limit, method) {
+            Ok(limit) => limit,
+            Err(thrown) => return thrown,
+        };
+        match iterator_next_method(this_value) {
+            Ok(next) => {
+                make_iterator_helper(kind, this_value, next, Value::UNDEFINED.to_bits(), limit)
+            }
+            Err(thrown) => thrown,
+        }
+    })
+}
+
 /// `Iterator.prototype.take` — at most `limit` values (D-305).
 extern "C" fn iterator_take(
     _closure: u64,
@@ -33235,16 +33795,9 @@ extern "C" fn iterator_take(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_iterator_receiver(this_value, "take") {
-        return thrown;
-    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let limit = unsafe { argument(argc, argv, 0) };
-    let limit = match with_rooted(&[this_value], || helper_limit(limit, "take")) {
-        Ok(limit) => limit,
-        Err(thrown) => return thrown,
-    };
-    make_iterator_helper(this_value, IH_TAKE, Value::UNDEFINED.to_bits(), limit)
+    iterator_counted(this_value, limit, "take", IH_TAKE)
 }
 
 /// `Iterator.prototype.drop` — skips the first `limit` values (D-305).
@@ -33255,56 +33808,150 @@ extern "C" fn iterator_drop(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(thrown) = require_iterator_receiver(this_value, "drop") {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let limit = unsafe { argument(argc, argv, 0) };
+    iterator_counted(this_value, limit, "drop", IH_DROP)
+}
+
+/// `Iterator.prototype.chunks(chunkSize)` — arrays of `chunkSize` consecutive values, the last
+/// one short when the values run out (D-412).
+extern "C" fn iterator_chunks(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if let Some(thrown) = require_iterator_receiver(this_value, "chunks") {
         return thrown;
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let limit = unsafe { argument(argc, argv, 0) };
-    let limit = match with_rooted(&[this_value], || helper_limit(limit, "drop")) {
-        Ok(limit) => limit,
-        Err(thrown) => return thrown,
-    };
-    make_iterator_helper(this_value, IH_DROP, Value::UNDEFINED.to_bits(), limit)
+    let size = unsafe { argument(argc, argv, 0) };
+    with_rooted(&[this_value], || {
+        let size = match helper_size(this_value, size, "chunks") {
+            Ok(size) => size,
+            Err(thrown) => return thrown,
+        };
+        match iterator_next_method(this_value) {
+            Ok(next) => make_iterator_helper(
+                IH_CHUNKS,
+                this_value,
+                next,
+                Value::UNDEFINED.to_bits(),
+                size,
+            ),
+            Err(thrown) => thrown,
+        }
+    })
 }
 
-/// `GetIteratorFlattenable` for `flatMap`: the mapped value must be an object, and its iterator is
-/// `value[Symbol.iterator]()` when it has one, or the value itself when it is already an iterator.
-fn iterator_flattenable(value: u64) -> Result<u64, u64> {
-    if handle_of(value).is_none() {
-        return Err(raise(
-            "Iterator.prototype.flatMap expects each mapped value to be an object",
-            "TypeError",
-        ));
+/// `Iterator.prototype.windows(windowSize[, undersized])` — every run of `windowSize` consecutive
+/// values; with `"allow-partial"`, a source shorter than the window yields it once (D-412).
+extern "C" fn iterator_windows(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if let Some(thrown) = require_iterator_receiver(this_value, "windows") {
+        return thrown;
     }
-    let Some(key) = iterator_key() else {
-        return Ok(value);
-    };
-    let method = symbol_property_load(value, &key);
-    if Value::from_bits(method).is_nullish() {
-        return Ok(value);
-    }
-    if !is_callable(method) {
-        return Err(raise(
-            "Iterator.prototype.flatMap: [Symbol.iterator] is not callable",
-            "TypeError",
-        ));
-    }
-    let iterator = with_rooted(&[value, method], || call_value(method, value, &[]));
-    if Value::from_bits(iterator).is_exception() {
-        return Err(iterator);
-    }
-    if handle_of(iterator).is_none() {
-        return Err(raise(
-            "Iterator.prototype.flatMap: [Symbol.iterator]() did not return an object",
-            "TypeError",
-        ));
-    }
-    Ok(iterator)
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let size = unsafe { argument(argc, argv, 0) };
+    // SAFETY: as above.
+    let undersized = unsafe { argument(argc, argv, 1) };
+    with_rooted(&[this_value, undersized], || {
+        let size = match helper_size(this_value, size, "windows") {
+            Ok(size) => size,
+            Err(thrown) => return thrown,
+        };
+        let partial = if Value::from_bits(undersized).is_undefined() {
+            false
+        } else {
+            match string_text(undersized).as_deref() {
+                Some("only-full") => false,
+                Some("allow-partial") => true,
+                _ => {
+                    return reject_and_close(
+                        this_value,
+                        "Iterator.prototype.windows: undersized must be \"only-full\" or \"allow-partial\"",
+                        "TypeError",
+                    );
+                }
+            }
+        };
+        match iterator_next_method(this_value) {
+            Ok(next) => make_iterator_helper(
+                IH_WINDOWS,
+                this_value,
+                next,
+                boolean(partial).to_bits(),
+                size,
+            ),
+            Err(thrown) => thrown,
+        }
+    })
 }
 
-/// `%IteratorHelperPrototype%.next` — the one step shared by every lazy helper, dispatching on the
-/// recorded `kind` (D-305). State lives in the helper's own slots, so it survives across calls and
-/// the collector traces it.
+/// The text of a primitive string, `None` for anything else (no coercion).
+fn string_text(bits: u64) -> Option<String> {
+    if Value::from_bits(bits).kind() != crisol_value::Kind::String {
+        return None;
+    }
+    to_text(bits)
+}
+
+/// `GetIteratorFlattenable(value, primitiveHandling)` — `value[Symbol.iterator]()` when it has
+/// one, `value` itself otherwise, then `GetIteratorDirect`. A primitive is a `TypeError` unless
+/// `strings` admits a string (D-412). Answers the iterator and its `next`.
+fn iterator_flattenable(value: u64, strings: bool) -> Result<(u64, u64), u64> {
+    if !is_object(value)
+        && !(strings && Value::from_bits(value).kind() == crisol_value::Kind::String)
+    {
+        return Err(raise(
+            "an iterable or iterator object is required",
+            "TypeError",
+        ));
+    }
+    with_rooted(&[value], || {
+        let method = match iterator_key() {
+            Some(key) => symbol_property_load(value, &key),
+            None => Value::UNDEFINED.to_bits(),
+        };
+        if Value::from_bits(method).is_exception() {
+            return Err(method);
+        }
+        let iterator = if Value::from_bits(method).is_nullish() {
+            value
+        } else {
+            if !is_callable(method) {
+                return Err(raise("[Symbol.iterator] is not a function", "TypeError"));
+            }
+            let iterator = with_rooted(&[method], || call_value(method, value, &[]));
+            if Value::from_bits(iterator).is_exception() {
+                return Err(iterator);
+            }
+            iterator
+        };
+        if !is_object(iterator) {
+            return Err(raise("an iterator must be an object", "TypeError"));
+        }
+        let next = iterator_next_method(iterator)?;
+        Ok((iterator, next))
+    })
+}
+
+/// A step of a helper's closure: a value to yield, the end, or a throw (D-412).
+enum HelperStep {
+    Yield(u64),
+    Done,
+    Throw(u64),
+}
+
+/// `%IteratorHelperPrototype%.next` — `GeneratorResume` over the recorded closure (D-305, D-412):
+/// a brand check, a `TypeError` for a re-entrant call while the helper runs, `{ done: true }`
+/// once finished, and otherwise one step by kind.
 extern "C" fn iterator_helper_next(
     _closure: u64,
     this_value: u64,
@@ -33312,187 +33959,38 @@ extern "C" fn iterator_helper_next(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    if handle_of(this_value).is_none() {
+    let Some(kind) = helper_kind(this_value).filter(|kind| *kind != IH_WRAP) else {
         return raise("not an Iterator Helper", "TypeError");
-    }
+    };
     with_rooted(&[this_value], || {
-        if is_truthy(Value::from_bits(property_of(this_value, IH_DONE))) {
+        let state = helper_number(this_value, IH_STATE);
+        if state == HS_RUNNING {
+            return raise("the iterator helper is already running", "TypeError");
+        }
+        if state == HS_DONE {
             return iterator_result(Value::UNDEFINED.to_bits(), true);
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "the kind is a 0-4 tag this engine wrote"
-        )]
-        let kind = Value::from_bits(property_of(this_value, IH_KIND))
-            .as_number()
-            .unwrap_or(0.0) as u8;
-        let source = property_of(this_value, IH_SOURCE);
-        let func = property_of(this_value, IH_FUNC);
-        with_rooted(&[this_value, source, func], || {
-            helper_step(this_value, source, func, kind)
-        })
+        set_helper_slot(this_value, IH_STATE, Value::number(HS_RUNNING).to_bits());
+        match helper_step(this_value, kind) {
+            HelperStep::Yield(value) => {
+                set_helper_slot(this_value, IH_STATE, Value::number(HS_YIELD).to_bits());
+                iterator_result(value, false)
+            }
+            HelperStep::Done => {
+                set_helper_slot(this_value, IH_STATE, Value::number(HS_DONE).to_bits());
+                iterator_result(Value::UNDEFINED.to_bits(), true)
+            }
+            HelperStep::Throw(thrown) => {
+                set_helper_slot(this_value, IH_STATE, Value::number(HS_DONE).to_bits());
+                thrown
+            }
+        }
     })
 }
 
-/// Marks a helper exhausted and closes its source, answering a done result.
-fn helper_finish(this_value: u64, source: u64) -> u64 {
-    set_helper_slot(this_value, IH_DONE, Value::TRUE.to_bits());
-    iterator_close(source);
-    iterator_result(Value::UNDEFINED.to_bits(), true)
-}
-
-/// Runs the callback a `map`/`filter`/`flatMap` helper holds; on a throw it finishes the helper
-/// (closing the source) and hands back the exception.
-fn helper_call(this_value: u64, source: u64, func: u64, value: u64) -> Result<u64, u64> {
-    let index = Value::from_bits(property_of(this_value, IH_COUNTER))
-        .as_number()
-        .unwrap_or(0.0);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a step index"
-    )]
-    let args = [value, index_value(index as usize)];
-    let outcome = with_rooted(&[this_value, source, func, value], || {
-        call_value(func, Value::UNDEFINED.to_bits(), &args)
-    });
-    if Value::from_bits(outcome).is_exception() {
-        helper_finish(this_value, source);
-        return Err(outcome);
-    }
-    set_helper_slot(this_value, IH_COUNTER, Value::number(index + 1.0).to_bits());
-    Ok(outcome)
-}
-
-/// One step of a lazy helper, by kind.
-fn helper_step(this_value: u64, source: u64, func: u64, kind: u8) -> u64 {
-    match kind {
-        IH_FILTER => loop {
-            match iterator_step(source) {
-                Err(thrown) => {
-                    set_helper_slot(this_value, IH_DONE, Value::TRUE.to_bits());
-                    return thrown;
-                }
-                Ok(None) => return helper_finish(this_value, source),
-                Ok(Some(value)) => match helper_call(this_value, source, func, value) {
-                    Err(thrown) => return thrown,
-                    Ok(verdict) => {
-                        if is_truthy(Value::from_bits(verdict)) {
-                            return iterator_result(value, false);
-                        }
-                    }
-                },
-            }
-        },
-        IH_TAKE => {
-            let remaining = Value::from_bits(property_of(this_value, IH_LIMIT))
-                .as_number()
-                .unwrap_or(0.0);
-            if remaining <= 0.0 {
-                return helper_finish(this_value, source);
-            }
-            match iterator_step(source) {
-                Err(thrown) => {
-                    set_helper_slot(this_value, IH_DONE, Value::TRUE.to_bits());
-                    thrown
-                }
-                Ok(None) => helper_finish(this_value, source),
-                Ok(Some(value)) => {
-                    set_helper_slot(
-                        this_value,
-                        IH_LIMIT,
-                        Value::number(remaining - 1.0).to_bits(),
-                    );
-                    iterator_result(value, false)
-                }
-            }
-        }
-        IH_DROP => {
-            let mut remaining = Value::from_bits(property_of(this_value, IH_LIMIT))
-                .as_number()
-                .unwrap_or(0.0);
-            while remaining > 0.0 {
-                match iterator_step(source) {
-                    Err(thrown) => {
-                        set_helper_slot(this_value, IH_DONE, Value::TRUE.to_bits());
-                        return thrown;
-                    }
-                    Ok(None) => return helper_finish(this_value, source),
-                    Ok(Some(_)) => remaining -= 1.0,
-                }
-            }
-            set_helper_slot(this_value, IH_LIMIT, Value::number(0.0).to_bits());
-            match iterator_step(source) {
-                Err(thrown) => {
-                    set_helper_slot(this_value, IH_DONE, Value::TRUE.to_bits());
-                    thrown
-                }
-                Ok(None) => helper_finish(this_value, source),
-                Ok(Some(value)) => iterator_result(value, false),
-            }
-        }
-        IH_FLATMAP => loop {
-            let inner = property_of(this_value, IH_INNER);
-            if !Value::from_bits(inner).is_undefined() {
-                match with_rooted(&[this_value, source, func, inner], || iterator_step(inner)) {
-                    Err(thrown) => {
-                        set_helper_slot(this_value, IH_DONE, Value::TRUE.to_bits());
-                        iterator_close(source);
-                        return thrown;
-                    }
-                    Ok(None) => set_helper_slot(this_value, IH_INNER, Value::UNDEFINED.to_bits()),
-                    Ok(Some(value)) => return iterator_result(value, false),
-                }
-            }
-            match iterator_step(source) {
-                Err(thrown) => {
-                    set_helper_slot(this_value, IH_DONE, Value::TRUE.to_bits());
-                    return thrown;
-                }
-                Ok(None) => return helper_finish(this_value, source),
-                Ok(Some(value)) => {
-                    let mapped = match helper_call(this_value, source, func, value) {
-                        Err(thrown) => return thrown,
-                        Ok(mapped) => mapped,
-                    };
-                    match with_rooted(&[this_value, source, func, mapped], || {
-                        iterator_flattenable(mapped)
-                    }) {
-                        Err(thrown) => {
-                            helper_finish(this_value, source);
-                            return thrown;
-                        }
-                        Ok(inner) => set_helper_slot(this_value, IH_INNER, inner),
-                    }
-                }
-            }
-        },
-        // A `from` wrapper passes each value through unchanged.
-        IH_WRAP => match iterator_step(source) {
-            Err(thrown) => {
-                set_helper_slot(this_value, IH_DONE, Value::TRUE.to_bits());
-                thrown
-            }
-            Ok(None) => helper_finish(this_value, source),
-            Ok(Some(value)) => iterator_result(value, false),
-        },
-        // `IH_MAP` and any unrecognised kind.
-        _ => match iterator_step(source) {
-            Err(thrown) => {
-                set_helper_slot(this_value, IH_DONE, Value::TRUE.to_bits());
-                thrown
-            }
-            Ok(None) => helper_finish(this_value, source),
-            Ok(Some(value)) => match helper_call(this_value, source, func, value) {
-                Err(thrown) => thrown,
-                Ok(mapped) => iterator_result(mapped, false),
-            },
-        },
-    }
-}
-
-/// `%IteratorHelperPrototype%.return` — closes the helper and its source (D-305).
+/// `%IteratorHelperPrototype%.return` — closes the underlying iterators: before the first step
+/// every one of them, at a yield whichever the closure holds open (a `flatMap`'s inner first), and
+/// nothing once finished (D-305, D-412).
 extern "C" fn iterator_helper_return(
     _closure: u64,
     this_value: u64,
@@ -33500,16 +33998,919 @@ extern "C" fn iterator_helper_return(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    if handle_of(this_value).is_none() {
+    let Some(kind) = helper_kind(this_value).filter(|kind| *kind != IH_WRAP) else {
         return raise("not an Iterator Helper", "TypeError");
-    }
+    };
     with_rooted(&[this_value], || {
-        if !is_truthy(Value::from_bits(property_of(this_value, IH_DONE))) {
-            let source = property_of(this_value, IH_SOURCE);
-            set_helper_slot(this_value, IH_DONE, Value::TRUE.to_bits());
-            with_rooted(&[this_value, source], || iterator_close(source));
+        let state = helper_number(this_value, IH_STATE);
+        if state == HS_RUNNING {
+            return raise("the iterator helper is already running", "TypeError");
         }
-        iterator_result(Value::UNDEFINED.to_bits(), true)
+        if state == HS_DONE {
+            return iterator_result(Value::UNDEFINED.to_bits(), true);
+        }
+        // Before the first step the helper completes *before* closing, so a `next` from inside the
+        // close sees `{ done: true }`; at a yield it is running while the closure unwinds.
+        let during = if state == HS_START {
+            HS_DONE
+        } else {
+            HS_RUNNING
+        };
+        set_helper_slot(this_value, IH_STATE, Value::number(during).to_bits());
+        let source = helper_slot(this_value, IH_SOURCE);
+        let inner = helper_slot(this_value, IH_INNER);
+        let failed = with_rooted(&[source, inner], || match kind {
+            IH_ZIP => close_all_normal(source),
+            // `concat` holds nothing open before it starts.
+            IH_CONCAT if state == HS_START => None,
+            IH_FLATMAP if is_object(inner) => close_normal(inner)
+                .map(|_| close_on_throw(source))
+                .or_else(|| close_normal(source)),
+            _ if is_object(source) => close_normal(source),
+            _ => None,
+        });
+        set_helper_slot(this_value, IH_STATE, Value::number(HS_DONE).to_bits());
+        failed.unwrap_or_else(|| iterator_result(Value::UNDEFINED.to_bits(), true))
+    })
+}
+
+/// Runs the callback a `map`/`filter`/`flatMap` helper holds with `(value, counter)`; on a throw
+/// it closes the source and hands back the exception.
+fn helper_call(this_value: u64, source: u64, func: u64, value: u64) -> Result<u64, u64> {
+    let index = helper_number(this_value, IH_COUNTER);
+    let args = [value, Value::number(index).to_bits()];
+    let outcome = with_rooted(&[value], || {
+        call_value(func, Value::UNDEFINED.to_bits(), &args)
+    });
+    if Value::from_bits(outcome).is_exception() {
+        return Err(close_on_throw(source));
+    }
+    set_helper_slot(this_value, IH_COUNTER, Value::number(index + 1.0).to_bits());
+    Ok(outcome)
+}
+
+/// `IteratorStepValue` turned into a helper step: a throw or the end finishes the helper.
+fn step_or_finish(source: u64, next: u64) -> Result<u64, HelperStep> {
+    match iterator_step_value(source, next) {
+        Err(thrown) => Err(HelperStep::Throw(thrown)),
+        Ok(None) => Err(HelperStep::Done),
+        Ok(Some(value)) => Ok(value),
+    }
+}
+
+/// One step of a lazy helper, by kind. `this_value` is rooted by the caller.
+fn helper_step(this_value: u64, kind: u8) -> HelperStep {
+    let source = helper_slot(this_value, IH_SOURCE);
+    let next = helper_slot(this_value, IH_NEXT);
+    let func = helper_slot(this_value, IH_FUNC);
+    with_rooted(&[source, next, func], || match kind {
+        IH_FILTER => loop {
+            let value = match step_or_finish(source, next) {
+                Ok(value) => value,
+                Err(step) => return step,
+            };
+            match helper_call(this_value, source, func, value) {
+                Err(thrown) => return HelperStep::Throw(thrown),
+                Ok(verdict) if is_truthy(Value::from_bits(verdict)) => {
+                    return HelperStep::Yield(value);
+                }
+                Ok(_) => {}
+            }
+        },
+        IH_TAKE => {
+            let remaining = helper_number(this_value, IH_LIMIT);
+            if remaining <= 0.0 {
+                return close_normal(source).map_or(HelperStep::Done, HelperStep::Throw);
+            }
+            if remaining.is_finite() {
+                set_helper_slot(
+                    this_value,
+                    IH_LIMIT,
+                    Value::number(remaining - 1.0).to_bits(),
+                );
+            }
+            step_or_finish(source, next).map_or_else(|step| step, HelperStep::Yield)
+        }
+        IH_DROP => {
+            let mut remaining = helper_number(this_value, IH_LIMIT);
+            while remaining > 0.0 {
+                if remaining.is_finite() {
+                    remaining -= 1.0;
+                    set_helper_slot(this_value, IH_LIMIT, Value::number(remaining).to_bits());
+                }
+                match iterator_step_record(source, next) {
+                    Err(thrown) => return HelperStep::Throw(thrown),
+                    Ok(None) => return HelperStep::Done,
+                    Ok(Some(_)) => {}
+                }
+            }
+            step_or_finish(source, next).map_or_else(|step| step, HelperStep::Yield)
+        }
+        IH_FLATMAP => helper_flat_map_step(this_value, source, next, func),
+        IH_CHUNKS => helper_chunks_step(this_value, source, next),
+        IH_WINDOWS => helper_windows_step(this_value, source, next, func),
+        IH_CONCAT => helper_concat_step(this_value, func),
+        IH_ZIP => helper_zip_step(this_value, source, next, func),
+        // `IH_MAP` and any unrecognised kind.
+        _ => {
+            let value = match step_or_finish(source, next) {
+                Ok(value) => value,
+                Err(step) => return step,
+            };
+            match helper_call(this_value, source, func, value) {
+                Err(thrown) => HelperStep::Throw(thrown),
+                Ok(mapped) => HelperStep::Yield(mapped),
+            }
+        }
+    })
+}
+
+/// `flatMap`: drain the current inner iterator, then map the next outer value to a new one.
+fn helper_flat_map_step(this_value: u64, source: u64, next: u64, func: u64) -> HelperStep {
+    loop {
+        let inner = helper_slot(this_value, IH_INNER);
+        if is_object(inner) {
+            let inner_next = helper_slot(this_value, IH_INNER_NEXT);
+            match with_rooted(&[inner, inner_next], || {
+                iterator_step_value(inner, inner_next)
+            }) {
+                Err(_) => return HelperStep::Throw(close_on_throw(source)),
+                Ok(Some(value)) => return HelperStep::Yield(value),
+                Ok(None) => {
+                    set_helper_slot(this_value, IH_INNER, Value::UNDEFINED.to_bits());
+                    set_helper_slot(this_value, IH_INNER_NEXT, Value::UNDEFINED.to_bits());
+                }
+            }
+        }
+        let value = match step_or_finish(source, next) {
+            Ok(value) => value,
+            Err(step) => return step,
+        };
+        let mapped = match helper_call(this_value, source, func, value) {
+            Ok(mapped) => mapped,
+            Err(thrown) => return HelperStep::Throw(thrown),
+        };
+        match with_rooted(&[mapped], || iterator_flattenable(mapped, false)) {
+            Err(_) => return HelperStep::Throw(close_on_throw(source)),
+            Ok((iterator, inner_next)) => {
+                set_helper_slot(this_value, IH_INNER, iterator);
+                set_helper_slot(this_value, IH_INNER_NEXT, inner_next);
+            }
+        }
+    }
+}
+
+/// `chunks`: gather up to `size` values into a fresh array. When the source runs dry the source
+/// slot is cleared, so a `return` at the final short chunk does not close it again.
+fn helper_chunks_step(this_value: u64, source: u64, next: u64) -> HelperStep {
+    if !is_object(source) {
+        return HelperStep::Done;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the size was validated to [1, 2^32 - 1]"
+    )]
+    let size = helper_number(this_value, IH_LIMIT) as usize;
+    let buffer = crisol_create_array(0);
+    with_rooted(&[buffer], || {
+        let mut count = 0usize;
+        loop {
+            match iterator_step_value(source, next) {
+                Err(thrown) => return HelperStep::Throw(thrown),
+                Ok(None) => {
+                    set_helper_slot(this_value, IH_SOURCE, Value::UNDEFINED.to_bits());
+                    return if count > 0 {
+                        HelperStep::Yield(buffer)
+                    } else {
+                        HelperStep::Done
+                    };
+                }
+                Ok(Some(value)) => {
+                    set_list_element(buffer, count, value);
+                    count += 1;
+                    if count == size {
+                        return HelperStep::Yield(buffer);
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// `windows`: a ring buffer of the last `size` values (its head in [`IH_COUNTER`]), copied in
+/// order into a fresh array at each full window.
+fn helper_windows_step(this_value: u64, source: u64, next: u64, partial: u64) -> HelperStep {
+    if !is_object(source) {
+        return HelperStep::Done;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the size was validated to [1, 2^32 - 1]"
+    )]
+    let size = helper_number(this_value, IH_LIMIT) as usize;
+    let mut buffer = helper_slot(this_value, IH_BUFFER);
+    if !is_object(buffer) {
+        buffer = crisol_create_array(0);
+        set_helper_slot(this_value, IH_BUFFER, buffer);
+    }
+    let length = |buffer: u64| {
+        handle_of(buffer)
+            .and_then(|handle| with_runtime(|runtime| runtime.heap.element_count(handle)))
+            .unwrap_or(0)
+    };
+    loop {
+        match iterator_step_value(source, next) {
+            Err(thrown) => return HelperStep::Throw(thrown),
+            Ok(None) => {
+                set_helper_slot(this_value, IH_SOURCE, Value::UNDEFINED.to_bits());
+                let count = length(buffer);
+                return if is_truthy(Value::from_bits(partial)) && count > 0 && count < size {
+                    HelperStep::Yield(window_copy(buffer, 0))
+                } else {
+                    HelperStep::Done
+                };
+            }
+            Ok(Some(value)) => {
+                let count = length(buffer);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    clippy::cast_sign_loss,
+                    reason = "the head is an index below the size"
+                )]
+                let mut head = helper_number(this_value, IH_COUNTER) as usize;
+                if count < size {
+                    set_list_element(buffer, count, value);
+                } else {
+                    set_list_element(buffer, head, value);
+                    head = (head + 1) % size;
+                    #[expect(clippy::cast_precision_loss, reason = "the head is below 2^32")]
+                    set_helper_slot(this_value, IH_COUNTER, Value::number(head as f64).to_bits());
+                }
+                if length(buffer) == size {
+                    return HelperStep::Yield(window_copy(buffer, head));
+                }
+            }
+        }
+    }
+}
+
+/// A fresh array of `ring`'s elements starting at `head` and wrapping around.
+fn window_copy(ring: u64, head: usize) -> u64 {
+    let mut elements = Vec::new();
+    if let Some(handle) = handle_of(ring) {
+        with_runtime(|runtime| {
+            runtime.heap.with_elements(handle, |values| {
+                elements.extend_from_slice(&values[head..]);
+                elements.extend_from_slice(&values[..head]);
+            })
+        });
+    }
+    // Every value is also held by `ring`, which the helper keeps alive across the allocation.
+    let array = crisol_create_array(0);
+    if let Some(handle) = handle_of(array) {
+        with_runtime(|runtime| runtime.heap.replace_elements(handle, elements));
+    }
+    array
+}
+
+/// `Iterator.concat`'s closure: step the current inner iterator; when it ends, open the next
+/// recorded iterable with its recorded `[Symbol.iterator]`.
+fn helper_concat_step(this_value: u64, list: u64) -> HelperStep {
+    loop {
+        let inner = helper_slot(this_value, IH_SOURCE);
+        if is_object(inner) {
+            let next = helper_slot(this_value, IH_NEXT);
+            match with_rooted(&[inner, next], || iterator_step_value(inner, next)) {
+                Err(thrown) => return HelperStep::Throw(thrown),
+                Ok(Some(value)) => return HelperStep::Yield(value),
+                Ok(None) => {
+                    set_helper_slot(this_value, IH_SOURCE, Value::UNDEFINED.to_bits());
+                    set_helper_slot(this_value, IH_NEXT, Value::UNDEFINED.to_bits());
+                }
+            }
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "an index into the recorded list"
+        )]
+        let index = helper_number(this_value, IH_COUNTER) as usize;
+        let method = list_element(list, 2 * index);
+        if Value::from_bits(method).is_undefined() {
+            return HelperStep::Done;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "a small index")]
+        set_helper_slot(
+            this_value,
+            IH_COUNTER,
+            Value::number((index + 1) as f64).to_bits(),
+        );
+        let iterable = list_element(list, 2 * index + 1);
+        let iterator = with_rooted(&[method, iterable], || call_value(method, iterable, &[]));
+        if Value::from_bits(iterator).is_exception() {
+            return HelperStep::Throw(iterator);
+        }
+        if !is_object(iterator) {
+            return HelperStep::Throw(raise(
+                "Iterator.concat: [Symbol.iterator]() did not return an object",
+                "TypeError",
+            ));
+        }
+        match iterator_next_method(iterator) {
+            Err(thrown) => return HelperStep::Throw(thrown),
+            Ok(next) => {
+                set_helper_slot(this_value, IH_SOURCE, iterator);
+                set_helper_slot(this_value, IH_NEXT, next);
+            }
+        }
+    }
+}
+
+/// `IteratorZip`'s closure: one value from every iterator (padding a finished one in `longest`
+/// mode), finished as an array — or, for `zipKeyed`, a null-prototype object keyed by [`IH_BUFFER`].
+fn helper_zip_step(this_value: u64, iterators: u64, nexts: u64, padding: u64) -> HelperStep {
+    let count = iterator_list(iterators).len();
+    if count == 0 {
+        return HelperStep::Done;
+    }
+    let mode = helper_number(this_value, IH_LIMIT);
+    let results = crisol_create_array(0);
+    with_rooted(&[results], || {
+        for index in 0..count {
+            let iterator = list_element(iterators, index);
+            let value = if !is_object(iterator) {
+                list_element(padding, index)
+            } else {
+                let next = list_element(nexts, index);
+                match iterator_step_value(iterator, next) {
+                    Err(_) => {
+                        set_list_element(iterators, index, Value::NULL.to_bits());
+                        return HelperStep::Throw(close_all_on_throw(
+                            iterators,
+                            count,
+                            Value::UNDEFINED.to_bits(),
+                        ));
+                    }
+                    Ok(Some(value)) => value,
+                    Ok(None) => {
+                        set_list_element(iterators, index, Value::NULL.to_bits());
+                        if mode == ZIP_SHORTEST {
+                            return close_all_normal(iterators)
+                                .map_or(HelperStep::Done, HelperStep::Throw);
+                        }
+                        if mode == ZIP_STRICT {
+                            return zip_strict_finish(iterators, nexts, index, count);
+                        }
+                        if iterator_list(iterators)
+                            .iter()
+                            .all(|iterator| !is_object(*iterator))
+                        {
+                            return HelperStep::Done;
+                        }
+                        list_element(padding, index)
+                    }
+                }
+            };
+            set_list_element(results, index, value);
+        }
+        let keys = helper_slot(this_value, IH_BUFFER);
+        if !is_object(keys) {
+            return HelperStep::Yield(results);
+        }
+        let object = crisol_create_object();
+        with_rooted(&[object, keys], || {
+            if let Some(handle) = handle_of(object) {
+                with_runtime(|runtime| runtime.heap.set_prototype(handle, None));
+            }
+            for index in 0..count {
+                let key = list_element(keys, index);
+                let value = list_element(results, index);
+                if let Err(thrown) = create_data_property(object, key, value) {
+                    return HelperStep::Throw(thrown);
+                }
+            }
+            HelperStep::Yield(object)
+        })
+    })
+}
+
+/// `strict` mode once iterator `index` finished: it must be the first, and every other must
+/// finish on this same step, or the zip is a `TypeError` (closing whatever is still open).
+fn zip_strict_finish(iterators: u64, nexts: u64, index: usize, count: usize) -> HelperStep {
+    let mismatch = |iterators: u64| {
+        let _ = raise(
+            "Iterator.zip: the iterators have different lengths",
+            "TypeError",
+        );
+        HelperStep::Throw(close_all_on_throw(
+            iterators,
+            count,
+            Value::UNDEFINED.to_bits(),
+        ))
+    };
+    if index != 0 {
+        return mismatch(iterators);
+    }
+    for other in 1..count {
+        let iterator = list_element(iterators, other);
+        let next = list_element(nexts, other);
+        match iterator_step_record(iterator, next) {
+            Err(_) => {
+                set_list_element(iterators, other, Value::NULL.to_bits());
+                return HelperStep::Throw(close_all_on_throw(
+                    iterators,
+                    count,
+                    Value::UNDEFINED.to_bits(),
+                ));
+            }
+            Ok(None) => set_list_element(iterators, other, Value::NULL.to_bits()),
+            Ok(Some(_)) => return mismatch(iterators),
+        }
+    }
+    HelperStep::Done
+}
+
+/// `Iterator.from(source)` — a valid Iterator for `source`: `GetIteratorFlattenable` (strings
+/// allowed), returned as is when it already inherits `%Iterator.prototype%`, else wrapped in a
+/// `%WrapForValidIteratorPrototype%` object (D-306, D-412).
+extern "C" fn iterator_from(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let source = unsafe { argument(argc, argv, 0) };
+    let (iterator, next) = match with_rooted(&[source], || iterator_flattenable(source, true)) {
+        Ok(record) => record,
+        Err(thrown) => return thrown,
+    };
+    if inherits_iterator_prototype(iterator) {
+        return iterator;
+    }
+    make_iterator_helper(IH_WRAP, iterator, next, Value::UNDEFINED.to_bits(), 0.0)
+}
+
+/// `%WrapForValidIteratorPrototype%.next` — calls the wrapped iterator's cached `next` and answers
+/// its result unchanged (D-412).
+extern "C" fn wrap_iterator_next(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if helper_kind(this_value) != Some(IH_WRAP) {
+        return raise("not a wrapped iterator", "TypeError");
+    }
+    let iterator = helper_slot(this_value, IH_SOURCE);
+    let next = helper_slot(this_value, IH_NEXT);
+    if !is_callable(next) {
+        return raise("an iterator's `next` is not a function", "TypeError");
+    }
+    with_rooted(&[iterator, next], || call_value(next, iterator, &[]))
+}
+
+/// `%WrapForValidIteratorPrototype%.return` — the wrapped iterator's own `return()` result, or
+/// `{ done: true }` when it has none (D-412).
+extern "C" fn wrap_iterator_return(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if helper_kind(this_value) != Some(IH_WRAP) {
+        return raise("not a wrapped iterator", "TypeError");
+    }
+    let iterator = helper_slot(this_value, IH_SOURCE);
+    with_rooted(&[iterator], || {
+        let method = property_of(iterator, "return");
+        if Value::from_bits(method).is_exception() {
+            return method;
+        }
+        if Value::from_bits(method).is_nullish() {
+            return iterator_result(Value::UNDEFINED.to_bits(), true);
+        }
+        if !is_callable(method) {
+            return raise("an iterator's `return` is not a function", "TypeError");
+        }
+        with_rooted(&[method], || call_value(method, iterator, &[]))
+    })
+}
+
+/// `Iterator.concat(...items)` — every item must be an object with a `[Symbol.iterator]`, checked
+/// up front; the helper then opens each in turn (D-412).
+extern "C" fn iterator_concat(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let items = unsafe { live_values(Value::UNDEFINED.to_bits(), argc, argv) };
+    let list = with_rooted(&items, || crisol_create_array(0));
+    with_rooted(&items, || {
+        with_rooted(&[list], || {
+            for (index, item) in items.iter().skip(1).enumerate() {
+                if !is_object(*item) {
+                    return raise("Iterator.concat: every item must be an object", "TypeError");
+                }
+                let method = match iterator_key() {
+                    Some(key) => symbol_property_load(*item, &key),
+                    None => Value::UNDEFINED.to_bits(),
+                };
+                if Value::from_bits(method).is_exception() {
+                    return method;
+                }
+                if !is_callable(method) {
+                    return raise("Iterator.concat: every item must be iterable", "TypeError");
+                }
+                set_list_element(list, 2 * index, method);
+                set_list_element(list, 2 * index + 1, *item);
+            }
+            make_iterator_helper(
+                IH_CONCAT,
+                Value::UNDEFINED.to_bits(),
+                Value::UNDEFINED.to_bits(),
+                list,
+                0.0,
+            )
+        })
+    })
+}
+
+/// `Iterator.zip(iterables[, options])` (D-412).
+extern "C" fn iterator_zip(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let iterables = unsafe { argument(argc, argv, 0) };
+    // SAFETY: as above.
+    let options = unsafe { argument(argc, argv, 1) };
+    with_rooted(&[iterables, options], || {
+        zip_common(iterables, options, false)
+    })
+}
+
+/// `Iterator.zipKeyed(iterables[, options])` (D-412).
+extern "C" fn iterator_zip_keyed(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let iterables = unsafe { argument(argc, argv, 0) };
+    // SAFETY: as above.
+    let options = unsafe { argument(argc, argv, 1) };
+    with_rooted(&[iterables, options], || {
+        zip_common(iterables, options, true)
+    })
+}
+
+/// The shared body of `zip`/`zipKeyed`: read the options, collect the iterators (closing those
+/// already opened if collecting fails), gather the padding, and build the helper.
+fn zip_common(iterables: u64, options: u64, keyed: bool) -> u64 {
+    if !is_object(iterables) {
+        return raise("Iterator.zip needs an object of iterables", "TypeError");
+    }
+    let (mode, padding_option) = match zip_options(options) {
+        Ok(read) => read,
+        Err(thrown) => return thrown,
+    };
+    let iterators = crisol_create_array(0);
+    with_rooted(&[iterators, padding_option], || {
+        let nexts = crisol_create_array(0);
+        with_rooted(&[nexts], || {
+            let keys = if keyed {
+                match zip_keyed_collect(iterables, iterators, nexts) {
+                    Ok(keys) => keys,
+                    Err(thrown) => return thrown,
+                }
+            } else {
+                if let Err(thrown) = zip_collect(iterables, iterators, nexts) {
+                    return thrown;
+                }
+                Value::UNDEFINED.to_bits()
+            };
+            with_rooted(&[keys], || {
+                let padding =
+                    if mode == ZIP_LONGEST && !Value::from_bits(padding_option).is_undefined() {
+                        match zip_padding(padding_option, iterators, keys) {
+                            Ok(padding) => padding,
+                            Err(thrown) => return thrown,
+                        }
+                    } else {
+                        Value::UNDEFINED.to_bits()
+                    };
+                let helper = with_rooted(&[padding], || {
+                    make_iterator_helper(IH_ZIP, iterators, nexts, padding, mode)
+                });
+                with_rooted(&[helper], || set_helper_slot(helper, IH_BUFFER, keys));
+                helper
+            })
+        })
+    })
+}
+
+/// `GetOptionsObject`, then `mode` (default `"shortest"`) and, in `longest` mode, `padding`,
+/// which must be an object if given.
+fn zip_options(options: u64) -> Result<(f64, u64), u64> {
+    if Value::from_bits(options).is_undefined() {
+        return Ok((ZIP_SHORTEST, Value::UNDEFINED.to_bits()));
+    }
+    if !is_object(options) {
+        return Err(raise(
+            "Iterator.zip: options must be an object",
+            "TypeError",
+        ));
+    }
+    let mode = property_of(options, "mode");
+    if Value::from_bits(mode).is_exception() {
+        return Err(mode);
+    }
+    let mode = if Value::from_bits(mode).is_undefined() {
+        ZIP_SHORTEST
+    } else {
+        match string_text(mode).as_deref() {
+            Some("shortest") => ZIP_SHORTEST,
+            Some("longest") => ZIP_LONGEST,
+            Some("strict") => ZIP_STRICT,
+            _ => {
+                return Err(raise(
+                    "Iterator.zip: mode must be \"shortest\", \"longest\" or \"strict\"",
+                    "TypeError",
+                ));
+            }
+        }
+    };
+    if mode != ZIP_LONGEST {
+        return Ok((mode, Value::UNDEFINED.to_bits()));
+    }
+    let padding = property_of(options, "padding");
+    if Value::from_bits(padding).is_exception() {
+        return Err(padding);
+    }
+    if !Value::from_bits(padding).is_undefined() && !is_object(padding) {
+        return Err(raise(
+            "Iterator.zip: padding must be an object",
+            "TypeError",
+        ));
+    }
+    Ok((mode, padding))
+}
+
+/// Appends an iterator record to the two parallel lists.
+fn push_record(iterators: u64, nexts: u64, iterator: u64, next: u64) {
+    let count = iterator_list(iterators).len();
+    set_list_element(iterators, count, iterator);
+    set_list_element(nexts, count, next);
+}
+
+/// `zip`'s collection: iterate `iterables`, each value through `GetIteratorFlattenable`.
+fn zip_collect(iterables: u64, iterators: u64, nexts: u64) -> Result<(), u64> {
+    let method = match iterator_key() {
+        Some(key) => symbol_property_load(iterables, &key),
+        None => Value::UNDEFINED.to_bits(),
+    };
+    if Value::from_bits(method).is_exception() {
+        return Err(method);
+    }
+    if !is_callable(method) {
+        return Err(raise(
+            "Iterator.zip: the argument is not iterable",
+            "TypeError",
+        ));
+    }
+    let input = with_rooted(&[method], || call_value(method, iterables, &[]));
+    if Value::from_bits(input).is_exception() {
+        return Err(input);
+    }
+    if !is_object(input) {
+        return Err(raise(
+            "Iterator.zip: [Symbol.iterator]() did not return an object",
+            "TypeError",
+        ));
+    }
+    with_rooted(&[input], || {
+        let input_next = iterator_next_method(input)?;
+        with_rooted(&[input_next], || {
+            loop {
+                let value = match iterator_step_value(input, input_next) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => return Ok(()),
+                    Err(_) => {
+                        let count = iterator_list(iterators).len();
+                        return Err(close_all_on_throw(
+                            iterators,
+                            count,
+                            Value::UNDEFINED.to_bits(),
+                        ));
+                    }
+                };
+                match with_rooted(&[value], || iterator_flattenable(value, false)) {
+                    Ok((iterator, next)) => push_record(iterators, nexts, iterator, next),
+                    Err(_) => {
+                        let count = iterator_list(iterators).len();
+                        return Err(close_all_on_throw(iterators, count, input));
+                    }
+                }
+            }
+        })
+    })
+}
+
+/// `zipKeyed`'s collection: every own enumerable property whose value is not `undefined`, in
+/// `[[OwnPropertyKeys]]` order. Answers the keys, as an engine-made array of key values.
+fn zip_keyed_collect(iterables: u64, iterators: u64, nexts: u64) -> Result<u64, u64> {
+    let close = |iterators: u64| {
+        let count = iterator_list(iterators).len();
+        close_all_on_throw(iterators, count, Value::UNDEFINED.to_bits())
+    };
+    with_holder(|holder| {
+        let keys = own_property_keys(iterables, holder)?;
+        let names = crisol_create_array(0);
+        with_rooted(&[names], || {
+            let mut count = 0usize;
+            for key in &keys {
+                let enumerable = match get_own_property(iterables, key, holder) {
+                    Err(_) => return Err(close(iterators)),
+                    Ok(Some(
+                        crisol_builtins::Property::Data { enumerable, .. }
+                        | crisol_builtins::Property::Accessor { enumerable, .. },
+                    )) => enumerable,
+                    Ok(None) => false,
+                };
+                if !enumerable {
+                    continue;
+                }
+                let value = load_with_key(iterables, key);
+                if Value::from_bits(value).is_exception() {
+                    return Err(close(iterators));
+                }
+                if Value::from_bits(value).is_undefined() {
+                    continue;
+                }
+                set_list_element(names, count, key_value(key));
+                count += 1;
+                match with_rooted(&[value], || iterator_flattenable(value, false)) {
+                    Ok((iterator, next)) => push_record(iterators, nexts, iterator, next),
+                    Err(_) => return Err(close(iterators)),
+                }
+            }
+            Ok(names)
+        })
+    })
+}
+
+/// `longest` mode's padding: for `zip`, the first `count` values of the padding iterable (then
+/// `undefined`), closing it if values remain; for `zipKeyed`, `padding[key]` for each key.
+fn zip_padding(padding: u64, iterators: u64, keys: u64) -> Result<u64, u64> {
+    let count = iterator_list(iterators).len();
+    let close = |iterators: u64| close_all_on_throw(iterators, count, Value::UNDEFINED.to_bits());
+    let values = crisol_create_array(0);
+    with_rooted(&[values], || {
+        if is_object(keys) {
+            for index in 0..count {
+                let key = list_element(keys, index);
+                let Some(key) = key_of(Value::from_bits(key)) else {
+                    continue;
+                };
+                let value = load_with_key(padding, &key);
+                if Value::from_bits(value).is_exception() {
+                    return Err(close(iterators));
+                }
+                set_list_element(values, index, value);
+            }
+            return Ok(values);
+        }
+        let (iterator, next) = match padding_iterator(padding) {
+            Ok(record) => record,
+            Err(_) => return Err(close(iterators)),
+        };
+        with_rooted(&[iterator, next], || {
+            let mut using = true;
+            for index in 0..count {
+                let mut value = Value::UNDEFINED.to_bits();
+                if using {
+                    match iterator_step_value(iterator, next) {
+                        Err(_) => return Err(close(iterators)),
+                        Ok(None) => using = false,
+                        Ok(Some(found)) => value = found,
+                    }
+                }
+                set_list_element(values, index, value);
+            }
+            if using && close_normal(iterator).is_some() {
+                return Err(close(iterators));
+            }
+            Ok(values)
+        })
+    })
+}
+
+/// `GetIterator(padding, sync)`.
+fn padding_iterator(padding: u64) -> Result<(u64, u64), u64> {
+    let method = match iterator_key() {
+        Some(key) => symbol_property_load(padding, &key),
+        None => Value::UNDEFINED.to_bits(),
+    };
+    if Value::from_bits(method).is_exception() {
+        return Err(method);
+    }
+    if !is_callable(method) {
+        return Err(raise("Iterator.zip: padding is not iterable", "TypeError"));
+    }
+    let iterator = with_rooted(&[method], || call_value(method, padding, &[]));
+    if Value::from_bits(iterator).is_exception() {
+        return Err(iterator);
+    }
+    if !is_object(iterator) {
+        return Err(raise("an iterator must be an object", "TypeError"));
+    }
+    let next = iterator_next_method(iterator)?;
+    Ok((iterator, next))
+}
+
+/// `%Iterator.prototype%[Symbol.dispose]()` — calls `this.return()` when there is one, and
+/// answers `undefined` (D-412).
+extern "C" fn iterator_dispose(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    with_rooted(&[this_value], || {
+        let method = property_of(this_value, "return");
+        if Value::from_bits(method).is_exception() {
+            return method;
+        }
+        if Value::from_bits(method).is_nullish() {
+            return Value::UNDEFINED.to_bits();
+        }
+        if !is_callable(method) {
+            return raise("an iterator's `return` is not a function", "TypeError");
+        }
+        let outcome = with_rooted(&[method], || call_value(method, this_value, &[]));
+        if Value::from_bits(outcome).is_exception() {
+            return outcome;
+        }
+        Value::UNDEFINED.to_bits()
+    })
+}
+
+/// `%Iterator.prototype%[Symbol.toStringTag]`'s getter — answers `"Iterator"` (D-308).
+extern "C" fn iterator_tag_getter(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    new_string("Iterator")
+}
+
+/// `SetterThatIgnoresPrototypeProperties(%Iterator.prototype%, key, value)` — the setter half of
+/// `Iterator.prototype`'s `constructor` and `[Symbol.toStringTag]` accessors: an assignment
+/// through an iterator defines an own data property instead of reaching the prototype, and one
+/// on the prototype itself is refused (D-412).
+fn setter_ignoring_prototype(this_value: u64, key: &PropertyKey, value: u64) -> u64 {
+    let Some(handle) = handle_of(this_value).filter(|_| is_object(this_value)) else {
+        return raise("the receiver must be an object", "TypeError");
+    };
+    if ITERATOR_PROTOTYPE.with(std::cell::Cell::get) == Some(handle) {
+        return raise(
+            "cannot assign to Iterator.prototype's own property",
+            "TypeError",
+        );
+    }
+    with_rooted(&[this_value, value], || {
+        with_holder(|holder| match get_own_property(this_value, key, holder) {
+            Err(thrown) => thrown,
+            Ok(None) => match create_data_property_keyed(this_value, key, value, holder) {
+                Ok(()) => Value::UNDEFINED.to_bits(),
+                Err(thrown) => thrown,
+            },
+            Ok(Some(_)) => {
+                let stored = store_with_key(this_value, key, value);
+                if Value::from_bits(stored).is_exception() {
+                    stored
+                } else {
+                    Value::UNDEFINED.to_bits()
+                }
+            }
+        })
     })
 }
 
@@ -33526,6 +34927,51 @@ extern "C" fn typed_array_abstract(
         "Abstract class TypedArray not directly constructable",
         "TypeError",
     )
+}
+
+/// `%Iterator.prototype%[Symbol.toStringTag]`'s setter (D-412).
+extern "C" fn iterator_tag_setter(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let value = unsafe { argument(argc, argv, 0) };
+    let Some(key) = well_known_symbol("toStringTag").and_then(|tag| key_of(Value::from_bits(tag)))
+    else {
+        return Value::UNDEFINED.to_bits();
+    };
+    setter_ignoring_prototype(this_value, &key, value)
+}
+
+/// `%Iterator.prototype%.constructor`'s getter — `%Iterator%` (D-412).
+extern "C" fn iterator_constructor_getter(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    ITERATOR_CONSTRUCTOR
+        .with(std::cell::Cell::get)
+        .map_or(Value::UNDEFINED.to_bits(), |constructor| {
+            constructor.to_value().to_bits()
+        })
+}
+
+/// `%Iterator.prototype%.constructor`'s setter (D-412).
+extern "C" fn iterator_constructor_setter(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let value = unsafe { argument(argc, argv, 0) };
+    setter_ignoring_prototype(this_value, &PropertyKey::new("constructor"), value)
 }
 
 /// `Iterator()` — the abstract constructor: it exists so `Iterator.prototype` and the helpers are
@@ -33592,100 +35038,6 @@ fn inherits_iterator_prototype(object: u64) -> bool {
         }
         false
     })
-}
-
-/// `GetIteratorFlattenable` for `Iterator.from`, which accepts a string as well as an object: the
-/// iterator is `source[Symbol.iterator]()` when there is one, or `source` itself when it is already
-/// an iterator (D-306).
-fn iterator_record_for_from(source: u64) -> Result<u64, u64> {
-    let value = Value::from_bits(source);
-    if value.is_nullish() {
-        return Err(raise(
-            "Iterator.from requires an iterable or iterator",
-            "TypeError",
-        ));
-    }
-    // An object or a string reaches a `[Symbol.iterator]`; no other primitive does.
-    if handle_of(source).is_none() && value.kind() != crisol_value::Kind::String {
-        return Err(raise(
-            "Iterator.from requires an object, an iterable, or a string",
-            "TypeError",
-        ));
-    }
-    let Some(key) = iterator_key() else {
-        return Ok(source);
-    };
-    let method = symbol_property_load(source, &key);
-    if Value::from_bits(method).is_nullish() {
-        // No `[Symbol.iterator]` — `source` is taken to be an iterator already.
-        return Ok(source);
-    }
-    if !is_callable(method) {
-        return Err(raise(
-            "Iterator.from: [Symbol.iterator] is not callable",
-            "TypeError",
-        ));
-    }
-    let iterator = with_rooted(&[source, method], || call_value(method, source, &[]));
-    if Value::from_bits(iterator).is_exception() {
-        return Err(iterator);
-    }
-    if handle_of(iterator).is_none() {
-        return Err(raise(
-            "Iterator.from: [Symbol.iterator]() did not return an object",
-            "TypeError",
-        ));
-    }
-    Ok(iterator)
-}
-
-/// `Iterator.from(source)` — a valid Iterator for `source`, wrapping a foreign iterator so it gains
-/// the helper methods, or returning it unchanged when it already has them (D-306).
-extern "C" fn iterator_from(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let source = unsafe { argument(argc, argv, 0) };
-    with_rooted(&[source], || {
-        let iterator = match iterator_record_for_from(source) {
-            Ok(iterator) => iterator,
-            Err(thrown) => return thrown,
-        };
-        with_rooted(&[iterator], || {
-            if inherits_iterator_prototype(iterator) {
-                return iterator;
-            }
-            make_iterator_helper(iterator, IH_WRAP, Value::UNDEFINED.to_bits(), 0.0)
-        })
-    })
-}
-
-/// `%Iterator.prototype%[Symbol.toStringTag]`'s getter — answers `"Iterator"`, so
-/// `Object.prototype.toString.call(anIterator)` reads `"[object Iterator]"` (D-308). A getter
-/// rather than a data property matches how `%TypedArray%`'s tag is installed here.
-extern "C" fn iterator_tag_getter(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    _argc: u64,
-    _argv: *const u64,
-) -> u64 {
-    new_string("Iterator")
-}
-
-/// `%IteratorHelperPrototype%[Symbol.toStringTag]`'s getter — answers `"Iterator Helper"` (D-308).
-extern "C" fn iterator_helper_tag_getter(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    _argc: u64,
-    _argv: *const u64,
-) -> u64 {
-    new_string("Iterator Helper")
 }
 
 // ============================== Async iterator helpers (D-309) ==============================
