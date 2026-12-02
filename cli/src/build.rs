@@ -161,19 +161,28 @@ pub fn needs_dynamic_code(lowered: &crisol_frontend::Lowered) -> bool {
     reaches_a_function_kind_constructor(lowered) || reads_dynamic_globals(lowered)
 }
 
-/// Whether the program reads `constructor` off a generator or async function, or off what a call
-/// given one answered — `(function* () {}).constructor` and
-/// `Object.getPrototypeOf(async function () {}).constructor` are `%GeneratorFunction%` and its
-/// siblings, which compile source text exactly as `Function` does (D-401). Only that shape counts:
-/// a `constructor` read anywhere else links nothing.
+/// Whether the program reads `constructor` off a function, or off what a call given one answered —
+/// `(function* () {}).constructor` and `Object.getPrototypeOf(async function () {}).constructor` are
+/// `%GeneratorFunction%` and its siblings, and a plain function's is `Function`; all compile source
+/// text (D-401). Only that shape counts: a `constructor` read anywhere else links nothing.
 fn reaches_a_function_kind_constructor(lowered: &crisol_frontend::Lowered) -> bool {
     use crisol_ir::Op;
     lowered.functions.iter().any(|function| {
         let instructions = || function.blocks.iter().flat_map(|block| &block.instructions);
         let mut kinded = std::collections::HashSet::new();
         for instruction in instructions() {
-            if let Op::FunctionKind { closure, .. } = &instruction.op {
-                kinded.insert(*closure);
+            match &instruction.op {
+                Op::FunctionKind { closure, .. } => {
+                    kinded.insert(*closure);
+                }
+                // Any function's `constructor` — its own, or its prototype's — is `Function`
+                // itself: `new (Object.getPrototypeOf(() => {}).constructor)()` compiles source.
+                Op::Closure { .. } => {
+                    if let Some(result) = instruction.result {
+                        kinded.insert(result);
+                    }
+                }
+                _ => {}
             }
         }
         if kinded.is_empty() {

@@ -3676,11 +3676,13 @@ extern "C" fn error_stack_set(
                 }
                 return Value::UNDEFINED.to_bits();
             }
-            // `Set(this, "stack", value, true)`.
-            if let Some(thrown) = set_honoring(this_value, "stack", value) {
-                return thrown;
+            // `Set(this, "stack", value, true)` — the generic `[[Set]]`, so a proxy's `set` trap
+            // answering `false` is the `TypeError` a throwing `Set` makes of it.
+            match set_with_receiver(this_value, &PropertyKey::new("stack"), value, this_value) {
+                Ok(true) => Value::UNDEFINED.to_bits(),
+                Ok(false) => raise("cannot set stack", "TypeError"),
+                Err(thrown) => thrown,
             }
-            Value::UNDEFINED.to_bits()
         })
     })
 }
@@ -15734,95 +15736,99 @@ fn to_length_bits(bits: u64) -> Result<usize, u64> {
     Ok(capped)
 }
 
-/// `GetSubstitution` reading an `exec` result's strings — the exec path's counterpart to
-/// [`expand_replacement`], which reads a `Captured`'s byte ranges. Positions are code units.
+/// `GetSubstitution` for the exec path (§22.1.3.19.1), in **UTF-16 code units** so a match that
+/// starts or ends inside a surrogate pair — a non-unicode `/\udf06/` against `"\ud834\udf06"` —
+/// slices exactly where the specification says (D-395).
 #[expect(
     clippy::too_many_arguments,
-    reason = "the pieces GetSubstitution is defined over"
+    reason = "the specification's GetSubstitution takes exactly these"
 )]
 fn substitution_from_exec(
-    matched: &str,
-    text: &str,
+    matched: &[u16],
+    text: &[u16],
     position: usize,
     match_len: usize,
-    captures: &[Option<String>],
+    captures: &[Option<Vec<u16>>],
     named: u64,
     has_named: bool,
-    template: &str,
-) -> Result<String, u64> {
-    let bytes = template.as_bytes();
-    let mut out = String::new();
+    template: &[u16],
+) -> Result<Vec<u16>, u64> {
+    const DOLLAR: u16 = b'$' as u16;
+    let digit = |unit: u16| (u16::from(b'0')..=u16::from(b'9')).contains(&unit);
+    let mut out = Vec::with_capacity(template.len());
     let mut at = 0;
-    while at < bytes.len() {
-        if bytes[at] != b'$' || at + 1 >= bytes.len() {
-            let character = template[at..].chars().next().unwrap_or('$');
-            out.push(character);
-            at += character.len_utf8();
+    while at < template.len() {
+        if template[at] != DOLLAR || at + 1 >= template.len() {
+            out.push(template[at]);
+            at += 1;
             continue;
         }
-        match bytes[at + 1] {
+        let next = template[at + 1];
+        match u8::try_from(next).unwrap_or(0) {
             b'$' => {
-                out.push('$');
+                out.push(DOLLAR);
                 at += 2;
             }
             b'&' => {
-                out.push_str(matched);
+                out.extend_from_slice(matched);
                 at += 2;
             }
             b'`' => {
-                let edge = byte_offset_of_code_unit(text, position);
-                out.push_str(text.get(..edge).unwrap_or_default());
+                out.extend_from_slice(text.get(..position.min(text.len())).unwrap_or_default());
                 at += 2;
             }
             b'\'' => {
-                let edge = byte_offset_of_code_unit(text, position + match_len);
-                out.push_str(text.get(edge..).unwrap_or_default());
+                let edge = (position + match_len).min(text.len());
+                out.extend_from_slice(text.get(edge..).unwrap_or_default());
                 at += 2;
             }
             b'0'..=b'9' => {
-                let two = bytes
+                let one = usize::from(next - u16::from(b'0'));
+                let two = template
                     .get(at + 2)
-                    .filter(|byte| byte.is_ascii_digit())
-                    .map(|byte| usize::from(bytes[at + 1] - b'0') * 10 + usize::from(*byte - b'0'))
+                    .filter(|unit| digit(**unit))
+                    .map(|unit| one * 10 + usize::from(*unit - u16::from(b'0')))
                     .filter(|index| *index >= 1 && *index <= captures.len());
-                let one = usize::from(bytes[at + 1] - b'0');
                 if let Some(index) = two {
                     if let Some(Some(group)) = captures.get(index - 1) {
-                        out.push_str(group);
+                        out.extend_from_slice(group);
                     }
                     at += 3;
                 } else if one >= 1 && one <= captures.len() {
                     if let Some(Some(group)) = captures.get(one - 1) {
-                        out.push_str(group);
+                        out.extend_from_slice(group);
                     }
                     at += 2;
                 } else {
-                    out.push('$');
+                    out.push(DOLLAR);
                     at += 1;
                 }
             }
             b'<' => {
+                let close = template[at + 2..]
+                    .iter()
+                    .position(|unit| *unit == u16::from(b'>'));
                 if !has_named {
-                    out.push('$');
+                    out.push(DOLLAR);
                     at += 1;
-                } else if let Some(close) = template[at + 2..].find('>') {
-                    let name = &template[at + 2..at + 2 + close];
-                    let capture = with_rooted(&[named], || property_of(named, name));
+                } else if let Some(close) = close {
+                    let name = String::from_utf16_lossy(&template[at + 2..at + 2 + close]);
+                    let capture = with_rooted(&[named], || property_of(named, &name));
                     if Value::from_bits(capture).is_exception() {
                         return Err(capture);
                     }
                     if !Value::from_bits(capture).is_undefined() {
-                        let group = with_rooted(&[named], || string_argument(capture))?;
-                        out.push_str(&group);
+                        let group = with_rooted(&[named], || argument_units(capture))?;
+                        out.extend_from_slice(&group);
                     }
                     at += 2 + close + 1;
                 } else {
-                    out.push('$');
+                    out.push(DOLLAR);
                     at += 1;
                 }
             }
             _ => {
-                out.push('$');
+                out.push(DOLLAR);
                 at += 1;
             }
         }
@@ -15832,22 +15838,22 @@ fn substitution_from_exec(
 
 /// A function replacement called with `(matched, …captures, position, subject[, groups])` for the
 /// exec path, its result coerced with `ToString` (which propagates). The twin of [`call_replacer`],
-/// taking the captures as the strings `exec` yielded rather than a `Captured`'s byte ranges.
+/// taking the captures as the code units `exec` yielded rather than a `Captured`'s byte ranges.
 fn call_exec_replacer(
-    matched: &str,
-    captures: &[Option<String>],
+    matched: &[u16],
+    captures: &[Option<Vec<u16>>],
     position: usize,
     subject: u64,
     named: u64,
     has_named: bool,
     replacement: u64,
-) -> Result<String, u64> {
+) -> Result<Vec<u16>, u64> {
     let mut arguments = Vec::with_capacity(captures.len() + 4);
-    arguments.push(with_rooted(&[subject, named], || new_string(matched)));
+    arguments.push(with_rooted(&[subject, named], || new_string_units(matched)));
     for capture in captures {
         let value = with_rooted(&arguments, || {
             with_rooted(&[subject, named], || match capture {
-                Some(group) => new_string(group),
+                Some(group) => new_string_units(group),
                 None => Value::UNDEFINED.to_bits(),
             })
         });
@@ -15868,7 +15874,17 @@ fn call_exec_replacer(
     if Value::from_bits(produced).is_exception() {
         return Err(produced);
     }
-    string_argument(produced)
+    argument_units(produced)
+}
+
+/// `AdvanceStringIndex` over code units: past a whole surrogate pair when `unicode`.
+fn advance_unit_index(text: &[u16], index: usize, unicode: bool) -> usize {
+    if !unicode || index + 1 >= text.len() {
+        return index + 1;
+    }
+    let lead = (0xD800..0xDC00).contains(&text[index]);
+    let trail = (0xDC00..0xE000).contains(&text[index + 1]);
+    if lead && trail { index + 2 } else { index + 1 }
 }
 
 /// `RegExp.prototype[Symbol.replace]`, built on `RegExpExec` (D-357).
@@ -15878,19 +15894,19 @@ fn call_exec_replacer(
 /// specification says — `index`, `length`, the indexed captures, and `groups` — each coercion
 /// propagating its throw (`result-coerce-length-err`, `result-coerce-capture-err`). A global
 /// replace sets `lastIndex` through an ordinary `Set` so a throwing setter is the answer
-/// (`g-init-lastindex-err`), and steps an empty match by `AdvanceStringIndex`. Positions arrive in
-/// code units, so the slices of `text` go through [`byte_offset_of_code_unit`].
-fn replace_via_exec(text: &str, rx: u64, replacement: u64) -> u64 {
+/// (`g-init-lastindex-err`), and steps an empty match by `AdvanceStringIndex`. Everything is in
+/// code units, lone surrogates included (D-395).
+fn replace_via_exec(text: &[u16], rx: u64, replacement: u64) -> u64 {
     let functional = is_callable(replacement);
     let template = if functional {
-        String::new()
+        Vec::new()
     } else {
-        match with_rooted(&[rx, replacement], || string_argument(replacement)) {
+        match with_rooted(&[rx, replacement], || argument_units(replacement)) {
             Ok(template) => template,
             Err(thrown) => return thrown,
         }
     };
-    let subject = with_rooted(&[rx, replacement], || new_string(text));
+    let subject = with_rooted(&[rx, replacement], || new_string_units(text));
     let flags = with_rooted(&[rx, replacement, subject], || property_of(rx, "flags"));
     if Value::from_bits(flags).is_exception() {
         return flags;
@@ -15930,7 +15946,7 @@ fn replace_via_exec(text: &str, rx: u64, replacement: u64) -> u64 {
             return first;
         }
         let matched = match with_rooted(&results, || {
-            with_rooted(&[subject], || string_argument(first))
+            with_rooted(&[subject], || argument_units(first))
         }) {
             Ok(matched) => matched,
             Err(thrown) => return thrown,
@@ -15938,8 +15954,7 @@ fn replace_via_exec(text: &str, rx: u64, replacement: u64) -> u64 {
         if matched.is_empty() {
             // `thisIndex = ToLength(? Get(rx, "lastIndex"))` — `ToLength`, not a bare number read, so a
             // throwing coercion propagates (`coerce-lastindex-err`) and a huge `lastIndex` the `exec`
-            // left behind caps at 2^53-1 then advances (`coerce-lastindex`). `last_index_of` read an
-            // object `lastIndex` as `0`, stepping to `1` instead of past the end.
+            // left behind caps at 2^53-1 then advances (`coerce-lastindex`).
             let last_bits = with_rooted(&results, || property_of(rx, "lastIndex"));
             if Value::from_bits(last_bits).is_exception() {
                 return last_bits;
@@ -15948,7 +15963,7 @@ fn replace_via_exec(text: &str, rx: u64, replacement: u64) -> u64 {
                 Ok(last) => last,
                 Err(thrown) => return thrown,
             };
-            let next = advance_string_index(text, last, unicode);
+            let next = advance_unit_index(text, last, unicode);
             #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
             let next = Value::number(next as f64).to_bits();
             if let Some(thrown) = set_honoring(rx, "lastIndex", next) {
@@ -15956,8 +15971,8 @@ fn replace_via_exec(text: &str, rx: u64, replacement: u64) -> u64 {
             }
         }
     }
-    let span = text.encode_utf16().count();
-    let mut accumulated = String::new();
+    let span = text.len();
+    let mut accumulated: Vec<u16> = Vec::with_capacity(span);
     let mut next_source = 0usize;
     for index in 0..results.len() {
         let result = results[index];
@@ -15979,12 +15994,12 @@ fn replace_via_exec(text: &str, rx: u64, replacement: u64) -> u64 {
             return first;
         }
         let matched = match with_rooted(&results, || {
-            with_rooted(&[subject], || string_argument(first))
+            with_rooted(&[subject], || argument_units(first))
         }) {
             Ok(matched) => matched,
             Err(thrown) => return thrown,
         };
-        let match_len = matched.encode_utf16().count();
+        let match_len = matched.len();
         let index_bits = with_rooted(&results, || {
             with_rooted(&[subject], || property_of(result, "index"))
         });
@@ -16004,7 +16019,7 @@ fn replace_via_exec(text: &str, rx: u64, replacement: u64) -> u64 {
             Ok(_) => 0,
             Err(thrown) => return thrown,
         };
-        let mut captures: Vec<Option<String>> = Vec::with_capacity(captures_count);
+        let mut captures: Vec<Option<Vec<u16>>> = Vec::with_capacity(captures_count);
         for capture_index in 1..=captures_count {
             let capture = with_rooted(&results, || {
                 with_rooted(&[subject], || indexed_get(result, capture_index))
@@ -16017,7 +16032,7 @@ fn replace_via_exec(text: &str, rx: u64, replacement: u64) -> u64 {
                 captures.push(None);
             } else {
                 match with_rooted(&results, || {
-                    with_rooted(&[subject], || string_argument(capture))
+                    with_rooted(&[subject], || argument_units(capture))
                 }) {
                     Ok(group) => captures.push(Some(group)),
                     Err(thrown) => return thrown,
@@ -16053,26 +16068,25 @@ fn replace_via_exec(text: &str, rx: u64, replacement: u64) -> u64 {
                 Err(thrown) => return thrown,
             }
         } else {
-            match substitution_from_exec(
-                &matched, text, position, match_len, &captures, named, has_named, &template,
-            ) {
+            match with_rooted(&results, || {
+                substitution_from_exec(
+                    &matched, text, position, match_len, &captures, named, has_named, &template,
+                )
+            }) {
                 Ok(piece) => piece,
                 Err(thrown) => return thrown,
             }
         };
         if position >= next_source {
-            let from = byte_offset_of_code_unit(text, next_source);
-            let to = byte_offset_of_code_unit(text, position);
-            accumulated.push_str(text.get(from..to).unwrap_or_default());
-            accumulated.push_str(&piece);
+            accumulated.extend_from_slice(&text[next_source..position]);
+            accumulated.extend_from_slice(&piece);
             next_source = position + match_len;
         }
     }
     if next_source < span {
-        let from = byte_offset_of_code_unit(text, next_source);
-        accumulated.push_str(text.get(from..).unwrap_or_default());
+        accumulated.extend_from_slice(&text[next_source..]);
     }
-    with_rooted(&[rx, replacement], || new_string(&accumulated))
+    with_rooted(&[rx, replacement], || new_string_units(&accumulated))
 }
 
 /// `RegExp.prototype[Symbol.replace]`.
@@ -16090,7 +16104,7 @@ extern "C" fn regexp_symbol_replace(
     let given = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
     let replacement = unsafe { argument(argc, argv, 1) };
-    let text = match subject_text(&[this_value, given, replacement], given) {
+    let text = match with_rooted(&[this_value, given, replacement], || argument_units(given)) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };

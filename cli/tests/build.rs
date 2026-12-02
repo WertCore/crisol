@@ -2237,6 +2237,22 @@ fn top_level_declarations_are_global_object_properties() {
     );
 }
 
+/// `@@replace` slices in code units, so a non-unicode match on half a surrogate pair replaces just
+/// that half, and lone surrogates in captures, templates and replacer results survive (D-395).
+#[test]
+fn regexp_replace_keeps_lone_surrogates() {
+    check(
+        "replace-lone-surrogates",
+        "function h(t) { var o = []; for (var i = 0; i < t.length; i++) o.push(t.charCodeAt(i).toString(16)); return o.join(' '); } \
+         var r = []; var s = '\\ud834\\udf06'; \
+         r.push(h(s.replace(/\\udf06/, 'X')), h(s.replace(/^|\\udf06/g, 'X'))); \
+         r.push(h(s.replace(/(\\ud834)/, '[$1]')), h('ab'.replace(/b/, function () { return '\\udc00'; }))); \
+         r.push(h(s.replace(/\\udf06/u, 'X'))); \
+         return r.join();",
+        "d834 58,58 d834 58,5b d834 5d df06,61 dc00,d834 df06",
+    );
+}
+
 /// A primitive keeps no property a sloppy assignment gives it (an inherited setter still runs);
 /// `Reflect.set` reports a refusal as `false` and propagates a setter's throw; `Symbol` and `BigInt`
 /// are constructors that refuse `new`; a bound function passes a subclass `new.target` through.
@@ -2305,7 +2321,7 @@ fn promise_keyed_combinators() {
 fn the_run_time_compiler_is_linked_only_when_needed() {
     check(
         "dynamic-code-not-linked",
-        "var F = (function () {}).constructor; \
+        "var F = Math.max.constructor; \
          try { F('return 5'); return 'compiled'; } \
          catch (e) { return e.constructor.name + ':' + (e.message.indexOf('--dynamic-code') >= 0); }",
         "EvalError:true",
@@ -2330,6 +2346,12 @@ fn the_run_time_compiler_is_linked_only_when_needed() {
     assert!(!detect(
         "function f(Function) { return Function; } return f(1);"
     ));
+    // A function's `constructor`, its own or its prototype's, is `Function`.
+    assert!(detect(
+        "return new (Object.getPrototypeOf(() => {}).constructor)();"
+    ));
+    assert!(detect("return (function () {}).constructor('return 1')();"));
+    assert!(!detect("var o = {}; return o.constructor;"));
 }
 
 /// `Function(…)`/`new Function(…)`/`eval(…)` with literal source is compiled at build time (D-383):
