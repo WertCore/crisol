@@ -2279,6 +2279,60 @@ fn const_function_name_and_dead_zone_bindings() {
     );
 }
 
+/// Early errors the parser leaves to semantic analysis are build failures (D-410): redeclarations,
+/// strict-mode restrictions, misplaced jumps, `new.target`, `super` and class rules. Valid code that
+/// looks close to each of them still builds.
+#[test]
+fn early_errors_refuse_the_build() {
+    for (name, source) in [
+        ("early-let-let", "let a; let a; return 1;"),
+        ("early-let-var", "let b; { var b; } return 1;"),
+        ("early-strict-eval", "'use strict'; var eval = 1; return 1;"),
+        (
+            "early-strict-delete",
+            "'use strict'; var x; delete x; return 1;",
+        ),
+        ("early-strict-octal", "'use strict'; return 017;"),
+        (
+            "early-dup-params",
+            "'use strict'; function f(a, a) {} return 1;",
+        ),
+        (
+            "early-non-simple",
+            "function f(a = 1) { 'use strict'; } return 1;",
+        ),
+        (
+            "early-break-label",
+            "while (false) { break nowhere; } return 1;",
+        ),
+        ("early-new-target", "new.target; return 1;"),
+        (
+            "early-two-ctors",
+            "class C { constructor() {} constructor() {} } return 1;",
+        ),
+        (
+            "early-private",
+            "class C { m() { return this.#x; } } return 1;",
+        ),
+        (
+            "early-loop-function",
+            "while (false) function f() {} return 1;",
+        ),
+    ] {
+        check_build_fails(name, source);
+    }
+    check(
+        "early-valid-lookalikes",
+        "var r = []; var a; var a; { let a = 1; r.push(a); } function f(b, b) { return b; } r.push(f(1, 2)); \
+         { function g() { return 1; } function g() { return 2; } r.push(g()); } \
+         try { throw 1; } catch (e) { var e = 3; } \
+         l: for (;;) { break l; } class C { #x = 4; static s() {} get v() { return this.#x; } set v(_) {} } \
+         r.push(new C().v, 010); \
+         return r.join();",
+        "1,2,2,4,8",
+    );
+}
+
 /// A `var` in a `for-in`/`for-of` head is hoisted to the function: `undefined` before the loop and
 /// after one that never ran, destructured names included.
 #[test]

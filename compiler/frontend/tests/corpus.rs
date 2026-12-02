@@ -614,8 +614,9 @@ fn methods_live_on_the_prototype_not_the_instance() {
     let lowered = lower("class", "class C { m() { return 1; } }").expect("parses");
     let dump = lowered.program().to_string();
     assert!(
-        dump.contains(r#"set v0."m""#),
-        "the method goes on the prototype object:\n{dump}"
+        dump.lines()
+            .any(|line| line.trim_start().starts_with("define ") && line.contains(r#"."m""#)),
+        "the method is defined on the prototype object:\n{dump}"
     );
     assert!(
         dump.contains(r#""prototype""#),

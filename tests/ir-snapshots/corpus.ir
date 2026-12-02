@@ -13,17 +13,17 @@ let r = 0; try { throw 1; } catch (e) { r = e; }
 --- ir
 function try-catch {
 bb0:  ; entry
-    v0: number = const 0.0
-    store $1, v0
-    v1: number = const 1.0
-    v2: unknown = throw v1
-    v3: bool = is-exception v2
-    branch v3 -> bb3, bb4
+    v1: number = const 0.0
+    store $1, v1
+    v2: number = const 1.0
+    v3: unknown = throw v2
+    v4: bool = is-exception v3
+    branch v4 -> bb3, bb4
 bb1:
-    v4: unknown = caught
-    store $2, v4
-    v5: unknown = load $2
-    store $1, v5
+    v5: unknown = caught
+    store $2, v5
+    v6: unknown = load $2
+    store $1, v6
     jump bb2
 bb2:
     return
@@ -39,44 +39,44 @@ let t = 0; for (let i = 0; i < 2; i = i + 1) { t = t + i; }
 --- ir
 function for-loop {
 bb0:  ; entry
-    v0: number = const 0.0
-    store $1, v0
     v1: number = const 0.0
-    store $2, v1
+    store $1, v1
+    v2: number = const 0.0
+    store $2, v2
     jump bb1
 bb1:
-    v2: unknown = load $2
-    v3: number = const 2.0
-    v4: bool = lt v2, v3  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb5, bb6
+    v3: unknown = load $2
+    v4: number = const 2.0
+    v5: bool = lt v3, v4  ; safepoint []
+    v6: bool = is-exception v5
+    branch v6 -> bb5, bb6
 bb2:
-    v6: unknown = load $1
-    v7: unknown = load $2
-    v8: unknown = + v6, v7  ; safepoint []
-    v9: bool = is-exception v8
-    branch v9 -> bb7, bb8
+    v7: unknown = load $1
+    v8: unknown = load $2
+    v9: unknown = + v7, v8  ; safepoint []
+    v10: bool = is-exception v9
+    branch v10 -> bb7, bb8
 bb3:
-    v10: unknown = load $2
-    v11: number = const 1.0
-    v12: unknown = + v10, v11  ; safepoint []
-    v13: bool = is-exception v12
-    branch v13 -> bb9, bb10
+    v11: unknown = load $2
+    v12: number = const 1.0
+    v13: unknown = + v11, v12  ; safepoint []
+    v14: bool = is-exception v13
+    branch v14 -> bb9, bb10
 bb4:
     return
 bb5:
-    return v4
+    return v5
 bb6:
-    branch v4 -> bb2, bb4
+    branch v5 -> bb2, bb4
 bb7:
-    return v8
+    return v9
 bb8:
-    store $1, v8
+    store $1, v9
     jump bb3
 bb9:
-    return v12
+    return v13
 bb10:
-    store $2, v12
+    store $2, v13
     jump bb1
 }
 
@@ -135,27 +135,27 @@ let i = 0; do { i++; } while (i < 2);
 --- ir
 function do-while {
 bb0:  ; entry
-    v0: number = const 0.0
-    store $1, v0
+    v1: number = const 0.0
+    store $1, v1
     jump bb1
 bb1:
-    v1: unknown = load $1
-    v2: number = const 1.0
-    v3: unknown = + v1, v2  ; safepoint []
-    store $1, v3
+    v2: unknown = load $1
+    v3: number = const 1.0
+    v4: unknown = + v2, v3  ; safepoint []
+    store $1, v4
     jump bb2
 bb2:
-    v4: unknown = load $1
-    v5: number = const 2.0
-    v6: bool = lt v4, v5  ; safepoint []
-    v7: bool = is-exception v6
-    branch v7 -> bb4, bb5
+    v5: unknown = load $1
+    v6: number = const 2.0
+    v7: bool = lt v5, v6  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb4, bb5
 bb3:
     return
 bb4:
-    return v6
+    return v7
 bb5:
-    branch v6 -> bb1, bb3
+    branch v7 -> bb1, bb3
 }
 
 === hoisted-function ===
@@ -164,28 +164,28 @@ let r = f(); function f() { return 1; }
 --- ir
 function hoisted-function {
 bb0:  ; entry
-    v0: object = closure @1 []  ; safepoint []
-    v1: string = const "f"
-    v2: number = const 0.0
-    name-closure v0 name=v1 length=v2  ; safepoint []
-    store $1, v0
-    v3: unknown = global "globalThis"  ; safepoint []
-    v4: bool = is-exception v3
-    branch v4 -> bb1, bb2
+    v1: object = closure @1 []  ; safepoint []
+    v2: string = const "f"
+    v3: number = const 0.0
+    name-closure v1 name=v2 length=v3  ; safepoint []
+    store $1, v1
+    v4: unknown = global "globalThis"  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb1, bb2
 bb1:
-    return v3
+    return v4
 bb2:
-    v5: unknown = load $1
-    define v3."f" = v5  ; safepoint []
     v6: unknown = load $1
-    v7: undefined = const undefined
-    v8: unknown = call v6(this=v7)  ; safepoint []
-    v9: bool = is-exception v8
-    branch v9 -> bb3, bb4
+    define v4."f" = v6  ; safepoint []
+    v7: unknown = load $1
+    v8: undefined = const undefined
+    v9: unknown = call v7(this=v8)  ; safepoint []
+    v10: bool = is-exception v9
+    branch v10 -> bb3, bb4
 bb3:
-    return v8
+    return v9
 bb4:
-    store $2, v8
+    store $2, v9
     return
 }
 function f {
@@ -200,29 +200,29 @@ let r = 0; switch (1) { case 1: r = 1; case 2: r = 2; }
 --- ir
 function switch-fallthrough {
 bb0:  ; entry
-    v0: number = const 0.0
-    store $1, v0
-    v1: number = const 1.0
-    store $2, v1
-    v2: unknown = load $2
-    v3: number = const 1.0
-    v4: bool = eq v2, v3
-    branch v4 -> bb1, bb4
+    v1: number = const 0.0
+    store $1, v1
+    v2: number = const 1.0
+    store $2, v2
+    v3: unknown = load $2
+    v4: number = const 1.0
+    v5: bool = eq v3, v4
+    branch v5 -> bb1, bb4
 bb1:
-    v8: number = const 1.0
-    store $1, v8
+    v9: number = const 1.0
+    store $1, v9
     jump bb2
 bb2:
-    v9: number = const 2.0
-    store $1, v9
+    v10: number = const 2.0
+    store $1, v10
     jump bb3
 bb3:
     return
 bb4:
-    v5: unknown = load $2
-    v6: number = const 2.0
-    v7: bool = eq v5, v6
-    branch v7 -> bb2, bb5
+    v6: unknown = load $2
+    v7: number = const 2.0
+    v8: bool = eq v6, v7
+    branch v8 -> bb2, bb5
 bb5:
     jump bb3
 }
@@ -233,21 +233,21 @@ let r = 0; switch (9) { case 1: r = 1; break; default: r = 5; }
 --- ir
 function switch-break-default {
 bb0:  ; entry
-    v0: number = const 0.0
-    store $1, v0
-    v1: number = const 9.0
-    store $2, v1
-    v2: unknown = load $2
-    v3: number = const 1.0
-    v4: bool = eq v2, v3
-    branch v4 -> bb1, bb4
+    v1: number = const 0.0
+    store $1, v1
+    v2: number = const 9.0
+    store $2, v2
+    v3: unknown = load $2
+    v4: number = const 1.0
+    v5: bool = eq v3, v4
+    branch v5 -> bb1, bb4
 bb1:
-    v5: number = const 1.0
-    store $1, v5
+    v6: number = const 1.0
+    store $1, v6
     jump bb3
 bb2:
-    v6: number = const 5.0
-    store $1, v6
+    v7: number = const 5.0
+    store $1, v7
     jump bb3
 bb3:
     return
@@ -261,19 +261,19 @@ let a = [1, 2]; let x = a[0];
 --- ir
 function computed-read {
 bb0:  ; entry
-    v0: number = const 1.0
-    v1: number = const 2.0
-    v2: object = array [v0, v1]  ; safepoint []
-    store $1, v2
-    v3: unknown = load $1
-    v4: number = const 0.0
-    v5: unknown = get v3[v4]  ; safepoint []
-    v6: bool = is-exception v5
-    branch v6 -> bb1, bb2
+    v2: number = const 1.0
+    v3: number = const 2.0
+    v4: object = array [v2, v3]  ; safepoint []
+    store $1, v4
+    v5: unknown = load $1
+    v6: number = const 0.0
+    v7: unknown = get v5[v6]  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb1, bb2
 bb1:
-    return v5
+    return v7
 bb2:
-    store $2, v5
+    store $2, v7
     return
 }
 
@@ -283,17 +283,17 @@ let a = [1]; a[0] = 2;
 --- ir
 function computed-write {
 bb0:  ; entry
-    v0: number = const 1.0
-    v1: object = array [v0]  ; safepoint []
-    store $1, v1
-    v2: number = const 2.0
-    v3: unknown = load $1
-    v4: number = const 0.0
-    v5: unknown = set v3[v4] = v2  ; safepoint []
-    v6: bool = is-exception v5
-    branch v6 -> bb1, bb2
+    v1: number = const 1.0
+    v2: object = array [v1]  ; safepoint []
+    store $1, v2
+    v3: number = const 2.0
+    v4: unknown = load $1
+    v5: number = const 0.0
+    v6: unknown = set v4[v5] = v3  ; safepoint []
+    v7: bool = is-exception v6
+    branch v7 -> bb1, bb2
 bb1:
-    return v5
+    return v6
 bb2:
     return
 }
@@ -304,26 +304,26 @@ let o = {}; o[1] = 5; let x = o[1];
 --- ir
 function computed-on-object {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    store $1, v0
-    v1: number = const 5.0
-    v2: unknown = load $1
-    v3: number = const 1.0
-    v4: unknown = set v2[v3] = v1  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v2: object = object #0  ; safepoint []
+    store $1, v2
+    v3: number = const 5.0
+    v4: unknown = load $1
+    v5: number = const 1.0
+    v6: unknown = set v4[v5] = v3  ; safepoint []
+    v7: bool = is-exception v6
+    branch v7 -> bb1, bb2
 bb1:
-    return v4
+    return v6
 bb2:
-    v6: unknown = load $1
-    v7: number = const 1.0
-    v8: unknown = get v6[v7]  ; safepoint []
-    v9: bool = is-exception v8
-    branch v9 -> bb3, bb4
+    v8: unknown = load $1
+    v9: number = const 1.0
+    v10: unknown = get v8[v9]  ; safepoint []
+    v11: bool = is-exception v10
+    branch v11 -> bb3, bb4
 bb3:
-    return v8
+    return v10
 bb4:
-    store $2, v8
+    store $2, v10
     return
 }
 
@@ -333,8 +333,8 @@ let x = 1;
 --- ir
 function number {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
+    v1: number = const 1.0
+    store $1, v1
     return
 }
 
@@ -344,8 +344,8 @@ let x = 0;
 --- ir
 function negative-is-not-arithmetic-here {
 bb0:  ; entry
-    v0: number = const 0.0
-    store $1, v0
+    v1: number = const 0.0
+    store $1, v1
     return
 }
 
@@ -355,8 +355,8 @@ let x = 1.5;
 --- ir
 function float {
 bb0:  ; entry
-    v0: number = const 1.5
-    store $1, v0
+    v1: number = const 1.5
+    store $1, v1
     return
 }
 
@@ -366,8 +366,8 @@ let s = "hello";
 --- ir
 function string {
 bb0:  ; entry
-    v0: string = const "hello"
-    store $1, v0
+    v1: string = const "hello"
+    store $1, v1
     return
 }
 
@@ -377,8 +377,8 @@ let s = "a \"b\" c";
 --- ir
 function string-with-quotes {
 bb0:  ; entry
-    v0: string = const "a \"b\" c"
-    store $1, v0
+    v1: string = const "a \"b\" c"
+    store $1, v1
     return
 }
 
@@ -388,10 +388,10 @@ let t = true; let f = false;
 --- ir
 function bool {
 bb0:  ; entry
-    v0: bool = const true
-    store $1, v0
-    v1: bool = const false
-    store $2, v1
+    v2: bool = const true
+    store $1, v2
+    v3: bool = const false
+    store $2, v3
     return
 }
 
@@ -401,8 +401,8 @@ let n = null;
 --- ir
 function null {
 bb0:  ; entry
-    v0: null = const null
-    store $1, v0
+    v1: null = const null
+    store $1, v1
     return
 }
 
@@ -412,8 +412,8 @@ let u = undefined;
 --- ir
 function undefined {
 bb0:  ; entry
-    v0: undefined = const undefined
-    store $1, v0
+    v1: undefined = const undefined
+    store $1, v1
     return
 }
 
@@ -423,8 +423,8 @@ let x;
 --- ir
 function declaration-without-init {
 bb0:  ; entry
-    v0: undefined = const undefined
-    store $1, v0
+    v1: undefined = const undefined
+    store $1, v1
     return
 }
 
@@ -434,10 +434,10 @@ let a = 1; let b = 2;
 --- ir
 function two-declarations {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $2, v1
+    v2: number = const 1.0
+    store $1, v2
+    v3: number = const 2.0
+    store $2, v3
     return
 }
 
@@ -447,10 +447,10 @@ let a = 1; let b = a;
 --- ir
 function read-a-variable {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: unknown = load $1
-    store $2, v1
+    v2: number = const 1.0
+    store $1, v2
+    v3: unknown = load $1
+    store $2, v3
     return
 }
 
@@ -460,10 +460,10 @@ let a = 1; a = 2;
 --- ir
 function assign {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
+    v1: number = const 1.0
     store $1, v1
+    v2: number = const 2.0
+    store $1, v2
     return
 }
 
@@ -473,11 +473,11 @@ let a = 1; let b = (a = 2);
 --- ir
 function assign-is-an-expression {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $1, v1
-    store $2, v1
+    v2: number = const 1.0
+    store $1, v2
+    v3: number = const 2.0
+    store $1, v3
+    store $2, v3
     return
 }
 
@@ -487,14 +487,14 @@ let a = 1; let b = 2; let c = a === b;
 --- ir
 function strict-equal {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $2, v1
-    v2: unknown = load $1
-    v3: unknown = load $2
-    v4: bool = eq v2, v3
-    store $3, v4
+    v3: number = const 1.0
+    store $1, v3
+    v4: number = const 2.0
+    store $2, v4
+    v5: unknown = load $1
+    v6: unknown = load $2
+    v7: bool = eq v5, v6
+    store $3, v7
     return
 }
 
@@ -504,14 +504,14 @@ let a = 1; let b = 2; let c = a !== b;
 --- ir
 function strict-not-equal {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $2, v1
-    v2: unknown = load $1
-    v3: unknown = load $2
-    v4: bool = ne v2, v3
-    store $3, v4
+    v3: number = const 1.0
+    store $1, v3
+    v4: number = const 2.0
+    store $2, v4
+    v5: unknown = load $1
+    v6: unknown = load $2
+    v7: bool = ne v5, v6
+    store $3, v7
     return
 }
 
@@ -521,19 +521,19 @@ let a = 1; let b = 2; let c = a == b;
 --- ir
 function loose-equal {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $2, v1
-    v2: unknown = load $1
-    v3: unknown = load $2
-    v4: bool = == v2, v3  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v3: number = const 1.0
+    store $1, v3
+    v4: number = const 2.0
+    store $2, v4
+    v5: unknown = load $1
+    v6: unknown = load $2
+    v7: bool = == v5, v6  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb1, bb2
 bb1:
-    return v4
+    return v7
 bb2:
-    store $3, v4
+    store $3, v7
     return
 }
 
@@ -543,19 +543,19 @@ let a = 1; let b = 2; let c = a != b;
 --- ir
 function loose-not-equal {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $2, v1
-    v2: unknown = load $1
-    v3: unknown = load $2
-    v4: bool = != v2, v3  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v3: number = const 1.0
+    store $1, v3
+    v4: number = const 2.0
+    store $2, v4
+    v5: unknown = load $1
+    v6: unknown = load $2
+    v7: bool = != v5, v6  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb1, bb2
 bb1:
-    return v4
+    return v7
 bb2:
-    store $3, v4
+    store $3, v7
     return
 }
 
@@ -565,19 +565,19 @@ let o = {a: 1}; let c = "a" in o;
 --- ir
 function in-operator {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: number = const 1.0
-    define v0."a" = v1  ; safepoint []
-    store $1, v0
-    v2: string = const "a"
-    v3: unknown = load $1
-    v4: bool = in v2, v3  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v2: object = object #0  ; safepoint []
+    v3: number = const 1.0
+    define v2."a" = v3  ; safepoint []
+    store $1, v2
+    v4: string = const "a"
+    v5: unknown = load $1
+    v6: bool = in v4, v5  ; safepoint []
+    v7: bool = is-exception v6
+    branch v7 -> bb1, bb2
 bb1:
-    return v4
+    return v6
 bb2:
-    store $2, v4
+    store $2, v6
     return
 }
 
@@ -587,21 +587,21 @@ let a = [1]; let b = [0, ...a, 2];
 --- ir
 function array-spread {
 bb0:  ; entry
-    v0: number = const 1.0
-    v1: object = array [v0]  ; safepoint []
-    store $1, v1
-    v2: number = const 0.0
+    v2: number = const 1.0
     v3: object = array [v2]  ; safepoint []
-    v4: unknown = load $1
-    v5: undefined = extend v3, ...v4  ; safepoint []
-    v6: bool = is-exception v5
-    branch v6 -> bb1, bb2
+    store $1, v3
+    v4: number = const 0.0
+    v5: object = array [v4]  ; safepoint []
+    v6: unknown = load $1
+    v7: undefined = extend v5, ...v6  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb1, bb2
 bb1:
-    return v5
+    return v7
 bb2:
-    v7: number = const 2.0
-    extend v3, v7  ; safepoint []
-    store $2, v3
+    v9: number = const 2.0
+    extend v5, v9  ; safepoint []
+    store $2, v5
     return
 }
 
@@ -611,19 +611,19 @@ let a = 1; let b = 2; let c = a < b;
 --- ir
 function less {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $2, v1
-    v2: unknown = load $1
-    v3: unknown = load $2
-    v4: bool = lt v2, v3  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v3: number = const 1.0
+    store $1, v3
+    v4: number = const 2.0
+    store $2, v4
+    v5: unknown = load $1
+    v6: unknown = load $2
+    v7: bool = lt v5, v6  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb1, bb2
 bb1:
-    return v4
+    return v7
 bb2:
-    store $3, v4
+    store $3, v7
     return
 }
 
@@ -633,19 +633,19 @@ let a = 1; let b = 2; let c = a <= b;
 --- ir
 function less-equal {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $2, v1
-    v2: unknown = load $1
-    v3: unknown = load $2
-    v4: bool = le v2, v3  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v3: number = const 1.0
+    store $1, v3
+    v4: number = const 2.0
+    store $2, v4
+    v5: unknown = load $1
+    v6: unknown = load $2
+    v7: bool = le v5, v6  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb1, bb2
 bb1:
-    return v4
+    return v7
 bb2:
-    store $3, v4
+    store $3, v7
     return
 }
 
@@ -655,19 +655,19 @@ let a = 1; let b = 2; let c = a > b;
 --- ir
 function greater {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $2, v1
-    v2: unknown = load $1
-    v3: unknown = load $2
-    v4: bool = gt v2, v3  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v3: number = const 1.0
+    store $1, v3
+    v4: number = const 2.0
+    store $2, v4
+    v5: unknown = load $1
+    v6: unknown = load $2
+    v7: bool = gt v5, v6  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb1, bb2
 bb1:
-    return v4
+    return v7
 bb2:
-    store $3, v4
+    store $3, v7
     return
 }
 
@@ -677,19 +677,19 @@ let a = 1; let b = 2; let c = a >= b;
 --- ir
 function greater-equal {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $2, v1
-    v2: unknown = load $1
-    v3: unknown = load $2
-    v4: bool = ge v2, v3  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v3: number = const 1.0
+    store $1, v3
+    v4: number = const 2.0
+    store $2, v4
+    v5: unknown = load $1
+    v6: unknown = load $2
+    v7: bool = ge v5, v6  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb1, bb2
 bb1:
-    return v4
+    return v7
 bb2:
-    store $3, v4
+    store $3, v7
     return
 }
 
@@ -708,10 +708,10 @@ let a = 1; return a;
 --- ir
 function return-a-value {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: unknown = load $1
-    return v1
+    v1: number = const 1.0
+    store $1, v1
+    v2: unknown = load $1
+    return v2
 }
 
 === dead-code-after-return ===
@@ -729,14 +729,14 @@ let e = "boom"; throw e;
 --- ir
 function throw {
 bb0:  ; entry
-    v0: string = const "boom"
-    store $1, v0
-    v1: unknown = load $1
-    v2: unknown = throw v1
-    v3: bool = is-exception v2
-    branch v3 -> bb1, bb2
+    v1: string = const "boom"
+    store $1, v1
+    v2: unknown = load $1
+    v3: unknown = throw v2
+    v4: bool = is-exception v3
+    branch v4 -> bb1, bb2
 bb1:
-    return v2
+    return v3
 bb2:
     return
 }
@@ -747,15 +747,15 @@ let a = 1; if (a === 1) { a = 2; }
 --- ir
 function if-without-else {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: unknown = load $1
-    v2: number = const 1.0
-    v3: bool = eq v1, v2
-    branch v3 -> bb1, bb2
+    v1: number = const 1.0
+    store $1, v1
+    v2: unknown = load $1
+    v3: number = const 1.0
+    v4: bool = eq v2, v3
+    branch v4 -> bb1, bb2
 bb1:
-    v4: number = const 2.0
-    store $1, v4
+    v5: number = const 2.0
+    store $1, v5
     jump bb3
 bb2:
     jump bb3
@@ -769,19 +769,19 @@ let a = 1; if (a === 1) { a = 2; } else { a = 3; }
 --- ir
 function if-else {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: unknown = load $1
-    v2: number = const 1.0
-    v3: bool = eq v1, v2
-    branch v3 -> bb1, bb2
+    v1: number = const 1.0
+    store $1, v1
+    v2: unknown = load $1
+    v3: number = const 1.0
+    v4: bool = eq v2, v3
+    branch v4 -> bb1, bb2
 bb1:
-    v4: number = const 2.0
-    store $1, v4
+    v5: number = const 2.0
+    store $1, v5
     jump bb3
 bb2:
-    v5: number = const 3.0
-    store $1, v5
+    v6: number = const 3.0
+    store $1, v6
     jump bb3
 bb3:
     return
@@ -793,28 +793,28 @@ let a = 1; if (a === 1) { if (a === 1) { a = 2; } else { a = 3; } }
 --- ir
 function nested-if {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: unknown = load $1
-    v2: number = const 1.0
-    v3: bool = eq v1, v2
-    branch v3 -> bb1, bb2
+    v1: number = const 1.0
+    store $1, v1
+    v2: unknown = load $1
+    v3: number = const 1.0
+    v4: bool = eq v2, v3
+    branch v4 -> bb1, bb2
 bb1:
-    v4: unknown = load $1
-    v5: number = const 1.0
-    v6: bool = eq v4, v5
-    branch v6 -> bb4, bb5
+    v5: unknown = load $1
+    v6: number = const 1.0
+    v7: bool = eq v5, v6
+    branch v7 -> bb4, bb5
 bb2:
     jump bb3
 bb3:
     return
 bb4:
-    v7: number = const 2.0
-    store $1, v7
+    v8: number = const 2.0
+    store $1, v8
     jump bb6
 bb5:
-    v8: number = const 3.0
-    store $1, v8
+    v9: number = const 3.0
+    store $1, v9
     jump bb6
 bb6:
     jump bb3
@@ -826,20 +826,20 @@ let a = 1; if (a === 1) { return a; } a = 2;
 --- ir
 function if-with-return {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: unknown = load $1
-    v2: number = const 1.0
-    v3: bool = eq v1, v2
-    branch v3 -> bb1, bb2
+    v1: number = const 1.0
+    store $1, v1
+    v2: unknown = load $1
+    v3: number = const 1.0
+    v4: bool = eq v2, v3
+    branch v4 -> bb1, bb2
 bb1:
-    v4: unknown = load $1
-    return v4
+    v5: unknown = load $1
+    return v5
 bb2:
     jump bb3
 bb3:
-    v5: number = const 2.0
-    store $1, v5
+    v6: number = const 2.0
+    store $1, v6
     return
 }
 
@@ -849,25 +849,25 @@ let a = 1; while (a < 10) { a = 10; }
 --- ir
 function while {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
+    v1: number = const 1.0
+    store $1, v1
     jump bb1
 bb1:
-    v1: unknown = load $1
-    v2: number = const 10.0
-    v3: bool = lt v1, v2  ; safepoint []
-    v4: bool = is-exception v3
-    branch v4 -> bb4, bb5
+    v2: unknown = load $1
+    v3: number = const 10.0
+    v4: bool = lt v2, v3  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb4, bb5
 bb2:
-    v5: number = const 10.0
-    store $1, v5
+    v6: number = const 10.0
+    store $1, v6
     jump bb1
 bb3:
     return
 bb4:
-    return v3
+    return v4
 bb5:
-    branch v3 -> bb2, bb3
+    branch v4 -> bb2, bb3
 }
 
 === while-with-if ===
@@ -876,29 +876,29 @@ let a = 1; while (a < 10) { if (a === 1) { a = 10; } }
 --- ir
 function while-with-if {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
+    v1: number = const 1.0
+    store $1, v1
     jump bb1
 bb1:
-    v1: unknown = load $1
-    v2: number = const 10.0
-    v3: bool = lt v1, v2  ; safepoint []
-    v4: bool = is-exception v3
-    branch v4 -> bb4, bb5
+    v2: unknown = load $1
+    v3: number = const 10.0
+    v4: bool = lt v2, v3  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb4, bb5
 bb2:
-    v5: unknown = load $1
-    v6: number = const 1.0
-    v7: bool = eq v5, v6
-    branch v7 -> bb6, bb7
+    v6: unknown = load $1
+    v7: number = const 1.0
+    v8: bool = eq v6, v7
+    branch v8 -> bb6, bb7
 bb3:
     return
 bb4:
-    return v3
+    return v4
 bb5:
-    branch v3 -> bb2, bb3
+    branch v4 -> bb2, bb3
 bb6:
-    v8: number = const 10.0
-    store $1, v8
+    v9: number = const 10.0
+    store $1, v9
     jump bb8
 bb7:
     jump bb8
@@ -912,8 +912,8 @@ let o = {};
 --- ir
 function empty-object {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    store $1, v0
+    v1: object = object #0  ; safepoint []
+    store $1, v1
     return
 }
 
@@ -923,12 +923,12 @@ let o = { a: 1, b: "two" };
 --- ir
 function object-with-properties {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: number = const 1.0
-    define v0."a" = v1  ; safepoint []
-    v2: string = const "two"
-    define v0."b" = v2  ; safepoint []
-    store $1, v0
+    v1: object = object #0  ; safepoint []
+    v2: number = const 1.0
+    define v1."a" = v2  ; safepoint []
+    v3: string = const "two"
+    define v1."b" = v3  ; safepoint []
+    store $1, v1
     return
 }
 
@@ -938,10 +938,10 @@ let o = { "a b": 1 };
 --- ir
 function object-with-string-key {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: number = const 1.0
-    define v0."a b" = v1  ; safepoint []
-    store $1, v0
+    v1: object = object #0  ; safepoint []
+    v2: number = const 1.0
+    define v1."a b" = v2  ; safepoint []
+    store $1, v1
     return
 }
 
@@ -951,18 +951,18 @@ let o = { a: 1 }; let v = o.a;
 --- ir
 function property-read {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: number = const 1.0
-    define v0."a" = v1  ; safepoint []
-    store $1, v0
-    v2: unknown = load $1
-    v3: unknown = get v2."a"  ; safepoint []
-    v4: bool = is-exception v3
-    branch v4 -> bb1, bb2
+    v2: object = object #0  ; safepoint []
+    v3: number = const 1.0
+    define v2."a" = v3  ; safepoint []
+    store $1, v2
+    v4: unknown = load $1
+    v5: unknown = get v4."a"  ; safepoint []
+    v6: bool = is-exception v5
+    branch v6 -> bb1, bb2
 bb1:
-    return v3
+    return v5
 bb2:
-    store $2, v3
+    store $2, v5
     return
 }
 
@@ -972,24 +972,24 @@ let o = { a: 1 }; let v = o.a.b;
 --- ir
 function property-chain {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: number = const 1.0
-    define v0."a" = v1  ; safepoint []
-    store $1, v0
-    v2: unknown = load $1
-    v3: unknown = get v2."a"  ; safepoint []
-    v4: bool = is-exception v3
-    branch v4 -> bb1, bb2
-bb1:
-    return v3
-bb2:
-    v5: unknown = get v3."b"  ; safepoint []
+    v2: object = object #0  ; safepoint []
+    v3: number = const 1.0
+    define v2."a" = v3  ; safepoint []
+    store $1, v2
+    v4: unknown = load $1
+    v5: unknown = get v4."a"  ; safepoint []
     v6: bool = is-exception v5
-    branch v6 -> bb3, bb4
-bb3:
+    branch v6 -> bb1, bb2
+bb1:
     return v5
+bb2:
+    v7: unknown = get v5."b"  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb3, bb4
+bb3:
+    return v7
 bb4:
-    store $2, v5
+    store $2, v7
     return
 }
 
@@ -999,17 +999,17 @@ let f = null; let v = f();
 --- ir
 function call-no-args {
 bb0:  ; entry
-    v0: null = const null
-    store $1, v0
-    v1: unknown = load $1
-    v2: undefined = const undefined
-    v3: unknown = call v1(this=v2)  ; safepoint []
-    v4: bool = is-exception v3
-    branch v4 -> bb1, bb2
+    v2: null = const null
+    store $1, v2
+    v3: unknown = load $1
+    v4: undefined = const undefined
+    v5: unknown = call v3(this=v4)  ; safepoint []
+    v6: bool = is-exception v5
+    branch v6 -> bb1, bb2
 bb1:
-    return v3
+    return v5
 bb2:
-    store $2, v3
+    store $2, v5
     return
 }
 
@@ -1019,21 +1019,21 @@ let f = null; let a = 1; let v = f(a, a);
 --- ir
 function call-with-args {
 bb0:  ; entry
-    v0: null = const null
-    store $1, v0
-    v1: number = const 1.0
-    store $2, v1
-    v2: unknown = load $1
-    v3: undefined = const undefined
-    v4: unknown = load $2
-    v5: unknown = load $2
-    v6: unknown = call v2(this=v3, v4, v5)  ; safepoint []
-    v7: bool = is-exception v6
-    branch v7 -> bb1, bb2
+    v3: null = const null
+    store $1, v3
+    v4: number = const 1.0
+    store $2, v4
+    v5: unknown = load $1
+    v6: undefined = const undefined
+    v7: unknown = load $2
+    v8: unknown = load $2
+    v9: unknown = call v5(this=v6, v7, v8)  ; safepoint []
+    v10: bool = is-exception v9
+    branch v10 -> bb1, bb2
 bb1:
-    return v6
+    return v9
 bb2:
-    store $3, v6
+    store $3, v9
     return
 }
 
@@ -1043,19 +1043,19 @@ let o = { a: 1 }; let v = o.a();
 --- ir
 function call-a-method {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: number = const 1.0
-    define v0."a" = v1  ; safepoint []
-    store $1, v0
-    v2: unknown = load $1
-    v3: unknown = get v2."a"  ; safepoint []
-    v4: unknown = call v3(this=v2)  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v2: object = object #0  ; safepoint []
+    v3: number = const 1.0
+    define v2."a" = v3  ; safepoint []
+    store $1, v2
+    v4: unknown = load $1
+    v5: unknown = get v4."a"  ; safepoint []
+    v6: unknown = call v5(this=v4)  ; safepoint []
+    v7: bool = is-exception v6
+    branch v7 -> bb1, bb2
 bb1:
-    return v4
+    return v6
 bb2:
-    store $2, v4
+    store $2, v6
     return
 }
 
@@ -1065,10 +1065,10 @@ let a = 1; { a = 2; }
 --- ir
 function block-scope {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
+    v1: number = const 1.0
     store $1, v1
+    v2: number = const 2.0
+    store $1, v2
     return
 }
 
@@ -1087,15 +1087,15 @@ let a = 1 + 2;
 --- ir
 function add {
 bb0:  ; entry
-    v0: number = const 1.0
-    v1: number = const 2.0
-    v2: unknown = + v0, v1  ; safepoint []
-    v3: bool = is-exception v2
-    branch v3 -> bb1, bb2
+    v1: number = const 1.0
+    v2: number = const 2.0
+    v3: unknown = + v1, v2  ; safepoint []
+    v4: bool = is-exception v3
+    branch v4 -> bb1, bb2
 bb1:
-    return v2
+    return v3
 bb2:
-    store $1, v2
+    store $1, v3
     return
 }
 
@@ -1105,10 +1105,10 @@ let a = 3 - 1;
 --- ir
 function subtract {
 bb0:  ; entry
-    v0: number = const 3.0
-    v1: number = const 1.0
-    v2: number = - v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 3.0
+    v2: number = const 1.0
+    v3: number = - v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1118,10 +1118,10 @@ let a = 2 * 3;
 --- ir
 function multiply {
 bb0:  ; entry
-    v0: number = const 2.0
-    v1: number = const 3.0
-    v2: number = * v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 2.0
+    v2: number = const 3.0
+    v3: number = * v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1131,10 +1131,10 @@ let a = 6 / 2;
 --- ir
 function divide {
 bb0:  ; entry
-    v0: number = const 6.0
-    v1: number = const 2.0
-    v2: number = / v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 6.0
+    v2: number = const 2.0
+    v3: number = / v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1144,10 +1144,10 @@ let a = 7 % 3;
 --- ir
 function remainder {
 bb0:  ; entry
-    v0: number = const 7.0
-    v1: number = const 3.0
-    v2: number = % v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 7.0
+    v2: number = const 3.0
+    v3: number = % v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1157,10 +1157,10 @@ let a = 2 ** 8;
 --- ir
 function exponent {
 bb0:  ; entry
-    v0: number = const 2.0
-    v1: number = const 8.0
-    v2: number = ** v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 2.0
+    v2: number = const 8.0
+    v3: number = ** v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1170,15 +1170,15 @@ let a = "x" + "y";
 --- ir
 function string-concatenation-is-the-same-operator {
 bb0:  ; entry
-    v0: string = const "x"
-    v1: string = const "y"
-    v2: unknown = + v0, v1  ; safepoint []
-    v3: bool = is-exception v2
-    branch v3 -> bb1, bb2
+    v1: string = const "x"
+    v2: string = const "y"
+    v3: unknown = + v1, v2  ; safepoint []
+    v4: bool = is-exception v3
+    branch v4 -> bb1, bb2
 bb1:
-    return v2
+    return v3
 bb2:
-    store $1, v2
+    store $1, v3
     return
 }
 
@@ -1188,10 +1188,10 @@ let a = 6 & 3;
 --- ir
 function bitwise-and {
 bb0:  ; entry
-    v0: number = const 6.0
-    v1: number = const 3.0
-    v2: number = & v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 6.0
+    v2: number = const 3.0
+    v3: number = & v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1201,10 +1201,10 @@ let a = 6 | 3;
 --- ir
 function bitwise-or {
 bb0:  ; entry
-    v0: number = const 6.0
-    v1: number = const 3.0
-    v2: number = | v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 6.0
+    v2: number = const 3.0
+    v3: number = | v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1214,10 +1214,10 @@ let a = 6 ^ 3;
 --- ir
 function bitwise-xor {
 bb0:  ; entry
-    v0: number = const 6.0
-    v1: number = const 3.0
-    v2: number = ^ v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 6.0
+    v2: number = const 3.0
+    v3: number = ^ v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1227,10 +1227,10 @@ let a = 1 << 4;
 --- ir
 function shift-left {
 bb0:  ; entry
-    v0: number = const 1.0
-    v1: number = const 4.0
-    v2: number = << v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 1.0
+    v2: number = const 4.0
+    v3: number = << v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1240,10 +1240,10 @@ let a = 16 >> 2;
 --- ir
 function shift-right {
 bb0:  ; entry
-    v0: number = const 16.0
-    v1: number = const 2.0
-    v2: number = >> v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 16.0
+    v2: number = const 2.0
+    v3: number = >> v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1253,10 +1253,10 @@ let a = 1 >>> 0;
 --- ir
 function unsigned-shift-right {
 bb0:  ; entry
-    v0: number = const 1.0
-    v1: number = const 0.0
-    v2: number = >>> v0, v1  ; safepoint []
-    store $1, v2
+    v1: number = const 1.0
+    v2: number = const 0.0
+    v3: number = >>> v1, v2  ; safepoint []
+    store $1, v3
     return
 }
 
@@ -1266,9 +1266,9 @@ let a = -1;
 --- ir
 function negate {
 bb0:  ; entry
-    v0: number = const 1.0
-    v1: number = - v0  ; safepoint []
-    store $1, v1
+    v1: number = const 1.0
+    v2: number = - v1  ; safepoint []
+    store $1, v2
     return
 }
 
@@ -1278,14 +1278,14 @@ let a = +"1";
 --- ir
 function unary-plus {
 bb0:  ; entry
-    v0: string = const "1"
-    v1: number = + v0  ; safepoint []
-    v2: bool = is-exception v1
-    branch v2 -> bb1, bb2
+    v1: string = const "1"
+    v2: number = + v1  ; safepoint []
+    v3: bool = is-exception v2
+    branch v3 -> bb1, bb2
 bb1:
-    return v1
+    return v2
 bb2:
-    store $1, v1
+    store $1, v2
     return
 }
 
@@ -1295,9 +1295,9 @@ let a = !true;
 --- ir
 function logical-not {
 bb0:  ; entry
-    v0: bool = const true
-    v1: bool = ! v0
-    store $1, v1
+    v1: bool = const true
+    v2: bool = ! v1
+    store $1, v2
     return
 }
 
@@ -1307,9 +1307,9 @@ let a = ~0;
 --- ir
 function bitwise-not {
 bb0:  ; entry
-    v0: number = const 0.0
-    v1: number = ~ v0  ; safepoint []
-    store $1, v1
+    v1: number = const 0.0
+    v2: number = ~ v1  ; safepoint []
+    store $1, v2
     return
 }
 
@@ -1319,9 +1319,9 @@ let a = typeof 1;
 --- ir
 function typeof {
 bb0:  ; entry
-    v0: number = const 1.0
-    v1: string = typeof v0
-    store $1, v1
+    v1: number = const 1.0
+    v2: string = typeof v1
+    store $1, v2
     return
 }
 
@@ -1331,9 +1331,9 @@ let a = void 0;
 --- ir
 function void {
 bb0:  ; entry
-    v0: number = const 0.0
-    v1: undefined = void v0
-    store $1, v1
+    v1: number = const 0.0
+    v2: undefined = void v1
+    store $1, v2
     return
 }
 
@@ -1343,18 +1343,18 @@ let a = 1; let b = false && a;
 --- ir
 function logical-and-short-circuits {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: bool = const false
-    store $3, v1
-    branch v1 -> bb1, bb2
+    v2: number = const 1.0
+    store $1, v2
+    v3: bool = const false
+    store $3, v3
+    branch v3 -> bb1, bb2
 bb1:
-    v2: unknown = load $1
-    store $3, v2
+    v4: unknown = load $1
+    store $3, v4
     jump bb2
 bb2:
-    v3: unknown = load $3
-    store $2, v3
+    v5: unknown = load $3
+    store $2, v5
     return
 }
 
@@ -1364,18 +1364,18 @@ let a = 1; let b = true || a;
 --- ir
 function logical-or-short-circuits {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: bool = const true
-    store $3, v1
-    branch v1 -> bb2, bb1
+    v2: number = const 1.0
+    store $1, v2
+    v3: bool = const true
+    store $3, v3
+    branch v3 -> bb2, bb1
 bb1:
-    v2: unknown = load $1
-    store $3, v2
+    v4: unknown = load $1
+    store $3, v4
     jump bb2
 bb2:
-    v3: unknown = load $3
-    store $2, v3
+    v5: unknown = load $3
+    store $2, v5
     return
 }
 
@@ -1385,20 +1385,20 @@ let a = 0; let b = a ?? 1;
 --- ir
 function nullish-coalescing-is-not-or {
 bb0:  ; entry
-    v0: number = const 0.0
-    store $1, v0
-    v1: unknown = load $1
-    store $3, v1
-    v2: null = const null
-    v3: bool = == v1, v2  ; safepoint []
-    branch v3 -> bb1, bb2
+    v2: number = const 0.0
+    store $1, v2
+    v3: unknown = load $1
+    store $3, v3
+    v4: null = const null
+    v5: bool = == v3, v4  ; safepoint []
+    branch v5 -> bb1, bb2
 bb1:
-    v4: number = const 1.0
-    store $3, v4
+    v6: number = const 1.0
+    store $3, v6
     jump bb2
 bb2:
-    v5: unknown = load $3
-    store $2, v5
+    v7: unknown = load $3
+    store $2, v7
     return
 }
 
@@ -1408,19 +1408,19 @@ let a = true ? 1 : 2;
 --- ir
 function conditional {
 bb0:  ; entry
-    v0: bool = const true
-    branch v0 -> bb1, bb2
+    v1: bool = const true
+    branch v1 -> bb1, bb2
 bb1:
-    v1: number = const 1.0
-    store $2, v1
-    jump bb3
-bb2:
-    v2: number = const 2.0
+    v2: number = const 1.0
     store $2, v2
     jump bb3
+bb2:
+    v3: number = const 2.0
+    store $2, v3
+    jump bb3
 bb3:
-    v3: unknown = load $2
-    store $1, v3
+    v4: unknown = load $2
+    store $1, v4
     return
 }
 
@@ -1430,17 +1430,17 @@ let a = 1 + 2 * 3;
 --- ir
 function nested-arithmetic {
 bb0:  ; entry
-    v0: number = const 1.0
-    v1: number = const 2.0
-    v2: number = const 3.0
-    v3: number = * v1, v2  ; safepoint []
-    v4: unknown = + v0, v3  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v1: number = const 1.0
+    v2: number = const 2.0
+    v3: number = const 3.0
+    v4: number = * v2, v3  ; safepoint []
+    v5: unknown = + v1, v4  ; safepoint []
+    v6: bool = is-exception v5
+    branch v6 -> bb1, bb2
 bb1:
-    return v4
+    return v5
 bb2:
-    store $1, v4
+    store $1, v5
     return
 }
 
@@ -1450,11 +1450,11 @@ let a = [1, 2, 3];
 --- ir
 function array-literal {
 bb0:  ; entry
-    v0: number = const 1.0
-    v1: number = const 2.0
-    v2: number = const 3.0
-    v3: object = array [v0, v1, v2]  ; safepoint []
-    store $1, v3
+    v1: number = const 1.0
+    v2: number = const 2.0
+    v3: number = const 3.0
+    v4: object = array [v1, v2, v3]  ; safepoint []
+    store $1, v4
     return
 }
 
@@ -1464,8 +1464,8 @@ let a = [];
 --- ir
 function empty-array {
 bb0:  ; entry
-    v0: object = array []  ; safepoint []
-    store $1, v0
+    v1: object = array []  ; safepoint []
+    store $1, v1
     return
 }
 
@@ -1475,14 +1475,11 @@ let f = (x) => x;
 --- ir
 function arrow-concise-body {
 bb0:  ; entry
-    v0: object = closure @1 []  ; safepoint []
-    v1: string = const ""
-    v2: number = const 1.0
-    name-closure v0 name=v1 length=v2  ; safepoint []
-    v3: string = const "f"
-    v4: number = const 1.0
-    name-closure v0 name=v3 length=v4  ; safepoint []
-    store $1, v0
+    v1: object = closure @1 []  ; safepoint []
+    v2: string = const "f"
+    v3: number = const 1.0
+    name-closure v1 name=v2 length=v3  ; safepoint []
+    store $1, v1
     return
 }
 function arrow($0) {
@@ -1497,14 +1494,11 @@ let f = (x) => { return x; };
 --- ir
 function arrow-block-body {
 bb0:  ; entry
-    v0: object = closure @1 []  ; safepoint []
-    v1: string = const ""
-    v2: number = const 1.0
-    name-closure v0 name=v1 length=v2  ; safepoint []
-    v3: string = const "f"
-    v4: number = const 1.0
-    name-closure v0 name=v3 length=v4  ; safepoint []
-    store $1, v0
+    v1: object = closure @1 []  ; safepoint []
+    v2: string = const "f"
+    v3: number = const 1.0
+    name-closure v1 name=v2 length=v3  ; safepoint []
+    store $1, v1
     return
 }
 function arrow($0) {
@@ -1519,14 +1513,11 @@ let f = () => 1;
 --- ir
 function arrow-no-parameters {
 bb0:  ; entry
-    v0: object = closure @1 []  ; safepoint []
-    v1: string = const ""
-    v2: number = const 0.0
-    name-closure v0 name=v1 length=v2  ; safepoint []
-    v3: string = const "f"
-    v4: number = const 0.0
-    name-closure v0 name=v3 length=v4  ; safepoint []
-    store $1, v0
+    v1: object = closure @1 []  ; safepoint []
+    v2: string = const "f"
+    v3: number = const 0.0
+    name-closure v1 name=v2 length=v3  ; safepoint []
+    store $1, v1
     return
 }
 function arrow {
@@ -1541,14 +1532,11 @@ let f = function (a, b) { return a; };
 --- ir
 function function-expression {
 bb0:  ; entry
-    v0: object = closure @1 []  ; safepoint []
-    v1: string = const ""
-    v2: number = const 2.0
-    name-closure v0 name=v1 length=v2  ; safepoint []
-    v3: string = const "f"
-    v4: number = const 2.0
-    name-closure v0 name=v3 length=v4  ; safepoint []
-    store $1, v0
+    v1: object = closure @1 []  ; safepoint []
+    v2: string = const "f"
+    v3: number = const 2.0
+    name-closure v1 name=v2 length=v3  ; safepoint []
+    store $1, v1
     return
 }
 function anonymous($1, $2) {
@@ -1563,17 +1551,14 @@ let a = 1; let f = () => a;
 --- ir
 function a-closure-captures-an-outer-local {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: unknown = load $1
-    v2: object = closure @1 [v1]  ; safepoint []
-    v3: string = const ""
-    v4: number = const 0.0
-    name-closure v2 name=v3 length=v4  ; safepoint []
+    v2: number = const 1.0
+    store $1, v2
+    v3: unknown = load $1
+    v4: object = closure @1 [v3]  ; safepoint []
     v5: string = const "f"
     v6: number = const 0.0
-    name-closure v2 name=v5 length=v6  ; safepoint []
-    store $2, v2
+    name-closure v4 name=v5 length=v6  ; safepoint []
+    store $2, v4
     return
 }
 function arrow captures [$0] {
@@ -1588,16 +1573,13 @@ let a = 1; let f = (a) => a;
 --- ir
 function a-parameter-shadows-rather-than-captures {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: object = closure @1 []  ; safepoint []
-    v2: string = const ""
-    v3: number = const 1.0
-    name-closure v1 name=v2 length=v3  ; safepoint []
+    v2: number = const 1.0
+    store $1, v2
+    v3: object = closure @1 []  ; safepoint []
     v4: string = const "f"
     v5: number = const 1.0
-    name-closure v1 name=v4 length=v5  ; safepoint []
-    store $2, v1
+    name-closure v3 name=v4 length=v5  ; safepoint []
+    store $2, v3
     return
 }
 function arrow($0) {
@@ -1612,24 +1594,21 @@ let a = 1; let f = () => { let a = 2; return a; };
 --- ir
 function a-local-shadows-rather-than-captures {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: object = closure @1 []  ; safepoint []
-    v2: string = const ""
-    v3: number = const 0.0
-    name-closure v1 name=v2 length=v3  ; safepoint []
+    v2: number = const 1.0
+    store $1, v2
+    v3: object = closure @1 []  ; safepoint []
     v4: string = const "f"
     v5: number = const 0.0
-    name-closure v1 name=v4 length=v5  ; safepoint []
-    store $2, v1
+    name-closure v3 name=v4 length=v5  ; safepoint []
+    store $2, v3
     return
 }
 function arrow {
 bb0:  ; entry
-    v0: number = const 2.0
-    store $0, v0
-    v1: unknown = load $0
-    return v1
+    v1: number = const 2.0
+    store $0, v1
+    v2: unknown = load $0
+    return v2
 }
 
 === two-captures-keep-their-order ===
@@ -1638,20 +1617,17 @@ let a = 1; let b = 2; let f = () => a + b;
 --- ir
 function two-captures-keep-their-order {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: number = const 2.0
-    store $2, v1
-    v2: unknown = load $1
-    v3: unknown = load $2
-    v4: object = closure @1 [v2, v3]  ; safepoint []
-    v5: string = const ""
-    v6: number = const 0.0
-    name-closure v4 name=v5 length=v6  ; safepoint []
-    v7: string = const "f"
-    v8: number = const 0.0
-    name-closure v4 name=v7 length=v8  ; safepoint []
-    store $3, v4
+    v3: number = const 1.0
+    store $1, v3
+    v4: number = const 2.0
+    store $2, v4
+    v5: unknown = load $1
+    v6: unknown = load $2
+    v7: object = closure @1 [v5, v6]  ; safepoint []
+    v8: string = const "f"
+    v9: number = const 0.0
+    name-closure v7 name=v8 length=v9  ; safepoint []
+    store $3, v7
     return
 }
 function arrow captures [$0, $1] {
@@ -1673,17 +1649,14 @@ let a = 1; let f = () => () => a;
 --- ir
 function a-nested-closure-captures-through-each-level {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $1, v0
-    v1: unknown = load $1
-    v2: object = closure @1 [v1]  ; safepoint []
-    v3: string = const ""
-    v4: number = const 0.0
-    name-closure v2 name=v3 length=v4  ; safepoint []
+    v2: number = const 1.0
+    store $1, v2
+    v3: unknown = load $1
+    v4: object = closure @1 [v3]  ; safepoint []
     v5: string = const "f"
     v6: number = const 0.0
-    name-closure v2 name=v5 length=v6  ; safepoint []
-    store $2, v2
+    name-closure v4 name=v5 length=v6  ; safepoint []
+    store $2, v4
     return
 }
 function arrow captures [$0] {
@@ -1707,20 +1680,17 @@ let f = () => { let a = 1; };
 --- ir
 function a-function-that-runs-off-the-end-returns-undefined {
 bb0:  ; entry
-    v0: object = closure @1 []  ; safepoint []
-    v1: string = const ""
-    v2: number = const 0.0
-    name-closure v0 name=v1 length=v2  ; safepoint []
-    v3: string = const "f"
-    v4: number = const 0.0
-    name-closure v0 name=v3 length=v4  ; safepoint []
-    store $1, v0
+    v1: object = closure @1 []  ; safepoint []
+    v2: string = const "f"
+    v3: number = const 0.0
+    name-closure v1 name=v2 length=v3  ; safepoint []
+    store $1, v1
     return
 }
 function arrow {
 bb0:  ; entry
-    v0: number = const 1.0
-    store $0, v0
+    v1: number = const 1.0
+    store $0, v1
     return
 }
 
@@ -1730,19 +1700,19 @@ let o = { a: 1 }; let v = o.a();
 --- ir
 function a-method-call-passes-its-receiver {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: number = const 1.0
-    define v0."a" = v1  ; safepoint []
-    store $1, v0
-    v2: unknown = load $1
-    v3: unknown = get v2."a"  ; safepoint []
-    v4: unknown = call v3(this=v2)  ; safepoint []
-    v5: bool = is-exception v4
-    branch v5 -> bb1, bb2
+    v2: object = object #0  ; safepoint []
+    v3: number = const 1.0
+    define v2."a" = v3  ; safepoint []
+    store $1, v2
+    v4: unknown = load $1
+    v5: unknown = get v4."a"  ; safepoint []
+    v6: unknown = call v5(this=v4)  ; safepoint []
+    v7: bool = is-exception v6
+    branch v7 -> bb1, bb2
 bb1:
-    return v4
+    return v6
 bb2:
-    store $2, v4
+    store $2, v6
     return
 }
 
@@ -1752,17 +1722,17 @@ let f = null; let v = f();
 --- ir
 function a-plain-call-passes-undefined {
 bb0:  ; entry
-    v0: null = const null
-    store $1, v0
-    v1: unknown = load $1
-    v2: undefined = const undefined
-    v3: unknown = call v1(this=v2)  ; safepoint []
-    v4: bool = is-exception v3
-    branch v4 -> bb1, bb2
+    v2: null = const null
+    store $1, v2
+    v3: unknown = load $1
+    v4: undefined = const undefined
+    v5: unknown = call v3(this=v4)  ; safepoint []
+    v6: bool = is-exception v5
+    branch v6 -> bb1, bb2
 bb1:
-    return v3
+    return v5
 bb2:
-    store $2, v3
+    store $2, v5
     return
 }
 
@@ -1772,14 +1742,11 @@ let f = function () { return () => this; };
 --- ir
 function an-arrow-captures-this {
 bb0:  ; entry
-    v0: object = closure @1 []  ; safepoint []
-    v1: string = const ""
-    v2: number = const 0.0
-    name-closure v0 name=v1 length=v2  ; safepoint []
-    v3: string = const "f"
-    v4: number = const 0.0
-    name-closure v0 name=v3 length=v4  ; safepoint []
-    store $1, v0
+    v1: object = closure @1 []  ; safepoint []
+    v2: string = const "f"
+    v3: number = const 0.0
+    name-closure v1 name=v2 length=v3  ; safepoint []
+    store $1, v1
     return
 }
 function anonymous {
@@ -1803,14 +1770,11 @@ let f = function () { return this; };
 --- ir
 function a-function-binds-its-own-this {
 bb0:  ; entry
-    v0: object = closure @1 []  ; safepoint []
-    v1: string = const ""
-    v2: number = const 0.0
-    name-closure v0 name=v1 length=v2  ; safepoint []
-    v3: string = const "f"
-    v4: number = const 0.0
-    name-closure v0 name=v3 length=v4  ; safepoint []
-    store $1, v0
+    v1: object = closure @1 []  ; safepoint []
+    v2: string = const "f"
+    v3: number = const 0.0
+    name-closure v1 name=v2 length=v3  ; safepoint []
+    store $1, v1
     return
 }
 function anonymous {
@@ -1825,8 +1789,8 @@ let t = this;
 --- ir
 function this-at-top-level {
 bb0:  ; entry
-    v0: unknown = load $0
-    store $1, v0
+    v1: unknown = load $0
+    store $1, v1
     return
 }
 
@@ -1836,16 +1800,16 @@ class C { constructor(x) { this.x = x; } }
 --- ir
 function class-with-a-constructor {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: object = closure @1 []  ; safepoint []
-    v2: string = const "C"
-    v3: number = const 1.0
-    name-closure v1 name=v2 length=v3  ; safepoint []
-    set v1."prototype" = v0  ; safepoint []
-    set v0."constructor" = v1  ; safepoint []
-    hide-members v0 (lock prototype: false)
-    hide-members v1 (lock prototype: true)
-    store $1, v1
+    v1: object = object #0  ; safepoint []
+    v2: object = closure @1 []  ; safepoint []
+    v3: string = const "C"
+    v4: number = const 1.0
+    name-closure v2 name=v3 length=v4  ; safepoint []
+    set v2."prototype" = v1  ; safepoint []
+    set v1."constructor" = v2  ; safepoint []
+    hide-members v1 (lock prototype: false)
+    hide-members v2 (lock prototype: true)
+    store $1, v2
     return
 }
 function C.constructor($1) {
@@ -1867,21 +1831,21 @@ class C { m() { return 1; } }
 --- ir
 function class-with-a-method {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: object = closure @1 []  ; safepoint []
-    v2: string = const "m"
-    v3: number = const 0.0
-    name-closure v1 name=v2 length=v3  ; safepoint []
-    set v0."m" = v1  ; safepoint []
-    v4: object = closure @2 []  ; safepoint []
-    v5: string = const "C"
-    v6: number = const 0.0
-    name-closure v4 name=v5 length=v6  ; safepoint []
-    set v4."prototype" = v0  ; safepoint []
-    set v0."constructor" = v4  ; safepoint []
-    hide-members v0 (lock prototype: false)
-    hide-members v4 (lock prototype: true)
-    store $1, v4
+    v1: object = object #0  ; safepoint []
+    v2: object = closure @1 []  ; safepoint []
+    v3: string = const "m"
+    v4: number = const 0.0
+    name-closure v2 name=v3 length=v4  ; safepoint []
+    define v1."m" = v2  ; safepoint []
+    v5: object = closure @2 []  ; safepoint []
+    v6: string = const "C"
+    v7: number = const 0.0
+    name-closure v5 name=v6 length=v7  ; safepoint []
+    set v5."prototype" = v1  ; safepoint []
+    set v1."constructor" = v5  ; safepoint []
+    hide-members v1 (lock prototype: false)
+    hide-members v5 (lock prototype: true)
+    store $1, v5
     return
 }
 function C.m {
@@ -1900,21 +1864,21 @@ class C { constructor(x) { this.x = x; } m() { return this.x; } }
 --- ir
 function class-with-both {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: object = closure @1 []  ; safepoint []
-    v2: string = const "m"
-    v3: number = const 0.0
-    name-closure v1 name=v2 length=v3  ; safepoint []
-    set v0."m" = v1  ; safepoint []
-    v4: object = closure @2 []  ; safepoint []
-    v5: string = const "C"
-    v6: number = const 1.0
-    name-closure v4 name=v5 length=v6  ; safepoint []
-    set v4."prototype" = v0  ; safepoint []
-    set v0."constructor" = v4  ; safepoint []
-    hide-members v0 (lock prototype: false)
-    hide-members v4 (lock prototype: true)
-    store $1, v4
+    v1: object = object #0  ; safepoint []
+    v2: object = closure @1 []  ; safepoint []
+    v3: string = const "m"
+    v4: number = const 0.0
+    name-closure v2 name=v3 length=v4  ; safepoint []
+    define v1."m" = v2  ; safepoint []
+    v5: object = closure @2 []  ; safepoint []
+    v6: string = const "C"
+    v7: number = const 1.0
+    name-closure v5 name=v6 length=v7  ; safepoint []
+    set v5."prototype" = v1  ; safepoint []
+    set v1."constructor" = v5  ; safepoint []
+    hide-members v1 (lock prototype: false)
+    hide-members v5 (lock prototype: true)
+    store $1, v5
     return
 }
 function C.m {
@@ -1947,16 +1911,16 @@ class C { }
 --- ir
 function class-with-no-constructor-still-has-one {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: object = closure @1 []  ; safepoint []
-    v2: string = const "C"
-    v3: number = const 0.0
-    name-closure v1 name=v2 length=v3  ; safepoint []
-    set v1."prototype" = v0  ; safepoint []
-    set v0."constructor" = v1  ; safepoint []
-    hide-members v0 (lock prototype: false)
-    hide-members v1 (lock prototype: true)
-    store $1, v1
+    v1: object = object #0  ; safepoint []
+    v2: object = closure @1 []  ; safepoint []
+    v3: string = const "C"
+    v4: number = const 0.0
+    name-closure v2 name=v3 length=v4  ; safepoint []
+    set v2."prototype" = v1  ; safepoint []
+    set v1."constructor" = v2  ; safepoint []
+    hide-members v1 (lock prototype: false)
+    hide-members v2 (lock prototype: true)
+    store $1, v2
     return
 }
 function C.constructor {
@@ -1970,24 +1934,24 @@ class C { } let c = new C();
 --- ir
 function new-expression {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: object = closure @1 []  ; safepoint []
-    v2: string = const "C"
-    v3: number = const 0.0
-    name-closure v1 name=v2 length=v3  ; safepoint []
-    set v1."prototype" = v0  ; safepoint []
-    set v0."constructor" = v1  ; safepoint []
-    hide-members v0 (lock prototype: false)
-    hide-members v1 (lock prototype: true)
-    store $2, v1
-    v4: unknown = load $2
-    v5: object = new v4()  ; safepoint []
-    v6: bool = is-exception v5
-    branch v6 -> bb1, bb2
+    v2: object = object #0  ; safepoint []
+    v3: object = closure @1 []  ; safepoint []
+    v4: string = const "C"
+    v5: number = const 0.0
+    name-closure v3 name=v4 length=v5  ; safepoint []
+    set v3."prototype" = v2  ; safepoint []
+    set v2."constructor" = v3  ; safepoint []
+    hide-members v2 (lock prototype: false)
+    hide-members v3 (lock prototype: true)
+    store $2, v3
+    v6: unknown = load $2
+    v7: object = new v6()  ; safepoint []
+    v8: bool = is-exception v7
+    branch v8 -> bb1, bb2
 bb1:
-    return v5
+    return v7
 bb2:
-    store $1, v5
+    store $1, v7
     return
 }
 function C.constructor {
@@ -2001,25 +1965,25 @@ class C { constructor(x) { this.x = x; } } let c = new C(1);
 --- ir
 function new-with-arguments {
 bb0:  ; entry
-    v0: object = object #0  ; safepoint []
-    v1: object = closure @1 []  ; safepoint []
-    v2: string = const "C"
-    v3: number = const 1.0
-    name-closure v1 name=v2 length=v3  ; safepoint []
-    set v1."prototype" = v0  ; safepoint []
-    set v0."constructor" = v1  ; safepoint []
-    hide-members v0 (lock prototype: false)
-    hide-members v1 (lock prototype: true)
-    store $2, v1
-    v4: unknown = load $2
+    v2: object = object #0  ; safepoint []
+    v3: object = closure @1 []  ; safepoint []
+    v4: string = const "C"
     v5: number = const 1.0
-    v6: object = new v4(v5)  ; safepoint []
-    v7: bool = is-exception v6
-    branch v7 -> bb1, bb2
+    name-closure v3 name=v4 length=v5  ; safepoint []
+    set v3."prototype" = v2  ; safepoint []
+    set v2."constructor" = v3  ; safepoint []
+    hide-members v2 (lock prototype: false)
+    hide-members v3 (lock prototype: true)
+    store $2, v3
+    v6: unknown = load $2
+    v7: number = const 1.0
+    v8: object = new v6(v7)  ; safepoint []
+    v9: bool = is-exception v8
+    branch v9 -> bb1, bb2
 bb1:
-    return v6
+    return v8
 bb2:
-    store $1, v6
+    store $1, v8
     return
 }
 function C.constructor($1) {

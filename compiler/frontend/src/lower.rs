@@ -116,6 +116,11 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
             errors: regex_errors,
         });
     }
+    // The static-semantics early errors the parser leaves to a later pass (D-410).
+    let early = crate::early::early_errors(&parsed.program, crate::early::Unit::Script);
+    if !early.is_empty() {
+        return Err(ParseFailed { errors: early });
+    }
     let mut lowering = Lowering::new(name);
     // A script is sloppy unless its directive prologue says otherwise.
     lowering.strict = has_use_strict(&parsed.program.directives);
@@ -162,6 +167,15 @@ fn parse_script<'a>(
 pub fn lower_eval(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
     let allocator = Allocator::default();
     let parsed = parse_script(&allocator, source)?;
+    // Eval code is checked without refusing `new.target`/`super`: a direct eval inherits its caller's
+    // permission for them, which this unit cannot see (D-410).
+    let early = crate::early::early_errors(
+        &parsed.program,
+        crate::early::Unit::DirectEval { strict: false },
+    );
+    if !early.is_empty() {
+        return Err(ParseFailed { errors: early });
+    }
     let mut lowering = Lowering::new(name);
     lowering.strict = has_use_strict(&parsed.program.directives);
     lowering.shared = crate::escape::shared_variables(&parsed.program);
@@ -224,6 +238,10 @@ pub fn lower_dynamic_function(
                 "the parameters or body do not form a single function definition".to_owned(),
             ],
         });
+    }
+    let early = crate::early::early_errors(program, crate::early::Unit::Global);
+    if !early.is_empty() {
+        return Err(ParseFailed { errors: early });
     }
     let mut lowering = Lowering::new("anonymous");
     lowering.shared = crate::escape::shared_variables(program);
@@ -444,6 +462,13 @@ pub fn lower_modules(entry: &std::path::Path) -> Result<Lowered, ModuleError> {
             return Err(ModuleError::Parse {
                 path: paths[index].display().to_string(),
                 errors: regex_errors,
+            });
+        }
+        let early = crate::early::early_errors(&parsed.program, crate::early::Unit::Module);
+        if !early.is_empty() {
+            return Err(ModuleError::Parse {
+                path: paths[index].display().to_string(),
+                errors: early,
             });
         }
         lowering.shared = crate::escape::shared_variables(&parsed.program);
@@ -1044,6 +1069,12 @@ struct Lowering {
     /// lowering has passed the declaration that initialises the binding. A use lowered while it is
     /// `false` checks for the hole marker at run time; one lowered after needs no check.
     tdz: HashMap<(usize, u32), bool>,
+    /// Where each binding's hole-marker store is (function, block, instruction), so the store can
+    /// be dropped at the end when no dead-zone check ever reads it (D-409) — the common case, which
+    /// then costs nothing.
+    hole_stores: HashMap<(usize, u32), (usize, BlockId, usize, usize)>,
+    /// Bindings some dead-zone check reads, whose hole store must stay.
+    needs_hole: std::collections::HashSet<(usize, u32)>,
     /// Hands out the distinct hidden slot names the `with` objects live under.
     with_counter: u32,
 }
@@ -1167,6 +1198,8 @@ impl Lowering {
             early_errors: Vec::new(),
             immutable: HashMap::new(),
             tdz: HashMap::new(),
+            hole_stores: HashMap::new(),
+            needs_hole: std::collections::HashSet::new(),
             with_counter: 0,
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
@@ -1193,6 +1226,24 @@ impl Lowering {
     fn finish(mut self) -> Lowered {
         if !self.scope().terminated {
             self.terminate(Terminator::Return(None));
+        }
+        // Drop the hole stores no dead-zone check reads (D-409), with the constant each stored:
+        // highest index first, so the indices still to remove stay valid. A binding nothing checks
+        // then lowers exactly as it did before the dead zone existed.
+        let mut unread: Vec<(usize, BlockId, usize)> = Vec::new();
+        for (binding, (function, block, constant, store)) in &self.hole_stores {
+            if !self.needs_hole.contains(binding) {
+                unread.push((*function, *block, *store));
+                unread.push((*function, *block, *constant));
+            }
+        }
+        unread.sort_by_key(|location| std::cmp::Reverse(location.2));
+        for (function, block, index) in unread {
+            if let Some(block) = self.functions[function].get_mut(block)
+                && index < block.instructions.len()
+            {
+                block.instructions.remove(index);
+            }
         }
         Lowered {
             functions: self.functions,
@@ -5265,8 +5316,21 @@ impl Lowering {
         let Some(slot) = self.scope().slots.get(name).copied() else {
             return;
         };
+        let block = self.scope().current;
+        let length = |me: &mut Self| {
+            me.functions[function]
+                .get_mut(block)
+                .map_or(0, |block| block.instructions.len())
+        };
+        let constant_at = length(self);
         let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
         self.write(slot, hole);
+        let end = length(self);
+        // Recorded only when the constant and its store landed in this block, last.
+        if end > constant_at + 1 && self.scope().current == block {
+            self.hole_stores
+                .insert((function, slot), (function, block, constant_at, end - 1));
+        }
         self.tdz.insert((function, slot), false);
     }
 
@@ -5290,6 +5354,7 @@ impl Lowering {
         if self.tdz.get(&owner) != Some(&false) {
             return;
         }
+        self.needs_hole.insert(owner);
         let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
         let uninitialised = self.emit(
             Type::Bool,

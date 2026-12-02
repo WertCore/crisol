@@ -10437,3 +10437,21 @@ the declaration marks it initialised in lowering order. A use lowered while the 
 before the declaration, or inside a closure created before it (a hoisted function) — compares against the hole and
 throws `UnaryOp::ThrowUninitialized`, a `ReferenceError`. Straight-line code after the declaration, which is nearly
 all of it, emits no check.
+
+## D-410
+
+**Early errors are checked before lowering.** oxc's parser reports grammar errors but not the specification's static
+semantics, so about 1,600 test262 cases that must be `SyntaxError`s compiled and ran. `early::early_errors` is that
+pass, a visitor over the AST run on every unit — script, module, `eval` and `Function` source — before lowering, its
+findings reported as parse errors. It encodes only rules whose failure is certain: lexically declared names unique and
+disjoint from var-declared names (a `var` counted at every block it passes through), from parameters and from a catch
+parameter, with Annex B's sloppy duplicate block functions and `var` over a simple catch parameter allowed; strict
+code's `eval`/`arguments` bindings and assignments, future reserved words, `delete` of a name, legacy octal literals
+and escapes, duplicate parameters (also for arrows, methods, generators, async functions and non-simple lists), and
+`"use strict"` with non-simple parameters; function declarations as loop bodies, labelled or `if` branches outside
+sloppy code; labels (duplicates, undefined targets, `continue` to a non-loop, unlabelled jumps outside what they
+leave); `new.target` outside functions, `super.x` outside methods, `super()` outside derived constructors, `arguments`
+in field initialisers; one plain constructor, no `static prototype`, no field called `constructor`, private names
+declared once (getter/setter pairs excepted), never `#constructor`, never deleted, every reference declared by an
+enclosing class. `eval` code is checked without refusing `new.target`/`super`, which its caller may allow. The lowering
+also drops a dead-zone binding's hole store when no check reads it (D-409), so code without one lowers as before.
