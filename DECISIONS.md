@@ -10342,3 +10342,28 @@ global, sloppy code calls `crisol_global_store`, a plain `[[Set]]` on the global
 global loads, so they now see the write. An implicit global costs a property store, as the specification's model does;
 declared variables are unaffected.
 
+
+## D-404
+
+**A primitive keeps no property a sloppy assignment gives it; `Reflect` and the primitive constructors follow the
+specification.** `primitive_store::<STRICT>` serves every store gate: sloppy code drops the write (an inherited setter
+still runs) where it used to box and store. `Reflect.set` goes through `set_with_receiver` (typed arrays keep their own
+path), `Reflect.has` runs `ToPropertyKey`, `Reflect.apply` refuses a non-object argument list. `Symbol` and `BigInt`
+throw on `new` and are no longer listed as non-constructors, so `Reflect.construct` and `class extends` see them as
+constructors that refuse. A bound function passes a subclass `new.target` through. `Error`'s `cause` is configurable
+and `Error.prototype.toString.length` is 0.
+
+## D-406
+
+**A script's top-level `var` and function declarations are properties of the global object, sharing the binding's
+cell.** `this.x++` beside `var x` changed a property nothing read, `hasOwnProperty.call(this, "x")` was false, and
+`Function("return x")` could not see `x`. Rather than routing every read of a top-level variable through the global
+object (a property lookup per access), each binding stays a cell — the script's own reads and writes are unchanged — and
+`Op::BindGlobal` installs an accessor on the global object whose getter and setter read and write that cell. The pair is
+`[get, set, cell]`; the third element marks it, so `getOwnPropertyDescriptor` reports a writable data property
+(enumerable, non-configurable, per `CreateGlobalVarBinding`/`CreateGlobalFunctionBinding`), `defineProperty` with a
+writable data descriptor writes the cell, and `crisol_global_load` and the runtime's own global reads go straight to the
+cell. A `var` naming an existing global takes its value. Gated on the program being able to reach its global object at
+all (`this`, `globalThis`, `eval`, `Function`, `$262`), so a program that cannot observe the difference keeps plain
+slots and pays nothing. `crisol_global_load` also answers properties the global object inherits and calls accessors
+rather than returning their pair.

@@ -529,6 +529,18 @@ pub enum Op {
         /// Whether the assignment is strict code.
         strict: bool,
     },
+    /// Publishes a script's top-level `var` or function binding on the global object (D-406): an
+    /// accessor over the binding's `cell`, so the script's own reads and writes stay cell accesses
+    /// while `this.name`, `globalThis.name` and run-time code see the same storage.
+    BindGlobal {
+        /// The name.
+        name: PropertyKey,
+        /// The binding's cell.
+        cell: ValueId,
+        /// Whether a function declaration made it (`CreateGlobalFunctionBinding`) rather than a
+        /// `var` (`CreateGlobalVarBinding`).
+        function: bool,
+    },
     /// Reads a name that resolves to no binding: a global, answering `undefined` when it is
     /// absent instead of raising.
     ///
@@ -837,6 +849,7 @@ impl Op {
                 | Self::ComputedStore { .. }
                 | Self::Delete { .. }
                 | Self::GlobalStore { .. }
+                | Self::BindGlobal { .. }
                 | Self::Enumerate { .. }
                 | Self::Iterate { .. }
                 | Self::IterateOpen { .. }
@@ -867,7 +880,10 @@ impl Op {
             | Self::CaughtValue
             | Self::GlobalLoad { .. }
             | Self::GlobalLoadOptional { .. } => Vec::new(),
-            Self::Store { value, .. } | Self::Await { value } | Self::GlobalStore { value, .. } => {
+            Self::Store { value, .. }
+            | Self::Await { value }
+            | Self::GlobalStore { value, .. }
+            | Self::BindGlobal { cell: value, .. } => {
                 vec![*value]
             }
             Self::Call {

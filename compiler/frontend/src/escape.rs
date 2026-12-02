@@ -47,6 +47,40 @@ pub fn shared_variables(program: &Program<'_>) -> HashSet<String> {
         .collect()
 }
 
+/// Whether `program` can reach its **global object** (D-406) — so its top-level `var` and function
+/// bindings have to be published there as well as kept in their cells.
+///
+/// The global object is only reachable through `this` (at the top level, or in a sloppy function
+/// called without a receiver), `globalThis`, run-time code (`eval`, `Function`), or the host's
+/// `$262`. A program that names none of them cannot tell whether its bindings are on the global
+/// object, so it keeps them as plain slots and pays nothing.
+#[must_use]
+pub fn observes_global_object(program: &Program<'_>) -> bool {
+    let mut pass = GlobalObserver::default();
+    pass.visit_program(program);
+    pass.found
+}
+
+#[derive(Default)]
+struct GlobalObserver {
+    found: bool,
+}
+
+impl<'a> Visit<'a> for GlobalObserver {
+    fn visit_this_expression(&mut self, _it: &oxc_ast::ast::ThisExpression) {
+        self.found = true;
+    }
+
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        if matches!(
+            it.name.as_str(),
+            "globalThis" | "eval" | "Function" | "$262"
+        ) {
+            self.found = true;
+        }
+    }
+}
+
 #[derive(Default)]
 struct Escape {
     /// Names something writes to.

@@ -233,6 +233,9 @@ const COMPUTED_STORE_STRICT_SYMBOL: &str = "crisol_computed_store_strict";
 const DELETE_STRICT_SYMBOL: &str = "crisol_delete_strict";
 const GLOBAL_STORE_STRICT_SYMBOL: &str = "crisol_global_store_strict";
 const GLOBAL_STORE_SYMBOL: &str = "crisol_global_store";
+// A script's top-level `var` and function bindings, published on the global object (D-406).
+const BIND_GLOBAL_VAR_SYMBOL: &str = "crisol_bind_global_var";
+const BIND_GLOBAL_FUNCTION_SYMBOL: &str = "crisol_bind_global_function";
 
 /// The runtime symbol each unary operator calls when its operand's type is not known.
 ///
@@ -370,6 +373,10 @@ struct ObjectHelpers<T> {
     /// `crisol_global_store(name, length, value)` — a sloppy assignment to an unresolved name: the
     /// implicit global (D-403)
     global_store: T,
+    /// `crisol_bind_global_var(name, length, cell)` — a script's top-level `var` (D-406)
+    bind_global_var: T,
+    /// `crisol_bind_global_function(name, length, cell)` — a script's top-level function (D-406)
+    bind_global_function: T,
 }
 
 /// Declares the object helpers as imports in `module`.
@@ -706,6 +713,8 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         delete_strict: declare(DELETE_STRICT_SYMBOL, &delete)?,
         global_store_strict: declare(GLOBAL_STORE_STRICT_SYMBOL, &global_store)?,
         global_store: declare(GLOBAL_STORE_SYMBOL, &global_store)?,
+        bind_global_var: declare(BIND_GLOBAL_VAR_SYMBOL, &global_store)?,
+        bind_global_function: declare(BIND_GLOBAL_FUNCTION_SYMBOL, &global_store)?,
         unary,
     })
 }
@@ -762,6 +771,7 @@ fn keys_of(function: &Function) -> Vec<String> {
                 | Op::DefineAccessor { key, .. }
                 | Op::GlobalLoad { name: key }
                 | Op::GlobalStore { name: key, .. }
+                | Op::BindGlobal { name: key, .. }
                 | Op::GlobalLoadOptional { name: key } => key.as_str(),
                 Op::Const(Constant::String(text) | Constant::EscapedString(text)) => text.as_str(),
                 // A BigInt literal's digits are baked and interned exactly like a string's: the
@@ -975,6 +985,8 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         DELETE_STRICT_SYMBOL,
         GLOBAL_STORE_STRICT_SYMBOL,
         GLOBAL_STORE_SYMBOL,
+        BIND_GLOBAL_VAR_SYMBOL,
+        BIND_GLOBAL_FUNCTION_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -1438,6 +1450,12 @@ impl Backend for Cranelift {
             global_store: self
                 .module
                 .declare_func_in_func(self.objects.global_store, &mut context.func),
+            bind_global_var: self
+                .module
+                .declare_func_in_func(self.objects.bind_global_var, &mut context.func),
+            bind_global_function: self
+                .module
+                .declare_func_in_func(self.objects.bind_global_function, &mut context.func),
             unary: self
                 .objects
                 .unary
@@ -2484,6 +2502,21 @@ impl Lowering<'_> {
                 let call = self.builder.ins().call(helper, &[pointer, length, value]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::BindGlobal {
+                name,
+                cell,
+                function,
+            } => {
+                let cell = self.value(*cell);
+                let (pointer, length) = self.key_operands(name)?;
+                let helper = if *function {
+                    self.objects.bind_global_function
+                } else {
+                    self.objects.bind_global_var
+                };
+                let call = self.builder.ins().call(helper, &[pointer, length, cell]);
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::GlobalLoadOptional { name } => {
                 let (pointer, length) = self.key_operands(name)?;
                 let call = self
@@ -3182,6 +3215,12 @@ impl Jit {
             global_store: self
                 .module
                 .declare_func_in_func(self.objects.global_store, &mut context.func),
+            bind_global_var: self
+                .module
+                .declare_func_in_func(self.objects.bind_global_var, &mut context.func),
+            bind_global_function: self
+                .module
+                .declare_func_in_func(self.objects.bind_global_function, &mut context.func),
             unary: self
                 .objects
                 .unary

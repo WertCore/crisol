@@ -9377,6 +9377,8 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     async_function_constructor,
     async_generator_function_constructor,
     string_iterator_next,
+    global_binding_get,
+    global_binding_set,
 ];
 
 /// The indices within [`ANONYMOUS_NATIVES`] of `%MapIteratorPrototype%.next` and
@@ -9392,6 +9394,10 @@ const ASYNC_FUNCTION_CALL: usize = 32;
 const ASYNC_GENERATOR_FUNCTION_CALL: usize = 33;
 /// The index within [`ANONYMOUS_NATIVES`] of `%StringIteratorPrototype%.next` (D-402).
 const STRING_ITERATOR_NEXT: usize = 34;
+/// The indices within [`ANONYMOUS_NATIVES`] of a script binding's accessor pair on the global
+/// object (D-406).
+const GLOBAL_BINDING_GET: usize = 35;
+const GLOBAL_BINDING_SET: usize = 36;
 
 /// The index within [`ANONYMOUS_NATIVES`] of `get Symbol.prototype.description`.
 const SYMBOL_DESCRIPTION_GET: usize = 24;
@@ -20067,6 +20073,35 @@ fn ordinary_define_own_property_unmapped(
     let Some(new) = validate_descriptor(current.as_ref(), descriptor, is_extensible(target)) else {
         return Ok(false);
     };
+    // A script binding on the global object (D-406) that stays a writable data property keeps its
+    // cell: the value goes into the cell, so the script's own reads see it.
+    if let crisol_builtins::Property::Data {
+        value,
+        writable: true,
+        enumerable,
+        configurable,
+    } = new
+        && let Some((slot, pair)) = own_property_keyed(target, property)
+        && with_runtime(|runtime| runtime.heap.attributes_of(handle, slot).accessor)
+        && let Some(cell) = binding_cell_of(pair.to_bits())
+    {
+        with_rooted(&[target, cell, value.to_bits()], || {
+            store_with_key(cell, &PropertyKey::new(BINDING_VALUE), value.to_bits())
+        });
+        with_runtime(|runtime| {
+            runtime.heap.set_attributes(
+                handle,
+                slot,
+                crisol_value::Attributes {
+                    writable: false,
+                    enumerable,
+                    configurable,
+                    accessor: true,
+                },
+            );
+        });
+        return Ok(true);
+    }
     let element = index.filter(|index| *index <= DENSE_ELEMENT_LIMIT);
     match new {
         crisol_builtins::Property::Data {
@@ -23398,10 +23433,23 @@ impl Runtime {
         let key = PropertyKey::new(name);
         let shape = self.heap.shape_of(globals)?;
         let slot = self.shapes.borrow().lookup(shape, &key)?;
-        self.heap
-            .get(globals, slot.index())
-            .and_then(|value| value.as_address())
-            .map(GcRef::from_address)
+        let value = self.heap.get(globals, slot.index())?;
+        // A script's `var` or function of this name (D-406) is an accessor over its cell; what it
+        // names is the cell's value.
+        let value = if self.heap.attributes_of(globals, slot.index()).accessor {
+            let pair = handle_of(value.to_bits())
+                .filter(|pair| self.heap.element_count(*pair) == Some(3))?;
+            let cell = handle_of(self.heap.element(pair, 2)?.to_bits())?;
+            let cell_shape = self.heap.shape_of(cell)?;
+            let held = self
+                .shapes
+                .borrow()
+                .lookup(cell_shape, &PropertyKey::new(BINDING_VALUE))?;
+            self.heap.get(cell, held.index())?
+        } else {
+            value
+        };
+        value.as_address().map(GcRef::from_address)
     }
 
     /// The global named `name`, creating it if it is not there.
@@ -30234,15 +30282,62 @@ pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64
     // runtime is constructed, and the runtime is constructed lazily on first use — so reading
     // the cell first finds `None` whenever a global is the first thing a program touches,
     // which it usually is. Every global then read as absent.
+    /// What the own-slot lookup found.
+    enum Found {
+        /// A data property's value.
+        Value(u64),
+        /// A script binding's cell (D-406), read directly.
+        Cell(u64),
+        /// An accessor, or nothing own: the general `[[Get]]` decides.
+        Walk,
+    }
     let found = with_runtime(|runtime| {
-        let globals = GLOBALS.with(std::cell::Cell::get)?;
-        let shape = runtime.heap.shape_of(globals)?;
-        let slot = runtime.shapes.borrow().lookup(shape, &key)?;
-        runtime.heap.get(globals, slot.index())
+        let Some(globals) = GLOBALS.with(std::cell::Cell::get) else {
+            return Found::Walk;
+        };
+        let slot = runtime
+            .heap
+            .shape_of(globals)
+            .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key))
+            .filter(|slot| !runtime.heap.is_deleted(globals, slot.index()));
+        let Some(slot) = slot else {
+            return Found::Walk;
+        };
+        let Some(value) = runtime.heap.get(globals, slot.index()) else {
+            return Found::Walk;
+        };
+        if !runtime.heap.attributes_of(globals, slot.index()).accessor {
+            return Found::Value(value.to_bits());
+        }
+        // The pair's third element is the binding's cell; read here so `with_runtime` is not
+        // re-entered.
+        let pair =
+            handle_of(value.to_bits()).filter(|pair| runtime.heap.element_count(*pair) == Some(3));
+        match pair.and_then(|pair| runtime.heap.element(pair, 2)) {
+            Some(cell) if handle_of(cell.to_bits()).is_some() => Found::Cell(cell.to_bits()),
+            _ => Found::Walk,
+        }
     });
     match found {
-        Some(value) => value.to_bits(),
-        None => raise(&format!("{text} is not defined"), "ReferenceError"),
+        Found::Value(value) => value,
+        Found::Cell(cell) => property_of(cell, BINDING_VALUE),
+        // An accessor, or a property the global object inherits (`hasOwnProperty` resolves on
+        // `Object.prototype`): `HasProperty` and then `Get`, as the object environment does.
+        Found::Walk => {
+            let global = crisol_global_object();
+            if Value::from_bits(global).is_undefined() {
+                return raise(&format!("{text} is not defined"), "ReferenceError");
+            }
+            let name_bits = with_rooted(&[global], || new_string(&text));
+            let present = with_rooted(&[global, name_bits], || crisol_in(name_bits, global));
+            if Value::from_bits(present).is_exception() {
+                return present;
+            }
+            if present != Value::TRUE.to_bits() {
+                return raise(&format!("{text} is not defined"), "ReferenceError");
+            }
+            with_rooted(&[global], || property_of(global, &text))
+        }
     }
 }
 
@@ -30356,6 +30451,196 @@ pub unsafe extern "C" fn crisol_global_store(name: *const u8, length: u64, value
         // SAFETY: the caller's promise, passed on.
         unsafe { property_store::<false>(global, name, length, value) }
     })
+}
+
+/// Where a script binding's accessor functions keep the binding's cell (D-406).
+const BINDING_CELL: &str = "[[BindingCell]]";
+/// The cell's own property holding the binding's value — the frontend's `CELL_KEY`.
+const BINDING_VALUE: &str = "value";
+
+/// The cell of a script binding's accessor pair (D-406): the pair's third element, which only
+/// [`install_global_binding`] writes.
+fn binding_cell_of(pair: u64) -> Option<u64> {
+    let (array, length) = elements_of(pair)?;
+    if length != 3 {
+        return None;
+    }
+    let cell = element_at(array, 2);
+    handle_of(cell).map(|_| cell)
+}
+
+/// The getter of a script binding on the global object: the binding's current value.
+extern "C" fn global_binding_get(
+    closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    let cell = property_of(closure, BINDING_CELL);
+    property_of(cell, BINDING_VALUE)
+}
+
+/// The setter of a script binding on the global object: writes the binding.
+extern "C" fn global_binding_set(
+    closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    let value = if argc == 0 {
+        Value::UNDEFINED.to_bits()
+    } else {
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        unsafe { *argv }
+    };
+    with_rooted(&[closure, value], || {
+        let cell = property_of(closure, BINDING_CELL);
+        with_rooted(&[cell], || {
+            store_with_key(cell, &PropertyKey::new(BINDING_VALUE), value)
+        });
+    });
+    Value::UNDEFINED.to_bits()
+}
+
+/// Makes the global object's property `key` an accessor over `cell` (D-406), with the given
+/// attributes — the pair is `[getter, setter, cell]`, the third element marking it as a binding.
+fn install_global_binding(
+    global: u64,
+    key: &PropertyKey,
+    cell: u64,
+    enumerable: bool,
+    configurable: bool,
+) {
+    let Some(handle) = handle_of(global) else {
+        return;
+    };
+    with_rooted(&[global, cell], || {
+        let getter = promise_closure(GLOBAL_BINDING_GET, 0, &[(BINDING_CELL, cell)]);
+        with_rooted(&[getter], || {
+            let setter = promise_closure(GLOBAL_BINDING_SET, 1, &[(BINDING_CELL, cell)]);
+            with_rooted(&[setter], || {
+                let pair = array_of_values(&[getter, setter, cell]);
+                with_rooted(&[pair], || {
+                    let _ = define_keyed_ignoring_writability(handle, key, pair);
+                });
+            });
+        });
+        if let Some((slot, _)) = own_property_keyed(global, key) {
+            with_runtime(|runtime| {
+                runtime.heap.set_attributes(
+                    handle,
+                    slot,
+                    crisol_value::Attributes {
+                        writable: false,
+                        enumerable,
+                        configurable,
+                        accessor: true,
+                    },
+                );
+            });
+        }
+    });
+}
+
+/// `CreateGlobalVarBinding` and `CreateGlobalFunctionBinding` for a script (D-406), over the
+/// binding's cell.
+///
+/// # Safety
+///
+/// `name` must point at `length` readable bytes of UTF-8.
+unsafe fn bind_global(name: *const u8, length: u64, cell: u64, function: bool) -> u64 {
+    // SAFETY: the caller's promise, passed on.
+    let Some(text) = (unsafe { key_text(name, length) }) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let global = crisol_global_object();
+    if Value::from_bits(global).is_undefined() || handle_of(cell).is_none() {
+        return Value::UNDEFINED.to_bits();
+    }
+    let key = PropertyKey::new(&text);
+    with_rooted(&[global, cell], || {
+        let current = crisol_builtins::Target::own_property(&HeapTarget(global), &key);
+        match current {
+            None => {
+                if is_extensible(global) {
+                    install_global_binding(global, &key, cell, true, false);
+                }
+            }
+            Some(crisol_builtins::Property::Data {
+                value,
+                writable,
+                enumerable,
+                configurable,
+            }) => {
+                if function {
+                    // A configurable property is replaced outright; a fixed writable one only
+                    // takes the function as its value, and keeps its own storage.
+                    if configurable {
+                        install_global_binding(global, &key, cell, true, false);
+                    } else if writable {
+                        let function_value = property_of(cell, BINDING_VALUE);
+                        with_rooted(&[function_value], || {
+                            store_with_key(global, &key, function_value)
+                        });
+                    }
+                } else {
+                    // A `var` names the property that is already there and keeps its value.
+                    with_rooted(&[value.to_bits()], || {
+                        store_with_key(cell, &PropertyKey::new(BINDING_VALUE), value.to_bits())
+                    });
+                    if writable && binding_cell_of_key(global, &key).is_none() {
+                        install_global_binding(global, &key, cell, enumerable, configurable);
+                    }
+                }
+            }
+            Some(crisol_builtins::Property::Accessor { configurable, .. }) => {
+                if function && configurable {
+                    install_global_binding(global, &key, cell, true, false);
+                }
+            }
+        }
+    });
+    Value::UNDEFINED.to_bits()
+}
+
+/// The cell of the script binding the global object's property `key` is, if it is one.
+fn binding_cell_of_key(global: u64, key: &PropertyKey) -> Option<u64> {
+    let handle = handle_of(global)?;
+    let (slot, pair) = own_property_keyed(global, key)?;
+    if !with_runtime(|runtime| runtime.heap.attributes_of(handle, slot).accessor) {
+        return None;
+    }
+    binding_cell_of(pair.to_bits())
+}
+
+/// A script's top-level `var` (D-406).
+///
+/// # Safety
+///
+/// `name` must point at `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_bind_global_var(name: *const u8, length: u64, cell: u64) -> u64 {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { bind_global(name, length, cell, false) }
+}
+
+/// A script's top-level function declaration (D-406).
+///
+/// # Safety
+///
+/// `name` must point at `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_bind_global_function(
+    name: *const u8,
+    length: u64,
+    cell: u64,
+) -> u64 {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { bind_global(name, length, cell, true) }
 }
 
 /// `delete object[key]`.
@@ -30813,6 +31098,18 @@ impl crisol_builtins::Target for HeapTarget {
                 }
             }
         };
+        if attributes.accessor
+            && let Some(cell) = binding_cell_of(value.to_bits())
+        {
+            // A script's `var` or function on the global object (D-406) is a data property; the
+            // accessor is only how it shares the binding's cell.
+            return Some(crisol_builtins::Property::Data {
+                value: Value::from_bits(property_of(cell, BINDING_VALUE)),
+                writable: true,
+                enumerable: attributes.enumerable,
+                configurable: attributes.configurable,
+            });
+        }
         if attributes.accessor {
             let (get, set) = elements_of(value.to_bits()).map_or(
                 (Value::UNDEFINED, Value::UNDEFINED),

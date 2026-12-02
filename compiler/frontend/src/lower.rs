@@ -123,6 +123,7 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
     // write of it — and the lowering only discovers a capture once it has already emitted the
     // enclosing function's code.
     lowering.shared = crate::escape::shared_variables(&parsed.program);
+    lowering.script_globals = crate::escape::observes_global_object(&parsed.program);
     lowering.program(&parsed.program);
     Ok(lowering.finish())
 }
@@ -931,6 +932,10 @@ struct Lowering {
     /// Whether the program's top-level `var`s are published to the global object when it completes —
     /// an indirect `eval` of sloppy code, whose var declarations are global bindings (D-381).
     publish_vars: bool,
+    /// Whether this is the main script and it can reach its global object (D-406): its top-level
+    /// `var` and function bindings are then cells, published on the global object as accessors
+    /// over those cells.
+    script_globals: bool,
     /// The JS-visible `.name` the next function lowered takes, whatever its source name says — the
     /// `anonymous` a `new Function` is called, which is otherwise this lowering's own word for "no
     /// name" and would come out as `""` (D-381).
@@ -1040,6 +1045,7 @@ impl Lowering {
             completion: None,
             completion_depth: 1,
             publish_vars: false,
+            script_globals: false,
             next_js_name: None,
             binds_arguments: Vec::new(),
             binds_new_target: Vec::new(),
@@ -1510,7 +1516,41 @@ impl Lowering {
             self.write(slot, initial);
             self.completion = Some(slot);
         }
+        // **A script's top-level `var` and function declarations are global bindings** (D-406).
+        // Each stays a cell, so the script's own reads and writes are cell accesses, and the global
+        // object gets an accessor over that same cell — `this.x++` and `x` then see one variable.
+        let mut global_vars = Vec::new();
+        let mut global_functions = Vec::new();
+        if self.script_globals {
+            collect_var_names(&program.body, &mut global_vars);
+            for statement in &program.body {
+                if let Statement::FunctionDeclaration(declaration) = statement
+                    && let Some(id) = &declaration.id
+                {
+                    global_functions.push(id.name.to_string());
+                }
+            }
+            global_vars.retain(|name| !global_functions.contains(name));
+            for name in global_vars.iter().chain(&global_functions) {
+                self.shared.insert(name.clone());
+            }
+        }
         self.hoist(&program.body);
+        for (names, function) in [(&global_functions, true), (&global_vars, false)] {
+            let mut bound = std::collections::HashSet::new();
+            for name in names {
+                if !bound.insert(name.clone()) {
+                    continue;
+                }
+                let slot = self.slot(name);
+                let cell = self.emit(Type::Object(None), Op::Load { slot });
+                self.emit_effect(Op::BindGlobal {
+                    name: PropertyKey::new(name),
+                    cell,
+                    function,
+                });
+            }
+        }
         // **A sloppy `eval`'s `var`s are global bindings** (D-381). They stay slots while the code
         // runs, so every read inside it is a plain load; each starts from the global's current value
         // (a re-declared `var` keeps it), and is published back when the code completes.
@@ -1546,7 +1586,10 @@ impl Lowering {
             .collect();
         // Run-time code publishes its functions only when it is a sloppy `eval`; a strict one keeps
         // them in its own variable environment (D-381).
-        if !declared.is_empty() && (self.completion.is_none() || self.publish_vars) {
+        if !declared.is_empty()
+            && !self.script_globals
+            && (self.completion.is_none() || self.publish_vars)
+        {
             let global = self.emit(
                 Type::Unknown,
                 Op::GlobalLoad {

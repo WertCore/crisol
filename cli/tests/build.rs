@@ -2213,6 +2213,30 @@ fn sloppy_assignment_to_an_undeclared_name_makes_a_global() {
     );
 }
 
+/// A script's top-level `var` and function declarations are properties of the global object that
+/// share the binding's storage: `this.x++` and `x` see one variable, the property describes itself
+/// as non-configurable data, run-time code reads it, and a `var` naming an existing global keeps its
+/// value (D-406).
+#[test]
+fn top_level_declarations_are_global_object_properties() {
+    check(
+        "global-bindings",
+        "var r = []; var x = 1; function f() { return 7; } \
+         var d = Object.getOwnPropertyDescriptor(this, 'x'); \
+         r.push(d.value, d.writable, d.enumerable, d.configurable, 'get' in d); \
+         var e = Object.getOwnPropertyDescriptor(globalThis, 'f'); r.push(typeof e.value, e.configurable); \
+         this.x++; r.push(x); x = 9; r.push(globalThis.x, delete this.x); \
+         Object.defineProperty(this, 'x', { value: 42 }); r.push(x); \
+         r.push(Function('return x')(), (0, eval)('x + 1')); (0, eval)('x = 100'); r.push(x); \
+         var NaN; r.push(NaN !== NaN, Object.keys(this).indexOf('x') >= 0); \
+         Object.defineProperty(Object.prototype, 'inherited', { value: 1001 }); var inherited = 1002; \
+         r.push(this.hasOwnProperty('inherited'), inherited); \
+         var toString = function () { return 'T'; }; r.push(String(this)); \
+         return r.join();",
+        "1,true,true,false,false,function,false,2,9,false,42,42,43,100,true,true,true,1002,T",
+    );
+}
+
 /// A primitive keeps no property a sloppy assignment gives it (an inherited setter still runs);
 /// `Reflect.set` reports a refusal as `false` and propagates a setter's throw; `Symbol` and `BigInt`
 /// are constructors that refuse `new`; a bound function passes a subclass `new.target` through.

@@ -237,6 +237,14 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             let mode = if *strict { ".strict" } else { "" };
             write!(f, "set-global{mode} {name:?} = {value}")
         }
+        Op::BindGlobal {
+            name,
+            cell,
+            function,
+        } => {
+            let kind = if *function { "function" } else { "var" };
+            write!(f, "bind-global.{kind} {name:?} = {cell}")
+        }
         Op::Construct { callee, args } => {
             let args: Vec<String> = args.iter().map(ToString::to_string).collect();
             write!(f, "new {callee}({})", args.join(", "))
