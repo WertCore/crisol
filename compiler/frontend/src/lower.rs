@@ -40,6 +40,10 @@ use oxc_ast::ast::{
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
 
+mod dynamic;
+
+pub use dynamic::{lower_script_graph, uses_dynamic_import};
+
 /// Something the lowering did not understand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unsupported {
@@ -58,6 +62,9 @@ pub struct Lowered {
     pub functions: Vec<Function>,
     /// Everything the lowering did not understand, in source order.
     pub unsupported: Vec<Unsupported>,
+    /// Whether the program's result can be the promise of an entry module that awaits at top level
+    /// (D-411): the entry point then reports that promise's rejection as an uncaught error.
+    pub async_entry: bool,
 }
 
 impl Lowered {
@@ -372,142 +379,51 @@ impl std::error::Error for ModuleError {}
 ///
 /// When the entry or a reachable module cannot be read, parsed, or when a specifier does not resolve.
 pub fn lower_modules(entry: &std::path::Path) -> Result<Lowered, ModuleError> {
-    use std::path::{Path, PathBuf};
-
-    let entry = entry
-        .canonicalize()
-        .map_err(|error| ModuleError::Io(entry.display().to_string(), error.to_string()))?;
-
-    // Discover the graph breadth-first, giving each module a stable index. Processing indices in order
-    // and only ever appending new ones keeps `sources`/`spec_maps`/`edges` aligned with `paths`.
-    let mut index_of: HashMap<PathBuf, u32> = HashMap::new();
-    let mut paths: Vec<PathBuf> = vec![entry.clone()];
-    index_of.insert(entry, 0);
-    let mut sources: Vec<String> = Vec::new();
-    let mut spec_maps: Vec<HashMap<String, u32>> = Vec::new();
-    let mut edges: Vec<Vec<u32>> = Vec::new();
-
-    let mut head = 0;
-    while head < paths.len() {
-        let path = paths[head].clone();
-        let source = std::fs::read_to_string(&path)
-            .map_err(|error| ModuleError::Io(path.display().to_string(), error.to_string()))?;
-        let directory = path
-            .parent()
-            .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-        let mut map = HashMap::new();
-        let mut deps = Vec::new();
-        for specifier in module_specifiers(&source).map_err(|errors| ModuleError::Parse {
-            path: path.display().to_string(),
-            errors,
-        })? {
-            let resolved = directory.join(&specifier).canonicalize().map_err(|error| {
-                ModuleError::Unresolved {
-                    importer: path.display().to_string(),
-                    specifier: specifier.clone(),
-                    reason: error.to_string(),
-                }
-            })?;
-            let index = *index_of.entry(resolved.clone()).or_insert_with(|| {
-                let next = u32::try_from(paths.len()).unwrap_or(u32::MAX);
-                paths.push(resolved);
-                next
-            });
-            map.insert(specifier, index);
-            if !deps.contains(&index) {
-                deps.push(index);
-            }
-        }
-        sources.push(source);
-        spec_maps.push(map);
-        edges.push(deps);
-        head += 1;
-    }
-
-    // Post-order over the edges from the entry: a module's dependencies come before it, which is the
-    // order they must be evaluated in. Iterative, since a deep import chain should not overflow.
-    let mut order = Vec::with_capacity(paths.len());
-    let mut visited = vec![false; paths.len()];
-    let mut stack = vec![(0_u32, 0_usize)];
-    visited[0] = true;
-    while let Some((module, next)) = stack.pop() {
-        let children = &edges[module as usize];
-        if next < children.len() {
-            stack.push((module, next + 1));
-            let child = children[next];
-            if !visited[child as usize] {
-                visited[child as usize] = true;
-                stack.push((child, 0));
-            }
-        } else {
-            order.push(module);
-        }
-    }
+    // Discover the graph breadth-first, giving each module a stable index (D-294); `import()` targets
+    // join it as lazily evaluated modules (D-411).
+    let mut graph = dynamic::module_graph(entry)?;
 
     // Lower every module into one lowering (function 0 reserved for the driver), then build the driver.
     let mut lowering = Lowering::new("crisol_program");
     // Module code is always strict.
     lowering.strict = true;
-    let mut init_ids = Vec::with_capacity(paths.len());
-    for index in 0..paths.len() {
-        let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, &sources[index], SourceType::mjs()).parse();
-        if !parsed.diagnostics.is_empty() {
-            return Err(ModuleError::Parse {
-                path: paths[index].display().to_string(),
-                errors: parsed.diagnostics.iter().map(ToString::to_string).collect(),
-            });
+    let init_ids = lowering.lower_graph_modules(&mut graph)?;
+    if graph.dynamic(false) {
+        lowering.build_dynamic_driver(&graph, &init_ids, None);
+    } else {
+        // Post-order over the edges from the entry: a module's dependencies come before it, which is
+        // the order they must be evaluated in. Iterative, since a deep import chain should not
+        // overflow.
+        let edges = &graph.edges;
+        let mut order = Vec::with_capacity(graph.len());
+        let mut visited = vec![false; graph.len()];
+        let mut stack = vec![(0_u32, 0_usize)];
+        visited[0] = true;
+        while let Some((module, next)) = stack.pop() {
+            let children = &edges[module as usize];
+            if next < children.len() {
+                stack.push((module, next + 1));
+                let child = children[next];
+                if !visited[child as usize] {
+                    visited[child as usize] = true;
+                    stack.push((child, 0));
+                }
+            } else {
+                order.push(module);
+            }
         }
-        let regex_errors = regex_diagnostics(&parsed.program);
-        if !regex_errors.is_empty() {
-            return Err(ModuleError::Parse {
-                path: paths[index].display().to_string(),
-                errors: regex_errors,
-            });
-        }
-        let early = crate::early::early_errors(&parsed.program, crate::early::Unit::Module);
-        if !early.is_empty() {
-            return Err(ModuleError::Parse {
-                path: paths[index].display().to_string(),
-                errors: early,
-            });
-        }
-        lowering.shared = crate::escape::shared_variables(&parsed.program);
-        let name = format!("crisol_module_{index}");
-        let id = lowering.lower_module(
-            &name,
-            &parsed.program,
-            u32::try_from(index).unwrap_or(u32::MAX),
-            &spec_maps[index],
-        );
-        init_ids.push(id);
+        lowering.build_module_driver(&init_ids, &order);
     }
-    lowering.build_module_driver(&init_ids, &order);
     lowering
         .finish_checked()
         .map_err(|failed| ModuleError::Parse {
-            path: paths
+            path: graph
+                .paths
                 .first()
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
             errors: failed.errors,
         })
-}
-
-/// The module specifiers an ES module statically names — every `import` and `export … from`. Parsed as
-/// a module, so `import`/`export` are syntax rather than errors; the order does not matter, only the set.
-fn module_specifiers(source: &str) -> Result<Vec<String>, Vec<String>> {
-    let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, SourceType::mjs()).parse();
-    if !parsed.diagnostics.is_empty() {
-        return Err(parsed.diagnostics.iter().map(ToString::to_string).collect());
-    }
-    Ok(parsed
-        .module_record
-        .requested_modules
-        .keys()
-        .map(ToString::to_string)
-        .collect())
 }
 
 /// One name a module exports, and where its value comes from (D-294).
@@ -1257,6 +1173,10 @@ struct Lowering {
     needs_hole: std::collections::HashSet<(usize, u32)>,
     /// Hands out the distinct hidden slot names the `with` objects live under.
     with_counter: u32,
+    /// The entry script's index in the `import()` tables, when a script calls `import()` (D-411).
+    script_importer: Option<u32>,
+    /// Whether the driver answers the entry module's evaluation promise (D-411).
+    async_entry: bool,
 }
 
 /// An enclosing `with` statement (D-405).
@@ -1384,6 +1304,8 @@ impl Lowering {
             hole_stores: HashMap::new(),
             needs_hole: std::collections::HashSet::new(),
             with_counter: 0,
+            script_importer: None,
+            async_entry: false,
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
         // global object in a script. Binding it here means a top-level arrow captures it
@@ -1431,6 +1353,7 @@ impl Lowering {
         Lowered {
             functions: self.functions,
             unsupported: self.unsupported,
+            async_entry: self.async_entry,
         }
     }
 
@@ -1519,6 +1442,11 @@ impl Lowering {
         program: &Program<'_>,
         index: u32,
         specifiers: &HashMap<String, u32>,
+        // The body awaits at top level: it lowers as an async body the init starts and whose promise
+        // the init answers (D-411).
+        tla: bool,
+        // The body reads `import.meta`: the init makes its object first.
+        meta: bool,
     ) -> FunctionId {
         let fidx = self.functions.len();
         let mut function = Function::new(name);
@@ -1560,14 +1488,50 @@ impl Lowering {
             }
         }
         let exports = collect_exports(&program.body, specifiers);
-        self.hoist(&program.body);
-        for statement in &program.body {
-            self.module_statement(statement);
+        if meta {
+            self.make_import_meta();
         }
-        // Snapshot each export after the body runs. **Deviation (D-294): bindings are snapshot, not
-        // live** — an importer runs after this module in dependency order so it sees the final value;
-        // only a mutation observed across modules after the fact would differ.
-        for entry in &exports {
+        if tla {
+            // The body is an async function's (D-411), closed over this init's registry, called with
+            // no `this`; its promise is the init's answer.
+            let (body, captures) = self.lower_async_module_body(name, program, index, &exports);
+            let closure = self.close_over(body, &captures);
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            let promise = self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: closure,
+                    this_value: undefined,
+                    args: Vec::new(),
+                },
+            );
+            let promise = self.propagate(promise);
+            self.terminate(Terminator::Return(Some(promise)));
+        } else {
+            self.hoist(&program.body);
+            for statement in &program.body {
+                self.module_statement(statement);
+            }
+            self.snapshot_exports(&exports, index);
+        }
+        if !self.scope().terminated {
+            self.terminate(Terminator::Return(None));
+        }
+        self.binds_new_target.pop();
+        self.module_index = previous_index;
+        self.module_imports = previous_imports;
+        let scope = self.scopes.pop().expect("just pushed");
+        let slots: Vec<u32> = scope.captures.iter().map(|(_, slot)| *slot).collect();
+        self.functions[fidx].captures = slots;
+        FunctionId(u32::try_from(fidx).unwrap_or(u32::MAX))
+    }
+
+    /// Snapshots each export into the module's exports object, after the body ran. **Deviation
+    /// (D-294): bindings are snapshot, not live** — an importer runs after this module in dependency
+    /// order so it sees the final value; only a mutation observed across modules after the fact would
+    /// differ.
+    fn snapshot_exports(&mut self, exports: &[ExportEntry], index: u32) {
+        for entry in exports {
             match entry {
                 ExportEntry::Local { exported, local } => {
                     let value = self.read_binding(local);
@@ -1602,16 +1566,84 @@ impl Lowering {
                 }
             }
         }
-        if !self.scope().terminated {
-            self.terminate(Terminator::Return(None));
-        }
-        self.binds_new_target.pop();
-        self.module_index = previous_index;
-        self.module_imports = previous_imports;
+    }
+
+    /// A module body that awaits at top level, as an async function with no parameters (D-411): the
+    /// generator-shaped body runs the module's statements and then snapshots its exports, and the
+    /// outer stub starts it and answers its promise.
+    fn lower_async_module_body(
+        &mut self,
+        name: &str,
+        program: &Program<'_>,
+        index: u32,
+        exports: &[ExportEntry],
+    ) -> (FunctionId, Vec<String>) {
+        let (body_id, body_captures) = self.lower_generator_body_with(
+            &format!("{name}~async"),
+            None,
+            true,
+            false,
+            false,
+            |lowering| {
+                lowering.hoist(&program.body);
+                for statement in &program.body {
+                    lowering.module_statement(statement);
+                }
+                if !lowering.scope().terminated {
+                    lowering.snapshot_exports(exports, index);
+                }
+            },
+        );
+        let fidx = self.functions.len();
+        let mut outer = Function::new(&format!("{name}~async"));
+        outer.id = FunctionId(u32::try_from(fidx).unwrap_or(u32::MAX));
+        let entry = outer.entry;
+        self.functions.push(outer);
+        self.scopes.push(Scope {
+            function: fidx,
+            current: entry,
+            terminated: false,
+            slots: HashMap::new(),
+            next_slot: 0,
+            captures: Vec::new(),
+            cells: std::collections::HashSet::new(),
+            breaks: Vec::new(),
+            handlers: Vec::new(),
+            continues: Vec::new(),
+            generator: None,
+            value_types: Vec::new(),
+            finalizers: Vec::new(),
+            labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
+            returns_this: false,
+        });
+        let this_slot = self.declare("this");
+        self.functions[fidx].this_slot = Some(this_slot);
+        let body_closure = self.close_over(body_id, &body_captures);
+        let this_value = self.read(this_slot);
+        let generator = self.emit(
+            Type::Object(None),
+            Op::MakeGenerator {
+                body: body_closure,
+                this_value,
+            },
+        );
+        let promise = self.emit(
+            Type::Object(None),
+            Op::Unary {
+                op: UnaryOp::AsyncStart,
+                operand: generator,
+            },
+        );
+        self.terminate(Terminator::Return(Some(promise)));
         let scope = self.scopes.pop().expect("just pushed");
-        let slots: Vec<u32> = scope.captures.iter().map(|(_, slot)| *slot).collect();
-        self.functions[fidx].captures = slots;
-        FunctionId(u32::try_from(fidx).unwrap_or(u32::MAX))
+        let names: Vec<String> = scope
+            .captures
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.functions[fidx].captures = scope.captures.iter().map(|(_, slot)| *slot).collect();
+        (FunctionId(u32::try_from(fidx).unwrap_or(u32::MAX)), names)
     }
 
     /// One statement of a module body: `import` is a no-op (registered already), an `export` lowers its
@@ -1696,6 +1728,12 @@ impl Lowering {
                     .id
                     .as_ref()
                     .map_or("default", |id| id.name.as_str());
+                // `export default function f` binds `f` in the module too (D-411), before its body is
+                // lowered so the body's own references to `f` resolve to it.
+                let binding = function
+                    .id
+                    .as_ref()
+                    .map(|id| self.declare(id.name.as_str()));
                 let (id, captures) = if function.generator || function.r#async {
                     self.lower_generator(
                         name,
@@ -1716,7 +1754,11 @@ impl Lowering {
                         &[],
                     )
                 };
-                self.close_over(id, &captures)
+                let closure = self.close_over(id, &captures);
+                if let Some(slot) = binding {
+                    self.write(slot, closure);
+                }
+                closure
             }
             K::ClassDeclaration(class) => {
                 let name = class
@@ -1725,8 +1767,9 @@ impl Lowering {
                     .map_or_else(|| "default".to_owned(), |id| id.name.to_string());
                 self.class(class, &name, None, true)
             }
+            // `export default <anonymous function or class>` is named `default` (D-411).
             other => match other.as_expression() {
-                Some(expression) => self.value_expression(expression),
+                Some(expression) => self.named_value(expression, "default"),
                 None => self.placeholder(),
             },
         };
@@ -3719,7 +3762,7 @@ impl Lowering {
                 }
                 other => {
                     if let Some(expression) = other.as_expression() {
-                        self.expression(expression);
+                        self.value_expression(expression);
                     } else {
                         self.note("for initialiser", statement.span.start);
                     }
@@ -3739,7 +3782,7 @@ impl Lowering {
         self.switch_to(header);
         match &statement.test {
             Some(test) => {
-                let condition = self.expression(test);
+                let condition = self.value_expression(test);
                 self.terminate(Terminator::Branch {
                     condition,
                     then_block: body,
@@ -3777,7 +3820,7 @@ impl Lowering {
             }
         }
         if let Some(step) = &statement.update {
-            self.expression(step);
+            self.value_expression(step);
         }
         self.terminate(Terminator::Jump {
             target: header,
@@ -5813,7 +5856,7 @@ impl Lowering {
                 self.emit_return(value);
             }
             Statement::IfStatement(statement) => {
-                let condition = self.expression(&statement.test);
+                let condition = self.value_expression(&statement.test);
                 let then_block = self.new_block();
                 let else_block = self.new_block();
                 let join = self.new_block();
@@ -5855,7 +5898,7 @@ impl Lowering {
                 // The test goes in its own block because it runs again on every iteration —
                 // putting it before the jump would run it once.
                 self.switch_to(header);
-                let condition = self.expression(&statement.test);
+                let condition = self.value_expression(&statement.test);
                 self.terminate(Terminator::Branch {
                     condition,
                     then_block: body,
@@ -5901,7 +5944,7 @@ impl Lowering {
                 });
 
                 self.switch_to(header);
-                let condition = self.expression(&statement.test);
+                let condition = self.value_expression(&statement.test);
                 self.terminate(Terminator::Branch {
                     condition,
                     then_block: body,
@@ -6885,6 +6928,9 @@ impl Lowering {
                     }
                 }
             }
+            // `import(specifier [, options])` and `import.meta` (D-411).
+            Expression::ImportExpression(import) => self.dynamic_import(import),
+            Expression::ImportMeta(meta) => self.import_meta(meta.span.start),
             // `#x in obj` — the brand check, asked as the ordinary `in` against that key (D-274).
             Expression::PrivateInExpression(expression) => {
                 let key = private_key(&expression.left);
@@ -7041,7 +7087,7 @@ impl Lowering {
     fn unary(&mut self, unary: &UnaryExpression<'_>) -> ValueId {
         let (op, ty) = match unary.operator {
             UnaryOperator::UnaryNegation => {
-                let operand = self.expression(&unary.argument);
+                let operand = self.value_expression(&unary.argument);
                 // `-x` is a Number when `x` is one; on a BigInt it stays a BigInt — a reference
                 // the collector must see — so an unproven operand yields `Unknown`, which roots it.
                 let ty = if self.type_of(operand) == Type::Number {
@@ -7071,7 +7117,7 @@ impl Lowering {
             // `~x` is a Number when `x` is one; on a BigInt it is a BigInt, so an unproven operand
             // yields `Unknown`, and may throw (an object's `valueOf`, a symbol).
             UnaryOperator::BitwiseNot => {
-                let operand = self.expression(&unary.argument);
+                let operand = self.value_expression(&unary.argument);
                 let numeric = self.type_of(operand) == Type::Number;
                 let ty = if numeric { Type::Number } else { Type::Unknown };
                 let inverted = self.emit(
@@ -7151,7 +7197,7 @@ impl Lowering {
             UnaryOperator::Void => (UnaryOp::Void, Type::Undefined),
             UnaryOperator::Delete => return self.delete(unary),
         };
-        let operand = self.expression(&unary.argument);
+        let operand = self.value_expression(&unary.argument);
         let result = self.emit(ty, Op::Unary { op, operand });
         // `+x` raises a `TypeError` on a BigInt — the one coercion the language forbids. A proven
         // Number cannot, so only the unproven case checks.
@@ -8123,6 +8169,58 @@ impl Lowering {
         is_async_generator: bool,
         wants_arguments: bool,
     ) -> (FunctionId, Vec<String>) {
+        let mut parameters = Vec::new();
+        for param in &params.items {
+            collect_binding_names(&param.pattern, &mut parameters);
+        }
+        if let Some(rest) = &params.rest {
+            collect_binding_names(&rest.rest.argument, &mut parameters);
+        }
+        let parameters: std::collections::HashSet<String> = parameters.into_iter().collect();
+        self.lower_generator_body_with(
+            name,
+            Some(params),
+            is_async,
+            is_async_generator,
+            wants_arguments,
+            |lowering| {
+                if let Some(body) = body {
+                    lowering.hoist_annexb(&body.statements, &parameters);
+                    // Hoist here, exactly as an ordinary function body does (D-291): a `var` read
+                    // before its declaration is `undefined`, a nested `function` is visible above its
+                    // own line, and — the reason this was missing mattered — a *shared* local is given
+                    // its cell now, on the start path so it is made once. `make_cell` stores that cell
+                    // on the generator object, so it survives a suspension and a closure can capture
+                    // it; without the hoist a captured `var` read `undefined`. Runs in the start block,
+                    // not the entry dispatch, so a resume skips it.
+                    lowering.hoist(&body.statements);
+                    for statement in &body.statements {
+                        lowering.statement(statement);
+                    }
+                } else if let Some(expression) = expression_body {
+                    // A concise arrow body — `async x => EXPR` — is `return EXPR`: `value_expression`
+                    // so a bare `await` in it suspends first, then `emit_return` finishes the
+                    // generator with it (storing `GEN_RETURN_KEY` and signalling done) exactly as a
+                    // `return` statement does.
+                    let value = lowering.value_expression(expression);
+                    lowering.emit_return(Some(value));
+                }
+            },
+        )
+    }
+
+    /// [`Lowering::lower_generator_body`] with what the start block runs given as `contents` — a
+    /// function's statements, or a module body that awaits at top level (D-411), which has no
+    /// parameters.
+    fn lower_generator_body_with(
+        &mut self,
+        name: &str,
+        params: Option<&oxc_ast::ast::FormalParameters<'_>>,
+        is_async: bool,
+        is_async_generator: bool,
+        wants_arguments: bool,
+        contents: impl FnOnce(&mut Self),
+    ) -> (FunctionId, Vec<String>) {
         let index = self.functions.len();
         let mut function = Function::new(&format!("{name}~body"));
         function.id = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
@@ -8162,11 +8260,13 @@ impl Lowering {
         // and rest parameters contribute every name they bind, not just a single identifier
         // (D-259).
         let mut parameter_names = Vec::new();
-        for param in &params.items {
-            self.collect_binding_names(&param.pattern, &mut parameter_names);
-        }
-        if let Some(rest) = &params.rest {
-            self.collect_binding_names(&rest.rest.argument, &mut parameter_names);
+        if let Some(params) = params {
+            for param in &params.items {
+                self.collect_binding_names(&param.pattern, &mut parameter_names);
+            }
+            if let Some(rest) = &params.rest {
+                self.collect_binding_names(&rest.rest.argument, &mut parameter_names);
+            }
         }
         if wants_arguments && !parameter_names.iter().any(|name| name == "arguments") {
             parameter_names.push("arguments".to_owned());
@@ -8178,27 +8278,7 @@ impl Lowering {
         // Lower the body into a start block; the entry (block zero) becomes the dispatch below.
         let start = self.new_block();
         self.switch_to(start);
-        if let Some(body) = body {
-            // Hoist here, exactly as an ordinary function body does (D-291): a `var` read before its
-            // declaration is `undefined`, a nested `function` is visible above its own line, and — the
-            // reason this was missing mattered — a *shared* local is given its cell now, on the start
-            // path so it is made once. `make_cell` stores that cell on the generator object, so it
-            // survives a suspension and a closure can capture it; without the hoist a captured `var`
-            // read `undefined`. Runs in the start block, not the entry dispatch, so a resume skips it.
-            let parameters: std::collections::HashSet<String> =
-                parameter_names.iter().cloned().collect();
-            self.hoist_annexb(&body.statements, &parameters);
-            self.hoist(&body.statements);
-            for statement in &body.statements {
-                self.statement(statement);
-            }
-        } else if let Some(expression) = expression_body {
-            // A concise arrow body — `async x => EXPR` — is `return EXPR`: `value_expression` so a
-            // bare `await` in it suspends first, then `emit_return` finishes the generator with it
-            // (storing `GEN_RETURN_KEY` and signalling done) exactly as a `return` statement does.
-            let value = self.value_expression(expression);
-            self.emit_return(Some(value));
-        }
+        contents(self);
         // Falling off the end finishes with `undefined`.
         if !self.scope().terminated {
             let this = self.read(this_slot);

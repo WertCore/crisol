@@ -11703,6 +11703,20 @@ pub extern "C" fn crisol_run_microtasks(keep: u64) -> u64 {
     keep
 }
 
+/// `crisol_entry_settled(result)` — the program's result once the microtask queue is drained, with
+/// a **rejected** promise turned into the exception signal and its reason made the pending exception
+/// (D-411). The entry point calls it only for an entry module that awaits at top level, whose driver
+/// answers the module's evaluation promise: a rejection there is the module throwing, and is reported
+/// as uncaught exactly as a synchronous throw is. Anything else comes back unchanged.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_entry_settled(result: u64) -> u64 {
+    match promise_state(result) {
+        Some((Settled::Rejected, reason)) => crisol_throw(reason),
+        _ => result,
+    }
+}
+
 /// The drain itself, with whatever the caller needs kept already rooted.
 fn drain_microtasks() {
     for _ in 0..MICROTASK_LIMIT {

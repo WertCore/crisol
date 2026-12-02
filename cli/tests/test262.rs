@@ -191,7 +191,18 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
     let directory = work.join(format!("case{index}"));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).ok()?;
-    let file = directory.join("main.js");
+    // **A script that may call `import()` is written beside the test** (D-411), as a module case is, so
+    // its relative specifiers resolve to the sibling `_FIXTURE.js` modules; the build artifacts still go
+    // under the work directory, and the one temp file is removed after.
+    let beside = std::fs::read_to_string(case)
+        .is_ok_and(|body| body.contains("import"))
+        .then(|| {
+            case.parent().map(|parent| {
+                parent.join(format!("__crisol_case_{}_{index}.js", std::process::id()))
+            })
+        })
+        .flatten();
+    let file = beside.clone().unwrap_or_else(|| directory.join("main.js"));
     std::fs::write(&file, &source).ok()?;
     let binary = directory.join("main");
 
@@ -215,6 +226,9 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
         }
         Ok(()) => judge(&binary, is_async, runtime_negative),
     };
+    if let Some(beside) = beside {
+        let _ = std::fs::remove_file(beside);
+    }
     let _ = std::fs::remove_dir_all(&directory);
     Some(outcome)
 }
@@ -281,7 +295,7 @@ fn attempt_module(
     let Some(directory) = case.parent() else {
         return Outcome::Crashed;
     };
-    let entry_name = format!("__crisol_case_{index}.js");
+    let entry_name = format!("__crisol_case_{}_{index}.js", std::process::id());
     let entry = directory.join(&entry_name);
     // **A case that imports itself** (`import * as ns from "./<this file>.js"`) means the module it
     // is — and that is the entry, which carries the harness. Importing the bare file instead ran it

@@ -17425,6 +17425,150 @@ fn check_modules(name: &str, files: &[(&str, &str)], entry: &str, expected: &str
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+/// [`check_modules`] for a **script** entry: `main.js` is built with `build`, as a script, beside the
+/// modules it reaches through `import()` (D-411).
+fn check_script_importing(name: &str, files: &[(&str, &str)], expected: &str) {
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let directory = std::env::temp_dir().join(format!("crisol-script-modules-{name}"));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a working directory");
+    for (file, source) in files {
+        std::fs::write(directory.join(file), source).expect("write a file");
+    }
+    let binary = directory.join("main");
+    crisol::build::build(&directory.join("main.js"), &binary, &runtime)
+        .unwrap_or_else(|error| panic!("{name} should build: {error}"));
+    assert_eq!(execute(name, &binary, false), expected, "{name}");
+    assert_eq!(
+        execute(name, &binary, true),
+        expected,
+        "{name} under GC stress"
+    );
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// Dynamic `import()`, top-level `await` and `import.meta` (D-411): a module only `import()` reaches is
+/// compiled in but evaluated lazily, once, in a job; every call answers a new promise of the same
+/// namespace — the one a static import sees; an errored module rejects with the same error each time;
+/// a specifier that does not resolve, or whose `ToString` throws, rejects rather than throws; a module
+/// that awaits at top level is awaited by its importers.
+#[test]
+fn dynamic_import_and_top_level_await() {
+    check_modules(
+        "dynamic-import-lazy-once",
+        &[
+            ("lazy.js", "print('lazy'); export const x = 7;"),
+            (
+                "main.js",
+                "print('a'); import('./lazy.js').then(ns => { print(ns.x); return import('./lazy.js'); }).then(ns => print(ns.x + 1)); print('b');",
+            ),
+        ],
+        "main.js",
+        "a\nb\nlazy\n7\n8",
+    );
+    check_modules(
+        "dynamic-import-same-namespace",
+        &[
+            ("dep.js", "export const v = 1;"),
+            (
+                "main.js",
+                "import * as s from './dep.js'; const p1 = import('./dep.js'); const p2 = import('./dep.js'); print(p1 !== p2); \
+                 Promise.all([p1, p2]).then(([a, b]) => print((a === b) + ',' + (a === s) + ',' + Object.getPrototypeOf(a)));",
+            ),
+        ],
+        "main.js",
+        "true\ntrue,true,null",
+    );
+    check_modules(
+        "dynamic-import-errored-and-unresolved",
+        &[
+            ("bad.js", "throw new Error('boom');"),
+            ("dep.js", "export const v = 3;"),
+            (
+                "main.js",
+                "import { v } from './dep.js'; \
+                 async function go() { const out = []; let first; \
+                   try { await import('./bad.js'); } catch (e) { first = e; out.push(e.message); } \
+                   try { await import('./bad.js'); } catch (e) { out.push(e === first); } \
+                   try { await import('./nope.js'); } catch (e) { out.push(e.name); } \
+                   try { await import({ toString() { throw 'x'; } }); } catch (e) { out.push(e); } \
+                   try { await import('./dep.js', 1); } catch (e) { out.push(e.name); } \
+                   const ns = await import('./dep' + '.js'); out.push(ns.v + v); print(out.join()); } go();",
+            ),
+        ],
+        "main.js",
+        "boom,true,TypeError,x,TypeError,6",
+    );
+    check_modules(
+        "top-level-await-dependency",
+        &[
+            (
+                "dep.js",
+                "export let v = 1; await null; v = await Promise.resolve(2); print('dep done');",
+            ),
+            (
+                "main.js",
+                "import { v } from './dep.js'; print('main ' + v); const w = await Promise.resolve(v + 1); print(w);",
+            ),
+        ],
+        "main.js",
+        "dep done\nmain 2\n3",
+    );
+    check_modules(
+        "dynamic-import-link-and-early-errors",
+        &[
+            ("a.js", "export { x } from './b.js';"),
+            ("b.js", "export { x } from './a.js';"),
+            ("dup.js", "var f; function f() {}"),
+            ("ok.js", "export * from './a.js'; export const y = 1;"),
+            (
+                "main.js",
+                "Promise.all([import('./a.js').catch(e => e.name), import('./dup.js').catch(e => e.name), \
+                 import('./ok.js').then(ns => ns.y, e => e.name)]).then(r => print(r.join()));",
+            ),
+        ],
+        "main.js",
+        "SyntaxError,SyntaxError,SyntaxError",
+    );
+    check_modules(
+        "top-level-await-condition-positions",
+        &[(
+            "main.js",
+            "let i = 0; while (await (i < 3)) { i++; } if (await true) i += 10; \
+             for (let j = await 0; await (j < 2); j = await (j + 1)) i += 100; \
+             print(i + ',' + typeof await 1 + ',' + (-await 3) + ',' + (!await 0));",
+        )],
+        "main.js",
+        "213,number,-3,true",
+    );
+    check_modules(
+        "import-meta-object",
+        &[(
+            "main.js",
+            "const m = import.meta; function again() { return import.meta; } \
+             print((Object.getPrototypeOf(m) === null) + ',' + (m === again()) + ',' + typeof m);",
+        )],
+        "main.js",
+        "true,true,object",
+    );
+    check_script_importing(
+        "dynamic-import-from-script",
+        &[
+            (
+                "m.js",
+                "export const k = 41; export const g = globalThis.g;",
+            ),
+            (
+                "main.js",
+                "var g = 1; import('./m.js').then(ns => print(ns.k + g + ',' + ns.g + ',' + (this === globalThis))); return 'sync';",
+            ),
+        ],
+        "42,1,true\nsync",
+    );
+}
+
 /// ES modules: a graph of `import`/`export` files compiles to one program whose driver runs each module
 /// in dependency order (D-294). Covers named/default/namespace imports, every export form, re-exports,
 /// transitive dependencies, evaluation order, and `await` inside a module.

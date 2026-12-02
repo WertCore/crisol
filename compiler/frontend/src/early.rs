@@ -82,7 +82,11 @@ pub fn early_errors(program: &Program<'_>, unit: Unit) -> Vec<String> {
         pending_method: None,
         permissive,
     };
-    checker.declare_top_level(&program.body, true);
+    if unit == Unit::Module {
+        checker.declare_module_top_level(&program.body);
+    } else {
+        checker.declare_top_level(&program.body, true);
+    }
     for directive in &program.directives {
         checker.visit_string_literal(&directive.expression);
     }
@@ -230,6 +234,67 @@ impl Checker {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// A module's top level (D-411): its function declarations, imported names and exported
+    /// `let`/`const`/`class`/function declarations are all **lexical** — a module has no var-scoped
+    /// functions — so `var f; function f() {}` or `import { x } from 'm'; var x;` is a redeclaration.
+    fn declare_module_top_level(&mut self, statements: &[Statement<'_>]) {
+        use oxc_ast::ast::{Declaration, ExportDefaultDeclarationKind, ImportDeclarationSpecifier};
+        for statement in statements {
+            let declaration = match statement {
+                Statement::ExportDeclaration(export) => Some(&export.declaration),
+                _ => None,
+            };
+            match (statement, declaration) {
+                (Statement::FunctionDeclaration(function), _)
+                | (_, Some(Declaration::FunctionDeclaration(function))) => {
+                    if let Some(id) = &function.id {
+                        self.declare_lexical(id.name.as_str(), Lexical::Function);
+                    }
+                }
+                (_, Some(Declaration::ClassDeclaration(class))) => {
+                    if let Some(id) = &class.id {
+                        self.declare_lexical(id.name.as_str(), Lexical::Binding);
+                    }
+                }
+                (_, Some(Declaration::VariableDeclaration(declaration)))
+                    if !declaration.kind.is_var() =>
+                {
+                    self.declare_lexical_declaration(declaration);
+                }
+                (Statement::ExportDefaultDeclaration(export), _) => match &export.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(function) => {
+                        if let Some(id) = &function.id {
+                            self.declare_lexical(id.name.as_str(), Lexical::Function);
+                        }
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                        if let Some(id) = &class.id {
+                            self.declare_lexical(id.name.as_str(), Lexical::Binding);
+                        }
+                    }
+                    _ => {}
+                },
+                (Statement::ImportDeclaration(import), _) => {
+                    for specifier in import.specifiers.iter().flatten() {
+                        let local = match specifier {
+                            ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
+                                &specifier.local
+                            }
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(specifier) => {
+                                &specifier.local
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(specifier) => {
+                                &specifier.local
+                            }
+                        };
+                        self.declare_lexical(local.name.as_str(), Lexical::Binding);
+                    }
+                }
+                _ => self.declare_top_level(std::slice::from_ref(statement), true),
             }
         }
     }

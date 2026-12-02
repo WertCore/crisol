@@ -124,10 +124,17 @@ pub fn build_with(
         message: error.to_string(),
     })?;
 
-    let lowered =
-        crisol_frontend::lower("crisol_program", &text).map_err(|error| BuildError::Parse {
-            messages: error.errors,
-        })?;
+    // **A script that calls `import()` builds through the module machinery** (D-411): every module
+    // it can import is compiled in as a lazily evaluated module. Any other script lowers exactly as
+    // it always has.
+    let lowered = if crisol_frontend::uses_dynamic_import(&text) {
+        crisol_frontend::lower_script_graph(source, &text)
+    } else {
+        crisol_frontend::lower("crisol_program", &text)
+    }
+    .map_err(|error| BuildError::Parse {
+        messages: error.errors,
+    })?;
 
     compile_and_link(&lowered, output, runtime, true, dynamic_code)
 }
@@ -353,7 +360,26 @@ fn compile_and_link(
     })?;
 
     let realms = dynamic_code || needs_realms(lowered);
-    link(&object, output, runtime, print_result, dynamic_code, realms)
+    let entry = Entry {
+        print_result,
+        dynamic_code,
+        realms,
+        async_entry: lowered.async_entry,
+    };
+    link(&object, output, runtime, &entry)
+}
+
+/// What the C entry point does besides running the program.
+struct Entry {
+    /// Print the program's result (a script's).
+    print_result: bool,
+    /// Install the run-time compiler (D-382).
+    dynamic_code: bool,
+    /// Install the realm machinery (D-400).
+    realms: bool,
+    /// The result may be the promise of an entry module that awaits at top level (D-411): once the
+    /// microtask queue is drained, a rejection of it is an uncaught error.
+    async_entry: bool,
 }
 
 /// The triple this build is running on.
@@ -370,14 +396,13 @@ const fn host_triple() -> &'static str {
 }
 
 /// Links the object, a C entry point and the runtime into an executable.
-fn link(
-    object: &[u8],
-    output: &Path,
-    runtime: &Path,
-    print_result: bool,
-    dynamic_code: bool,
-    realms: bool,
-) -> Result<(), BuildError> {
+fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(), BuildError> {
+    let Entry {
+        print_result,
+        dynamic_code,
+        realms,
+        async_entry,
+    } = *entry;
     let directory = output.parent().unwrap_or(Path::new(".")).to_path_buf();
     let object_path = directory.join("crisol-program.o");
     let entry_path = directory.join("crisol-entry.c");
@@ -425,6 +450,7 @@ fn link(
              extern unsigned long long crisol_global_object(void);\n\
              extern unsigned long long crisol_run_microtasks(unsigned long long keep);\n\
              {dynamic_decl}\
+             {settle_decl}\
              {realms_decl}\
              int main(void) {{\n\
                  unsigned long long argv[{slots}] = {{ {undefined}ULL }};\n\
@@ -435,6 +461,7 @@ fn link(
                  unsigned long long result =\n\
                      crisol_program(0ULL, crisol_global_object(), {undefined}ULL, 0ULL, argv);\n\
                  result = crisol_run_microtasks(result);\n\
+                 {settle_call}\
                  if (result == {exception}ULL) {{\n\
                      crisol_report_uncaught();\n\
                      return 1;\n\
@@ -465,6 +492,18 @@ fn link(
             },
             realms_call = if realms {
                 "crisol_enable_realms();\n                 "
+            } else {
+                ""
+            },
+            // **An entry module that awaited reports its rejection** (D-411): referenced only by a
+            // program whose startup graph awaits at top level.
+            settle_decl = if async_entry {
+                "extern unsigned long long crisol_entry_settled(unsigned long long result);\n"
+            } else {
+                ""
+            },
+            settle_call = if async_entry {
+                "result = crisol_entry_settled(result);\n                 "
             } else {
                 ""
             },

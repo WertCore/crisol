@@ -10493,3 +10493,75 @@ Also here: class fields and methods defined on a proxy, a non-extensible object 
 through `CreateDataPropertyOrThrow` (traps and `TypeError`s); `eval` code does not refuse private names its caller's
 class declares; a `Function`-constructor function has no binding of its own `anonymous` name; a parenthesized
 assignment target names nothing.
+## D-411
+
+**Dynamic `import()`, module top-level `await` and `import.meta`, ahead of time.** `import(x)` was refused
+outright and a module body that awaited was refused at its `await`.
+
+- **Discovery.** The module graph (D-294) now also follows every string-literal (or substitution-free
+  template) `import()` specifier, and — in a unit with a *computed* `import()` — the `import('…')` hints its
+  comments spell (`import(`, `import.source(` or `import.defer(` followed by a quoted string; test262 writes
+  `// import('./x_FIXTURE.js')` above exactly such calls). Only a specifier
+  that resolves to an existing file joins the graph. A module reached from the entry by static edges is
+  *eager*; one only `import()` reaches is *lazy*: compiled in, never run by the startup driver. A lazy module
+  that cannot load — unreadable, does not parse, fails an early error, names a static import that does not
+  resolve — still builds, to an init that throws the `SyntaxError`/`TypeError` its `import()` rejects with;
+  an eager one fails the build exactly as before.
+- **Zero cost when unused.** A program none of whose units calls `import()` or awaits at top level builds
+  the old driver, with the same module indices and the same IR; a script without `import()` takes the old
+  `lower` path untouched (the snapshot corpus is unchanged).
+- **The dynamic driver.** Otherwise the driver also stores, on the hidden registry, every init, each
+  module's static dependency list, which modules await, and for each unit that calls `import()` a table of
+  the specifier strings it can resolve (static, literal and hinted) and their modules. The run-time half is
+  a small JavaScript factory (`lower/dynamic.rs`, `RUNTIME`) lowered with the program and called with the
+  registry before any user code, so the globals it reads (`TypeError`, `SyntaxError`, `Object.entries`)
+  are the intrinsics. It installs `run(i)` — evaluate a module after its static dependencies, once (state
+  per module: evaluating, evaluated, errored with the error kept and rethrown, or pending with its
+  promise), synchronously when nothing awaits and through an async continuation that awaits the pending
+  dependencies and then the module's own promise when something does — and `import(from, specifier,
+  options, phase)`, an async function: `ToString` (a throw rejects), the import-attributes checks
+  (non-object options or `with`, a non-string value → `TypeError`; any key but `type` → `SyntaxError`), the
+  table lookup, an `await` so evaluation happens in a job, `run`, and the namespace as the result — a new
+  promise every call, resolved (not fulfilled) with the namespace, so a namespace exporting `then` is
+  adopted as the specification says. Not in the table → `TypeError`. `import.source` rejects with a
+  `SyntaxError` (a source text module has no source phase); `import.defer` evaluates like `import()`.
+  A module entry is then evaluated by `run(0)`, so a module the importer itself is (`eval-self-once`) or
+  already statically imported is not re-run and `import()` of it answers the very exports object a static
+  `import * as` binds. In this driver the exports objects are null-prototype with a non-writable `@@toStringTag` of
+  `"Module"`, as a namespace is.
+- **Scripts.** `build` sends a script whose text contains an `import()` to `lower_script_graph`: function 0
+  is still the script — sloppy unless it says otherwise, `this` the global object, D-406's global bindings
+  — preceded by the dynamic driver; every module it reaches is lazy, and the script is importer number
+  `n` in the tables. The test262 runner writes such a script beside its test, as it does a module case, so
+  its relative specifiers resolve to the fixtures.
+- **Top-level `await`.** A module whose top level awaits (`await`, `for await`, outside any function) lowers
+  its body through the async-function machinery (`lower_generator_body_with`, the body generalised from a
+  function's statements to any contents): the init makes the async body's closure — which captures the
+  registry like any nested function — calls it and answers its promise; exports are snapshot at the body's
+  end. `run` awaits that promise before evaluating dependents; a sibling with no `await` still runs
+  without waiting. When the startup graph awaits, the driver returns the entry's evaluation promise and the
+  C entry calls `crisol_entry_settled` after draining the queue, which turns a rejected promise into the
+  uncaught-exception exit — referenced only by such programs. A module without `await` keeps the
+  synchronous init.
+- **`import.meta`** is an object the init of a module that reads it makes first: null-prototype, in a hidden
+  slot nested functions capture, the same object every time.
+- **Linking.** The graph is now linked at build time: every named import and indirect export must
+  resolve through the specification's `ResolveExport` (local exports, `export … from`, `export *` with its
+  ambiguity rule and cycle guard). A failure is a `SyntaxError` problem of the importing module — a build
+  error when the entry needs it (the runner credits `negative: resolution`), a rejection when only
+  `import()` reaches it.
+- **Early errors in module code.** A module's top-level function declarations, imported names and
+  exported declarations are lexical (`early::declare_module_top_level`), so `var f; function f() {}` or
+  `import { x } …; var x` is the `SyntaxError` it is (a lazy module with one rejects its `import()`).
+- **Small fixes the tests surfaced.** `export default function f` binds `f` in the module; an anonymous
+  `export default` function or class is named `default`; an `await`/`yield` that is the whole condition of
+  `if`/`while`/`do`/`for`, a `for` head's init or update, or a unary operator's operand lowers through the
+  suspending path (these positions have nothing else live; code without such an operand lowers exactly as
+  before). The test262 runner names its beside-the-test temp files with the process id, so sharded runs
+  do not collide.
+- **Approximations.** Exports remain snapshots (D-294), so a binding a module changes after it finished
+  (`imported-self-update`) is not seen live through the namespace; namespace objects are otherwise
+  ordinary objects (extensible, their exports writable and configurable, keys in export order not sorted); cycles through an awaiting module
+  are evaluated as a DFS without the specification's strongly-connected-component bookkeeping; the
+  number of microtask ticks an `import()` or a top-level `await` takes is not the specification's;
+  `import()` inside source handed to `eval` at run time is still refused; JSON modules are not supported.
