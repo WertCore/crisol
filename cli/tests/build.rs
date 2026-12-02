@@ -2333,6 +2333,23 @@ fn early_errors_refuse_the_build() {
     );
 }
 
+/// Generators, async functions and async generators have their own `arguments` (D-414), built by
+/// the call and readable across suspensions and from arrows in the body.
+#[test]
+fn generators_and_async_functions_have_arguments() {
+    check(
+        "generator-arguments",
+        "var r = []; function* g() { yield arguments.length; yield arguments[1]; } var it = g(4, 5); \
+         r.push(it.next().value, it.next().value); \
+         var o = { *m() { var f = () => arguments[0]; yield f(); } }; r.push(o.m(7).next().value); \
+         function* d(a = arguments.length) { yield a; } r.push(d(undefined, 2).next().value); \
+         async function a() { await 0; return arguments.length; } \
+         a(1, 2, 3).then(function (v) { r.push(v); print(r.join()); }); \
+         return 'started';",
+        "2,5,7,2,3\nstarted",
+    );
+}
+
 /// A `var` in a `for-in`/`for-of` head is hoisted to the function: `undefined` before the loop and
 /// after one that never ran, destructured names included.
 #[test]

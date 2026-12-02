@@ -722,6 +722,31 @@ fn maps_arguments(
     scan.mentions && !scan.refuses
 }
 
+/// Whether a function's parameters or body name `arguments` (D-414). Over-approximate — a nested
+/// function's own `arguments` counts too — which only costs building an object nobody reads.
+fn mentions_arguments(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Mentions {
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Mentions {
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            if it.name == "arguments" {
+                self.found = true;
+            }
+        }
+    }
+    let mut pass = Mentions { found: false };
+    pass.visit_formal_parameters(params);
+    if let Some(body) = body {
+        pass.visit_function_body(body);
+    }
+    pass.found
+}
+
 /// Whether `function`'s parameters or body refer to `name` — so a named function expression needs its
 /// own-name binding (D-408). Over-approximate (a nested function's own `name` counts too), which only
 /// costs a cell.
@@ -7644,6 +7669,10 @@ impl Lowering {
         is_async_generator: bool,
         binds_this: bool,
     ) -> (FunctionId, Vec<String>) {
+        // A generator or async function that names `arguments` gets its own (D-414): the stub builds
+        // the arguments object in its prologue and hands it to the body like a parameter. An async
+        // arrow has none of its own, and a body that never names it pays nothing.
+        let wants_arguments = binds_this && mentions_arguments(params, body);
         let (body_id, body_captures) = self.lower_generator_body(
             name,
             params,
@@ -7651,6 +7680,7 @@ impl Lowering {
             expression_body,
             is_async,
             is_async_generator,
+            wants_arguments,
         );
 
         let index = self.functions.len();
@@ -7686,6 +7716,20 @@ impl Lowering {
             let this_slot = self.declare("this");
             self.functions[index].this_slot = Some(this_slot);
         }
+        if wants_arguments {
+            self.binds_arguments.push(index);
+            let simple = params.rest.is_none()
+                && params.items.iter().all(|param| {
+                    param.initializer.is_none()
+                        && matches!(
+                            param.pattern,
+                            oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                        )
+                });
+            // Unmapped either way: the parameters live on the generator object, so a mapped
+            // object's aliasing could not be kept; a sloppy simple list keeps a callable `callee`.
+            self.functions[index].strict_arguments = self.strict || !simple;
+        }
         // The outer stub binds its parameters exactly as an ordinary function does — defaults
         // applied, patterns destructured, the rest gathered — into its own locals, then copies each
         // resulting binding onto the generator object for the body to read (D-259).
@@ -7714,6 +7758,14 @@ impl Lowering {
             let gathered = self.rest_parameter(index, params.items.len());
             self.bind_pattern(&rest.rest.argument, gathered, false, rest.rest.span.start);
             self.collect_binding_names(&rest.rest.argument, &mut parameter_names);
+        }
+        if wants_arguments {
+            // Bound now if a default did not already (`slot` binds it lazily), and passed on.
+            let _ = self.slot("arguments");
+            if !parameter_names.iter().any(|name| name == "arguments") {
+                parameter_names.push("arguments".to_owned());
+            }
+            self.binds_arguments.pop();
         }
         // Build the generator object over the body closure and the caller's `this`, store each
         // bound name on it under the key the body reads it by, and return it. `slot("this")` reads
@@ -7790,6 +7842,7 @@ impl Lowering {
         expression_body: Option<&Expression<'_>>,
         is_async: bool,
         is_async_generator: bool,
+        wants_arguments: bool,
     ) -> (FunctionId, Vec<String>) {
         let index = self.functions.len();
         let mut function = Function::new(&format!("{name}~body"));
@@ -7835,6 +7888,9 @@ impl Lowering {
         }
         if let Some(rest) = &params.rest {
             self.collect_binding_names(&rest.rest.argument, &mut parameter_names);
+        }
+        if wants_arguments && !parameter_names.iter().any(|name| name == "arguments") {
+            parameter_names.push("arguments".to_owned());
         }
         for name in &parameter_names {
             self.declare(name);

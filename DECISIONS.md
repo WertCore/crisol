@@ -10455,3 +10455,14 @@ in field initialisers; one plain constructor, no `static prototype`, no field ca
 declared once (getter/setter pairs excepted), never `#constructor`, never deleted, every reference declared by an
 enclosing class. `eval` code is checked without refusing `new.target`/`super`, which its caller may allow. The lowering
 also drops a dead-zone binding's hole store when no check reads it (D-409), so code without one lowers as before.
+
+## D-414
+
+**Generators and async functions have their own `arguments`.** A generator lowers as an outer stub plus a state-machine
+body, and nothing bound `arguments` in either, so `function* g() { yield arguments.length }` threw
+`arguments is not defined` (or, nested in a function, silently read that function's). When a non-arrow generator,
+async function or async generator mentions `arguments`, the stub builds the arguments object in its prologue (the lazy
+`bind_arguments` of ordinary functions, available to parameter defaults) and stores it on the generator object like a
+parameter; the body declares `arguments` as a generator local, so reads, suspensions and arrows in the body all see it.
+It is unmapped — the parameters live on the generator object — with `callee` callable in sloppy simple lists. Bodies
+that never mention it are unchanged.

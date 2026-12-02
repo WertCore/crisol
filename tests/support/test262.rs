@@ -33,7 +33,9 @@ pub struct Metadata {
 pub fn parse(source: &str) -> Option<Metadata> {
     let start = source.find("/*---")? + 5;
     let end = source[start..].find("---*/")? + start;
-    let block = &source[start..end];
+    // A lone CR is a line terminator too (`line-terminator-normalisation-CR.js` uses nothing else);
+    // `str::lines` splits only on LF.
+    let block = source[start..end].replace("\r\n", "\n").replace('\r', "\n");
 
     let mut meta = Metadata::default();
     let mut lines = block.lines().peekable();
