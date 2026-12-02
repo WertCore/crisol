@@ -299,6 +299,13 @@ pub enum UnaryOp {
     /// wrapped, `null`/`undefined` a `TypeError` (the exception signal). Internal, like
     /// [`UnaryOp::AsyncStart`].
     ToObject,
+    /// An assignment to an immutable binding — a `const`, a class's own name, or a strict named
+    /// function expression's own name (D-408): a `TypeError`, the exception signal. The operand is
+    /// the binding's name. Internal, like [`UnaryOp::AsyncStart`].
+    ThrowConstAssign,
+    /// A read or write of a `let`, `const` or `class` binding before its declaration ran — its
+    /// temporal dead zone (D-409): a `ReferenceError`. The operand is the binding's name.
+    ThrowUninitialized,
 }
 
 impl UnaryOp {
@@ -317,6 +324,8 @@ impl UnaryOp {
             Self::AsyncStart => "async-start",
             Self::AsyncGenerator => "async-generator",
             Self::ToObject => "to-object",
+            Self::ThrowConstAssign => "throw-const-assign",
+            Self::ThrowUninitialized => "throw-uninitialized",
         }
     }
 }
@@ -840,7 +849,12 @@ impl Op {
                 // live only across it be collected under the program's feet.
                 | Self::Binary { .. }
                 | Self::Unary {
-                    op: UnaryOp::Negate | UnaryOp::ToNumber | UnaryOp::BitNot | UnaryOp::ToObject,
+                    op: UnaryOp::Negate
+                        | UnaryOp::ToNumber
+                        | UnaryOp::BitNot
+                        | UnaryOp::ToObject
+                        | UnaryOp::ThrowConstAssign
+                        | UnaryOp::ThrowUninitialized,
                     ..
                 }
                 // A proxy's `has` trap, a getter on `@@unscopables`, or one on the unscopables

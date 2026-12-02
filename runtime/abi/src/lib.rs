@@ -36949,6 +36949,29 @@ pub extern "C" fn crisol_to_object(value: u64) -> u64 {
         .unwrap_or_else(|| raise("cannot convert undefined or null to object", "TypeError"))
 }
 
+/// An assignment to an immutable binding (D-408): always a `TypeError`. `name` is the binding's
+/// name, for the message.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_throw_const_assign(name: u64) -> u64 {
+    let text = text_of(name).unwrap_or_default();
+    raise(
+        &format!("Assignment to constant variable '{text}'"),
+        "TypeError",
+    )
+}
+
+/// A `let`, `const` or `class` binding used in its temporal dead zone (D-409): a `ReferenceError`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_throw_uninitialized(name: u64) -> u64 {
+    let text = text_of(name).unwrap_or_default();
+    raise(
+        &format!("Cannot access '{text}' before initialization"),
+        "ReferenceError",
+    )
+}
+
 /// Appends to an array a literal is building.
 ///
 /// **`spread` is the whole difference between `[...a]` and `[a]`.** Without it the operand is

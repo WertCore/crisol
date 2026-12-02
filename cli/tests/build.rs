@@ -2238,6 +2238,47 @@ fn top_level_declarations_are_global_object_properties() {
     );
 }
 
+/// NamedEvaluation (D-407): an anonymous function, arrow or class takes the name of the binding,
+/// property, field or default it initialises; a static `name` method wins over the class's name.
+#[test]
+fn anonymous_definitions_take_their_binding_name() {
+    check(
+        "named-evaluation",
+        "var r = []; var C = class {}; r.push(C.name); var D; D = class {}; r.push(D.name); \
+         var [fn = function () {}] = []; r.push(fn.name); var { k: c2 = class {} } = {}; r.push(c2.name); \
+         var x; [x = function () {}] = []; r.push(x.name); var o = { m: class {} }; r.push(o.m.name); \
+         var E = class { static name() {} }; r.push(typeof E.name); \
+         function p(a = function () {}) { return a.name; } r.push(p()); var g = (function () {}); r.push(g.name); \
+         var y; y ??= () => 1; r.push(y.name); class F { f = function () {}; static s = class {}; } \
+         r.push(new F().f.name, F.s.name, (class {}).name === ''); \
+         return r.join();",
+        "C,D,fn,c2,x,m,function,a,g,y,f,s,true",
+    );
+}
+
+/// Immutable bindings (D-408) and the temporal dead zone (D-409): assigning a `const` is a
+/// `TypeError`; a named function expression sees itself under its own name, which sloppy code cannot
+/// change and strict code may not assign; a `let`, `const` or `class` used before its declaration
+/// runs is a `ReferenceError`, also from a closure called early.
+#[test]
+fn const_function_name_and_dead_zone_bindings() {
+    check(
+        "immutable-and-tdz",
+        "var r = []; function t(f) { try { f(); r.push('ok'); } catch (e) { r.push(e.constructor.name); } } \
+         var f = function g() { g = 1; return typeof g; }; r.push(f()); \
+         t(function () { var h = function k() { 'use strict'; k = 1; }; h(); }); \
+         var fact = function fa(n) { return n <= 1 ? 1 : n * fa(n - 1); }; r.push(fact(5)); \
+         t(function () { const c = 1; c = 2; }); t(function () { const c = 1; c++; }); \
+         t(function () { for (const i = 0; i < 1; i++) {} }); \
+         t(function () { x; let x = 1; }); t(function () { let y = y; }); \
+         t(function () { f2(); let z = 1; function f2() { return z; } }); \
+         t(function () { let a = 1; function g2() { return a; } g2(); }); \
+         t(function () { new C2(); class C2 {} }); t(function () { typeof q; let q; }); \
+         return r.join();",
+        "function,TypeError,120,TypeError,TypeError,TypeError,ReferenceError,ReferenceError,ReferenceError,ok,ReferenceError,ReferenceError",
+    );
+}
+
 /// A `var` in a `for-in`/`for-of` head is hoisted to the function: `undefined` before the loop and
 /// after one that never ran, destructured names included.
 #[test]

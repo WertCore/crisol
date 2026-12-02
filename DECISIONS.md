@@ -10407,3 +10407,33 @@ refused (`statement`), which failed every test262 case using it, including the n
   direct `eval` in the body compiles. `with` in strict code is refused at build (a note) rather than reported as a
   `SyntaxError`, since the parser leaves that early error to semantic analysis.
 
+
+## D-407
+
+**NamedEvaluation names anonymous functions and classes wherever the specification says.** Only `var`/`let`/`const`
+initialisers and object-literal values named a function, and an anonymous class was called `"anonymous"`. A single
+`named_value` lowers an anonymous function definition (function, generator, async function, arrow or class, through
+parentheses) under the name it is being bound to — declarators, `=` and the logical assignments to an identifier,
+destructuring defaults in bindings, parameters and assignment patterns, object-literal values (not the `__proto__:`
+setter form) and named class fields. A class's name is set before its static members, which are now **defined**
+rather than assigned — as are prototype methods and fields — so a `static name()` wins and a field does not run an
+inherited setter. Free: the name is a constant the closure is created with.
+
+## D-408
+
+**Immutable bindings refuse assignment.** `const c = 1; c = 2` wrote. Each function records which of its slots are
+immutable — a `const` (marked by `hoist`, so a closure lowered early sees it), a `for (const …)` head, a class
+expression's own name — and an assignment, compound assignment, update or logical assignment that resolves to one
+lowers to `UnaryOp::ThrowConstAssign`, a `TypeError`. A named function expression whose body mentions its own name now
+binds it, in an environment between the enclosing scope and the function — a fresh cell the closure captures, gone
+after the expression — so `var f = function g() { return g; }` and recursive function expressions work; a write to it
+is ignored in sloppy code and a `TypeError` in strict code. Bodies that never mention their name pay nothing.
+
+## D-409
+
+**The temporal dead zone.** A `let`, `const` or `class` read or assigned before its declaration ran was `undefined`
+(or the stale slot). `hoist` now writes the hole marker into each lexical binding and records it as uninitialised;
+the declaration marks it initialised in lowering order. A use lowered while the binding is still uninitialised —
+before the declaration, or inside a closure created before it (a hoisted function) — compares against the hole and
+throws `UnaryOp::ThrowUninitialized`, a `ReferenceError`. Straight-line code after the declaration, which is nearly
+all of it, emits no check.

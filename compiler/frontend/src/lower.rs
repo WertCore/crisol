@@ -697,6 +697,41 @@ fn maps_arguments(
     scan.mentions && !scan.refuses
 }
 
+/// Whether `function`'s parameters or body refer to `name` — so a named function expression needs its
+/// own-name binding (D-408). Over-approximate (a nested function's own `name` counts too), which only
+/// costs a cell.
+fn function_mentions(function: &oxc_ast::ast::Function<'_>, name: &str) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Mentions<'n> {
+        name: &'n str,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Mentions<'_> {
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            if it.name == self.name {
+                self.found = true;
+            }
+        }
+    }
+    let mut pass = Mentions { name, found: false };
+    pass.visit_formal_parameters(&function.params);
+    if let Some(body) = &function.body {
+        pass.visit_function_body(body);
+    }
+    pass.found
+}
+
+/// `IsAnonymousFunctionDefinition` (D-407): a function, generator, async function or arrow with no
+/// name of its own, or an anonymous class — parenthesized or not.
+fn is_anonymous_definition(expression: &Expression<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::FunctionExpression(function) => function.id.is_none(),
+        Expression::ClassExpression(class) => class.id.is_none(),
+        Expression::ArrowFunctionExpression(_) => true,
+        _ => false,
+    }
+}
+
 /// If `expression` is an anonymous function or an arrow — the values ECMAScript NamedEvaluation names
 /// from the binding or property they are assigned to — its `.length`, so the inferred name can be
 /// stamped onto it (D-298). A *named* function expression keeps its own name, so it is not one.
@@ -840,6 +875,15 @@ enum LogicalTarget {
 enum FieldKey {
     Named(String),
     Computed(String),
+}
+
+/// How an immutable binding refuses an assignment (D-408).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Immutable {
+    /// A `const`, or a class expression's own name: a `TypeError` always.
+    Const,
+    /// A named function expression's own name: a `TypeError` in strict code, ignored otherwise.
+    FunctionName,
 }
 
 /// What a generator body accumulates as it lowers: one resume point per `yield`, and which slots
@@ -991,6 +1035,15 @@ struct Lowering {
     with_scopes: Vec<WithScope>,
     /// Early errors found while lowering — `SyntaxError`s the parser does not report.
     early_errors: Vec<String>,
+    /// Immutable bindings (D-408), by (function, slot): `Const` for a `const` or a class
+    /// expression's own name, which every assignment refuses with a `TypeError`; `FunctionName`
+    /// for a named function expression's own name, which strict code refuses and sloppy code
+    /// silently does not change.
+    immutable: HashMap<(usize, u32), Immutable>,
+    /// Lexical bindings with a temporal dead zone (D-409), by (function, slot): `false` until the
+    /// lowering has passed the declaration that initialises the binding. A use lowered while it is
+    /// `false` checks for the hole marker at run time; one lowered after needs no check.
+    tdz: HashMap<(usize, u32), bool>,
     /// Hands out the distinct hidden slot names the `with` objects live under.
     with_counter: u32,
 }
@@ -1112,6 +1165,8 @@ impl Lowering {
             mapped: HashMap::new(),
             with_scopes: Vec::new(),
             early_errors: Vec::new(),
+            immutable: HashMap::new(),
+            tdz: HashMap::new(),
             with_counter: 0,
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
@@ -1523,6 +1578,60 @@ impl Lowering {
         self.scopes.last().expect("a scope is always open")
     }
 
+    /// Lowers a function expression under the debug name `name` and closes over it.
+    fn anonymous_function_expression(
+        &mut self,
+        function: &oxc_ast::ast::Function<'_>,
+        name: &str,
+    ) -> ValueId {
+        let (id, names) = if function.generator || function.r#async {
+            self.lower_generator(
+                name,
+                &function.params,
+                function.body.as_deref(),
+                None,
+                function.r#async,
+                function.r#async && function.generator,
+                true,
+            )
+        } else {
+            self.lower_function(
+                name,
+                &function.params,
+                function.body.as_deref(),
+                None,
+                true,
+                &[],
+            )
+        };
+        self.close_over(id, &names)
+    }
+
+    /// `NamedEvaluation` (D-407): `expression`'s value, and when it is an anonymous function
+    /// definition — a function, generator, async function or arrow with no name of its own, or an
+    /// anonymous class, parenthesized or not — the definition takes `name` as its `.name`. Anything
+    /// else is lowered as it always is.
+    fn named_value(&mut self, expression: &Expression<'_>, name: &str) -> ValueId {
+        match expression.without_parentheses() {
+            Expression::FunctionExpression(function) if function.id.is_none() => {
+                self.next_js_name = Some(name.to_owned());
+                let value = self.value_expression(expression);
+                self.next_js_name = None;
+                value
+            }
+            Expression::ArrowFunctionExpression(_) => {
+                self.next_js_name = Some(name.to_owned());
+                let value = self.value_expression(expression);
+                self.next_js_name = None;
+                value
+            }
+            Expression::ClassExpression(class) if class.id.is_none() => {
+                self.class(class, name, None, true)
+            }
+            _ => self.value_expression(expression),
+        }
+    }
+
     /// The JS-visible name for a function lowered under `name` — [`js_name_of`], unless a name was
     /// set aside for it (`next_js_name`).
     fn js_name(&mut self, name: &str) -> String {
@@ -1818,7 +1927,9 @@ impl Lowering {
                 let slot = self.slot(name);
                 let before = self.read(slot);
                 let after = step(self, before);
-                self.write(slot, after);
+                if !self.assignment_refused(name) {
+                    self.write(slot, after);
+                }
                 if update.prefix { after } else { before }
             }
             Target::StaticMemberExpression(member) => {
@@ -1900,6 +2011,31 @@ impl Lowering {
 
     /// `let`/`const`/`var`, which a `for` initialiser also uses.
     fn variable_declaration(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'_>) {
+        self.variable_declaration_body(declaration);
+        if !declaration.kind.is_var() {
+            let mut names = Vec::new();
+            for declarator in &declaration.declarations {
+                collect_binding_names(&declarator.id, &mut names);
+            }
+            for name in &names {
+                self.leave_tdz(name);
+            }
+        }
+        // A `const` is immutable from here on (D-408); `hoist` marked it already for code lowered
+        // ahead of the statement.
+        if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const {
+            let mut names = Vec::new();
+            for declarator in &declaration.declarations {
+                collect_binding_names(&declarator.id, &mut names);
+            }
+            for name in names {
+                self.mark_immutable(&name, Immutable::Const);
+            }
+        }
+    }
+
+    /// [`Lowering::variable_declaration`]'s bindings.
+    fn variable_declaration_body(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'_>) {
         let hoisted = declaration.kind.is_var();
         for declarator in &declaration.declarations {
             // **A `var` with no initialiser does nothing here.** The hoist already set it to
@@ -1918,29 +2054,12 @@ impl Lowering {
                 } else {
                     None
                 };
+                // `var f = function () {}` / `const C = class {}` — an anonymous function, arrow or
+                // class takes the declared name as its `.name`, NamedEvaluation (D-298, D-407).
                 let value = match &declarator.init {
-                    Some(init) => self.value_expression(init),
+                    Some(init) => self.named_value(init, identifier.name.as_str()),
                     None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
                 };
-                // `var f = function () {}` / `const g = () => {}` — the anonymous function takes the
-                // declared name as its `.name`, NamedEvaluation (D-298).
-                if let Some(arity) = declarator
-                    .init
-                    .as_ref()
-                    .and_then(|init| anonymous_function_arity(init))
-                {
-                    let name_value = self.emit(
-                        Type::String,
-                        Op::Const(Constant::String(identifier.name.to_string())),
-                    );
-                    let length =
-                        self.emit(Type::Number, Op::Const(Constant::Number(f64::from(arity))));
-                    self.emit_effect(Op::NameClosure {
-                        closure: value,
-                        name: name_value,
-                        length,
-                    });
-                }
                 if hoisted {
                     // The binding already exists, from the hoist. `slot` finds it; `declare`
                     // would make a second one and leave every reader of the first looking at
@@ -1989,7 +2108,11 @@ impl Lowering {
             // `left = default`: the default is taken only when the value is `undefined`, and its
             // expression runs only then, because it may have effects.
             oxc_ast::ast::BindingPattern::AssignmentPattern(assignment) => {
-                let resolved = self.default_if_undefined(value, &assignment.right);
+                let name = assignment
+                    .left
+                    .get_binding_identifier()
+                    .map(|id| id.name.as_str());
+                let resolved = self.default_if_undefined_named(value, &assignment.right, name);
                 self.bind_pattern(&assignment.left, resolved, hoisted, span);
             }
             oxc_ast::ast::BindingPattern::ObjectPattern(object) => {
@@ -2508,7 +2631,11 @@ impl Lowering {
                             );
                             let read = self.propagate(read);
                             let resolved = match &shorthand.init {
-                                Some(default) => self.default_if_undefined(read, default),
+                                Some(default) => self.default_if_undefined_named(
+                                    read,
+                                    default,
+                                    Some(shorthand.binding.name.as_str()),
+                                ),
                                 None => read,
                             };
                             self.assign_name(shorthand.binding.name.as_str(), resolved);
@@ -2570,7 +2697,13 @@ impl Lowering {
             oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
                 with_default,
             ) => {
-                let resolved = self.default_if_undefined(value, &with_default.init);
+                let name = match &with_default.binding {
+                    oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+                        Some(identifier.name.as_str())
+                    }
+                    _ => None,
+                };
+                let resolved = self.default_if_undefined_named(value, &with_default.init, name);
                 self.assign_to(&with_default.binding, resolved, span);
             }
             other => {
@@ -2584,7 +2717,15 @@ impl Lowering {
     /// `value` unless it is `undefined`, in which case the `default` expression — evaluated only
     /// then, since it may have effects. The branch-and-join a conditional uses (see
     /// [`Self::conditional`]).
-    fn default_if_undefined(&mut self, value: ValueId, default: &Expression<'_>) -> ValueId {
+    ///
+    /// When the target is the identifier `name`, an anonymous function, arrow or class default
+    /// takes the name (NamedEvaluation, D-407).
+    fn default_if_undefined_named(
+        &mut self,
+        value: ValueId,
+        default: &Expression<'_>,
+        name: Option<&str>,
+    ) -> ValueId {
         let slot = self.temporary();
         let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
         let missing = self.emit(
@@ -2607,7 +2748,10 @@ impl Lowering {
         });
 
         self.switch_to(then_block);
-        let fallback = self.expression(default);
+        let fallback = match name {
+            Some(name) if is_anonymous_definition(default) => self.named_value(default, name),
+            _ => self.expression(default),
+        };
         self.emit_effect(Op::Store {
             slot,
             value: fallback,
@@ -3265,6 +3409,13 @@ impl Lowering {
                     // is a destructuring pattern, bound afresh each iteration. `let`-scoped, so
                     // `declare` (hoisted = false).
                     None => self.bind_pattern(&first.id, value, false, declaration.span.start),
+                }
+                if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const {
+                    let mut names = Vec::new();
+                    collect_binding_names(&first.id, &mut names);
+                    for name in names {
+                        self.mark_immutable(&name, Immutable::Const);
+                    }
                 }
             }
             // Not a declaration, so an assignment target — a plain name, a member (`for (o.x of …)`),
@@ -4003,24 +4154,33 @@ impl Lowering {
         // The cell, when the name is shared, is made here so the closure and the later declaration
         // share it; `bind` skips its own `make_cell` for these slots (`predeclared`).
         let mut lexical = Vec::new();
+        let mut constants = Vec::new();
         for statement in statements {
             if let Statement::VariableDeclaration(declaration) = statement
                 && !declaration.kind.is_var()
             {
                 for declarator in &declaration.declarations {
                     collect_binding_names(&declarator.id, &mut lexical);
+                    if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const {
+                        collect_binding_names(&declarator.id, &mut constants);
+                    }
                 }
             }
         }
         for name in lexical {
-            if self.scope().slots.contains_key(&name) {
-                continue;
+            if !self.scope().slots.contains_key(&name) {
+                let slot = self.declare(&name);
+                if self.shared.contains(&name) {
+                    self.make_cell(slot);
+                    self.scope_mut().predeclared.insert(slot);
+                }
             }
-            let slot = self.declare(&name);
-            if self.shared.contains(&name) {
-                self.make_cell(slot);
-                self.scope_mut().predeclared.insert(slot);
+            // A closure lowered before the `const` statement already sees it as immutable (D-408).
+            if constants.contains(&name) {
+                self.mark_immutable(&name, Immutable::Const);
             }
+            // Until its declaration runs, the binding is in its dead zone (D-409).
+            self.enter_tdz(&name);
         }
 
         // A class declaration binds its name from the top of the scope too, so a function or an
@@ -4041,6 +4201,7 @@ impl Lowering {
                 if self.shared.contains(&name) {
                     self.make_cell(slot);
                 }
+                self.enter_tdz(&name);
             }
         }
 
@@ -4646,6 +4807,9 @@ impl Lowering {
 
     /// [`Lowering::assign_name`] once no `with` object has the name.
     fn assign_binding(&mut self, name: &str, value: ValueId) {
+        if self.assignment_refused(name) {
+            return;
+        }
         if self.strict_unresolved(name) {
             self.global_store(name, value);
         } else {
@@ -4985,7 +5149,9 @@ impl Lowering {
         // reports the binding missing that it was about to create.
         if self.resolves(name) || (name == "arguments" && !self.binds_arguments.is_empty()) {
             let slot = self.slot(name);
-            return self.read(slot);
+            let value = self.read(slot);
+            self.check_tdz(name, value);
+            return value;
         }
         let value = self.emit(
             Type::Unknown,
@@ -5052,6 +5218,142 @@ impl Lowering {
                 }
             }
         }
+    }
+
+    /// Marks the binding `name` currently maps to in this function as immutable (D-408).
+    fn mark_immutable(&mut self, name: &str, how: Immutable) {
+        let function = self.scope().function;
+        if let Some(slot) = self.scope().slots.get(name).copied() {
+            self.immutable.insert((function, slot), how);
+        }
+    }
+
+    /// How the binding `name` resolves to here refuses an assignment, if it is immutable: the
+    /// innermost scope that owns the name (a capture is a reference, not an owner) decides.
+    fn immutability(&self, name: &str) -> Option<Immutable> {
+        for scope in self.scopes.iter().rev() {
+            let Some(slot) = scope.slots.get(name) else {
+                continue;
+            };
+            if scope.captures.iter().any(|(captured, _)| captured == name) {
+                continue;
+            }
+            return self.immutable.get(&(scope.function, *slot)).copied();
+        }
+        None
+    }
+
+    /// The (function, slot) owning the binding `name` resolves to here: the innermost scope that
+    /// has the name as its own (a capture is a reference to an outer owner, not an owner).
+    fn binding_owner(&self, name: &str) -> Option<(usize, u32)> {
+        for scope in self.scopes.iter().rev() {
+            let Some(slot) = scope.slots.get(name) else {
+                continue;
+            };
+            if scope.captures.iter().any(|(captured, _)| captured == name) {
+                continue;
+            }
+            return Some((scope.function, *slot));
+        }
+        None
+    }
+
+    /// Puts the lexical binding `name` (just declared in this function) in its temporal dead zone
+    /// (D-409): its slot holds the hole marker until the declaration runs.
+    fn enter_tdz(&mut self, name: &str) {
+        let function = self.scope().function;
+        let Some(slot) = self.scope().slots.get(name).copied() else {
+            return;
+        };
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        self.write(slot, hole);
+        self.tdz.insert((function, slot), false);
+    }
+
+    /// Records that the declaration of the lexical binding `name` has run, so uses lowered from
+    /// here on need no dead-zone check (D-409).
+    fn leave_tdz(&mut self, name: &str) {
+        let function = self.scope().function;
+        if let Some(slot) = self.scope().slots.get(name).copied()
+            && let Some(initialised) = self.tdz.get_mut(&(function, slot))
+        {
+            *initialised = true;
+        }
+    }
+
+    /// A `ReferenceError` when `value`, just read from the binding `name`, is still the hole marker
+    /// — emitted only while the lowering cannot tell the declaration has run (D-409).
+    fn check_tdz(&mut self, name: &str, value: ValueId) {
+        let Some(owner) = self.binding_owner(name) else {
+            return;
+        };
+        if self.tdz.get(&owner) != Some(&false) {
+            return;
+        }
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        let uninitialised = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: value,
+                right: hole,
+            },
+        );
+        let throw = self.new_block();
+        let fine = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: uninitialised,
+            then_block: throw,
+            then_args: Vec::new(),
+            else_block: fine,
+            else_args: Vec::new(),
+        });
+        self.switch_to(throw);
+        let text = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+        let thrown = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ThrowUninitialized,
+                operand: text,
+            },
+        );
+        self.propagate(thrown);
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: fine,
+                args: Vec::new(),
+            });
+        }
+        self.switch_to(fine);
+    }
+
+    /// Whether an assignment to the binding `name` must not write it (D-408): when it is
+    /// immutable, a `TypeError` is thrown here where the specification's `SetMutableBinding` would
+    /// throw, or — for a sloppy write to a function expression's own name — nothing happens.
+    fn assignment_refused(&mut self, name: &str) -> bool {
+        // An assignment in the dead zone is a `ReferenceError` too (D-409).
+        if let Some(owner) = self.binding_owner(name)
+            && self.tdz.get(&owner) == Some(&false)
+        {
+            let slot = self.slot(name);
+            let current = self.read(slot);
+            self.check_tdz(name, current);
+        }
+        let Some(how) = self.immutability(name) else {
+            return false;
+        };
+        if how == Immutable::Const || self.strict {
+            let text = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+            let thrown = self.emit(
+                Type::Unknown,
+                Op::Unary {
+                    op: UnaryOp::ThrowConstAssign,
+                    operand: text,
+                },
+            );
+            self.propagate(thrown);
+        }
+        true
     }
 
     fn declare(&mut self, name: &str) -> u32 {
@@ -5342,6 +5644,7 @@ impl Lowering {
                     .as_ref()
                     .and_then(|_| self.scope().slots.get(&name).copied());
                 let value = self.class(class, &name, reuse, false);
+                self.leave_tdz(&name);
                 // A *named* class already bound its name, in this scope, as the inner binding its
                 // methods capture (D-271) — so binding it again here would shadow that with a
                 // second slot the methods do not share. Only an anonymous one (`export default
@@ -5445,13 +5748,19 @@ impl Lowering {
                     &assignment.left
                     && let Some(target) = self.with_reference(identifier.name.as_str())
                 {
-                    let value = self.value_expression(&assignment.right);
+                    let value = self.named_value(&assignment.right, identifier.name.as_str());
                     self.name_put(identifier.name.as_str(), Some(target), value);
                     return value;
                 }
                 // Plain `=`. The right side is evaluated first, so a `yield` there is safe: the
-                // target is resolved afterwards, with nothing live across the suspension.
-                let value = self.value_expression(&assignment.right);
+                // target is resolved afterwards, with nothing live across the suspension. An
+                // identifier target names an anonymous function or class on the right (D-407).
+                let value = match &assignment.left {
+                    oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+                        self.named_value(&assignment.right, identifier.name.as_str())
+                    }
+                    _ => self.value_expression(&assignment.right),
+                };
                 // `assign_to` matches on the target's *shape* — never `get_identifier_name`, which
                 // reports the **property** name for `this.x` and would turn `this.x = x` into
                 // `x = x` — and handles identifiers, members, and destructuring targets alike
@@ -5789,32 +6098,56 @@ impl Lowering {
                 value
             }
             Expression::ObjectExpression(object) => self.object(object),
+            // A named function expression whose body refers to its own name binds that name to
+            // itself, in an environment between the enclosing scope and the function (D-408): a
+            // fresh cell the function captures, filled once the closure exists, immutable, and gone
+            // again after the expression — so it neither leaks nor clobbers an enclosing binding.
+            Expression::FunctionExpression(function)
+                if function
+                    .id
+                    .as_ref()
+                    .is_some_and(|id| function_mentions(function, id.name.as_str())) =>
+            {
+                let name = function
+                    .id
+                    .as_ref()
+                    .map(|id| id.name.to_string())
+                    .unwrap_or_default();
+                let previous = self.scope().slots.get(&name).copied();
+                let slot = {
+                    let scope = self.scope_mut();
+                    let fresh = scope.next_slot;
+                    scope.next_slot += 1;
+                    scope.slots.insert(name.clone(), fresh);
+                    fresh
+                };
+                if let Some(generator) = self.scope_mut().generator.as_mut() {
+                    generator.locals.insert(slot, format!("$g_{name}#{slot}"));
+                }
+                // Always a cell: the closure captures the binding before the binding holds it.
+                self.shared.insert(name.clone());
+                self.make_cell(slot);
+                let function_index = self.scope().function;
+                self.immutable
+                    .insert((function_index, slot), Immutable::FunctionName);
+                let closure = self.anonymous_function_expression(function, &name);
+                self.write(slot, closure);
+                match previous {
+                    Some(previous) => {
+                        self.scope_mut().slots.insert(name, previous);
+                    }
+                    None => {
+                        self.scope_mut().slots.remove(&name);
+                    }
+                }
+                closure
+            }
             Expression::FunctionExpression(function) => {
                 let name = function
                     .id
                     .as_ref()
                     .map_or_else(|| "anonymous".to_owned(), |id| id.name.to_string());
-                let (id, names) = if function.generator || function.r#async {
-                    self.lower_generator(
-                        &name,
-                        &function.params,
-                        function.body.as_deref(),
-                        None,
-                        function.r#async,
-                        function.r#async && function.generator,
-                        true,
-                    )
-                } else {
-                    self.lower_function(
-                        &name,
-                        &function.params,
-                        function.body.as_deref(),
-                        None,
-                        true,
-                        &[],
-                    )
-                };
-                self.close_over(id, &names)
+                self.anonymous_function_expression(function, &name)
             }
             Expression::ArrowFunctionExpression(arrow) => {
                 // A concise body — `x => x + 1` — and a block body are distinct shapes in the
@@ -5949,10 +6282,11 @@ impl Lowering {
                 self.propagate(result)
             }
             Expression::ClassExpression(class) => {
+                // An anonymous class's `.name` is empty unless a binding names it (D-407).
                 let name = class
                     .id
                     .as_ref()
-                    .map_or_else(|| "anonymous".to_owned(), |id| id.name.to_string());
+                    .map_or_else(String::new, |id| id.name.to_string());
                 // An expression's inner name is scoped to the body, so it never reuses a slot the
                 // surrounding scope already holds — a fresh one, always (D-273).
                 self.class(class, &name, None, true)
@@ -6591,6 +6925,7 @@ impl Lowering {
                 );
                 let combined = self.propagate(combined);
                 match slot {
+                    Some(_) if self.assignment_refused(name) => {}
                     Some(slot) => self.write(slot, combined),
                     None => self.global_store(name, combined),
                 }
@@ -6834,10 +7169,24 @@ impl Lowering {
             }
         }
         self.switch_to(assign);
-        let rhs = self.value_expression(&assignment.right);
+        // `x ||= function () {}` names the function `x` (NamedEvaluation, D-407).
+        let rhs = match &assignment.left {
+            oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+                self.named_value(&assignment.right, identifier.name.as_str())
+            }
+            _ => self.value_expression(&assignment.right),
+        };
         self.write(result, rhs);
         match &target {
-            LogicalTarget::Slot(slot) => self.write(*slot, rhs),
+            LogicalTarget::Slot(slot) => {
+                if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) =
+                    &assignment.left
+                    && self.assignment_refused(identifier.name.as_str())
+                {
+                } else {
+                    self.write(*slot, rhs);
+                }
+            }
             LogicalTarget::Global(name) => self.global_store(name, rhs),
             LogicalTarget::With { name, target } => self.name_put(name, Some(*target), rhs),
             LogicalTarget::Static { object, name } => {
@@ -7288,7 +7637,8 @@ impl Lowering {
                     parameter_slots.push(slot);
                     let mut arrived = self.emit(Type::Unknown, Op::Load { slot });
                     if let Some(default) = initializer {
-                        arrived = self.default_if_undefined(arrived, default);
+                        let name = pattern.get_binding_identifier().map(|id| id.name.as_str());
+                        arrived = self.default_if_undefined_named(arrived, default, name);
                     }
                     self.bind_pattern(pattern, arrived, false, param.span.start);
                     self.collect_binding_names(pattern, &mut parameter_names);
@@ -8065,7 +8415,8 @@ impl Lowering {
                     parameter_slots.push(slot);
                     let mut arrived = self.emit(Type::Unknown, Op::Load { slot });
                     if let Some(default) = initializer {
-                        arrived = self.default_if_undefined(arrived, default);
+                        let name = pattern.get_binding_identifier().map(|id| id.name.as_str());
+                        arrived = self.default_if_undefined_named(arrived, default, name);
                     }
                     self.bind_pattern(pattern, arrived, false, param.span.start);
                 }
@@ -8442,11 +8793,10 @@ impl Lowering {
                         });
                     }
                     _ => {
-                        self.emit_effect(Op::ComputedStore {
+                        self.emit_effect(Op::ComputedDefine {
                             object: prototype,
                             key: computed_key,
                             value: closure,
-                            strict: false,
                         });
                     }
                 }
@@ -8489,11 +8839,10 @@ impl Lowering {
                     });
                 }
                 _ => {
-                    self.emit_effect(Op::PropertyStore {
+                    self.emit_effect(Op::PropertyDefine {
                         object: prototype,
                         key: PropertyKey::new(&method_name),
                         value: closure,
-                        strict: false,
                     });
                 }
             }
@@ -8574,11 +8923,10 @@ impl Lowering {
                     });
                 }
                 _ => {
-                    self.emit_effect(Op::PropertyStore {
+                    self.emit_effect(Op::PropertyDefine {
                         object: constructor,
                         key: PropertyKey::new(&method_name),
                         value: closure,
-                        strict: false,
                     });
                 }
             }
@@ -8606,11 +8954,10 @@ impl Lowering {
                     });
                 }
                 _ => {
-                    self.emit_effect(Op::ComputedStore {
+                    self.emit_effect(Op::ComputedDefine {
                         object: constructor,
                         key,
                         value: closure,
-                        strict: false,
                     });
                 }
             }
@@ -8628,17 +8975,23 @@ impl Lowering {
             lock_prototype: true,
         });
         for (field_name, initialiser) in static_fields {
-            let value = match initialiser {
-                Some(expression) => self.value_expression(expression),
-                None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+            // A field named at definition names an anonymous function or class it is initialised
+            // with (NamedEvaluation, D-407); a private one by its `#name`.
+            let value = match (initialiser, &field_name) {
+                (Some(expression), FieldKey::Named(name))
+                    if is_anonymous_definition(expression) =>
+                {
+                    self.named_value(expression, name)
+                }
+                (Some(expression), _) => self.value_expression(expression),
+                (None, _) => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
             };
             match field_name {
                 FieldKey::Named(name) => {
-                    self.emit_effect(Op::PropertyStore {
+                    self.emit_effect(Op::PropertyDefine {
                         object: constructor,
                         key: PropertyKey::new(&name),
                         value,
-                        strict: false,
                     });
                 }
                 // The key, computed at definition and parked in a slot, read back here in the same
@@ -8646,11 +8999,10 @@ impl Lowering {
                 FieldKey::Computed(slot_name) => {
                     let slot = self.slot(&slot_name);
                     let key = self.read(slot);
-                    self.emit_effect(Op::ComputedStore {
+                    self.emit_effect(Op::ComputedDefine {
                         object: constructor,
                         key,
                         value,
-                        strict: false,
                     });
                 }
             }
@@ -8733,18 +9085,22 @@ impl Lowering {
     /// initialiser. Run at the top of a class's constructor (D-252).
     fn emit_field_inits(&mut self, this_slot: u32, fields: &[(FieldKey, Option<&Expression<'_>>)]) {
         for (field_name, initialiser) in fields {
-            let value = match initialiser {
-                Some(expression) => self.expression(expression),
-                None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+            let value = match (initialiser, field_name) {
+                (Some(expression), FieldKey::Named(name))
+                    if is_anonymous_definition(expression) =>
+                {
+                    self.named_value(expression, name)
+                }
+                (Some(expression), _) => self.expression(expression),
+                (None, _) => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
             };
             let this = self.read(this_slot);
             match field_name {
                 FieldKey::Named(name) => {
-                    self.emit_effect(Op::PropertyStore {
+                    self.emit_effect(Op::PropertyDefine {
                         object: this,
                         key: PropertyKey::new(name),
                         value,
-                        strict: false,
                     });
                 }
                 // The key was computed once at definition and left in this slot; the constructor
@@ -8752,11 +9108,10 @@ impl Lowering {
                 FieldKey::Computed(slot_name) => {
                     let slot = self.slot(slot_name);
                     let key = self.read(slot);
-                    self.emit_effect(Op::ComputedStore {
+                    self.emit_effect(Op::ComputedDefine {
                         object: this,
                         key,
                         value,
-                        strict: false,
                     });
                 }
             }
@@ -9061,7 +9416,13 @@ impl Lowering {
                         };
                         match name {
                             Some(name) => {
-                                let value = self.value_expression(&property.value);
+                                let value = if property.kind == oxc_ast::ast::PropertyKind::Init
+                                    && !(name == "__proto__" && !property.shorthand)
+                                {
+                                    self.named_value(&property.value, &name)
+                                } else {
+                                    self.value_expression(&property.value)
+                                };
                                 let result = self.reload(object_slot);
                                 let absent = self.placeholder();
                                 match property.kind {
@@ -9213,7 +9574,16 @@ impl Lowering {
                     };
                     match name {
                         Some(name) => {
-                            let value = self.expression(&property.value);
+                            // An anonymous function or class value takes the key as its name
+                            // (NamedEvaluation, D-407) — not under the `__proto__:` setter form.
+                            let value = if property.kind == oxc_ast::ast::PropertyKind::Init
+                                && !(name == "__proto__" && !property.shorthand)
+                                && is_anonymous_definition(&property.value)
+                            {
+                                self.named_value(&property.value, &name)
+                            } else {
+                                self.expression(&property.value)
+                            };
                             // **A getter is called on read and a data property is not**, so
                             // storing the function would be a wrong answer rather than a
                             // missing feature — `({get x() { return 1; }}).x` was the

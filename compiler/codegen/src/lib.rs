@@ -252,6 +252,14 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
     (crisol_ir::UnaryOp::AsyncStart, "crisol_async_start"),
     (crisol_ir::UnaryOp::AsyncGenerator, "crisol_async_generator"),
     (crisol_ir::UnaryOp::ToObject, "crisol_to_object"),
+    (
+        crisol_ir::UnaryOp::ThrowConstAssign,
+        "crisol_throw_const_assign",
+    ),
+    (
+        crisol_ir::UnaryOp::ThrowUninitialized,
+        "crisol_throw_uninitialized",
+    ),
 ];
 
 /// The symbol holding the addresses of the program's compiled functions.
