@@ -3009,6 +3009,7 @@ const GLOBAL_NATIVES: &[(&str, Native)] = &[
     ("EvalError", make_error),
     ("URIError", make_error),
     ("AggregateError", make_aggregate_error),
+    ("SuppressedError", make_suppressed_error),
     ("String", to_string_global),
     ("Number", to_number_global),
     ("Boolean", to_boolean_global),
@@ -8243,6 +8244,37 @@ extern "C" fn make_aggregate_error(
     })
 }
 
+/// `new SuppressedError(error, suppressed, message?)` (explicit resource management, D-419): an
+/// error recording that `error` was thrown while `suppressed` was already in flight. `message` is
+/// converted first; `error` and `suppressed` become non-enumerable own properties.
+extern "C" fn make_suppressed_error(
+    closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let error = unsafe { argument(argc, argv, 0) };
+    // SAFETY: as above.
+    let suppressed = unsafe { argument(argc, argv, 1) };
+    // SAFETY: as above.
+    let message = unsafe { argument(argc, argv, 2) };
+    with_rooted(&[this_value, error, suppressed, message], || {
+        let made = build_error_object(closure, this_value, message);
+        if Value::from_bits(made).is_exception() {
+            return made;
+        }
+        if let Some(target) = handle_of(made) {
+            with_runtime(|runtime| {
+                runtime.define_linking(target, "error", Value::from_bits(error));
+                runtime.define_linking(target, "suppressed", Value::from_bits(suppressed));
+            });
+        }
+        made
+    })
+}
+
 /// `String(value)`.
 extern "C" fn to_string_global(
     _closure: u64,
@@ -8750,6 +8782,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("global", "EvalError", 1),
     ("global", "URIError", 1),
     ("global", "AggregateError", 2),
+    ("global", "SuppressedError", 3),
     ("global", "isFinite", 1),
     ("global", "isNaN", 1),
     ("global", "parseFloat", 1),
@@ -23765,6 +23798,7 @@ impl Runtime {
             "EvalError",
             "URIError",
             "AggregateError",
+            "SuppressedError",
         ] {
             let Some(constructor) = self.global_object(globals.handle(), name) else {
                 continue;
@@ -23944,6 +23978,7 @@ impl Runtime {
                 "EvalError",
                 "URIError",
                 "AggregateError",
+                "SuppressedError",
             ] {
                 if let Some(constructor) = self.global_object(globals.handle(), name) {
                     self.heap.set_prototype(constructor, Some(error_ctor));
