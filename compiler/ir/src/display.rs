@@ -229,6 +229,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         Op::CaughtValue => write!(f, "caught"),
         Op::GlobalLoad { name } => write!(f, "global {name:?}"),
         Op::GlobalLoadOptional { name } => write!(f, "global? {name:?}"),
+        Op::WithHas { object, name } => write!(f, "with-has {object} {name:?}"),
         Op::GlobalStore {
             name,
             value,

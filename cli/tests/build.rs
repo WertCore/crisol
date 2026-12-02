@@ -17810,6 +17810,69 @@ fn coercing_operators_follow_the_specification() {
     );
 }
 
+/// `with (obj) body` (D-405): the body's identifiers ask the object first — `HasProperty`, a proxy's
+/// `has` trap, `@@unscopables` — and fall back to outer `with`s, locals and globals; a closure made
+/// in the body asks the same object when it runs later; an inner `let`/parameter bypasses it, a
+/// `var` in the body still writes it.
+#[test]
+fn with_statement_resolves_names_on_its_object() {
+    check(
+        "with-read-write-compound-update",
+        "var o = { a: 1, b: 2, c: 'x' }; var outer = 'O'; globalThis.gw = 'G'; var r = []; \
+         with (o) { r.push(a, b, outer, gw); a = 10; b += 5; c += 'y'; a++; ++b; outer = 'O2'; } \
+         r.push(o.a, o.b, o.c, outer, 'outer' in o); \
+         return r.join();",
+        "1,2,O,G,11,8,xy,O2,false",
+    );
+    check(
+        "with-nested-and-this-call",
+        "var x = 'outer-x', r = []; \
+         with ({ x: 'in' }) { with ({ y: 'y' }) { r.push(x + y); } } \
+         var m = { v: 7, get: function () { return this.v; } }; \
+         with (m) { r.push(get()); } \
+         var holder = { me: function () { return this; } }; \
+         with (holder) { r.push(me() === holder); } \
+         function plain() { return this === globalThis; } \
+         with ({}) { r.push(plain()); } \
+         return r.join();",
+        "iny,7,true,true",
+    );
+    check(
+        "with-unscopables-proxy-typeof",
+        "var r = []; var u = { hidden: 'obj', shown: 'objshown' }; \
+         u[Symbol.unscopables] = { hidden: true }; \
+         var hidden = 'local', shown = 'localshown'; \
+         with (u) { r.push(hidden, shown); } \
+         var asked = []; \
+         var p = new Proxy({}, { has: function (t, k) { asked.push(k); return k === 'q'; }, \
+           get: function (t, k) { return 'got-' + String(k); } }); \
+         with (p) { r.push(q); } \
+         r.push(asked.join('/')); \
+         with ({ t: 1 }) { r.push(typeof t, typeof notDeclaredAnywhere); } \
+         return r.join();",
+        "local,objshown,got-q,r/q,number,undefined",
+    );
+    check(
+        "with-closure-let-var-null",
+        "var r = []; var cell = { c: 'first' }; var f; \
+         with (cell) { f = function () { return c; }; } \
+         cell.c = 'later'; r.push(f()); \
+         var fs = []; [{ n: 1 }, { n: 2 }].forEach(function (o) { with (o) { fs.push(() => n); } }); \
+         r.push('' + fs[0]() + fs[1]()); \
+         with ({ z: 'obj-z' }) { let z = 'let-z'; r.push(z); } \
+         with ({ k: 'obj-k' }) { r.push((function (k) { return k; })('param-k')); } \
+         var vo = { w: 1 }; with (vo) { var w = 2; } r.push(vo.w, w); \
+         try { with (null) {} } catch (e) { r.push(e.constructor.name); } \
+         try { with (undefined) {} } catch (e) { r.push(e instanceof TypeError); } \
+         return r.join();",
+        "later,12,let-z,param-k,2,,TypeError,true",
+    );
+    check_build_fails(
+        "with-in-strict-code-is-refused",
+        "function f() { 'use strict'; with ({}) {} } return 'ran';",
+    );
+}
+
 /// **Every acceptance case has its own name.** The name is the scratch directory under the temp
 /// dir, and the cases run in parallel: two sharing one deleted each other's half-linked binary, which
 /// surfaced as an intermittent `ld: cannot open output file` on CI.

@@ -295,6 +295,10 @@ pub enum UnaryOp {
     /// Turns a freshly-made generator into an async generator (D-267): sets its brand and async
     /// prototype, then returns it. Internal, like [`UnaryOp::AsyncStart`].
     AsyncGenerator,
+    /// `ToObject` — the object a `with` statement binds (D-405): an object unchanged, a primitive
+    /// wrapped, `null`/`undefined` a `TypeError` (the exception signal). Internal, like
+    /// [`UnaryOp::AsyncStart`].
+    ToObject,
 }
 
 impl UnaryOp {
@@ -312,6 +316,7 @@ impl UnaryOp {
             Self::IsException => "is-exception",
             Self::AsyncStart => "async-start",
             Self::AsyncGenerator => "async-generator",
+            Self::ToObject => "to-object",
         }
     }
 }
@@ -719,6 +724,17 @@ pub enum Op {
         /// The `this` the generator was called with, kept for the body to read.
         this_value: ValueId,
     },
+    /// Whether the name `name` resolves on `object`, the object of an enclosing `with` statement
+    /// (D-405): `HasProperty(object, name)` — a proxy's `has` trap runs — and then, when present,
+    /// that `object[Symbol.unscopables]` does not name it truthily. Answers a boolean, or the
+    /// exception signal when a trap, getter or `@@unscopables` lookup throws. Only an identifier
+    /// inside a `with` body is lowered through this; no other code emits it.
+    WithHas {
+        /// The `with` statement's object (already `ToObject`ed).
+        object: ValueId,
+        /// The identifier being resolved.
+        name: PropertyKey,
+    },
     /// Allocates an object.
     CreateObject {
         /// Its initial shape.
@@ -824,9 +840,12 @@ impl Op {
                 // live only across it be collected under the program's feet.
                 | Self::Binary { .. }
                 | Self::Unary {
-                    op: UnaryOp::Negate | UnaryOp::ToNumber | UnaryOp::BitNot,
+                    op: UnaryOp::Negate | UnaryOp::ToNumber | UnaryOp::BitNot | UnaryOp::ToObject,
                     ..
                 }
+                // A proxy's `has` trap, a getter on `@@unscopables`, or one on the unscopables
+                // object itself — all user code (D-405).
+                | Self::WithHas { .. }
                 | Self::Compare {
                     op: CompareOp::Less
                         | CompareOp::LessEqual
@@ -918,6 +937,7 @@ impl Op {
             } => vec![*callee, *this_value, *new_target, *arguments],
             Self::HideMembers { object, .. } => vec![*object],
             Self::PropertyLoad { object, .. }
+            | Self::WithHas { object, .. }
             | Self::Enumerate { object }
             | Self::Iterate { object }
             | Self::IterateOpen { object } => vec![*object],

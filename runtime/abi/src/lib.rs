@@ -36895,6 +36895,60 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
     Value::FALSE.to_bits()
 }
 
+/// `HasBinding` of a `with` statement's object environment (D-405, §9.1.1.2.1): whether the
+/// identifier `name`, used inside the `with` body, resolves on `object`. `HasProperty(object, name)`
+/// first — a proxy's `has` trap runs, through `crisol_in` — and then, when the property is there,
+/// `object[Symbol.unscopables]`: an object whose `name` property is truthy hides the binding, so
+/// the name resolves outward instead. Answers a boolean, or the exception signal when a trap or a
+/// getter threw.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_with_has(object: u64, name: *const u8, length: u64) -> u64 {
+    // SAFETY: the caller promises `length` readable UTF-8 bytes at `name`.
+    let Some(text) = (unsafe { key_text(name, length) }) else {
+        return Value::FALSE.to_bits();
+    };
+    with_rooted(&[object], || {
+        let key = new_string(&text);
+        let found = with_rooted(&[key], || crisol_in(key, object));
+        if found != Value::TRUE.to_bits() {
+            // `false`, or the exception a `has` trap raised.
+            return found;
+        }
+        let Some(symbol) = well_known_symbol("unscopables") else {
+            return Value::TRUE.to_bits();
+        };
+        let unscopables = with_rooted(&[symbol], || crisol_computed_load(object, symbol));
+        if Value::from_bits(unscopables).is_exception() {
+            return unscopables;
+        }
+        if Value::from_bits(unscopables).kind() != crisol_value::Kind::Object {
+            return Value::TRUE.to_bits();
+        }
+        // SAFETY: as above — the same `length` bytes at `name`.
+        let blocked = with_rooted(&[unscopables], || unsafe {
+            crisol_property_load(unscopables, name, length)
+        });
+        if Value::from_bits(blocked).is_exception() {
+            return blocked;
+        }
+        boolean(!is_truthy(Value::from_bits(blocked))).to_bits()
+    })
+}
+
+/// `ToObject` for a `with` statement's object (D-405): an object unchanged, a primitive wrapped,
+/// `null` or `undefined` a `TypeError`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_to_object(value: u64) -> u64 {
+    to_object(value)
+        .unwrap_or_else(|| raise("cannot convert undefined or null to object", "TypeError"))
+}
+
 /// Appends to an array a literal is building.
 ///
 /// **`spread` is the whole difference between `[...a]` and `[a]`.** Without it the operand is

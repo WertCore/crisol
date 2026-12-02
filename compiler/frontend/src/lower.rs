@@ -807,6 +807,12 @@ enum LogicalTarget {
     Slot(u32),
     /// A strict assignment to a name that resolves to no binding (D-385).
     Global(String),
+    /// A name inside a `with` body, with the temporary [`Lowering::with_reference`] resolved it
+    /// into (D-405).
+    With {
+        name: String,
+        target: u32,
+    },
     Static {
         object: ValueId,
         name: String,
@@ -971,6 +977,27 @@ struct Lowering {
     /// their parameters are read and written through it ([`Op::ParamGet`]/[`Op::ParamSet`]) rather
     /// than through their slots. Absent for every other function, which is almost all of them.
     mapped: HashMap<usize, MappedParameters>,
+    /// The `with` statements whose bodies are being lowered, innermost last (D-405). Lowering-wide
+    /// rather than per-scope, so a function nested in the body sees them too. Empty — and every
+    /// identifier lowered exactly as without `with` — everywhere else.
+    with_scopes: Vec<WithScope>,
+    /// Hands out the distinct hidden slot names the `with` objects live under.
+    with_counter: u32,
+}
+
+/// An enclosing `with` statement (D-405).
+struct WithScope {
+    /// The hidden name of the slot holding the statement's object — `" with0"`, `" with1"`, … — in
+    /// the function that owns the statement. A function nested in the body reaches it by the
+    /// ordinary capture machinery, like any other name it reads from outside.
+    slot_name: String,
+    /// The owning function's index in [`Lowering::scopes`].
+    depth: usize,
+    /// The owning function's bindings when the statement began. A name bound there *now* to a
+    /// different slot, or newly, was declared inside the body — a block `let`/`const`/`class` or
+    /// a block function — and is an inner binding the object does not shadow. A `var` is hoisted
+    /// to the function, so it is in here and still goes through the object.
+    outer: HashMap<String, u32>,
 }
 
 /// Where a mapped-`arguments` function's parameters live (D-399).
@@ -1073,6 +1100,8 @@ impl Lowering {
             module_index: None,
             module_imports: HashMap::new(),
             mapped: HashMap::new(),
+            with_scopes: Vec::new(),
+            with_counter: 0,
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
         // global object in a script. Binding it here means a top-level arrow captures it
@@ -1664,6 +1693,35 @@ impl Lowering {
                 let key = self.expression(&member.expression);
                 (object, key)
             }
+            // `delete x` inside a `with` body deletes the object's property when the object has
+            // the name (D-405).
+            Expression::Identifier(identifier) if !self.with_scopes.is_empty() => {
+                let name = identifier.name.as_str();
+                let Some(target) = self.with_reference(name) else {
+                    self.identifier_value(name);
+                    return self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+                };
+                return self.with_split(
+                    target,
+                    |me, object| {
+                        let key =
+                            me.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+                        let removed = me.emit(
+                            Type::Bool,
+                            Op::Delete {
+                                object,
+                                key,
+                                strict: me.strict,
+                            },
+                        );
+                        me.propagate(removed)
+                    },
+                    |me| {
+                        me.identifier_value(name);
+                        me.emit(Type::Bool, Op::Const(Constant::Bool(true)))
+                    },
+                );
+            }
             other => {
                 self.expression(other);
                 return self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
@@ -1717,6 +1775,14 @@ impl Lowering {
         match &update.argument {
             Target::AssignmentTargetIdentifier(identifier) => {
                 let name = identifier.name.as_str();
+                // Inside a `with` body: resolved once, read and written through it (D-405).
+                if let Some(target) = self.with_reference(name) {
+                    let before = self.name_get(name, Some(target));
+                    let after = step(self, before);
+                    let after = self.propagate(after);
+                    self.name_put(name, Some(target), after);
+                    return if update.prefix { after } else { before };
+                }
                 // Strict code with no binding for the name reads and writes the global, so a
                 // missing one is a `ReferenceError` (D-385).
                 if self.strict_unresolved(name) {
@@ -1821,6 +1887,13 @@ impl Lowering {
                 if hoisted && declarator.init.is_none() {
                     continue;
                 }
+                // Inside a `with` body a `var`'s name is resolved before its initialiser runs, and
+                // the object has it first (D-405).
+                let target = if hoisted {
+                    self.with_reference(identifier.name.as_str())
+                } else {
+                    None
+                };
                 let value = match &declarator.init {
                     Some(init) => self.value_expression(init),
                     None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
@@ -1848,8 +1921,7 @@ impl Lowering {
                     // The binding already exists, from the hoist. `slot` finds it; `declare`
                     // would make a second one and leave every reader of the first looking at
                     // `undefined`.
-                    let slot = self.slot(identifier.name.as_str());
-                    self.write(slot, value);
+                    self.write_var(identifier.name.as_str(), target, value);
                 } else {
                     // `declare`, not `slot`: a `let` shadows an outer binding rather than
                     // capturing it.
@@ -1883,8 +1955,8 @@ impl Lowering {
         match pattern {
             oxc_ast::ast::BindingPattern::BindingIdentifier(identifier) => {
                 if hoisted {
-                    let slot = self.slot(identifier.name.as_str());
-                    self.write(slot, value);
+                    let target = self.with_reference(identifier.name.as_str());
+                    self.write_var(identifier.name.as_str(), target, value);
                 } else {
                     let slot = self.declare(identifier.name.as_str());
                     self.bind(identifier.name.as_str(), slot, value);
@@ -3156,6 +3228,11 @@ impl Lowering {
                     return;
                 };
                 match first.id.get_identifier_name() {
+                    // `for (var x in o)` inside a `with` body writes through the object (D-405).
+                    Some(name) if declaration.kind.is_var() && !self.with_scopes.is_empty() => {
+                        let target = self.with_reference(name.as_str());
+                        self.write_var(name.as_str(), target, value);
+                    }
                     Some(name) => {
                         let slot = self.declare(name.as_str());
                         self.bind(name.as_str(), slot, value);
@@ -4536,7 +4613,15 @@ impl Lowering {
     }
 
     /// Assigns `value` to the variable `name` — a slot, or the global in the strict unresolved case.
+    /// Inside a `with` body the name is resolved against the statement's objects first (D-405) — at
+    /// the write, which for a destructuring target is after its value was read.
     fn assign_name(&mut self, name: &str, value: ValueId) {
+        let target = self.with_reference(name);
+        self.name_put(name, target, value);
+    }
+
+    /// [`Lowering::assign_name`] once no `with` object has the name.
+    fn assign_binding(&mut self, name: &str, value: ValueId) {
         if self.strict_unresolved(name) {
             self.global_store(name, value);
         } else {
@@ -4610,6 +4695,280 @@ impl Lowering {
             }
         }
         slot
+    }
+
+    // ---- `with` (D-405) -----------------------------------------------------------------
+
+    /// `with (object) body`: the object, `ToObject`ed, goes into a hidden slot of this function
+    /// for the body's identifiers to ask first. A function nested in the body captures the slot
+    /// like any other outer name, so its free identifiers ask the same object at call time.
+    fn with_statement(&mut self, statement: &oxc_ast::ast::WithStatement<'_>) {
+        // An early error in strict code, which the parser leaves to semantic analysis: refused
+        // here, so the build fails rather than running a body strict code cannot have.
+        if self.strict {
+            self.note("`with` in strict code", statement.span.start);
+            return;
+        }
+        let value = self.expression(&statement.object);
+        let object = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ToObject,
+                operand: value,
+            },
+        );
+        let object = self.propagate(object);
+        let slot_name = format!(" with{}", self.with_counter);
+        self.with_counter += 1;
+        // Taken before the hidden slot exists, so the slot is not mistaken for a name the body
+        // declared — though no identifier can spell it anyway.
+        let outer = self.scope().slots.clone();
+        let slot = self.declare(&slot_name);
+        self.write(slot, object);
+        self.with_scopes.push(WithScope {
+            slot_name,
+            depth: self.scopes.len() - 1,
+            outer,
+        });
+        self.statement(&statement.body);
+        self.with_scopes.pop();
+    }
+
+    /// The `with` objects a reference to `name` here asks first, innermost first, by hidden slot
+    /// name. Empty — and free — outside every `with` body, and for a name an inner binding
+    /// answers: a declaration in the body's blocks, or a nested function's own local, parameter
+    /// or `arguments`. Such a binding sits inside the object environment, so neither it nor any
+    /// `with` further out is consulted.
+    fn with_objects(&self, name: &str) -> Vec<String> {
+        let mut objects = Vec::new();
+        for with in self.with_scopes.iter().rev() {
+            if self.bound_inside(with, name) {
+                break;
+            }
+            objects.push(with.slot_name.clone());
+        }
+        objects
+    }
+
+    /// Whether `name` has a binding declared inside `with`'s body — one that shadows the object.
+    fn bound_inside(&self, with: &WithScope, name: &str) -> bool {
+        let own = |scope: &Scope| {
+            scope.slots.contains_key(name)
+                && !scope.captures.iter().any(|(captured, _)| captured == name)
+        };
+        if self.scopes[with.depth + 1..].iter().any(own) {
+            return true;
+        }
+        // `arguments` is bound lazily, on first mention: it is inner when the function it would
+        // belong to is nested in the body.
+        if name == "arguments" {
+            return self
+                .binds_arguments
+                .last()
+                .and_then(|owner| {
+                    self.scopes
+                        .iter()
+                        .rposition(|scope| scope.function == *owner)
+                })
+                .is_some_and(|depth| depth > with.depth);
+        }
+        let owner = &self.scopes[with.depth];
+        owner.slots.get(name).is_some_and(|slot| {
+            with.outer.get(name) != Some(slot)
+                && !owner.captures.iter().any(|(captured, _)| captured == name)
+        })
+    }
+
+    /// Resolves the identifier `name` against the enclosing `with` objects — `HasBinding`, once,
+    /// when the reference is evaluated: a temporary holding the first object that has the name,
+    /// or `undefined` when none does and the name resolves as it would outside the `with` (the
+    /// object is never `undefined`, having been through `ToObject`). Also exactly the `this` a
+    /// call through the reference passes. `None`, emitting nothing, when no `with` applies.
+    fn with_reference(&mut self, name: &str) -> Option<u32> {
+        let objects = self.with_objects(name);
+        if objects.is_empty() {
+            return None;
+        }
+        let target = self.temporary();
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.write(target, undefined);
+        let done = self.new_block();
+        for slot_name in &objects {
+            let slot = self.slot(slot_name);
+            let object = self.read(slot);
+            let has = self.emit(
+                Type::Unknown,
+                Op::WithHas {
+                    object,
+                    name: PropertyKey::new(name),
+                },
+            );
+            let has = self.propagate(has);
+            let hit = self.new_block();
+            let miss = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: has,
+                then_block: hit,
+                then_args: Vec::new(),
+                else_block: miss,
+                else_args: Vec::new(),
+            });
+            self.switch_to(hit);
+            self.write(target, object);
+            self.terminate(Terminator::Jump {
+                target: done,
+                args: Vec::new(),
+            });
+            self.switch_to(miss);
+        }
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: Vec::new(),
+        });
+        self.switch_to(done);
+        Some(target)
+    }
+
+    /// Branches on what [`Lowering::with_reference`] resolved: `on_object` with the `with` object
+    /// when one has the name, `on_binding` when none does. Answers the value of the path taken.
+    fn with_split(
+        &mut self,
+        target: u32,
+        on_object: impl FnOnce(&mut Self, ValueId) -> ValueId,
+        on_binding: impl FnOnce(&mut Self) -> ValueId,
+    ) -> ValueId {
+        let result = self.temporary();
+        let held = self.read(target);
+        let hit = self.new_block();
+        let miss = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: held,
+            then_block: hit,
+            then_args: Vec::new(),
+            else_block: miss,
+            else_args: Vec::new(),
+        });
+        self.switch_to(hit);
+        let object = self.read(target);
+        let value = on_object(self, object);
+        self.write(result, value);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(miss);
+        let value = on_binding(self);
+        self.write(result, value);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(result)
+    }
+
+    /// The value of the identifier `name`, through the `with` object `target` resolved, if any.
+    fn name_get(&mut self, name: &str, target: Option<u32>) -> ValueId {
+        let Some(target) = target else {
+            return self.identifier_value(name);
+        };
+        self.with_split(
+            target,
+            |me, object| {
+                let value = me.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object,
+                        key: PropertyKey::new(name),
+                    },
+                );
+                me.propagate(value)
+            },
+            |me| me.identifier_value(name),
+        )
+    }
+
+    /// Writes `value` to the identifier `name`: `Set` on the `with` object `target` resolved (its
+    /// proxy `set` trap, its setter), or the binding when none did.
+    fn name_put(&mut self, name: &str, target: Option<u32>, value: ValueId) {
+        let Some(target) = target else {
+            self.assign_binding(name, value);
+            return;
+        };
+        self.with_split(
+            target,
+            |me, object| {
+                let stored = me.emit(
+                    Type::Unknown,
+                    Op::PropertyStore {
+                        object,
+                        key: PropertyKey::new(name),
+                        value,
+                        strict: me.strict,
+                    },
+                );
+                me.propagate(stored)
+            },
+            |me| {
+                me.assign_binding(name, value);
+                me.emit(Type::Undefined, Op::Const(Constant::Undefined))
+            },
+        );
+    }
+
+    /// A hoisted `var`'s write — its initialiser, or a `for (var x in …)` step. The binding is the
+    /// function's, but inside a `with` body the name still asks the object first (D-405), so
+    /// `with ({x: 1}) { var x = 2; }` writes the object's `x`.
+    fn write_var(&mut self, name: &str, target: Option<u32>, value: ValueId) {
+        // A `var` the hoist did not see (a `for (var x in …)` head) is declared on first write.
+        // It is still the function's binding, not one the body introduced, so the enclosing
+        // `with`s this function owns record it as outer.
+        if !self.with_scopes.is_empty() && !self.resolves(name) {
+            let slot = self.declare(name);
+            let depth = self.scopes.len() - 1;
+            for with in &mut self.with_scopes {
+                if with.depth == depth {
+                    with.outer.insert(name.to_owned(), slot);
+                }
+            }
+        }
+        if target.is_some() {
+            self.name_put(name, target, value);
+        } else {
+            let slot = self.slot(name);
+            self.write(slot, value);
+        }
+    }
+
+    /// Reads the identifier `name` with no `with` object in the way: an import, a local or capture,
+    /// or a global (a missing one a `ReferenceError`).
+    fn identifier_value(&mut self, name: &str) -> ValueId {
+        if name == "undefined" {
+            return self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        }
+        // An imported binding is a live read from the exporting module's exports object in the
+        // registry, not a variable or a global (D-294). Checked before `resolves` because an
+        // import is never a local slot, and before the global load so it does not look missing.
+        if let Some(value) = self.module_import_read(name) {
+            return value;
+        }
+        // `arguments` resolves to a binding that does not exist until it is asked for, so the
+        // check has to admit it — otherwise the first mention falls through to a global load and
+        // reports the binding missing that it was about to create.
+        if self.resolves(name) || (name == "arguments" && !self.binds_arguments.is_empty()) {
+            let slot = self.slot(name);
+            return self.read(slot);
+        }
+        let value = self.emit(
+            Type::Unknown,
+            Op::GlobalLoad {
+                name: PropertyKey::new(name),
+            },
+        );
+        // A missing global is a `ReferenceError`, so the read can throw and has to be followed by
+        // the same check a call is.
+        self.propagate(value)
     }
 
     /// Makes a name local to the current function, whatever it meant outside.
@@ -4999,6 +5358,7 @@ impl Lowering {
                 }
             }
             Statement::EmptyStatement(_) => {}
+            Statement::WithStatement(statement) => self.with_statement(statement),
             // `debugger;` is a breakpoint hint with no runtime effect — a no-op, like the empty
             // statement above (D-285).
             Statement::DebuggerStatement(_) => {}
@@ -5030,31 +5390,12 @@ impl Lowering {
                 self.emit(Type::Bool, Op::Const(Constant::Bool(literal.value)))
             }
             Expression::NullLiteral(_) => self.emit(Type::Null, Op::Const(Constant::Null)),
+            // Inside a `with` body the name asks the statement's objects first (D-405); everywhere
+            // else `with_reference` is `None` and emits nothing.
             Expression::Identifier(identifier) => {
-                if identifier.name == "undefined" {
-                    return self.emit(Type::Undefined, Op::Const(Constant::Undefined));
-                }
-                // An imported binding is a live read from the exporting module's exports object in the
-                // registry, not a variable or a global (D-294). Checked before `resolves` because an
-                // import is never a local slot, and before the global load so it does not look missing.
-                if let Some(value) = self.module_import_read(identifier.name.as_str()) {
-                    return value;
-                }
-                // `arguments` resolves to a binding that does not exist until it is asked
-                // for, so the check has to admit it — otherwise the first mention falls
-                // through to a global load and reports the binding missing that it was about
-                // to create.
-                if self.resolves(identifier.name.as_str())
-                    || (identifier.name == "arguments" && !self.binds_arguments.is_empty())
-                {
-                    let slot = self.slot(identifier.name.as_str());
-                    return self.read(slot);
-                }
-                let name = PropertyKey::new(identifier.name.as_str());
-                let value = self.emit(Type::Unknown, Op::GlobalLoad { name });
-                // A missing global is a `ReferenceError`, so the read can throw and has to be
-                // followed by the same check a call is.
-                self.propagate(value)
+                let name = identifier.name.as_str();
+                let target = self.with_reference(name);
+                self.name_get(name, target)
             }
             Expression::BinaryExpression(binary) => self.binary(binary),
             Expression::AssignmentExpression(assignment) => {
@@ -5070,6 +5411,16 @@ impl Lowering {
                 // operator was being ignored, so `x += 1` compiled as `x = 1` (D-254).
                 if let Some(binop) = compound_binop(assignment.operator) {
                     return self.compound_assignment(assignment, binop);
+                }
+                // `x = v` inside a `with` body: the reference — which object, if any, has `x` — is
+                // resolved before the right side runs, as the specification orders it (D-405).
+                if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) =
+                    &assignment.left
+                    && let Some(target) = self.with_reference(identifier.name.as_str())
+                {
+                    let value = self.value_expression(&assignment.right);
+                    self.name_put(identifier.name.as_str(), Some(target), value);
+                    return value;
                 }
                 // Plain `=`. The right side is evaluated first, so a `yield` there is safe: the
                 // target is resolved afterwards, with nothing live across the suspension.
@@ -5187,6 +5538,18 @@ impl Lowering {
                             },
                         );
                         (method, object)
+                    }
+                    // `f()` inside a `with` body whose object has `f` calls it with the object as
+                    // `this`; the resolved target is the object, or `undefined` (D-405).
+                    Expression::Identifier(identifier) if !self.with_scopes.is_empty() => {
+                        let name = identifier.name.as_str();
+                        let target = self.with_reference(name);
+                        let callee = self.name_get(name, target);
+                        let this_value = match target {
+                            Some(target) => self.read(target),
+                            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                        };
+                        (callee, this_value)
                     }
                     other => {
                         let callee = self.expression(other);
@@ -6002,6 +6365,45 @@ impl Lowering {
             // ordinary global load, which raises, so `typeof nothing` was a `ReferenceError`
             // instead of the string `"undefined"`.
             UnaryOperator::Typeof => {
+                // `typeof x` inside a `with` body: the object's property when it has the name, and
+                // otherwise the ordinary answer — `"undefined"` for a missing global (D-405).
+                if let Expression::Identifier(identifier) = &unary.argument
+                    && let Some(target) = self.with_reference(identifier.name.as_str())
+                {
+                    let name = identifier.name.as_str();
+                    let value = self.with_split(
+                        target,
+                        |me, object| {
+                            let value = me.emit(
+                                Type::Unknown,
+                                Op::PropertyLoad {
+                                    object,
+                                    key: PropertyKey::new(name),
+                                },
+                            );
+                            me.propagate(value)
+                        },
+                        |me| {
+                            if me.resolves(name) {
+                                me.identifier_value(name)
+                            } else {
+                                me.emit(
+                                    Type::Unknown,
+                                    Op::GlobalLoadOptional {
+                                        name: PropertyKey::new(name),
+                                    },
+                                )
+                            }
+                        },
+                    );
+                    return self.emit(
+                        Type::String,
+                        Op::Unary {
+                            op: UnaryOp::TypeOf,
+                            operand: value,
+                        },
+                    );
+                }
                 if let Expression::Identifier(identifier) = &unary.argument
                     && !self.resolves(identifier.name.as_str())
                 {
@@ -6116,6 +6518,25 @@ impl Lowering {
         match &assignment.left {
             oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
                 let name = identifier.name.as_str();
+                // Inside a `with` body: resolved once, read and written through what it found
+                // (D-405). The current value is parked, as it may have to outlive a suspension.
+                if let Some(target) = self.with_reference(name) {
+                    let current = self.name_get(name, Some(target));
+                    let parked = self.spill(current);
+                    let rhs = self.value_expression(&assignment.right);
+                    let current = self.reload(parked);
+                    let combined = self.emit(
+                        Type::Unknown,
+                        Op::Binary {
+                            op: binop,
+                            left: current,
+                            right: rhs,
+                        },
+                    );
+                    let combined = self.propagate(combined);
+                    self.name_put(name, Some(target), combined);
+                    return combined;
+                }
                 // A strict assignment to an unbound name reads and writes the global (D-385).
                 let slot = (!self.strict_unresolved(name)).then(|| self.slot(name));
                 let current = match slot {
@@ -6296,7 +6717,12 @@ impl Lowering {
         let target = match &assignment.left {
             oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
                 let name = identifier.name.as_str();
-                if self.strict_unresolved(name) {
+                if let Some(target) = self.with_reference(name) {
+                    LogicalTarget::With {
+                        name: name.to_owned(),
+                        target,
+                    }
+                } else if self.strict_unresolved(name) {
                     LogicalTarget::Global(name.to_owned())
                 } else {
                     LogicalTarget::Slot(self.slot(name))
@@ -6323,6 +6749,7 @@ impl Lowering {
         let current = match &target {
             LogicalTarget::Slot(slot) => self.read(*slot),
             LogicalTarget::Global(name) => self.global_read(name),
+            LogicalTarget::With { name, target } => self.name_get(name, Some(*target)),
             LogicalTarget::Static { object, name } => {
                 let read = self.emit(
                     Type::Unknown,
@@ -6385,6 +6812,7 @@ impl Lowering {
         match &target {
             LogicalTarget::Slot(slot) => self.write(*slot, rhs),
             LogicalTarget::Global(name) => self.global_store(name, rhs),
+            LogicalTarget::With { name, target } => self.name_put(name, Some(*target), rhs),
             LogicalTarget::Static { object, name } => {
                 let stored = self.emit(
                     Type::Unknown,
@@ -6583,6 +7011,17 @@ impl Lowering {
                 let key = self.expression(&member.expression);
                 let method = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 (self.propagate(method), object)
+            }
+            // `f?.()` inside a `with` body: the object as `this` when it has `f` (D-405).
+            Expression::Identifier(identifier) if !self.with_scopes.is_empty() => {
+                let name = identifier.name.as_str();
+                let target = self.with_reference(name);
+                let callee = self.name_get(name, target);
+                let this_value = match target {
+                    Some(target) => self.read(target),
+                    None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                };
+                (callee, this_value)
             }
             other => {
                 let callee = self.chain_expr(other, short);
@@ -9098,6 +9537,8 @@ fn collect_var_names_of(statement: &Statement<'_>, into: &mut Vec<String>) {
         Statement::WhileStatement(statement) => collect_var_names_of(&statement.body, into),
         Statement::DoWhileStatement(statement) => collect_var_names_of(&statement.body, into),
         Statement::LabeledStatement(statement) => collect_var_names_of(&statement.body, into),
+        // A `var` in a `with` body is the function's (D-405).
+        Statement::WithStatement(statement) => collect_var_names_of(&statement.body, into),
         Statement::TryStatement(statement) => {
             collect_var_names(&statement.block.body, into);
             if let Some(handler) = &statement.handler {

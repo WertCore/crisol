@@ -236,6 +236,8 @@ const GLOBAL_STORE_SYMBOL: &str = "crisol_global_store";
 // A script's top-level `var` and function bindings, published on the global object (D-406).
 const BIND_GLOBAL_VAR_SYMBOL: &str = "crisol_bind_global_var";
 const BIND_GLOBAL_FUNCTION_SYMBOL: &str = "crisol_bind_global_function";
+// Whether an identifier inside a `with` body resolves on the statement's object (D-405).
+const WITH_HAS_SYMBOL: &str = "crisol_with_has";
 
 /// The runtime symbol each unary operator calls when its operand's type is not known.
 ///
@@ -249,6 +251,7 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
     (crisol_ir::UnaryOp::TypeOf, "crisol_typeof"),
     (crisol_ir::UnaryOp::AsyncStart, "crisol_async_start"),
     (crisol_ir::UnaryOp::AsyncGenerator, "crisol_async_generator"),
+    (crisol_ir::UnaryOp::ToObject, "crisol_to_object"),
 ];
 
 /// The symbol holding the addresses of the program's compiled functions.
@@ -377,6 +380,8 @@ struct ObjectHelpers<T> {
     bind_global_var: T,
     /// `crisol_bind_global_function(name, length, cell)` — a script's top-level function (D-406)
     bind_global_function: T,
+    /// `crisol_with_has(object, name, length) -> boolean` — a `with` body's identifier (D-405)
+    with_has: T,
 }
 
 /// Declares the object helpers as imports in `module`.
@@ -715,6 +720,8 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         global_store: declare(GLOBAL_STORE_SYMBOL, &global_store)?,
         bind_global_var: declare(BIND_GLOBAL_VAR_SYMBOL, &global_store)?,
         bind_global_function: declare(BIND_GLOBAL_FUNCTION_SYMBOL, &global_store)?,
+        // (object, name, length) -> boolean: the property load's shape.
+        with_has: declare(WITH_HAS_SYMBOL, &load)?,
         unary,
     })
 }
@@ -772,7 +779,8 @@ fn keys_of(function: &Function) -> Vec<String> {
                 | Op::GlobalLoad { name: key }
                 | Op::GlobalStore { name: key, .. }
                 | Op::BindGlobal { name: key, .. }
-                | Op::GlobalLoadOptional { name: key } => key.as_str(),
+                | Op::GlobalLoadOptional { name: key }
+                | Op::WithHas { name: key, .. } => key.as_str(),
                 Op::Const(Constant::String(text) | Constant::EscapedString(text)) => text.as_str(),
                 // A BigInt literal's digits are baked and interned exactly like a string's: the
                 // runtime takes a pointer and a length and parses them into a heap cell.
@@ -987,6 +995,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         GLOBAL_STORE_SYMBOL,
         BIND_GLOBAL_VAR_SYMBOL,
         BIND_GLOBAL_FUNCTION_SYMBOL,
+        WITH_HAS_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -1456,6 +1465,9 @@ impl Backend for Cranelift {
             bind_global_function: self
                 .module
                 .declare_func_in_func(self.objects.bind_global_function, &mut context.func),
+            with_has: self
+                .module
+                .declare_func_in_func(self.objects.with_has, &mut context.func),
             unary: self
                 .objects
                 .unary
@@ -2525,6 +2537,15 @@ impl Lowering<'_> {
                     .call(self.objects.global_load_optional, &[pointer, length]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::WithHas { object, name } => {
+                let object = self.value(*object);
+                let (pointer, length) = self.key_operands(name)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.with_has, &[object, pointer, length]);
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::CaughtValue => {
                 let call = self.builder.ins().call(self.objects.pending, &[]);
                 Some(self.builder.inst_results(call)[0])
@@ -3221,6 +3242,9 @@ impl Jit {
             bind_global_function: self
                 .module
                 .declare_func_in_func(self.objects.bind_global_function, &mut context.func),
+            with_has: self
+                .module
+                .declare_func_in_func(self.objects.with_has, &mut context.func),
             unary: self
                 .objects
                 .unary

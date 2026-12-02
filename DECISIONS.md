@@ -10367,3 +10367,43 @@ cell. A `var` naming an existing global takes its value. Gated on the program be
 all (`this`, `globalThis`, `eval`, `Function`, `$262`), so a program that cannot observe the difference keeps plain
 slots and pays nothing. `crisol_global_load` also answers properties the global object inherits and calls accessors
 rather than returning their pair.
+## D-405
+
+**Sloppy `with (obj) body` is lowered; the body's identifiers ask the object first.** Any program containing `with` was
+refused (`statement`), which failed every test262 case using it, including the nine `Proxy/has/*with*` ones.
+
+- **Model.** An object environment record per statement. The object is `ToObject`ed on entry (`UnaryOp::ToObject`,
+  `crisol_to_object`; `null`/`undefined` a `TypeError`) and kept in a hidden slot of the owning function (`" with0"`,
+  `" with1"`, …, unique per lowering). `HasBinding` is one new op, `Op::WithHas { object, name }` →
+  `crisol_with_has(object, name, length)`: `HasProperty` through `crisol_in` (so a proxy's `has` trap runs, and a revoked
+  proxy throws), then `object[@@unscopables]`, whose truthy `name` hides the binding. It can run user code, so it is in
+  `can_collect` and gets a safepoint, as `ToObject` does.
+- **Lowering.** `Lowering::with_scopes` is a stack of active statements. Every identifier site — reads, `=`, compound,
+  `++`/`--`, `&&=`/`||=`/`??=`, destructuring targets, a `var` initialiser or `for (var x in …)` step, `typeof x`,
+  `delete x`, and `x()`/`x?.()` — asks `with_reference(name)`, which resolves the reference **once**: each applicable
+  object innermost first, `WithHas` and a branch, leaving the object that has the name (or `undefined`) in a temporary.
+  The use then branches on it: `PropertyLoad`/`PropertyStore`/`Delete` on the object, or the ordinary binding path
+  (`identifier_value`, `assign_binding`, both factored out unchanged). The temporary is exactly the call's `this`. `x = v`
+  and `var x = v` resolve before the right side runs, as the specification orders it.
+- **Inner bindings bypass the object.** A name is inner to a `with` when a scope nested in the body owns it (a
+  parameter, local or `arguments` of a nested function — captures excluded), or when the owning function binds it now to
+  a slot it did not bind when the statement began (a block `let`/`const`/`class`/function in the body; `enter_lexical`
+  gives a shadowing declaration a fresh slot). An inner binding stops the walk, so no `with` further out is asked
+  either. A `var` is hoisted to the function before the statement, so it is outer and `with ({x: 1}) { var x = 2; }`
+  writes `obj.x`; `collect_var_names_of` now descends into a `with` body.
+- **Closures.** A function created in the body reaches the hidden slot by the ordinary capture machinery and emits the
+  same check for its free names, so it sees the object when it runs later. The slot is never shared (no source name
+  can spell it), so a closure copies the object at creation: each iteration of `for (…) with (objs[i]) fs.push(() => n)`
+  keeps its own.
+- **Cost.** With no `with` active, `with_reference` returns `None` after one empty-`Vec` check and emits nothing; the
+  refactored read/assign paths emit the same instructions, so the IR of `with`-free code is unchanged (the snapshot
+  corpus is untouched). Only an identifier that can resolve through a `with` pays: one `crisol_with_has` call per
+  applicable object, a branch, and a temporary.
+- **Approximations.** `GetBindingValue`/`SetMutableBinding` do not re-run `HasProperty` (a proxy's `has` trap runs once
+  per reference, not twice), so a property deleted between resolution and use is read as `undefined` and written by
+  `Set`, which matches sloppy semantics but not the strict `ReferenceError`. A destructuring or `for (… in/of …)` target
+  is resolved at its write, after the value. Not routed through the object: a tagged template's tag (read through it,
+  but called with `this` undefined), a callee named `eval`/`Function` that the build precompiles (D-383), and code a
+  direct `eval` in the body compiles. `with` in strict code is refused at build (a note) rather than reported as a
+  `SyntaxError`, since the parser leaves that early error to semantic analysis.
+
