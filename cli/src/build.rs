@@ -153,10 +153,49 @@ pub fn build_modules(entry: &Path, output: &Path, runtime: &Path) -> Result<(), 
 /// `evalScript` (`$262.createRealm().evalScript(…)`, D-400), which is that realm's `eval`.
 /// Reading the IR rather than the text means a local binding that shadows either name is
 /// correctly not counted.
-/// Indirect routes (`(function () {}).constructor`, a computed key) are invisible here, which is
-/// what `--dynamic-code` is for.
+/// A `constructor` read off a generator or async function counts too (D-401). Other indirect routes
+/// (`(function () {}).constructor`, a computed key) are invisible here, which is what
+/// `--dynamic-code` is for.
 #[must_use]
 pub fn needs_dynamic_code(lowered: &crisol_frontend::Lowered) -> bool {
+    reaches_a_function_kind_constructor(lowered) || reads_dynamic_globals(lowered)
+}
+
+/// Whether the program reads `constructor` off a generator or async function, or off what a call
+/// given one answered — `(function* () {}).constructor` and
+/// `Object.getPrototypeOf(async function () {}).constructor` are `%GeneratorFunction%` and its
+/// siblings, which compile source text exactly as `Function` does (D-401). Only that shape counts:
+/// a `constructor` read anywhere else links nothing.
+fn reaches_a_function_kind_constructor(lowered: &crisol_frontend::Lowered) -> bool {
+    use crisol_ir::Op;
+    lowered.functions.iter().any(|function| {
+        let instructions = || function.blocks.iter().flat_map(|block| &block.instructions);
+        let mut kinded = std::collections::HashSet::new();
+        for instruction in instructions() {
+            if let Op::FunctionKind { closure, .. } = &instruction.op {
+                kinded.insert(*closure);
+            }
+        }
+        if kinded.is_empty() {
+            return false;
+        }
+        for instruction in instructions() {
+            if let Op::Call { args, .. } = &instruction.op
+                && args.iter().any(|arg| kinded.contains(arg))
+                && let Some(result) = instruction.result
+            {
+                kinded.insert(result);
+            }
+        }
+        instructions().any(|instruction| {
+            matches!(&instruction.op, Op::PropertyLoad { object, key }
+                if key.as_str() == "constructor" && kinded.contains(object))
+        })
+    })
+}
+
+/// Whether the program can hand source text to the global `eval`/`Function` (D-382/D-383).
+fn reads_dynamic_globals(lowered: &crisol_frontend::Lowered) -> bool {
     use crisol_ir::{BinaryOp, Op};
     let dynamic = |name: &str| matches!(name, "eval" | "Function" | "evalScript");
     lowered.functions.iter().any(|function| {
