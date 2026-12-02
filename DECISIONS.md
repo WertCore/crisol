@@ -10565,3 +10565,47 @@ outright and a module body that awaited was refused at its `await`.
   are evaluated as a DFS without the specification's strongly-connected-component bookkeeping; the
   number of microtask ticks an `import()` or a top-level `await` takes is not the specification's;
   `import()` inside source handed to `eval` at run time is still refused; JSON modules are not supported.
+## D-415
+
+**Typed arrays follow their constructor protocol; `SharedArrayBuffer`, `Atomics` and `Uint8Array` base64/hex
+exist.** Status: Accepted.
+
+- **Construction.** The eleven constructors, `ArrayBuffer` and `DataView` throw without `new`, and initialise the
+  receiver `new` allocated from `new.target.prototype` in place (the D-372 `constructed_receiver` pattern), so a
+  subclass instance is a real view and `Reflect.construct(Int8Array, [], F)` takes `F.prototype`. A typed array's
+  first argument is dispatched as the specification does: typed array (byte copy when the kinds match, `TypeError` on
+  a BigInt/Number mix), `ArrayBuffer` or `SharedArrayBuffer`, an iterable through `GetMethod(@@iterator)` (an array
+  with the intrinsic `values` and `next` is copied directly, after `IteratorToList`, without an iterator), an
+  array-like, or a length.
+- **`%TypedArray%.from`/`of`** construct through `this` (`TypedArrayCreateFromConstructor`, validating the result
+  and its length), so `X.from([1]) instanceof X`; `from` accepts array-likes. `map`, `filter`, `slice` and
+  `subarray` go through `TypedArraySpeciesCreate`; an intrinsic species (any kind) is built directly, with no
+  `Construct`, which nothing can observe. The kind is recognised from the built-in index in the function's
+  internal slot, not from a stamped property, so the old `__taCtorKind` stamp is gone.
+- **Own methods instead of `Array.prototype` aliases.** `at`, `copyWithin`, `entries`, `every`, `fill`, `find*`,
+  `forEach`, `includes`, `indexOf`, `join`, `keys`, `lastIndexOf`, `reduce*`, `reverse`, `some`,
+  `toLocaleString` and `values` are typed-array natives (new `TYPED_NATIVES` entries from `TA_AT`), which validate
+  the receiver, read the live length and treat a detached or shrunk buffer as the algorithms say. `toString` stays
+  the very `Array.prototype.toString`, as specified. The getters get `get <name>` names and length 0.
+- **Integer-indexed exotic behaviour** extends from digit-leading keys to every canonical numeric string (`-0`,
+  `1.5`, `-1`, `Infinity`): `[[Get]]` answers `undefined` without the prototype, `[[Set]]` coerces then drops,
+  `[[HasProperty]]`/`[[Delete]]`/`[[GetOwnProperty]]` answer from the live length, and `"01"` is an ordinary key.
+  Own keys list the indices, and the view/buffer bookkeeping slots join `INTERNAL_PROPERTIES`.
+- **`SharedArrayBuffer`** is the same byte store under its own brand (`ArrayBuffer.prototype` rejects it and the
+  other way about), growable via `maxByteLength`, never detached, only grown; `slice` and `ArrayBuffer.prototype.slice`
+  use `SpeciesConstructor`. Its prototype is a realm cell (43 now).
+- **`Atomics`** — one agent per process, so plain reads and writes are sequentially consistent. The
+  read-modify-write ops work on the element's raw bits (BigInt kinds included); `[[CanBlock]]` is true, so `wait`
+  sleeps out a finite timeout ("timed-out") or never returns, since nothing can notify it; `waitAsync` keeps a
+  rooted waiter list that `notify` settles with `"ok"` and that the end-of-program microtask drain times out (it
+  sleeps until the next deadline once the queue is empty). Tests that need `$262.agent` (other agents) remain
+  out of reach, as do the `CanBlockIsFalse` ones.
+- **`Uint8Array.fromBase64`/`fromHex` and `toBase64`/`toHex`/`setFromBase64`/`setFromHex`** follow
+  `FromBase64`/`FromHex`, including the partial write before a `SyntaxError`.
+
+New code lives in `runtime/abi/src/typed.rs`, `atomics.rs` and `base64.rs`, child modules of the crate root. Small
+shared fixes: `ToBigInt` propagates a throwing `ToPrimitive` instead of replacing it with a `TypeError`, `ToIndex`
+rejects a BigInt, a Number typed array's element store uses `ToNumber` (a BigInt is a `TypeError`), and
+`%TypedArray%` answers `IsConstructor`. Not done: `Float16Array`/`getFloat16`, immutable `ArrayBuffer`s, the
+`[[Set]]` receiver cases with a typed array on a prototype chain, and argument-before-`new.target.prototype`
+ordering (crisol reads the prototype when it allocates the receiver).

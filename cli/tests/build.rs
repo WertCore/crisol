@@ -18175,6 +18175,52 @@ fn with_statement_resolves_names_on_its_object() {
     );
 }
 
+/// **Typed arrays construct through `new.target` and their species, `SharedArrayBuffer` and
+/// `Atomics` exist, and `Uint8Array` speaks base64 and hex** (D-415).
+#[test]
+fn typed_arrays_follow_their_constructor_protocol() {
+    check(
+        "typed-subclass-from-of",
+        "class X extends Int8Array {} \
+         var a = X.from([1, 2]); var b = X.of(3); var c = new X(2); \
+         var d = a.map(function (v) { return v * 2; }); \
+         return (a instanceof X) + \",\" + (b instanceof X) + \",\" + (c instanceof X) + \",\" + \
+         (d instanceof X) + \",\" + d.join(\"-\");",
+        "true,true,true,true,2-4",
+    );
+    check(
+        "typed-call-without-new",
+        "try { Float64Array(1); return \"no\"; } catch (e) { return e.constructor.name; }",
+        "TypeError",
+    );
+    check(
+        "typed-own-methods",
+        "var a = new BigInt64Array([1n, 2n, 3n]); \
+         return a.includes(2n) + \",\" + a.indexOf(3n) + \",\" + \
+         Reflect.ownKeys(a).join(\"\") + \",\" + a.fill(7n, 1).join(\"\") + \",\" + \
+         (Int8Array.prototype.every === Array.prototype.every) + \",\" + \
+         (Int8Array.prototype.toString === Array.prototype.toString);",
+        "true,2,012,177,false,true",
+    );
+    check(
+        "typed-shared-atomics",
+        "var sab = new SharedArrayBuffer(8, { maxByteLength: 16 }); var i = new Int32Array(sab); \
+         Atomics.add(i, 0, 5); var old = Atomics.compareExchange(i, 0, 5, 9); sab.grow(16); \
+         return old + \",\" + Atomics.load(i, 0) + \",\" + i.length + \",\" + \
+         Atomics.wait(i, 0, 1, 0) + \",\" + Atomics.notify(i, 0) + \",\" + \
+         Object.prototype.toString.call(sab);",
+        "5,9,4,not-equal,0,[object SharedArrayBuffer]",
+    );
+    check(
+        "typed-base64-hex",
+        "var a = Uint8Array.fromBase64(\"SGk=\"); var b = new Uint8Array(4); \
+         var r = b.setFromHex(\"cafe\"); \
+         return a.join(\",\") + \" \" + a.toBase64() + \" \" + a.toHex() + \" \" + \
+         r.read + \"/\" + r.written + \" \" + b.toBase64({ omitPadding: true });",
+        "72,105 SGk= 4869 4/2 yv4AAA",
+    );
+}
+
 /// **Every acceptance case has its own name.** The name is the scratch directory under the temp
 /// dir, and the cases run in parallel: two sharing one deleted each other's half-linked binary, which
 /// surfaced as an intermittent `ld: cannot open output file` on CI.

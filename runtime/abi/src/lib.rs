@@ -88,6 +88,13 @@ pub mod jit {
     }
 }
 
+mod atomics;
+mod base64;
+mod typed;
+use atomics::*;
+use base64::*;
+use typed::*;
+
 /// Every symbol this crate provides to generated code.
 ///
 /// The backend declares imports by name and this crate defines them by name, and **nothing
@@ -1231,6 +1238,8 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         // Every other realm's, which live only in their records while another is current.
         other_realm_roots(&mut roots);
         roots.extend(pending_root());
+        // The `Atomics.waitAsync` waiter lists (D-415).
+        waiter_roots(&mut roots);
         // The microtask queue. It is data rather than closures precisely so this walk is
         // possible — a queue of `Box<dyn FnOnce>` hides its captures from the collector, and
         // a settled value reachable only from one would be freed under it. Everything *else*
@@ -1376,6 +1385,9 @@ thread_local! {
     /// The prototype every `DataView` inherits from.
     static DATA_VIEW_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
+    /// The prototype every `SharedArrayBuffer` inherits from (D-415).
+    static SHARED_ARRAY_BUFFER_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
     /// `%GeneratorPrototype%` — where a generator's `next`/`return`/`throw`/`[Symbol.iterator]`
     /// live.
     static GENERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
@@ -1464,7 +1476,7 @@ type IntrinsicCell = std::thread::LocalKey<std::cell::Cell<Option<GcRef>>>;
 /// **The one list of what a realm is.** The collector roots each of these, and a realm's record
 /// is exactly their values: adding an intrinsic means adding it here, or a second realm would
 /// share it with the first and the collector would not see it.
-static REALM_CELLS: [&IntrinsicCell; 42] = [
+static REALM_CELLS: [&IntrinsicCell; 43] = [
     &ARRAY_PROTOTYPE,
     &GLOBALS,
     &FUNCTION_PROTOTYPE,
@@ -1507,13 +1519,14 @@ static REALM_CELLS: [&IntrinsicCell; 42] = [
     &ASYNC_FUNCTION_PROTOTYPE,
     &ASYNC_GENERATOR_FUNCTION_PROTOTYPE,
     &STRING_ITERATOR_PROTOTYPE,
+    &SHARED_ARRAY_BUFFER_PROTOTYPE,
 ];
 
 /// The values of every intrinsic cell at one moment — what one realm's intrinsics are (D-400).
 #[derive(Clone, Copy)]
 struct RealmRecord {
     /// [`REALM_CELLS`], in order.
-    cells: [Option<GcRef>; 42],
+    cells: [Option<GcRef>; 43],
     /// [`TYPED_ARRAY_PROTOTYPES`], in [`ELEMENT_KINDS`] order.
     typed: [Option<GcRef>; 11],
 }
@@ -1521,7 +1534,7 @@ struct RealmRecord {
 impl RealmRecord {
     /// A realm with nothing built yet.
     const EMPTY: Self = Self {
-        cells: [None; 42],
+        cells: [None; 43],
         typed: [None; 11],
     };
 
@@ -3022,6 +3035,7 @@ const GLOBAL_NATIVES: &[(&str, Native)] = &[
     ("encodeURIComponent", global_encode_uri_component),
     ("decodeURI", global_decode_uri),
     ("decodeURIComponent", global_decode_uri_component),
+    ("SharedArrayBuffer", make_shared_array_buffer),
 ];
 
 /// The eleven typed-array constructor names, in [`ELEMENT_KINDS`] order.
@@ -3092,6 +3106,42 @@ const TYPED_NATIVES: &[Native] = &[
     array_buffer_resize,                   // AB_RESIZE
     array_buffer_transfer,                 // AB_TRANSFER
     array_buffer_transfer_to_fixed_length, // AB_TRANSFER_TO_FIXED_LENGTH
+    // The `%TypedArray%.prototype` methods that were `Array.prototype`'s aliases (D-415), from
+    // `TA_AT` on, in `TYPED_PROTOTYPE_METHODS` order.
+    typed_array_at,
+    typed_array_copy_within,
+    typed_array_entries,
+    typed_array_every,
+    typed_array_fill,
+    typed_array_find,
+    typed_array_find_index,
+    typed_array_find_last,
+    typed_array_find_last_index,
+    typed_array_for_each,
+    typed_array_includes,
+    typed_array_index_of,
+    typed_array_join,
+    typed_array_keys,
+    typed_array_last_index_of,
+    typed_array_reduce,
+    typed_array_reduce_right,
+    typed_array_reverse,
+    typed_array_some,
+    typed_array_to_locale_string,
+    typed_array_values,
+    // `SharedArrayBuffer` (D-415), from `SAB_BYTE_LENGTH` on.
+    shared_array_buffer_byte_length,
+    shared_array_buffer_growable,
+    shared_array_buffer_max_byte_length,
+    shared_array_buffer_grow,
+    shared_array_buffer_slice,
+    // `Uint8Array`'s base64/hex members (D-415), from `U8_FROM_BASE64` on.
+    uint8_from_base64,
+    uint8_from_hex,
+    uint8_to_base64,
+    uint8_to_hex,
+    uint8_set_from_base64,
+    uint8_set_from_hex,
 ];
 
 /// Indices into [`TYPED_NATIVES`].
@@ -3137,6 +3187,46 @@ const AB_DETACHED: usize = 44;
 const AB_RESIZE: usize = 45;
 const AB_TRANSFER: usize = 46;
 const AB_TRANSFER_TO_FIXED_LENGTH: usize = 47;
+/// Where the former `Array.prototype` aliases begin (D-415), one entry per
+/// [`TYPED_PROTOTYPE_METHODS`] name in order.
+const TA_AT: usize = 48;
+/// The `%TypedArray%.prototype` methods installed from [`TA_AT`] on, in table order.
+const TYPED_PROTOTYPE_METHODS: [&str; 21] = [
+    "at",
+    "copyWithin",
+    "entries",
+    "every",
+    "fill",
+    "find",
+    "findIndex",
+    "findLast",
+    "findLastIndex",
+    "forEach",
+    "includes",
+    "indexOf",
+    "join",
+    "keys",
+    "lastIndexOf",
+    "reduce",
+    "reduceRight",
+    "reverse",
+    "some",
+    "toLocaleString",
+    "values",
+];
+/// `SharedArrayBuffer.prototype`'s members (D-415).
+const SAB_BYTE_LENGTH: usize = TA_AT + TYPED_PROTOTYPE_METHODS.len();
+const SAB_GROWABLE: usize = SAB_BYTE_LENGTH + 1;
+const SAB_MAX_BYTE_LENGTH: usize = SAB_BYTE_LENGTH + 2;
+const SAB_GROW: usize = SAB_BYTE_LENGTH + 3;
+const SAB_SLICE: usize = SAB_BYTE_LENGTH + 4;
+/// `Uint8Array.fromBase64`/`fromHex` and the four `Uint8Array.prototype` base64/hex methods.
+const U8_FROM_BASE64: usize = SAB_BYTE_LENGTH + 5;
+const U8_FROM_HEX: usize = U8_FROM_BASE64 + 1;
+const U8_TO_BASE64: usize = U8_FROM_BASE64 + 2;
+const U8_TO_HEX: usize = U8_FROM_BASE64 + 3;
+const U8_SET_FROM_BASE64: usize = U8_FROM_BASE64 + 4;
+const U8_SET_FROM_HEX: usize = U8_FROM_BASE64 + 5;
 
 /// The eight kinds a `DataView` reads and writes, in the order [`DV_GET_BASE`]/[`DV_SET_BASE`]
 /// lay them out — `Uint8Clamped` is absent, so this is not [`ELEMENT_KINDS`].
@@ -5243,10 +5333,6 @@ const TA_OFFSET: &str = "__taOffset";
 const TA_LENGTH: &str = "__taLength";
 /// A typed array's element kind, as the tag [`ElementKind::tag`] gives.
 const TA_KIND: &str = "__taKind";
-/// The element kind stamped on each per-kind *constructor*, so `%TypedArray%.of`/`from` — one
-/// shared native reached through `Int8Array.of`, `Float64Array.from`, … — can tell which kind of
-/// array to build from the receiver they were called on.
-const TA_CTOR_KIND: &str = "__taCtorKind";
 /// The [`TA_LENGTH`] (and `DataView` [`DV_LENGTH`]) a *length-tracking* view stores in place of a
 /// count: one built over a resizable buffer without an explicit length, whose length follows the
 /// buffer's as it grows and shrinks. Negative so no real count can be mistaken for it, and so the
@@ -5622,16 +5708,15 @@ fn typed_array_tracks_length(object: u64) -> bool {
     property_number(object, TA_LENGTH).is_some_and(|stored| stored < 0.0)
 }
 
-/// The element kind a typed-array constructor builds, read from the [`TA_CTOR_KIND`] stamp — the
-/// receiver of `%TypedArray%.of`/`from`. `None` for any other object, which is the `TypeError`
-/// those two answer when called on a receiver that is not one of the constructors.
-fn typed_ctor_kind(constructor: u64) -> Option<ElementKind> {
-    ElementKind::from_tag(count_of(property_number(constructor, TA_CTOR_KIND)?))
-}
-
 /// `ToIndex(value)` — a non-negative integer no larger than `2**53 - 1`, or the `RangeError` it
 /// is not one.
 fn to_index(value: u64) -> Result<usize, u64> {
+    if Value::from_bits(value).is_bigint() {
+        return Err(raise(
+            "a BigInt cannot be converted to a number",
+            "TypeError",
+        ));
+    }
     let number = coerce_number(value)?;
     let integer = if number.is_nan() { 0.0 } else { number.trunc() };
     if integer < 0.0 || integer > crisol_builtins::MAX_SAFE_INTEGER {
@@ -5670,8 +5755,9 @@ fn typed_array_element_store(object: u64, index: usize, value: u64) -> Option<u6
         return typed_array_element_store_bigint(object, index, value);
     }
     // **The coercion happens even when the index is out of range**, because it can run a
-    // `valueOf` the specification observes, and the store is skipped only afterwards.
-    let number = match coerce_number(value) {
+    // `valueOf` the specification observes, and the store is skipped only afterwards. `ToNumber`,
+    // so a BigInt is a `TypeError` here.
+    let number = match coerce_number_strict(value) {
         Ok(number) => number,
         Err(thrown) => return Some(thrown),
     };
@@ -5756,13 +5842,21 @@ fn checked_byte_length(count: usize, per: usize) -> Result<usize, u64> {
 }
 
 fn new_array_buffer(length: usize) -> u64 {
-    let object = crisol_create_object();
+    new_array_buffer_into(None, length)
+}
+
+/// [`new_array_buffer`], onto `target` when given, which keeps the prototype `new.target` gave it.
+fn new_array_buffer_into(target: Option<u64>, length: usize) -> u64 {
+    let object = target.unwrap_or_else(|| crisol_create_object());
+    let fresh = target.is_none();
     with_rooted(&[object], || {
         if let Some(handle) = handle_of(object) {
             with_runtime(|runtime| {
                 runtime.heap.attach_bytes(handle, length);
                 runtime.define_hidden(handle, ARRAY_BUFFER_BRAND, Value::TRUE);
-                if let Some(prototype) = ARRAY_BUFFER_PROTOTYPE.with(std::cell::Cell::get) {
+                if (fresh || runtime.heap.prototype_of(handle).is_none())
+                    && let Some(prototype) = ARRAY_BUFFER_PROTOTYPE.with(std::cell::Cell::get)
+                {
                     runtime.heap.set_prototype(handle, Some(prototype));
                 }
             });
@@ -5775,6 +5869,16 @@ fn new_array_buffer(length: usize) -> u64 {
 /// `None`, a resizable one otherwise — or the `RangeError` for a length past the maximum or a
 /// size crisol will not reserve.
 fn allocate_array_buffer(length: usize, max: Option<usize>) -> Result<u64, u64> {
+    allocate_array_buffer_into(None, length, max)
+}
+
+/// [`allocate_array_buffer`], initialising `target` — the receiver `new` allocated from
+/// `new.target.prototype`, rooted by the caller — in place when given (D-415).
+fn allocate_array_buffer_into(
+    target: Option<u64>,
+    length: usize,
+    max: Option<usize>,
+) -> Result<u64, u64> {
     if let Some(max) = max {
         if length > max {
             return Err(raise(
@@ -5785,7 +5889,7 @@ fn allocate_array_buffer(length: usize, max: Option<usize>) -> Result<u64, u64> 
         checked_byte_length(max, 1)?;
     }
     let length = checked_byte_length(length, 1)?;
-    let buffer = new_array_buffer(length);
+    let buffer = new_array_buffer_into(target, length);
     if let Some(max) = max
         && let Some(handle) = handle_of(buffer)
     {
@@ -5819,16 +5923,19 @@ fn max_byte_length_option(options: u64) -> Result<Option<usize>, u64> {
 /// `new ArrayBuffer(length, options)` — resizable when `options.maxByteLength` is given.
 extern "C" fn make_array_buffer(
     _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
+    this_value: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    if Value::from_bits(new_target).is_undefined() {
+        return raise("Constructor ArrayBuffer requires 'new'", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let options = unsafe { argument(argc, argv, 1) };
     // `options` arrived in `argv`, which the collector does not scan, and the length's
     // coercion can run a `valueOf` that allocates.
-    with_rooted(&[options], || {
+    with_rooted(&[options, this_value], || {
         // SAFETY: as above.
         let length = match to_index(unsafe { argument(argc, argv, 0) }) {
             Ok(length) => length,
@@ -5838,7 +5945,8 @@ extern "C" fn make_array_buffer(
             Ok(max) => max,
             Err(thrown) => return thrown,
         };
-        match allocate_array_buffer(length, max) {
+        let target = constructed_receiver(this_value, new_target, ARRAY_BUFFER_BRAND);
+        match allocate_array_buffer_into(target, length, max) {
             Ok(buffer) => buffer,
             Err(thrown) => thrown,
         }
@@ -6124,8 +6232,14 @@ extern "C" fn array_buffer_slice(
         Err(thrown) => return thrown,
     };
     let count = end.saturating_sub(start);
-    // **The coercions above can detach or shrink a resizable buffer**: re-check, and copy only
-    // the bytes still there.
+    let fresh = match with_rooted(&[this_value], || {
+        buffer_species_create(this_value, false, count)
+    }) {
+        Ok(fresh) => fresh,
+        Err(thrown) => return thrown,
+    };
+    // **The coercions and the species above can detach or shrink a resizable buffer**:
+    // re-check, and copy only the bytes still there.
     if is_detached(this_value) {
         return raise("the ArrayBuffer is detached", "TypeError");
     }
@@ -6133,7 +6247,6 @@ extern "C" fn array_buffer_slice(
     let copied = count.min(current.saturating_sub(start));
     let bytes =
         with_runtime(|runtime| runtime.heap.read_bytes(handle, start, copied)).unwrap_or_default();
-    let fresh = new_array_buffer(count);
     with_rooted(&[fresh], || {
         if let Some(into) = handle_of(fresh) {
             with_runtime(|runtime| runtime.heap.write_bytes(into, 0, &bytes));
@@ -6156,20 +6269,20 @@ fn typed_array_prototype(kind: ElementKind) -> Option<GcRef> {
     TYPED_ARRAY_PROTOTYPES.with(|protos| protos[kind.tag()].get())
 }
 
-/// Builds a typed array of `kind` viewing `length` elements of `buffer` from `offset`.
-fn make_typed_array(kind: ElementKind, buffer: u64, offset: usize, length: usize) -> u64 {
-    make_typed_array_stored(kind, buffer, offset, index_number(length))
-}
-
-/// Builds a length-tracking typed array of `kind` over the resizable `buffer` from `offset`.
-fn make_typed_array_tracking(kind: ElementKind, buffer: u64, offset: usize) -> u64 {
-    make_typed_array_stored(kind, buffer, offset, TA_TRACKING_LENGTH)
-}
-
-/// The body of [`make_typed_array`]/[`make_typed_array_tracking`]: `stored` is the
-/// [`TA_LENGTH`] to record, a count or [`TA_TRACKING_LENGTH`].
-fn make_typed_array_stored(kind: ElementKind, buffer: u64, offset: usize, stored: f64) -> u64 {
-    let object = crisol_create_object();
+/// Builds a typed array of `kind` viewing `buffer` from `offset`: `stored` is the [`TA_LENGTH`]
+/// to record, an element count or [`TA_TRACKING_LENGTH`]. With a `target` — the receiver
+/// `new` allocated from `new.target.prototype`, rooted by the caller — that object is initialised
+/// in place and keeps its prototype; it is given the kind's own only when `new.target.prototype`
+/// was not an object (D-415).
+fn make_typed_array_into(
+    target: Option<u64>,
+    kind: ElementKind,
+    buffer: u64,
+    offset: usize,
+    stored: f64,
+) -> u64 {
+    let object = target.unwrap_or_else(|| crisol_create_object());
+    let fresh = target.is_none();
     with_rooted(&[object, buffer], || {
         if let Some(handle) = handle_of(object) {
             with_runtime(|runtime| {
@@ -6178,7 +6291,9 @@ fn make_typed_array_stored(kind: ElementKind, buffer: u64, offset: usize, stored
                 runtime.define_hidden(handle, TA_OFFSET, Value::number(index_number(offset)));
                 runtime.define_hidden(handle, TA_LENGTH, Value::number(stored));
                 runtime.define_hidden(handle, TA_KIND, Value::number(index_number(kind.tag())));
-                if let Some(prototype) = typed_array_prototype(kind) {
+                if (fresh || runtime.heap.prototype_of(handle).is_none())
+                    && let Some(prototype) = typed_array_prototype(kind)
+                {
                     runtime.heap.set_prototype(handle, Some(prototype));
                 }
             });
@@ -6190,19 +6305,30 @@ fn make_typed_array_stored(kind: ElementKind, buffer: u64, offset: usize, stored
 /// `new TA(length)` — a fresh buffer sized to hold `length` elements, or the `RangeError` for a
 /// length too large to allocate.
 fn typed_array_over_new_buffer(kind: ElementKind, length: usize) -> Result<u64, u64> {
+    typed_array_over_new_buffer_into(None, kind, length)
+}
+
+/// [`typed_array_over_new_buffer`], initialising `target` in place when given.
+fn typed_array_over_new_buffer_into(
+    target: Option<u64>,
+    kind: ElementKind,
+    length: usize,
+) -> Result<u64, u64> {
     let bytes = checked_byte_length(length, kind.bytes())?;
     let buffer = new_array_buffer(bytes);
     Ok(with_rooted(&[buffer], || {
-        make_typed_array(kind, buffer, 0, length)
+        make_typed_array_into(target, kind, buffer, 0, index_number(length))
     }))
 }
 
-/// `new TA(buffer, byteOffset, length)` — a view over an existing buffer.
+/// `new TA(buffer, byteOffset, length)` — a view over an existing `ArrayBuffer` or
+/// `SharedArrayBuffer`, initialising `target` in place when given.
 ///
 /// # Safety
 ///
 /// `argv` must point to `argc` readable values.
-unsafe fn typed_array_over_buffer(
+unsafe fn typed_array_over_buffer_into(
+    target: Option<u64>,
     kind: ElementKind,
     buffer: u64,
     argc: u64,
@@ -6239,7 +6365,7 @@ unsafe fn typed_array_over_buffer(
             if byte_offset > total {
                 return raise("offset is outside the buffer", "RangeError");
             }
-            make_typed_array_tracking(kind, buffer, byte_offset)
+            make_typed_array_into(target, kind, buffer, byte_offset, TA_TRACKING_LENGTH)
         }
         None => {
             if !total.is_multiple_of(per) {
@@ -6248,7 +6374,8 @@ unsafe fn typed_array_over_buffer(
             if byte_offset > total {
                 return raise("offset is outside the buffer", "RangeError");
             }
-            make_typed_array(kind, buffer, byte_offset, (total - byte_offset) / per)
+            let length = (total - byte_offset) / per;
+            make_typed_array_into(target, kind, buffer, byte_offset, index_number(length))
         }
         Some(length) => {
             let fits = length
@@ -6258,19 +6385,19 @@ unsafe fn typed_array_over_buffer(
             if !fits {
                 return raise("length is outside the buffer", "RangeError");
             }
-            make_typed_array(kind, buffer, byte_offset, length)
+            make_typed_array_into(target, kind, buffer, byte_offset, index_number(length))
         }
     }
 }
 
-/// `new TA(source)` where `source` is a typed array or an array-like — copy its elements, coerced
-/// to this kind, into a fresh buffer.
-fn typed_array_from_elements(kind: ElementKind, source: u64) -> u64 {
+/// `InitializeTypedArrayFromArrayLike`/`FromList`: copy `source`'s elements, coerced to this
+/// kind, into a fresh buffer, initialising `target` in place when given.
+fn typed_array_from_elements_into(target: Option<u64>, kind: ElementKind, source: u64) -> u64 {
     let length = match walk_length(source) {
         Ok(length) => length,
         Err(thrown) => return thrown,
     };
-    let result = match typed_array_over_new_buffer(kind, length) {
+    let result = match typed_array_over_new_buffer_into(target, kind, length) {
         Ok(result) => result,
         Err(thrown) => return thrown,
     };
@@ -6286,40 +6413,6 @@ fn typed_array_from_elements(kind: ElementKind, source: u64) -> u64 {
         }
         result
     })
-}
-
-/// The shared body behind every `new Int8Array(...)` and its siblings.
-///
-/// # Safety
-///
-/// `argv` must point to `argc` readable values.
-unsafe fn new_typed_array(kind: ElementKind, argc: u64, argv: *const u64) -> u64 {
-    // SAFETY: the caller promises `argc` readable values at `argv`.
-    let arg0 = unsafe { argument(argc, argv, 0) };
-    // **Only a true object is a buffer or a source.** A string or a number is a length, even
-    // though a string is a heap cell here — `new Int8Array("5")` is five elements long.
-    if matches!(Value::from_bits(arg0).kind(), crisol_value::Kind::Object) {
-        // **`arg0` is rooted across the allocations below.** It arrived in `argv`, which the
-        // collector does not scan (D-208), so a source array or buffer is otherwise freed the
-        // moment the fresh buffer's allocation collects under stress — and the copy then reads a
-        // reclaimed cell back as zeroes.
-        return with_rooted(&[arg0], || {
-            if is_array_buffer(arg0) {
-                // SAFETY: as above.
-                unsafe { typed_array_over_buffer(kind, arg0, argc, argv) }
-            } else {
-                typed_array_from_elements(kind, arg0)
-            }
-        });
-    }
-    let length = match to_index(arg0) {
-        Ok(length) => length,
-        Err(thrown) => return thrown,
-    };
-    match typed_array_over_new_buffer(kind, length) {
-        Ok(result) => result,
-        Err(thrown) => thrown,
-    }
 }
 
 /// `get %TypedArray%.prototype.length`.
@@ -6401,224 +6494,6 @@ extern "C" fn typed_array_tag_getter(
         Some((_, _, _, kind)) => new_string(kind.ctor_name()),
         None => Value::UNDEFINED.to_bits(),
     }
-}
-
-/// `%TypedArray%.prototype.set(source, offset)` — copy `source`'s elements in at `offset`.
-extern "C" fn typed_array_set(
-    _closure: u64,
-    this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    let (_, _, length, _) = match validate_typed_array(this_value) {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let offset = match to_index(unsafe { argument(argc, argv, 1) }) {
-        Ok(offset) => offset,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: as above.
-    let source = unsafe { argument(argc, argv, 0) };
-    let source_length = match walk_length(source) {
-        Ok(source_length) => source_length,
-        Err(thrown) => return thrown,
-    };
-    if offset + source_length > length {
-        return raise("source is too large", "RangeError");
-    }
-    with_rooted(&[this_value, source], || {
-        for index in 0..source_length {
-            let element = match indexed_get_checked(source, index) {
-                Ok(element) => element,
-                Err(thrown) => return thrown,
-            };
-            if let Some(thrown) = typed_array_element_store(this_value, offset + index, element) {
-                return thrown;
-            }
-        }
-        Value::UNDEFINED.to_bits()
-    })
-}
-
-/// `%TypedArray%.prototype.subarray(start, end)` — a view over the same buffer.
-extern "C" fn typed_array_subarray(
-    _closure: u64,
-    this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    let Some((buffer, byte_offset, length, kind)) = typed_array_parts(this_value) else {
-        return raise("this is not a typed array", "TypeError");
-    };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let start = match relative_index(unsafe { argument(argc, argv, 0) }, length, 0) {
-        Ok(start) => start,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: as above.
-    let end_arg = unsafe { argument(argc, argv, 1) };
-    // **A length-tracking source with no `end` gives a length-tracking result**, which follows
-    // the buffer as it resizes rather than freezing today's length.
-    if typed_array_tracks_length(this_value) && Value::from_bits(end_arg).is_undefined() {
-        return with_rooted(&[buffer], || {
-            make_typed_array_tracking(kind, buffer, byte_offset + start * kind.bytes())
-        });
-    }
-    let end = match relative_index(end_arg, length, length) {
-        Ok(end) => end,
-        Err(thrown) => return thrown,
-    };
-    let count = end.saturating_sub(start);
-    with_rooted(&[buffer], || {
-        make_typed_array(kind, buffer, byte_offset + start * kind.bytes(), count)
-    })
-}
-
-/// `%TypedArray%.prototype.slice(start, end)` — a fresh typed array with copied elements.
-extern "C" fn typed_array_slice(
-    _closure: u64,
-    this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    let (_, _, length, kind) = match validate_typed_array(this_value) {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let start = match relative_index(unsafe { argument(argc, argv, 0) }, length, 0) {
-        Ok(start) => start,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: as above.
-    let end = match relative_index(unsafe { argument(argc, argv, 1) }, length, length) {
-        Ok(end) => end,
-        Err(thrown) => return thrown,
-    };
-    let count = end.saturating_sub(start);
-    let result = match typed_array_over_new_buffer(kind, count) {
-        Ok(result) => result,
-        Err(thrown) => return thrown,
-    };
-    with_rooted(&[result, this_value], || {
-        for index in 0..count {
-            let element = typed_array_element_load(this_value, start + index);
-            typed_array_element_store(result, index, element);
-        }
-    });
-    result
-}
-
-/// `%TypedArray%.prototype.map` — a new typed array of the same kind, each element mapped and
-/// coerced back to the element type. Distinct from the aliased `Array.prototype` methods (D-256):
-/// those read and write through the integer indices a typed array already answers, but one that
-/// *builds* a result must build a typed array, not a plain one.
-extern "C" fn typed_array_map(
-    _closure: u64,
-    this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    let (_, _, length, kind) = match validate_typed_array(this_value) {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let callback = unsafe { argument(argc, argv, 0) };
-    if !is_callable(callback) {
-        return raise("a callback must be a function", "TypeError");
-    }
-    // SAFETY: as above.
-    let this_arg = unsafe { argument(argc, argv, 1) };
-    // The callback is rooted before the result is allocated, not after — the allocation is a
-    // collection point, and an argument passed to a native is not otherwise kept alive across one
-    // (D-255).
-    with_rooted(&[this_value, callback, this_arg], || {
-        let result = match typed_array_over_new_buffer(kind, length) {
-            Ok(result) => result,
-            Err(thrown) => return thrown,
-        };
-        let outcome = with_rooted(&[result], || {
-            for index in 0..length {
-                let element = typed_array_element_load(this_value, index);
-                let mapped = call_value(
-                    callback,
-                    this_arg,
-                    &[element, index_value(index), this_value],
-                );
-                if Value::from_bits(mapped).is_exception() {
-                    return Some(mapped);
-                }
-                if let Some(thrown) = typed_array_element_store(result, index, mapped) {
-                    return Some(thrown);
-                }
-            }
-            None
-        });
-        outcome.unwrap_or(result)
-    })
-}
-
-/// `%TypedArray%.prototype.filter` — a new typed array of the same kind holding the elements the
-/// callback keeps.
-extern "C" fn typed_array_filter(
-    _closure: u64,
-    this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    let (_, _, length, kind) = match validate_typed_array(this_value) {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let callback = unsafe { argument(argc, argv, 0) };
-    if !is_callable(callback) {
-        return raise("a callback must be a function", "TypeError");
-    }
-    // SAFETY: as above.
-    let this_arg = unsafe { argument(argc, argv, 1) };
-    let mut kept: Vec<u64> = Vec::new();
-    let outcome = with_rooted(&[this_value, callback, this_arg], || {
-        for index in 0..length {
-            let element = typed_array_element_load(this_value, index);
-            let keep = call_value(
-                callback,
-                this_arg,
-                &[element, index_value(index), this_value],
-            );
-            if Value::from_bits(keep).is_exception() {
-                return Some(keep);
-            }
-            if is_truthy(Value::from_bits(keep)) {
-                kept.push(element);
-            }
-        }
-        None
-    });
-    if let Some(thrown) = outcome {
-        return thrown;
-    }
-    // `kept` may hold BigInt references, which must survive the allocation below and the stores.
-    let result = match with_rooted(&kept, || typed_array_over_new_buffer(kind, kept.len())) {
-        Ok(result) => result,
-        Err(thrown) => return thrown,
-    };
-    with_rooted(&kept, || {
-        with_rooted(&[result], || {
-            for (index, element) in kept.iter().enumerate() {
-                typed_array_element_store(result, index, *element);
-            }
-        });
-    });
-    result
 }
 
 /// The order the default (`undefined` comparator) sort imposes on a non-BigInt typed array:
@@ -6809,302 +6684,34 @@ extern "C" fn typed_array_to_reversed(
     result
 }
 
-/// `%TypedArray%.prototype.with` — a copy with the element at `index` replaced by `value`.
-extern "C" fn typed_array_with(
-    _closure: u64,
-    this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    let (_, _, length, kind) = match validate_typed_array(this_value) {
-        Ok(parts) => parts,
-        Err(thrown) => return thrown,
-    };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let relative = unsafe { argument(argc, argv, 0) };
-    // SAFETY: as above.
-    let value = unsafe { argument(argc, argv, 1) };
-    // `ToIntegerOrInfinity(index)`, then map a negative index from the end.
-    let number = match coerce_number(relative) {
-        Ok(number) => number,
-        Err(thrown) => return thrown,
-    };
-    let integer = if number.is_nan() { 0.0 } else { number.trunc() };
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "a typed array's length is far below 2^53"
-    )]
-    let span = length as f64;
-    let resolved = if integer < 0.0 {
-        span + integer
-    } else {
-        integer
-    };
-    if resolved < 0.0 || resolved >= span {
-        return raise("invalid or out-of-range index", "RangeError");
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "checked into 0..length just above"
-    )]
-    let actual = resolved as usize;
-    // `value` is rooted before the copy is allocated (D-255): the allocation collects, and the
-    // replacement store happens afterwards.
-    with_rooted(&[this_value, value], || {
-        let result = match typed_array_over_new_buffer(kind, length) {
-            Ok(result) => result,
-            Err(thrown) => return thrown,
-        };
-        let outcome = with_rooted(&[result], || {
-            for index in 0..length {
-                let source = typed_array_element_load(this_value, index);
-                typed_array_element_store(result, index, source);
-            }
-            typed_array_element_store(result, actual, value)
-        });
-        match outcome {
-            Some(thrown) => thrown,
-            None => result,
+/// The eleven `new Int8Array(...)` bodies, stamped out by a macro: each names its kind and shares
+/// [`construct_typed_array`], which needs the receiver and `new.target` (D-415).
+macro_rules! typed_array_constructor {
+    ($name:ident, $kind:expr) => {
+        extern "C" fn $name(
+            _closure: u64,
+            this_value: u64,
+            new_target: u64,
+            argc: u64,
+            argv: *const u64,
+        ) -> u64 {
+            // SAFETY: the convention guarantees `argc` readable values at `argv`.
+            unsafe { construct_typed_array($kind, this_value, new_target, argc, argv) }
         }
-    })
-}
-
-/// `%TypedArray%.of(...items)` — a typed array of the receiver's kind holding the arguments,
-/// each coerced to the element type.
-extern "C" fn typed_array_of(
-    _closure: u64,
-    this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    let Some(kind) = typed_ctor_kind(this_value) else {
-        return raise(
-            "TypedArray.of requires a typed-array constructor as its receiver",
-            "TypeError",
-        );
     };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        let count = argc as usize;
-        let result = match typed_array_over_new_buffer(kind, count) {
-            Ok(result) => result,
-            Err(thrown) => return thrown,
-        };
-        let outcome = with_rooted(&[result], || {
-            for index in 0..count {
-                // SAFETY: as above.
-                let item = unsafe { argument(argc, argv, index) };
-                if let Some(thrown) = typed_array_element_store(result, index, item) {
-                    return Some(thrown);
-                }
-            }
-            None
-        });
-        outcome.unwrap_or(result)
-    })
 }
 
-/// `%TypedArray%.from(source, mapFn?, thisArg?)` — a typed array of the receiver's kind built from
-/// an array or any iterable, each element optionally passed through `mapFn` first.
-///
-/// **Array-like objects that are not iterable are not accepted** — the source is read as an array
-/// or drained through its iterator, which covers arrays, typed arrays, strings, sets, maps and
-/// generators. A plain `{length, 0, 1}` without a `Symbol.iterator` reaches the "not iterable"
-/// path rather than the array-like one (D-256), the one corner of `from` still owed.
-extern "C" fn typed_array_from(
-    _closure: u64,
-    this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    let Some(kind) = typed_ctor_kind(this_value) else {
-        return raise(
-            "TypedArray.from requires a typed-array constructor as its receiver",
-            "TypeError",
-        );
-    };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let source = unsafe { argument(argc, argv, 0) };
-    // SAFETY: as above.
-    let mapper = unsafe { argument(argc, argv, 1) };
-    // SAFETY: as above.
-    let this_arg = unsafe { argument(argc, argv, 2) };
-    // SAFETY: as above.
-    let live = unsafe { live_values(this_value, argc, argv) };
-    with_rooted(&live, || {
-        // An array is read directly; anything else is drained through its iterator, which answers
-        // an array (or the exception if it is not iterable). Collecting into a `Vec` roots nothing,
-        // so it happens before the result is allocated.
-        let taken = if elements_of(source).is_some() {
-            source
-        } else {
-            crisol_iterate(source)
-        };
-        if Value::from_bits(taken).is_exception() {
-            return taken;
-        }
-        with_rooted(&[taken], || {
-            let values: Vec<u64> = match elements_of(taken) {
-                Some((array, length)) => {
-                    (0..length).map(|index| element_at(array, index)).collect()
-                }
-                None => Vec::new(),
-            };
-            with_rooted(&values, || {
-                let result = match typed_array_over_new_buffer(kind, values.len()) {
-                    Ok(result) => result,
-                    Err(thrown) => return thrown,
-                };
-                let outcome = with_rooted(&[result], || {
-                    for (index, &element) in values.iter().enumerate() {
-                        let stored = if is_callable(mapper) {
-                            let mapped =
-                                call_value(mapper, this_arg, &[element, index_value(index)]);
-                            if Value::from_bits(mapped).is_exception() {
-                                return Some(mapped);
-                            }
-                            mapped
-                        } else {
-                            element
-                        };
-                        if let Some(thrown) = typed_array_element_store(result, index, stored) {
-                            return Some(thrown);
-                        }
-                    }
-                    None
-                });
-                outcome.unwrap_or(result)
-            })
-        })
-    })
-}
-
-/// The nine `new Int8Array(...)` bodies. Each names its kind and shares [`new_typed_array`].
-extern "C" fn make_int8_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    unsafe { new_typed_array(ElementKind::I8, argc, argv) }
-}
-
-extern "C" fn make_uint8_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: as above.
-    unsafe { new_typed_array(ElementKind::U8, argc, argv) }
-}
-
-extern "C" fn make_uint8_clamped_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: as above.
-    unsafe { new_typed_array(ElementKind::U8Clamped, argc, argv) }
-}
-
-extern "C" fn make_int16_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: as above.
-    unsafe { new_typed_array(ElementKind::I16, argc, argv) }
-}
-
-extern "C" fn make_uint16_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: as above.
-    unsafe { new_typed_array(ElementKind::U16, argc, argv) }
-}
-
-extern "C" fn make_int32_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: as above.
-    unsafe { new_typed_array(ElementKind::I32, argc, argv) }
-}
-
-extern "C" fn make_uint32_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: as above.
-    unsafe { new_typed_array(ElementKind::U32, argc, argv) }
-}
-
-extern "C" fn make_float32_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: as above.
-    unsafe { new_typed_array(ElementKind::F32, argc, argv) }
-}
-
-extern "C" fn make_float64_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: as above.
-    unsafe { new_typed_array(ElementKind::F64, argc, argv) }
-}
-
-extern "C" fn make_bigint64_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: as above.
-    unsafe { new_typed_array(ElementKind::I64, argc, argv) }
-}
-
-extern "C" fn make_biguint64_array(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: as above.
-    unsafe { new_typed_array(ElementKind::U64, argc, argv) }
-}
+typed_array_constructor!(make_int8_array, ElementKind::I8);
+typed_array_constructor!(make_uint8_array, ElementKind::U8);
+typed_array_constructor!(make_uint8_clamped_array, ElementKind::U8Clamped);
+typed_array_constructor!(make_int16_array, ElementKind::I16);
+typed_array_constructor!(make_uint16_array, ElementKind::U16);
+typed_array_constructor!(make_int32_array, ElementKind::I32);
+typed_array_constructor!(make_uint32_array, ElementKind::U32);
+typed_array_constructor!(make_float32_array, ElementKind::F32);
+typed_array_constructor!(make_float64_array, ElementKind::F64);
+typed_array_constructor!(make_bigint64_array, ElementKind::I64);
+typed_array_constructor!(make_biguint64_array, ElementKind::U64);
 
 // ============================== DataView ==============================
 //
@@ -7169,20 +6776,24 @@ fn data_view_parts(object: u64) -> Result<(u64, usize, usize), u64> {
 /// `new DataView(buffer, byteOffset, byteLength)`.
 extern "C" fn make_data_view(
     _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
+    this_value: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    if Value::from_bits(new_target).is_undefined() {
+        return raise("Constructor DataView requires 'new'", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let buffer = unsafe { argument(argc, argv, 0) };
-    if !is_array_buffer(buffer) {
+    if !is_buffer(buffer) {
         return raise(
             "first argument to DataView must be an ArrayBuffer",
             "TypeError",
         );
     }
-    with_rooted(&[buffer], || {
+    let target = constructed_receiver(this_value, new_target, DATA_VIEW_BRAND);
+    with_rooted(&[buffer, this_value], || {
         // SAFETY: as above.
         let byte_offset = match to_index(unsafe { argument(argc, argv, 1) }) {
             Ok(offset) => offset,
@@ -7225,7 +6836,8 @@ extern "C" fn make_data_view(
         {
             return raise("the view is outside the buffer", "RangeError");
         }
-        let object = crisol_create_object();
+        let object = target.unwrap_or_else(|| crisol_create_object());
+        let fresh = target.is_none();
         with_rooted(&[object, buffer], || {
             if let Some(handle) = handle_of(object) {
                 with_runtime(|runtime| {
@@ -7237,7 +6849,9 @@ extern "C" fn make_data_view(
                         Value::number(index_number(byte_offset)),
                     );
                     runtime.define_hidden(handle, DV_LENGTH, Value::number(byte_length));
-                    if let Some(prototype) = DATA_VIEW_PROTOTYPE.with(std::cell::Cell::get) {
+                    if (fresh || runtime.heap.prototype_of(handle).is_none())
+                        && let Some(prototype) = DATA_VIEW_PROTOTYPE.with(std::cell::Cell::get)
+                    {
                         runtime.heap.set_prototype(handle, Some(prototype));
                     }
                 });
@@ -8764,6 +8378,10 @@ fn to_bigint(value: u64) -> u64 {
             // `ToPrimitive` with a number hint, then `ToBigInt` on the result. The primitive is
             // rooted across the recursion because `valueOf` allocated it and nothing else holds it.
             let primitive = to_primitive(value);
+            // A throwing `valueOf`/`@@toPrimitive` is the answer, not a value to convert.
+            if Value::from_bits(primitive).is_exception() {
+                return primitive;
+            }
             if Value::from_bits(primitive).kind() == crisol_value::Kind::Object {
                 return raise("Cannot convert this object to a BigInt", "TypeError");
             }
@@ -8980,6 +8598,96 @@ const ARITIES: &[(&str, &str, u32)] = &[
     // of arrays. Their arities come from the same reading.
     ("global", "Array", 1),
     ("ArrayBuffer.prototype", "resize", 1),
+    // The buffers, views and `Atomics` (D-415).
+    ("global", "ArrayBuffer", 1),
+    ("global", "SharedArrayBuffer", 1),
+    ("global", "DataView", 1),
+    ("global", "Int8Array", 3),
+    ("global", "Uint8Array", 3),
+    ("global", "Uint8ClampedArray", 3),
+    ("global", "Int16Array", 3),
+    ("global", "Uint16Array", 3),
+    ("global", "Int32Array", 3),
+    ("global", "Uint32Array", 3),
+    ("global", "Float32Array", 3),
+    ("global", "Float64Array", 3),
+    ("global", "BigInt64Array", 3),
+    ("global", "BigUint64Array", 3),
+    ("ArrayBuffer", "isView", 1),
+    ("SharedArrayBuffer.prototype", "grow", 1),
+    ("SharedArrayBuffer.prototype", "slice", 2),
+    ("TypedArray", "from", 1),
+    ("TypedArray", "of", 0),
+    ("TypedArray.prototype", "at", 1),
+    ("TypedArray.prototype", "copyWithin", 2),
+    ("TypedArray.prototype", "entries", 0),
+    ("TypedArray.prototype", "every", 1),
+    ("TypedArray.prototype", "fill", 1),
+    ("TypedArray.prototype", "filter", 1),
+    ("TypedArray.prototype", "find", 1),
+    ("TypedArray.prototype", "findIndex", 1),
+    ("TypedArray.prototype", "findLast", 1),
+    ("TypedArray.prototype", "findLastIndex", 1),
+    ("TypedArray.prototype", "forEach", 1),
+    ("TypedArray.prototype", "includes", 1),
+    ("TypedArray.prototype", "indexOf", 1),
+    ("TypedArray.prototype", "join", 1),
+    ("TypedArray.prototype", "keys", 0),
+    ("TypedArray.prototype", "lastIndexOf", 1),
+    ("TypedArray.prototype", "map", 1),
+    ("TypedArray.prototype", "reduce", 1),
+    ("TypedArray.prototype", "reduceRight", 1),
+    ("TypedArray.prototype", "reverse", 0),
+    ("TypedArray.prototype", "set", 1),
+    ("TypedArray.prototype", "slice", 2),
+    ("TypedArray.prototype", "some", 1),
+    ("TypedArray.prototype", "sort", 1),
+    ("TypedArray.prototype", "subarray", 2),
+    ("TypedArray.prototype", "toLocaleString", 0),
+    ("TypedArray.prototype", "toReversed", 0),
+    ("TypedArray.prototype", "toSorted", 1),
+    ("TypedArray.prototype", "values", 0),
+    ("TypedArray.prototype", "with", 2),
+    ("DataView.prototype", "getInt8", 1),
+    ("DataView.prototype", "getUint8", 1),
+    ("DataView.prototype", "getInt16", 1),
+    ("DataView.prototype", "getUint16", 1),
+    ("DataView.prototype", "getInt32", 1),
+    ("DataView.prototype", "getUint32", 1),
+    ("DataView.prototype", "getFloat32", 1),
+    ("DataView.prototype", "getFloat64", 1),
+    ("DataView.prototype", "getBigInt64", 1),
+    ("DataView.prototype", "getBigUint64", 1),
+    ("DataView.prototype", "setInt8", 2),
+    ("DataView.prototype", "setUint8", 2),
+    ("DataView.prototype", "setInt16", 2),
+    ("DataView.prototype", "setUint16", 2),
+    ("DataView.prototype", "setInt32", 2),
+    ("DataView.prototype", "setUint32", 2),
+    ("DataView.prototype", "setFloat32", 2),
+    ("DataView.prototype", "setFloat64", 2),
+    ("DataView.prototype", "setBigInt64", 2),
+    ("DataView.prototype", "setBigUint64", 2),
+    ("Uint8Array", "fromBase64", 1),
+    ("Uint8Array", "fromHex", 1),
+    ("Uint8Array.prototype", "toBase64", 0),
+    ("Uint8Array.prototype", "toHex", 0),
+    ("Uint8Array.prototype", "setFromBase64", 1),
+    ("Uint8Array.prototype", "setFromHex", 1),
+    ("Atomics", "add", 3),
+    ("Atomics", "and", 3),
+    ("Atomics", "compareExchange", 4),
+    ("Atomics", "exchange", 3),
+    ("Atomics", "isLockFree", 1),
+    ("Atomics", "load", 2),
+    ("Atomics", "or", 3),
+    ("Atomics", "store", 3),
+    ("Atomics", "sub", 3),
+    ("Atomics", "wait", 4),
+    ("Atomics", "waitAsync", 4),
+    ("Atomics", "notify", 3),
+    ("Atomics", "xor", 3),
+    ("Atomics", "pause", 0),
     ("ArrayBuffer.prototype", "slice", 2),
     ("ArrayBuffer.prototype", "transfer", 0),
     ("ArrayBuffer.prototype", "transferToFixedLength", 0),
@@ -11721,6 +11429,11 @@ pub extern "C" fn crisol_entry_settled(result: u64) -> u64 {
 fn drain_microtasks() {
     for _ in 0..MICROTASK_LIMIT {
         let Some(job) = PROMISE_JOBS.with(|jobs| jobs.borrow_mut().pop_front()) else {
+            // An empty queue with an `Atomics.waitAsync` timeout pending waits it out and runs what
+            // its settlement queued (D-415); with none, the drain is done.
+            if settle_next_timeout() {
+                continue;
+            }
             return;
         };
         if job.thenable {
@@ -18839,6 +18552,21 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Error", "isError", error_is_error),
     ("$262", "detachArrayBuffer", host_detach_array_buffer),
     ("$262", "createRealm", host_create_realm),
+    // `Atomics` (D-415).
+    ("Atomics", "add", atomics_add),
+    ("Atomics", "and", atomics_and),
+    ("Atomics", "compareExchange", atomics_compare_exchange),
+    ("Atomics", "exchange", atomics_exchange),
+    ("Atomics", "isLockFree", atomics_is_lock_free),
+    ("Atomics", "load", atomics_load),
+    ("Atomics", "or", atomics_or),
+    ("Atomics", "store", atomics_store),
+    ("Atomics", "sub", atomics_sub),
+    ("Atomics", "wait", atomics_wait),
+    ("Atomics", "waitAsync", atomics_wait_async),
+    ("Atomics", "notify", atomics_notify),
+    ("Atomics", "xor", atomics_xor),
+    ("Atomics", "pause", atomics_pause),
 ];
 
 /// Whether `value` is the exception signal, **clearing the pending throw if it is**.
@@ -18930,7 +18658,11 @@ extern "C" fn reflect_set(
         // `OrdinarySet` over the internal methods — which answers `false` for a refused write and
         // propagates what a setter throws — for everything but a typed array, whose element writes
         // the assignment path below owns.
-        if receiver != target || proxy_parts(target).is_some() || !is_typed_array(target) {
+        if receiver != target
+            || proxy_parts(target).is_some()
+            || !is_typed_array(target)
+            || Value::from_bits(key).kind() == crisol_value::Kind::Symbol
+        {
             let property = match to_property_key(key) {
                 Ok(Some(property)) => property,
                 Ok(None) => return Value::FALSE.to_bits(),
@@ -20044,6 +19776,27 @@ fn is_canonical_numeric(name: &str) -> bool {
             .is_ok_and(|number| number_text(number) == name)
 }
 
+/// Whether a typed array treats `name` as a numeric key — `CanonicalNumericIndexString` is not
+/// `undefined` — which only a key starting with a digit, `-`, `I` (`Infinity`) or `N` (`NaN`) can
+/// be. Such a key never reaches the ordinary slots or the prototype (§10.4.5, D-415).
+fn is_typed_numeric_key(name: &str) -> bool {
+    name.as_bytes()
+        .first()
+        .is_some_and(|first| first.is_ascii_digit() || matches!(first, b'-' | b'I' | b'N'))
+        && is_canonical_numeric(name)
+}
+
+/// For a typed array and a numeric key: `Some(Some(index))` when it is a valid integer index the
+/// view covers now, `Some(None)` when it is numeric but names no element. `None` for any other
+/// object or key.
+fn typed_numeric_index(object: u64, name: &str) -> Option<Option<usize>> {
+    if !is_typed_numeric_key(name) || !is_typed_array(object) {
+        return None;
+    }
+    let length = typed_array_parts(object).map_or(0, |(_, _, length, _)| length);
+    Some(canonical_index(name).filter(|index| *index < length))
+}
+
 /// A typed array's `[[DefineOwnProperty]]` for a numeric key (§10.4.5.3): only a data property
 /// that is writable, enumerable and configurable can be defined, only at an index the view
 /// currently covers, and its value goes through the element store. The validity check runs
@@ -21019,7 +20772,6 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     NOT_EXTENSIBLE,
     FIXED_LENGTH,
     ELEMENT_RULES,
-    TA_CTOR_KIND,
     ERROR_DATA,
     ARGUMENTS_BRAND,
     PROMISE_SETTLES,
@@ -21047,6 +20799,20 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     // A RegExp's matcher slots: `Object.getOwnPropertyNames(/a/)` is `["lastIndex"]`.
     REGEXP_ORIGINAL_SOURCE,
     REGEXP_ORIGINAL_FLAGS,
+    // The buffer and view slots (D-415): `Reflect.ownKeys(new Int8Array(2))` is `["0", "1"]`.
+    ARRAY_BUFFER_BRAND,
+    ARRAY_BUFFER_MAX,
+    ARRAY_BUFFER_DETACHED,
+    SHARED_ARRAY_BUFFER_BRAND,
+    TYPED_ARRAY_BRAND,
+    TA_BUFFER,
+    TA_OFFSET,
+    TA_LENGTH,
+    TA_KIND,
+    DATA_VIEW_BRAND,
+    DV_BUFFER,
+    DV_OFFSET,
+    DV_LENGTH,
 ];
 
 /// Whether `name` is one of this engine's stand-ins for an internal slot.
@@ -21096,7 +20862,12 @@ fn own_keys(object: u64) -> Vec<String> {
     }
     // Read before the borrow below: a hidden property is read by a property load, and a
     // property load enters the runtime itself.
-    let wrapped = wrapped_units(object).map(|units| units.len());
+    let string_length = wrapped_units(object).map(|units| units.len());
+    // A typed array's indices are its live length's, answered from the buffer (D-415).
+    let wrapped = string_length.or_else(|| {
+        is_typed_array(object)
+            .then(|| typed_array_parts(object).map_or(0, |(_, _, length, _)| length))
+    });
     with_runtime(|runtime| {
         let mut names: Vec<String> = Vec::new();
         // **Indices come first and in numeric order**, before the string-named properties, which
@@ -21173,7 +20944,7 @@ fn own_keys(object: u64) -> Vec<String> {
             names.push("length".to_owned());
         }
         names.extend(strings);
-        if !is_array && wrapped.is_some() && !names.iter().any(|name| name == "length") {
+        if !is_array && string_length.is_some() && !names.iter().any(|name| name == "length") {
             names.push("length".to_owned());
         }
         names
@@ -23009,6 +22780,9 @@ impl Runtime {
                 let getter = self.native_function(typed_natives_base() + TA_TAG_GET);
                 let tag_key = PropertyKey::symbol(tag, "Symbol.toStringTag");
                 self.install_accessor_keyed(prototype, &tag_key, getter);
+                self.define_named(getter, "length", Value::number(0.0));
+                let name = self.string("get [Symbol.toStringTag]");
+                self.define_named(getter, "name", name);
             }
         }
 
@@ -23408,11 +23182,19 @@ impl Runtime {
         // `Map`, `Set`), each its own function object: `then` on a `Promise` subclass needs
         // `Promise[@@species]` to find the subclass, and without it every derived promise was a base one.
         let global_table = GLOBALS.with(std::cell::Cell::get);
-        let species_holders = ["RegExp", "Promise", "Array", "Map", "Set"]
-            .into_iter()
-            .filter_map(|name| global_table.and_then(|table| self.global_object(table, name)))
-            .chain(TYPED_ARRAY_CONSTRUCTOR.with(std::cell::Cell::get))
-            .collect::<Vec<_>>();
+        let species_holders = [
+            "RegExp",
+            "Promise",
+            "Array",
+            "Map",
+            "Set",
+            "ArrayBuffer",
+            "SharedArrayBuffer",
+        ]
+        .into_iter()
+        .filter_map(|name| global_table.and_then(|table| self.global_object(table, name)))
+        .chain(TYPED_ARRAY_CONSTRUCTOR.with(std::cell::Cell::get))
+        .collect::<Vec<_>>();
         for constructor in species_holders {
             {
                 let named = PropertyKey::new("species");
@@ -23463,7 +23245,7 @@ impl Runtime {
             });
             let key = PropertyKey::symbol(tag, "Symbol.toStringTag");
             let promise_prototype = PROMISE_PROTOTYPE.with(std::cell::Cell::get);
-            let targets = ["Math", "JSON", "Reflect"]
+            let targets = ["Math", "JSON", "Reflect", "Atomics"]
                 .into_iter()
                 .filter_map(|name| {
                     self.global_object(globals, name)
@@ -23493,6 +23275,19 @@ impl Runtime {
                     ASYNC_GENERATOR_PROTOTYPE
                         .with(std::cell::Cell::get)
                         .map(|prototype| (prototype, "AsyncGenerator")),
+                )
+                // The buffers and `DataView` (D-415).
+                .chain(
+                    [
+                        (&ARRAY_BUFFER_PROTOTYPE, "ArrayBuffer"),
+                        (&SHARED_ARRAY_BUFFER_PROTOTYPE, "SharedArrayBuffer"),
+                        (&DATA_VIEW_PROTOTYPE, "DataView"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(cell, name)| {
+                        cell.with(std::cell::Cell::get)
+                            .map(|prototype| (prototype, name))
+                    }),
                 );
             for (object, name) in targets {
                 let text = self.string(name);
@@ -23959,15 +23754,24 @@ impl Runtime {
 
         // The typed-array family, kept apart because the per-kind prototypes come from an array
         // indexed by kind rather than a named cell, and because the constructors carry members
-        // (`BYTES_PER_ELEMENT`, `isView`) the ones above do not.
-        if let (Some(constructor), Some(prototype)) = (
-            self.global_object(globals.handle(), "ArrayBuffer"),
-            ARRAY_BUFFER_PROTOTYPE.with(std::cell::Cell::get),
-        ) {
-            self.define_hidden(constructor, "prototype", prototype.to_value());
-            self.define_linking(prototype, "constructor", constructor.to_value());
-            let is_view = self.native_function(typed_natives_base() + AB_IS_VIEW);
-            self.define_method(constructor, "ArrayBuffer", "isView", is_view.to_value());
+        // (`BYTES_PER_ELEMENT`, `isView`) the ones above do not. Each constructor's `prototype` is
+        // frozen, as the specification gives it.
+        for (name, cell) in [
+            ("ArrayBuffer", &ARRAY_BUFFER_PROTOTYPE),
+            ("SharedArrayBuffer", &SHARED_ARRAY_BUFFER_PROTOTYPE),
+            ("DataView", &DATA_VIEW_PROTOTYPE),
+        ] {
+            if let (Some(constructor), Some(prototype)) = (
+                self.global_object(globals.handle(), name),
+                cell.with(std::cell::Cell::get),
+            ) {
+                self.define_frozen(constructor, "prototype", prototype.to_value());
+                self.define_linking(prototype, "constructor", constructor.to_value());
+                if name == "ArrayBuffer" {
+                    let is_view = self.native_function(typed_natives_base() + AB_IS_VIEW);
+                    self.define_method(constructor, "ArrayBuffer", "isView", is_view.to_value());
+                }
+            }
         }
         for kind in ELEMENT_KINDS {
             let name = TYPED_ARRAY_NAMES[kind.tag()];
@@ -23975,7 +23779,7 @@ impl Runtime {
             if let (Some(constructor), Some(prototype)) =
                 (self.global_object(globals.handle(), name), prototype)
             {
-                self.define_hidden(constructor, "prototype", prototype.to_value());
+                self.define_frozen(constructor, "prototype", prototype.to_value());
                 self.define_linking(prototype, "constructor", constructor.to_value());
                 // `BYTES_PER_ELEMENT` lives on the constructor as well as the prototype.
                 self.define_frozen(
@@ -23983,21 +23787,13 @@ impl Runtime {
                     "BYTES_PER_ELEMENT",
                     Value::number(index_number(kind.bytes())),
                 );
-                // The kind stamp `of`/`from` read to know which array to build, and those two
-                // statics themselves.
-                self.define_hidden(
-                    constructor,
-                    TA_CTOR_KIND,
-                    Value::number(index_number(kind.tag())),
-                );
             }
         }
-        if let (Some(constructor), Some(prototype)) = (
-            self.global_object(globals.handle(), "DataView"),
-            DATA_VIEW_PROTOTYPE.with(std::cell::Cell::get),
-        ) {
-            self.define_hidden(constructor, "prototype", prototype.to_value());
-            self.define_linking(prototype, "constructor", constructor.to_value());
+        if let Some(constructor) = self.global_object(globals.handle(), "Uint8Array") {
+            for (name, offset) in [("fromBase64", U8_FROM_BASE64), ("fromHex", U8_FROM_HEX)] {
+                let method = self.native_function(typed_natives_base() + offset);
+                self.define_method(constructor, "Uint8Array", name, method.to_value());
+            }
         }
 
         // **Every global that is a function inherits from `Function.prototype`.** They did
@@ -25089,6 +24885,16 @@ impl Runtime {
         self.install_accessor_keyed(object, &PropertyKey::new(name), getter);
     }
 
+    /// [`Runtime::install_accessor`], with the getter given the `length` (0) and `name`
+    /// (`"get <name>"`) the specification gives a built-in accessor's getter. Named after it is
+    /// installed, when it is reachable (D-415).
+    fn install_named_getter(&self, object: GcRef, name: &str, getter: GcRef) {
+        self.install_accessor(object, name, getter);
+        self.define_named(getter, "length", Value::number(0.0));
+        let text = self.string(&format!("get {name}"));
+        self.define_named(getter, "name", text);
+    }
+
     /// [`Runtime::install_accessor`] for a key that may be a symbol.
     fn install_accessor_keyed(&self, object: GcRef, key: &PropertyKey, getter: GcRef) {
         self.install_accessor_pair_keyed(object, key, getter, None);
@@ -25152,49 +24958,27 @@ impl Runtime {
         }
     }
 
-    /// Points a set of `%TypedArray%.prototype` methods at the identical `Array.prototype`
-    /// functions. Each of these reads and writes through `length` and the integer indices, which
-    /// a typed array answers from its buffer — so the array method works over one unchanged. The
-    /// ones that would build a plain array (`map`, `filter`, `slice`, `toReversed`, …) are absent:
-    /// a typed array's must build a typed array, so it has its own.
+    /// Installs `%TypedArray%.prototype`'s own methods (D-415) and its one alias: `toString` is
+    /// specified to be the very `Array.prototype.toString` function object. The rest were aliases
+    /// of the array methods until they had to validate the receiver, read the live length, and
+    /// throw on a detached buffer the way the typed-array algorithms do.
     fn alias_array_methods(&self, target: GcRef) {
-        const REUSED: &[&str] = &[
-            "at",
-            "join",
-            "toString",
-            "toLocaleString",
-            "indexOf",
-            "lastIndexOf",
-            "includes",
-            "forEach",
-            "reduce",
-            "reduceRight",
-            "every",
-            "some",
-            "find",
-            "findIndex",
-            "findLast",
-            "findLastIndex",
-            "fill",
-            "reverse",
-            "copyWithin",
-            "keys",
-            "values",
-            "entries",
-        ];
+        let base = typed_natives_base();
+        for (offset, name) in TYPED_PROTOTYPE_METHODS.iter().enumerate() {
+            let method = self.native_function(base + TA_AT + offset);
+            self.define_method(target, "TypedArray.prototype", name, method.to_value());
+        }
         let Some(source) = ARRAY_PROTOTYPE.with(std::cell::Cell::get) else {
             return;
         };
-        for name in REUSED {
-            let key = PropertyKey::new(name);
-            let method = self
-                .heap
-                .shape_of(source)
-                .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
-                .and_then(|slot| self.heap.get(source, slot.index()));
-            if let Some(method) = method {
-                self.define_method(target, "TypedArray.prototype", name, method);
-            }
+        let key = PropertyKey::new("toString");
+        let method = self
+            .heap
+            .shape_of(source)
+            .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
+            .and_then(|slot| self.heap.get(source, slot.index()));
+        if let Some(method) = method {
+            self.define_method(target, "TypedArray.prototype", "toString", method);
         }
     }
 
@@ -25257,7 +25041,7 @@ impl Runtime {
                 ("detached", AB_DETACHED),
             ] {
                 let getter = self.native_function(base + offset);
-                self.install_accessor(prototype.handle(), name, getter);
+                self.install_named_getter(prototype.handle(), name, getter);
             }
             for (name, offset) in [
                 ("slice", AB_SLICE),
@@ -25289,7 +25073,7 @@ impl Runtime {
                 ("buffer", TA_BUFFER_GET),
             ] {
                 let getter = self.native_function(base + offset);
-                self.install_accessor(prototype.handle(), name, getter);
+                self.install_named_getter(prototype.handle(), name, getter);
             }
             for (name, offset) in [
                 ("set", TA_SET_METHOD),
@@ -25327,6 +25111,48 @@ impl Runtime {
                 "BYTES_PER_ELEMENT",
                 Value::number(index_number(kind.bytes())),
             );
+            if kind == ElementKind::U8 {
+                for (name, offset) in [
+                    ("toBase64", U8_TO_BASE64),
+                    ("toHex", U8_TO_HEX),
+                    ("setFromBase64", U8_SET_FROM_BASE64),
+                    ("setFromHex", U8_SET_FROM_HEX),
+                ] {
+                    let method = self.native_function(base + offset);
+                    self.define_method(
+                        prototype.handle(),
+                        "Uint8Array.prototype",
+                        name,
+                        method.to_value(),
+                    );
+                }
+            }
+        }
+
+        // `SharedArrayBuffer.prototype` (D-415).
+        {
+            let shape = self.shapes.borrow().root();
+            let scope = self.heap.scope();
+            let prototype = scope.alloc(shape, 0);
+            SHARED_ARRAY_BUFFER_PROTOTYPE.with(|cell| cell.set(Some(prototype.handle())));
+            self.inherit_from_object(prototype.handle());
+            for (name, offset) in [
+                ("byteLength", SAB_BYTE_LENGTH),
+                ("growable", SAB_GROWABLE),
+                ("maxByteLength", SAB_MAX_BYTE_LENGTH),
+            ] {
+                let getter = self.native_function(base + offset);
+                self.install_named_getter(prototype.handle(), name, getter);
+            }
+            for (name, offset) in [("grow", SAB_GROW), ("slice", SAB_SLICE)] {
+                let method = self.native_function(base + offset);
+                self.define_method(
+                    prototype.handle(),
+                    "SharedArrayBuffer.prototype",
+                    name,
+                    method.to_value(),
+                );
+            }
         }
 
         // `DataView.prototype`: three getters and the sixteen `getX`/`setX` methods.
@@ -25342,7 +25168,7 @@ impl Runtime {
                 ("byteOffset", DV_BYTE_OFFSET_GET),
             ] {
                 let getter = self.native_function(base + offset);
-                self.install_accessor(prototype.handle(), name, getter);
+                self.install_named_getter(prototype.handle(), name, getter);
             }
             for (index, (name, _)) in DATA_VIEW_KINDS.iter().enumerate() {
                 let getter = self.native_function(base + DV_GET_BASE + index);
@@ -25675,15 +25501,12 @@ unsafe fn property_store<const STRICT: bool>(
     // the load is. The coercion of `value` runs even for an out-of-range index — it can observe a
     // `valueOf` — so a canonical index defers to `typed_array_element_store`, which coerces first
     // and only then checks the range, and a digit-leading non-index coerces and discards.
-    if name.as_bytes().first().is_some_and(u8::is_ascii_digit) && is_typed_array(object) {
-        return match canonical_index(&name) {
-            Some(index) => typed_array_element_store(object, index, value)
-                .unwrap_or(Value::UNDEFINED.to_bits()),
-            None => match coerce_number(value) {
-                Ok(_) => Value::UNDEFINED.to_bits(),
-                Err(thrown) => thrown,
-            },
-        };
+    if is_typed_numeric_key(&name) && is_typed_array(object) {
+        // A numeric key that names no element still coerces the value (`ToNumber` or `ToBigInt`
+        // by kind) and then writes nothing.
+        let index = canonical_index(&name).unwrap_or(usize::MAX);
+        return typed_array_element_store(object, index, value)
+            .unwrap_or(Value::UNDEFINED.to_bits());
     }
 
     // **Assigning to an array's `length` resizes it.** `length` is not stored anywhere — it
@@ -26126,11 +25949,12 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
     // **A typed array's integer index reads its buffer, not a slot.** Only a digit-leading key
     // can name an element — `length`, `buffer` and the methods are found by the ordinary walk on
     // the prototype — so the brand check stays off every named load and every ordinary object.
-    if name.as_bytes().first().is_some_and(u8::is_ascii_digit) && is_typed_array(object) {
+    if is_typed_numeric_key(&name) && is_typed_array(object) {
         return match canonical_index(&name) {
             Some(index) => typed_array_element_load(object, index),
-            // A digit-leading string that is not a canonical index ("1.5", "01") still names no
-            // element on a typed array: `undefined`, and never the prototype.
+            // A numeric string that is not an index ("1.5", "-0", "-1") names no element on a
+            // typed array: `undefined`, and never the prototype. ("01" is not numeric, so it is
+            // an ordinary key, D-415.)
             None => Value::UNDEFINED.to_bits(),
         };
     }
@@ -31001,6 +30825,15 @@ pub extern "C" fn crisol_delete(object: u64, key: u64) -> u64 {
             proxy_delete(target, handler, &name)
         });
     }
+    // A typed array's `[[Delete]]` of a numeric key (§10.4.5.6, D-415): an element cannot go, and a
+    // numeric key naming no element is deleted trivially.
+    if is_typed_array(object)
+        && let Some(name) = key_of(Value::from_bits(key))
+        && !name.is_symbol()
+        && let Some(found) = typed_numeric_index(object, name.as_str())
+    {
+        return boolean(found.is_none()).to_bits();
+    }
     // The arguments exotic object's `[[Delete]]` (§10.4.4.5, D-399): deleting a still-mapped index
     // ends its mapping, and the parameter keeps the value it had.
     if is_mapped_arguments(handle)
@@ -31418,6 +31251,16 @@ impl crisol_builtins::Target for HeapTarget {
             })?
         } else {
             let name = key.as_str();
+            // A typed array's numeric keys are its elements, and nothing else (D-415).
+            if let Some(found) = typed_numeric_index(self.0, name) {
+                let index = found?;
+                return Some(crisol_builtins::Property::Data {
+                    value: Value::from_bits(typed_array_element_load(self.0, index)),
+                    writable: true,
+                    enumerable: true,
+                    configurable: true,
+                });
+            }
             match own_property(self.0, name) {
                 Some((slot, value)) => {
                     let handle = handle_of(self.0)?;
@@ -36128,7 +35971,7 @@ const NOT_CONSTRUCTORS: &[&str] = &[
 ///
 /// Every other name [`NAMESPACE_NATIVES`] hangs a method on is either already a global function
 /// — `String`, `Number`, `Date` — or one of the two that is both a namespace and a constructor.
-const NAMESPACES_ONLY: &[&str] = &["Math", "JSON", "Reflect", "$262"];
+const NAMESPACES_ONLY: &[&str] = &["Math", "JSON", "Reflect", "$262", "Atomics"];
 
 /// Whether `new value` is allowed — the specification's [[Construct]].
 ///
@@ -36185,6 +36028,8 @@ fn is_constructor(value: u64) -> bool {
     let anonymous = global.wrapping_sub(GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len());
     if anonymous == CONSTRUCT_PLAIN_OBJECT
         || anonymous == CONSTRUCT_ARRAY
+        // `%TypedArray%` is a constructor whose `[[Construct]]` throws (D-415).
+        || anonymous == TYPED_ARRAY_ABSTRACT
         || (GENERATOR_FUNCTION_CALL..=ASYNC_GENERATOR_FUNCTION_CALL).contains(&anonymous)
     {
         return true;
@@ -37167,6 +37012,14 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
             .flatten()
             .and_then(|text| canonical_index(&text))
     });
+    // A typed array's numeric keys are its elements and nothing else (D-415).
+    if is_typed_array(object)
+        && let Some(found) = key_of(Value::from_bits(key))
+            .filter(|name| !name.is_symbol())
+            .and_then(|name| typed_numeric_index(object, name.as_str()))
+    {
+        return boolean(found.is_some()).to_bits();
+    }
     // A typed array's integer indices are its elements: present exactly below its length.
     if let Some(index) = index
         && is_typed_array(object)
