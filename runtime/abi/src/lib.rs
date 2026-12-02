@@ -33341,21 +33341,44 @@ extern "C" fn iterator_helper_return(
 /// `Iterator()` — the abstract constructor: it exists so `Iterator.prototype` and the helpers are
 /// reachable, but it cannot be instantiated directly (D-305).
 extern "C" fn make_iterator(
-    _closure: u64,
+    closure: u64,
     _this_value: u64,
     new_target: u64,
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    // Direct `Iterator()` / `new Iterator()` is a `TypeError`; only a subclass (a different
-    // new.target) could reach the ordinary-object path, which this engine does not build here.
+    // `Iterator()` and `new Iterator()` are `TypeError`s; a subclass (`class C extends Iterator`)
+    // makes an ordinary object from `new.target.prototype` (§27.1.3.1, D-411).
     if Value::from_bits(new_target).is_undefined() {
         return raise("Iterator is abstract and cannot be called", "TypeError");
     }
-    raise(
-        "Iterator is abstract and cannot be constructed directly",
-        "TypeError",
-    )
+    if new_target == closure {
+        return raise(
+            "Iterator is abstract and cannot be constructed directly",
+            "TypeError",
+        );
+    }
+    let made = crisol_create_object();
+    with_rooted(&[made, new_target], || {
+        if let (Some(object), Some(default)) = (
+            handle_of(made),
+            ITERATOR_PROTOTYPE.with(std::cell::Cell::get),
+        ) {
+            with_runtime(|runtime| runtime.heap.set_prototype(object, Some(default)));
+        }
+        let prototype = property_of(new_target, "prototype");
+        if Value::from_bits(prototype).is_exception() {
+            return prototype;
+        }
+        if Value::from_bits(prototype).kind() == crisol_value::Kind::Object
+            && let (Some(object), Some(parent)) = (handle_of(made), handle_of(prototype))
+        {
+            with_runtime(|runtime| runtime.heap.set_prototype(object, Some(parent)));
+        } else if let Err(thrown) = relink_to_realm_of(made, new_target, &ITERATOR_PROTOTYPE) {
+            return thrown;
+        }
+        made
+    })
 }
 
 /// Whether `%Iterator.prototype%` is anywhere in `object`'s prototype chain — i.e. `object` is
