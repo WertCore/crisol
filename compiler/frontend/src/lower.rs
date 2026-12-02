@@ -248,6 +248,7 @@ pub fn lower_dynamic_function(
     lowering.completion = Some(0);
     // The one function in the source is the first lowered, so it is the one this names.
     lowering.next_js_name = Some("anonymous".to_owned());
+    lowering.dynamic_function = true;
     lowering.program(program);
     lowering.finish_checked()
 }
@@ -722,6 +723,152 @@ fn maps_arguments(
     scan.mentions && !scan.refuses
 }
 
+/// Annex B.3.3 (D-418): the sloppy block-level function declarations nested in `statements` (a
+/// function body, script or eval body) whose name could also be a `var` there — plain functions
+/// (not generators or async), not a name in `excluded`, and not lexically declared (`let`, `const`,
+/// `class`, a catch parameter) by any enclosing block, whose `var` would be an early error. Each
+/// with its declaration's source offset.
+fn annexb_functions(
+    statements: &[Statement<'_>],
+    excluded: &std::collections::HashSet<String>,
+) -> Vec<(String, u32)> {
+    fn lexical_of(statements: &[Statement<'_>], into: &mut std::collections::HashSet<String>) {
+        for statement in statements {
+            match statement {
+                Statement::VariableDeclaration(declaration) if !declaration.kind.is_var() => {
+                    let mut names = Vec::new();
+                    for declarator in &declaration.declarations {
+                        collect_binding_names(&declarator.id, &mut names);
+                    }
+                    into.extend(names);
+                }
+                Statement::ClassDeclaration(class) => {
+                    if let Some(id) = &class.id {
+                        into.insert(id.name.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn list(
+        statements: &[Statement<'_>],
+        above: &std::collections::HashSet<String>,
+        excluded: &std::collections::HashSet<String>,
+        out: &mut Vec<(String, u32)>,
+    ) {
+        let mut here = above.clone();
+        lexical_of(statements, &mut here);
+        for statement in statements {
+            if let Statement::FunctionDeclaration(function) = statement
+                && let Some(id) = &function.id
+                && !function.generator
+                && !function.r#async
+                && !here.contains(id.name.as_str())
+                && !excluded.contains(id.name.as_str())
+            {
+                out.push((id.name.to_string(), function.span.start));
+            }
+            one(statement, &here, excluded, out);
+        }
+    }
+    fn one(
+        statement: &Statement<'_>,
+        above: &std::collections::HashSet<String>,
+        excluded: &std::collections::HashSet<String>,
+        out: &mut Vec<(String, u32)>,
+    ) {
+        match statement {
+            Statement::BlockStatement(block) => list(&block.body, above, excluded, out),
+            Statement::IfStatement(statement) => {
+                list(
+                    std::slice::from_ref(&statement.consequent),
+                    above,
+                    excluded,
+                    out,
+                );
+                if let Some(alternate) = &statement.alternate {
+                    list(std::slice::from_ref(alternate), above, excluded, out);
+                }
+            }
+            Statement::LabeledStatement(labeled) => one(&labeled.body, above, excluded, out),
+            Statement::WhileStatement(statement) => one(&statement.body, above, excluded, out),
+            Statement::DoWhileStatement(statement) => one(&statement.body, above, excluded, out),
+            Statement::WithStatement(statement) => one(&statement.body, above, excluded, out),
+            Statement::ForStatement(statement) => {
+                let mut here = above.clone();
+                if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration)) =
+                    &statement.init
+                    && !declaration.kind.is_var()
+                {
+                    for declarator in &declaration.declarations {
+                        let mut names = Vec::new();
+                        collect_binding_names(&declarator.id, &mut names);
+                        here.extend(names);
+                    }
+                }
+                one(&statement.body, &here, excluded, out);
+            }
+            Statement::ForInStatement(statement) => {
+                let mut here = above.clone();
+                here.extend(loop_head_names(&statement.left));
+                one(&statement.body, &here, excluded, out);
+            }
+            Statement::ForOfStatement(statement) => {
+                let mut here = above.clone();
+                here.extend(loop_head_names(&statement.left));
+                one(&statement.body, &here, excluded, out);
+            }
+            Statement::SwitchStatement(switch) => {
+                let all: Vec<&Statement<'_>> = switch
+                    .cases
+                    .iter()
+                    .flat_map(|case| case.consequent.iter())
+                    .collect();
+                let mut here = above.clone();
+                for case in &switch.cases {
+                    lexical_of(&case.consequent, &mut here);
+                }
+                for statement in all {
+                    if let Statement::FunctionDeclaration(function) = statement
+                        && let Some(id) = &function.id
+                        && !function.generator
+                        && !function.r#async
+                        && !here.contains(id.name.as_str())
+                        && !excluded.contains(id.name.as_str())
+                    {
+                        out.push((id.name.to_string(), function.span.start));
+                    }
+                    one(statement, &here, excluded, out);
+                }
+            }
+            Statement::TryStatement(statement) => {
+                list(&statement.block.body, above, excluded, out);
+                if let Some(handler) = &statement.handler {
+                    let mut here = above.clone();
+                    if let Some(param) = &handler.param {
+                        let mut names = Vec::new();
+                        collect_binding_names(&param.pattern, &mut names);
+                        here.extend(names);
+                    }
+                    list(&handler.body.body, &here, excluded, out);
+                }
+                if let Some(finalizer) = &statement.finalizer {
+                    list(&finalizer.body, above, excluded, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut top = std::collections::HashSet::new();
+    lexical_of(statements, &mut top);
+    let mut out = Vec::new();
+    for statement in statements {
+        one(statement, &top, excluded, &mut out);
+    }
+    out
+}
+
 /// Whether a function's parameters or body name `arguments` (D-414). Over-approximate — a nested
 /// function's own `arguments` counts too — which only costs building an object nobody reads.
 fn mentions_arguments(
@@ -1094,6 +1241,14 @@ struct Lowering {
     /// lowering has passed the declaration that initialises the binding. A use lowered while it is
     /// `false` checks for the hole marker at run time; one lowered after needs no check.
     tdz: HashMap<(usize, u32), bool>,
+    /// Annex B.3.3 (D-418): the source offsets of the sloppy block-level function declarations
+    /// that also assign a function-level `var` of the same name when evaluated, and that `var`'s
+    /// slot, by (function, name).
+    annexb_spans: std::collections::HashSet<u32>,
+    annexb_slots: HashMap<(usize, String), u32>,
+    /// Lowering a `Function`-constructor unit: its `anonymous` function has no binding of its own
+    /// name (§20.2.1.1.1 CreateDynamicFunction), unlike a written named function expression.
+    dynamic_function: bool,
     /// Where each binding's hole-marker store is (function, block, instruction), so the store can
     /// be dropped at the end when no dead-zone check ever reads it (D-409) — the common case, which
     /// then costs nothing.
@@ -1223,6 +1378,9 @@ impl Lowering {
             early_errors: Vec::new(),
             immutable: HashMap::new(),
             tdz: HashMap::new(),
+            annexb_spans: std::collections::HashSet::new(),
+            annexb_slots: HashMap::new(),
+            dynamic_function: false,
             hole_stores: HashMap::new(),
             needs_hole: std::collections::HashSet::new(),
             with_counter: 0,
@@ -1768,11 +1926,20 @@ impl Lowering {
                     global_functions.push(id.name.to_string());
                 }
             }
+            if !self.strict {
+                for (name, _) in annexb_functions(&program.body, &std::collections::HashSet::new())
+                {
+                    if !global_vars.contains(&name) {
+                        global_vars.push(name);
+                    }
+                }
+            }
             global_vars.retain(|name| !global_functions.contains(name));
             for name in global_vars.iter().chain(&global_functions) {
                 self.shared.insert(name.clone());
             }
         }
+        self.hoist_annexb(&program.body, &std::collections::HashSet::new());
         self.hoist(&program.body);
         for (names, function) in [(&global_functions, true), (&global_vars, false)] {
             let mut bound = std::collections::HashSet::new();
@@ -3679,7 +3846,7 @@ impl Lowering {
 
         self.scope_mut().handlers.push(handler);
         // Each statement list hoists its own declarations (see `Statement::BlockStatement`).
-        let saved = self.enter_lexical(lexical_names(&statement.block.body));
+        let saved = self.enter_lexical(block_lexical_names(&statement.block.body));
         self.hoist(&statement.block.body);
         for inner in &statement.block.body {
             self.statement(inner);
@@ -3694,7 +3861,7 @@ impl Lowering {
         self.switch_to(handler);
         let caught_names = self.enter_lexical(catch_parameter_names(catch));
         self.bind_caught(catch);
-        let saved = self.enter_lexical(lexical_names(&catch.body.body));
+        let saved = self.enter_lexical(block_lexical_names(&catch.body.body));
         self.hoist(&catch.body.body);
         for inner in &catch.body.body {
             self.statement(inner);
@@ -3758,7 +3925,7 @@ impl Lowering {
         let catch_entry = statement.handler.as_ref().map(|_| self.new_block());
         let body_handler = catch_entry.unwrap_or(throw_land);
         self.scope_mut().handlers.push(body_handler);
-        let saved = self.enter_lexical(lexical_names(&statement.block.body));
+        let saved = self.enter_lexical(block_lexical_names(&statement.block.body));
         self.hoist(&statement.block.body);
         for inner in &statement.block.body {
             self.statement(inner);
@@ -3780,7 +3947,7 @@ impl Lowering {
             let caught_names = self.enter_lexical(catch_parameter_names(catch));
             self.bind_caught(catch);
             self.scope_mut().handlers.push(throw_land);
-            let saved = self.enter_lexical(lexical_names(&catch.body.body));
+            let saved = self.enter_lexical(block_lexical_names(&catch.body.body));
             self.hoist(&catch.body.body);
             for inner in &catch.body.body {
                 self.statement(inner);
@@ -3815,7 +3982,7 @@ impl Lowering {
 
         // The finally block: run the body, then replay whatever completion brought us here.
         self.switch_to(finally_entry);
-        let saved = self.enter_lexical(lexical_names(&finally_body.body));
+        let saved = self.enter_lexical(block_lexical_names(&finally_body.body));
         self.hoist(&finally_body.body);
         for inner in &finally_body.body {
             self.statement(inner);
@@ -4072,7 +4239,7 @@ impl Lowering {
         let names: Vec<String> = statement
             .cases
             .iter()
-            .flat_map(|case| lexical_names(&case.consequent))
+            .flat_map(|case| block_lexical_names(&case.consequent))
             .collect();
         let saved = self.enter_lexical(names);
         self.switch_statement_body(statement);
@@ -4821,6 +4988,14 @@ impl Lowering {
             names.extend(vars.iter().cloned());
         }
         let saved = self.enter_lexical(names);
+        let at_top = self.scopes.len() == 1;
+        let mut annex_vars = Vec::new();
+        for name in self.hoist_annexb_from(body, &std::collections::HashSet::new(), at_top) {
+            if !vars.contains(&name) {
+                annex_vars.push(name.clone());
+                vars.push(name);
+            }
+        }
         self.hoist(body);
         for statement in body {
             self.statement(statement);
@@ -4844,11 +5019,22 @@ impl Lowering {
                 for name in &vars {
                     let slot = self.slot(name);
                     let value = self.read(slot);
-                    self.emit_effect(Op::PropertyDefine {
-                        object: global,
-                        key: PropertyKey::new(name),
-                        value,
-                    });
+                    // An Annex B `var` sets the global's value and leaves an existing property's
+                    // attributes alone (B.3.3.3); a new one is created as a `var` is.
+                    if annex_vars.contains(name) {
+                        self.emit_effect(Op::PropertyStore {
+                            object: global,
+                            key: PropertyKey::new(name),
+                            value,
+                            strict: false,
+                        });
+                    } else {
+                        self.emit_effect(Op::PropertyDefine {
+                            object: global,
+                            key: PropertyKey::new(name),
+                            value,
+                        });
+                    }
                 }
             }
             let value = self.read(completion);
@@ -5296,6 +5482,78 @@ impl Lowering {
         }
     }
 
+    /// Annex B.3.3 (D-418): declares the function-level `var` each qualifying block-level function
+    /// declaration in `statements` also creates — `undefined` until the declaration is evaluated,
+    /// which then copies the function into it — and answers their names. Sloppy code only; a name
+    /// in `excluded` (a parameter) or already bound here keeps its binding.
+    fn hoist_annexb(
+        &mut self,
+        statements: &[Statement<'_>],
+        excluded: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        self.hoist_annexb_from(statements, excluded, false)
+    }
+
+    /// [`Lowering::hoist_annexb`]; with `from_global` (a sloppy `eval` at a script's top level) each
+    /// `var` starts from the global object's current value, which an existing global keeps rather
+    /// than being reset to `undefined` (B.3.3.3).
+    fn hoist_annexb_from(
+        &mut self,
+        statements: &[Statement<'_>],
+        excluded: &std::collections::HashSet<String>,
+        from_global: bool,
+    ) -> Vec<String> {
+        if self.strict {
+            return Vec::new();
+        }
+        let found = annexb_functions(statements, excluded);
+        let mut names = Vec::new();
+        let function = self.scope().function;
+        for (name, span) in found {
+            self.annexb_spans.insert(span);
+            if !self.scope().slots.contains_key(&name) {
+                let slot = self.declare(&name);
+                let initial = if from_global {
+                    let current = self.emit(
+                        Type::Unknown,
+                        Op::GlobalLoadOptional {
+                            name: PropertyKey::new(&name),
+                        },
+                    );
+                    self.propagate(current)
+                } else {
+                    self.emit(Type::Undefined, Op::Const(Constant::Undefined))
+                };
+                self.write(slot, initial);
+                if self.shared.contains(&name) {
+                    self.make_cell(slot);
+                }
+            }
+            if let Some(slot) = self.scope().slots.get(&name).copied() {
+                self.annexb_slots.insert((function, name.clone()), slot);
+            }
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// An `if` branch: a sloppy function declaration there is as if wrapped in a block (Annex
+    /// B.3.4), so it binds its name for the branch and, per B.3.3, the function's `var`.
+    fn branch(&mut self, statement: &Statement<'_>) {
+        if let Statement::FunctionDeclaration(declaration) = statement
+            && let Some(id) = &declaration.id
+        {
+            let saved = self.enter_lexical(vec![id.name.to_string()]);
+            self.hoist(std::slice::from_ref(statement));
+            self.statement(statement);
+            self.leave_lexical(saved);
+        } else {
+            self.statement(statement);
+        }
+    }
+
     /// Marks the binding `name` currently maps to in this function as immutable (D-408).
     fn mark_immutable(&mut self, name: &str, how: Immutable) {
         let function = self.scope().function;
@@ -5568,7 +5826,7 @@ impl Lowering {
                 });
 
                 self.switch_to(then_block);
-                self.statement(&statement.consequent);
+                self.branch(&statement.consequent);
                 self.terminate(Terminator::Jump {
                     target: join,
                     args: Vec::new(),
@@ -5576,7 +5834,7 @@ impl Lowering {
 
                 self.switch_to(else_block);
                 if let Some(alternate) = &statement.alternate {
-                    self.statement(alternate);
+                    self.branch(alternate);
                 }
                 self.terminate(Terminator::Jump {
                     target: join,
@@ -5682,7 +5940,7 @@ impl Lowering {
                 // of a function: `Statement::FunctionDeclaration` lowers to nothing on the
                 // understanding that `hoist` bound it, so a block that skipped `hoist` dropped every
                 // function it declared — `{ function f() {} f(); }` read `f is not defined`.
-                let saved = self.enter_lexical(lexical_names(&block.body));
+                let saved = self.enter_lexical(block_lexical_names(&block.body));
                 self.hoist(&block.body);
                 for statement in &block.body {
                     self.statement(statement);
@@ -5704,8 +5962,23 @@ impl Lowering {
                 self.propagate(signal);
             }
             Statement::TryStatement(statement) => self.try_statement(statement),
-            // Already bound by `hoist`, before any statement in this list ran.
-            Statement::FunctionDeclaration(_) => {}
+            // Already bound by `hoist`, before any statement in this list ran. A sloppy block-level
+            // one also assigns the function's `var` of its name here (Annex B.3.3, D-418).
+            Statement::FunctionDeclaration(declaration) => {
+                if self.annexb_spans.contains(&declaration.span.start)
+                    && let Some(id) = &declaration.id
+                {
+                    let name = id.name.to_string();
+                    let function = self.scope().function;
+                    if let Some(var_slot) =
+                        self.annexb_slots.get(&(function, name.clone())).copied()
+                    {
+                        let slot = self.slot(&name);
+                        let value = self.read(slot);
+                        self.write(var_slot, value);
+                    }
+                }
+            }
             Statement::SwitchStatement(switch) => self.switch_statement(switch),
             Statement::BreakStatement(statement) => match &statement.label {
                 // `break label` leaves the named loop, switch, or block (D-262).
@@ -5845,8 +6118,12 @@ impl Lowering {
                 // Plain `=`. The right side is evaluated first, so a `yield` there is safe: the
                 // target is resolved afterwards, with nothing live across the suspension. An
                 // identifier target names an anonymous function or class on the right (D-407).
+                // A parenthesized target (`(fn) = function () {}`) is not an identifier reference
+                // for NamedEvaluation; the parentheses are gone from the AST but not from the span.
                 let value = match &assignment.left {
-                    oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+                    oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier)
+                        if identifier.span.start == assignment.span.start =>
+                    {
                         self.named_value(&assignment.right, identifier.name.as_str())
                     }
                     _ => self.value_expression(&assignment.right),
@@ -6193,10 +6470,11 @@ impl Lowering {
             // fresh cell the function captures, filled once the closure exists, immutable, and gone
             // again after the expression — so it neither leaks nor clobbers an enclosing binding.
             Expression::FunctionExpression(function)
-                if function
-                    .id
-                    .as_ref()
-                    .is_some_and(|id| function_mentions(function, id.name.as_str())) =>
+                if !std::mem::take(&mut self.dynamic_function)
+                    && function
+                        .id
+                        .as_ref()
+                        .is_some_and(|id| function_mentions(function, id.name.as_str())) =>
             {
                 let name = function
                     .id
@@ -7834,6 +8112,7 @@ impl Lowering {
     /// The state-machine body of a generator. Its `this` is the generator object; `yield` stores
     /// the value and the next state on it and returns a signal; the entry dispatches on the stored
     /// state to the block after the `yield` that suspended.
+    #[expect(clippy::too_many_arguments, reason = "mirrors lower_generator")]
     fn lower_generator_body(
         &mut self,
         name: &str,
@@ -7906,6 +8185,9 @@ impl Lowering {
             // path so it is made once. `make_cell` stores that cell on the generator object, so it
             // survives a suspension and a closure can capture it; without the hoist a captured `var`
             // read `undefined`. Runs in the start block, not the entry dispatch, so a resume skips it.
+            let parameters: std::collections::HashSet<String> =
+                parameter_names.iter().cloned().collect();
+            self.hoist_annexb(&body.statements, &parameters);
             self.hoist(&body.statements);
             for statement in &body.statements {
                 self.statement(statement);
@@ -8599,6 +8881,15 @@ impl Lowering {
         }
 
         if let Some(body) = body {
+            let mut parameters = Vec::new();
+            for param in &params.items {
+                collect_binding_names(&param.pattern, &mut parameters);
+            }
+            if let Some(rest) = &params.rest {
+                collect_binding_names(&rest.rest.argument, &mut parameters);
+            }
+            let parameters: std::collections::HashSet<String> = parameters.into_iter().collect();
+            self.hoist_annexb(&body.statements, &parameters);
             self.hoist(&body.statements);
             let mut fields_injected = !fields_after_super;
             for statement in &body.statements {
@@ -9989,6 +10280,21 @@ fn lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
                 }
             }
             _ => {}
+        }
+    }
+    names
+}
+
+/// A block's lexically declared names (§14.2.2): [`lexical_names`] plus its function declarations,
+/// which are block-scoped — so a block's function has its own binding, distinct from any
+/// function-level `var` of the same name (Annex B.3.3, D-418) or an outer binding it shadows.
+fn block_lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
+    let mut names = lexical_names(statements);
+    for statement in statements {
+        if let Statement::FunctionDeclaration(function) = statement
+            && let Some(id) = &function.id
+        {
+            names.push(id.name.to_string());
         }
     }
     names

@@ -2985,6 +2985,8 @@ const GLOBAL_NATIVES: &[(&str, Native)] = &[
     ("Function", function_constructor),
     ("parseInt", global_parse_int),
     ("parseFloat", global_parse_float),
+    ("escape", global_escape),
+    ("unescape", global_unescape),
     ("eval", global_eval),
     ("isNaN", global_is_nan),
     ("isFinite", global_is_finite),
@@ -9003,6 +9005,23 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("global", "isFinite", 1),
     ("global", "isNaN", 1),
     ("global", "parseFloat", 1),
+    ("global", "escape", 1),
+    ("global", "unescape", 1),
+    ("String.prototype", "anchor", 1),
+    ("String.prototype", "big", 0),
+    ("String.prototype", "blink", 0),
+    ("String.prototype", "bold", 0),
+    ("String.prototype", "fixed", 0),
+    ("String.prototype", "fontcolor", 1),
+    ("String.prototype", "fontsize", 1),
+    ("String.prototype", "italics", 0),
+    ("String.prototype", "link", 1),
+    ("String.prototype", "small", 0),
+    ("String.prototype", "strike", 0),
+    ("String.prototype", "sub", 0),
+    ("String.prototype", "sup", 0),
+    ("Date.prototype", "getYear", 0),
+    ("Date.prototype", "setYear", 1),
     ("global", "encodeURI", 1),
     ("global", "encodeURIComponent", 1),
     ("global", "decodeURI", 1),
@@ -9854,7 +9873,8 @@ const DATE_NATIVES: &[(&str, Native)] = &[
     ("toString", date_to_text),
     ("toLocaleString", date_to_text),
     ("toUTCString", date_to_utc_text),
-    ("toGMTString", date_to_utc_text),
+    ("getYear", date_get_year),
+    ("setYear", date_set_year),
     ("toDateString", date_to_date_text),
     ("toTimeString", date_to_time_text),
     ("toLocaleDateString", date_to_date_text),
@@ -10151,6 +10171,49 @@ fn date_field(this_value: u64, read: impl FnOnce(&crisol_builtins::Fields) -> i6
             from_number(value)
         },
     )
+}
+
+/// `Date.prototype.getYear` (Annex B.2.3.1): the year minus 1900, `NaN` for an invalid date.
+extern "C" fn date_get_year(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    date_field(this_value, |fields| fields.year - 1900)
+}
+
+/// `Date.prototype.setYear(year)` (Annex B.2.3.2): a two-digit year means 19xx; otherwise it is
+/// `setFullYear` with the month and day kept (an invalid date starting from +0).
+extern "C" fn date_set_year(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if own_property(this_value, DATE_TIME).is_none() {
+        return raise("not a date", "TypeError");
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let given = unsafe { argument(argc, argv, 0) };
+    let year = match with_rooted(&[this_value], || coerce_number(given)) {
+        Ok(year) => year,
+        Err(thrown) => return thrown,
+    };
+    let full = if year.is_nan() {
+        f64::NAN
+    } else {
+        let integer = year.trunc();
+        if (0.0..=99.0).contains(&integer) {
+            1900.0 + integer
+        } else {
+            year
+        }
+    };
+    let argument = [Value::number(full).to_bits()];
+    date_set(this_value, 1, argument.as_ptr(), 0, 1)
 }
 
 /// `Date.prototype.getTime` and `valueOf`.
@@ -14806,6 +14869,19 @@ const STRING_NATIVES: &[(&str, Native)] = &[
     ("codePointAt", string_code_point_at),
     ("localeCompare", string_locale_compare),
     ("substr", string_substr),
+    ("anchor", string_anchor),
+    ("big", string_big),
+    ("blink", string_blink),
+    ("bold", string_bold),
+    ("fixed", string_fixed),
+    ("fontcolor", string_fontcolor),
+    ("fontsize", string_fontsize),
+    ("italics", string_italics),
+    ("link", string_link),
+    ("small", string_small),
+    ("strike", string_strike),
+    ("sub", string_sub),
+    ("sup", string_sup),
     ("isWellFormed", string_is_well_formed),
     ("toWellFormed", string_to_well_formed),
     ("toLocaleUpperCase", string_to_upper),
@@ -14859,6 +14935,159 @@ extern "C" fn string_trim_start(
         Ok(text) => trim_contents(&text, |text| text.trim_start_matches(is_js_whitespace)),
         Err(thrown) => thrown,
     }
+}
+
+/// `CreateHTML` (Annex B.2.2.2.1): `<tag attribute="value">string</tag>`, the value's `"` escaped
+/// as `&quot;`, for the legacy HTML methods.
+fn create_html(this_value: u64, tag: &str, attribute: Option<(&str, u64)>) -> u64 {
+    let text = match coercible_contents(this_value) {
+        Ok(text) => text.units(),
+        Err(thrown) => return thrown,
+    };
+    let mut out: Vec<u16> = Vec::new();
+    out.push(u16::from(b'<'));
+    out.extend(tag.encode_utf16());
+    if let Some((name, value)) = attribute {
+        let value = match with_rooted(&[this_value], || argument_units(value)) {
+            Ok(value) => value,
+            Err(thrown) => return thrown,
+        };
+        out.push(u16::from(b' '));
+        out.extend(name.encode_utf16());
+        out.extend("=\"".encode_utf16());
+        for unit in value {
+            if unit == u16::from(b'"') {
+                out.extend("&quot;".encode_utf16());
+            } else {
+                out.push(unit);
+            }
+        }
+        out.push(u16::from(b'"'));
+    }
+    out.push(u16::from(b'>'));
+    out.extend(text);
+    out.extend("</".encode_utf16());
+    out.extend(tag.encode_utf16());
+    out.push(u16::from(b'>'));
+    new_string_units(&out)
+}
+
+macro_rules! html_method {
+    ($name:ident, $tag:literal) => {
+        #[doc = concat!("`String.prototype` HTML method for `<", $tag, ">` (Annex B.2.2).")]
+        extern "C" fn $name(
+            _closure: u64,
+            this_value: u64,
+            _new_target: u64,
+            _argc: u64,
+            _argv: *const u64,
+        ) -> u64 {
+            create_html(this_value, $tag, None)
+        }
+    };
+    ($name:ident, $tag:literal, $attribute:literal) => {
+        #[doc = concat!("`String.prototype` HTML method for `<", $tag, " ", $attribute, "=…>` (Annex B.2.2).")]
+        extern "C" fn $name(
+            _closure: u64,
+            this_value: u64,
+            _new_target: u64,
+            argc: u64,
+            argv: *const u64,
+        ) -> u64 {
+            // SAFETY: the convention guarantees `argc` readable values at `argv`.
+            let value = unsafe { argument(argc, argv, 0) };
+            create_html(this_value, $tag, Some(($attribute, value)))
+        }
+    };
+}
+
+html_method!(string_anchor, "a", "name");
+html_method!(string_big, "big");
+html_method!(string_blink, "blink");
+html_method!(string_bold, "b");
+html_method!(string_fixed, "tt");
+html_method!(string_fontcolor, "font", "color");
+html_method!(string_fontsize, "font", "size");
+html_method!(string_italics, "i");
+html_method!(string_link, "a", "href");
+html_method!(string_small, "small");
+html_method!(string_strike, "strike");
+html_method!(string_sub, "sub");
+html_method!(string_sup, "sup");
+
+/// `escape(string)` (Annex B.2.1.1): every code unit outside `A–Z a–z 0–9 @*_+-./` as `%XX`, or
+/// `%uXXXX` above 0xFF.
+extern "C" fn global_escape(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let given = unsafe { argument(argc, argv, 0) };
+    let units = match argument_units(given) {
+        Ok(units) => units,
+        Err(thrown) => return thrown,
+    };
+    let mut out = String::with_capacity(units.len());
+    for unit in units {
+        let plain = u8::try_from(unit)
+            .ok()
+            .filter(|byte| byte.is_ascii_alphanumeric() || b"@*_+-./".contains(byte));
+        match plain {
+            Some(byte) => out.push(char::from(byte)),
+            None if unit < 256 => out.push_str(&format!("%{unit:02X}")),
+            None => out.push_str(&format!("%u{unit:04X}")),
+        }
+    }
+    new_string(&out)
+}
+
+/// `unescape(string)` (Annex B.2.1.2): `%XX` and `%uXXXX` back to code units; anything else kept.
+extern "C" fn global_unescape(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let given = unsafe { argument(argc, argv, 0) };
+    let units = match argument_units(given) {
+        Ok(units) => units,
+        Err(thrown) => return thrown,
+    };
+    let hex = |unit: u16| char::from_u32(u32::from(unit)).and_then(|c| c.to_digit(16));
+    let mut out = Vec::with_capacity(units.len());
+    let mut at = 0;
+    while at < units.len() {
+        let unit = units[at];
+        if unit == u16::from(b'%') {
+            if at + 6 <= units.len() && units[at + 1] == u16::from(b'u') {
+                let digits: Option<Vec<u32>> = units[at + 2..at + 6]
+                    .iter()
+                    .map(|unit| hex(*unit))
+                    .collect();
+                if let Some(digits) = digits {
+                    let value = digits.iter().fold(0u32, |acc, digit| acc * 16 + digit);
+                    out.push(u16::try_from(value).unwrap_or(0));
+                    at += 6;
+                    continue;
+                }
+            }
+            if at + 3 <= units.len()
+                && let (Some(high), Some(low)) = (hex(units[at + 1]), hex(units[at + 2]))
+            {
+                out.push(u16::try_from(high * 16 + low).unwrap_or(0));
+                at += 3;
+                continue;
+            }
+        }
+        out.push(unit);
+        at += 1;
+    }
+    new_string_units(&out)
 }
 
 /// `String.prototype.trimEnd`.
@@ -18299,6 +18528,21 @@ fn define_literal_property(object: u64, key: &PropertyKey, value: u64) -> u64 {
     let Some(handle) = handle_of(object) else {
         return Value::UNDEFINED.to_bits();
     };
+    // **The general `CreateDataPropertyOrThrow` when this object is not a fresh literal's** (D-407):
+    // a class field or method defined on a proxy (a base constructor returning one) goes through
+    // its `defineProperty` trap, and a non-extensible object or an existing non-configurable
+    // property refuses with a `TypeError`. An object literal never takes this path.
+    let fixed = own_property_keyed(object, key).is_some_and(|(slot, _)| {
+        !with_runtime(|runtime| runtime.heap.attributes_of(handle, slot).configurable)
+    });
+    if proxy_parts(object).is_some() || fixed || !is_extensible(object) {
+        return match with_rooted(&[object, value], || {
+            with_holder(|holder| create_data_property_keyed(object, key, value, holder))
+        }) {
+            Ok(()) => Value::UNDEFINED.to_bits(),
+            Err(thrown) => thrown,
+        };
+    }
     let outcome = with_rooted(&[object, value], || {
         define_keyed_ignoring_writability(handle, key, value)
     });
@@ -24530,6 +24774,24 @@ impl Runtime {
                 method.to_value(),
             );
         }
+        // Annex B: `trimLeft`/`trimRight` are the very same function objects as
+        // `trimStart`/`trimEnd` (D-418).
+        self.alias_method(prototype.handle(), "trimStart", "trimLeft");
+        self.alias_method(prototype.handle(), "trimEnd", "trimRight");
+    }
+
+    /// Defines `alias` on `object` as the same function object `name` already holds — a method
+    /// property (writable, configurable, not enumerable) whose `name` stays the original's.
+    fn alias_method(&self, object: GcRef, name: &str, alias: &str) {
+        let key = PropertyKey::new(name);
+        let value = self
+            .heap
+            .shape_of(object)
+            .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
+            .and_then(|slot| self.heap.get(object, slot.index()));
+        if let Some(value) = value {
+            self.define_linking(object, alias, value);
+        }
     }
 
     /// Builds the object every regular expression inherits from.
@@ -24599,6 +24861,8 @@ impl Runtime {
                 method.to_value(),
             );
         }
+        // Annex B: `toGMTString` is the same function object as `toUTCString` (D-418).
+        self.alias_method(prototype.handle(), "toUTCString", "toGMTString");
     }
 
     /// `Date.prototype[Symbol.toPrimitive]` and `Symbol.prototype[Symbol.toPrimitive]` — each
@@ -35834,6 +36098,8 @@ fn is_callable(value: u64) -> bool {
 /// `[[Construct]]` throws a `TypeError`, which their natives raise when `new.target` is set.
 const NOT_CONSTRUCTORS: &[&str] = &[
     "eval",
+    "escape",
+    "unescape",
     "parseInt",
     "parseFloat",
     "isNaN",

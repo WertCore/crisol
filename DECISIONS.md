@@ -10476,3 +10476,20 @@ now an abstract constructor (a `TypeError` when called or constructed) named `Ty
 `prototype` (the shared `%TypedArray%.prototype`, which links back through `constructor`), `of`, `from` and
 `get [Symbol.species]`; the nine constructors inherit from it. It is linked after the pass that gives every global
 function `Function.prototype`, which would otherwise undo it.
+
+## D-418
+
+**Annex B: block-level functions in sloppy code, and the legacy built-ins.** B.3.3: a plain function declared in a
+sloppy block (or `if` branch, `switch` case, loop body, `try` part) also creates a `var` of its name in the enclosing
+function, script or `eval` — `undefined` until the declaration is evaluated, which copies the block's function into
+it — unless a parameter or an enclosing `let`/`const`/`class`/catch parameter of the name would make that `var` an
+early error. `annexb_functions` finds them (with their offsets), `hoist_annexb` declares the `var`s beside the
+function's own (global bindings at a script's top level, D-406; from the global's current value, set rather than
+defined, in a top-level sloppy `eval`), and the declaration's statement copies the value. Block function declarations
+are now lexical in their block, so the block binding and the `var` are distinct; a function as an `if` branch is
+block-wrapped (B.3.4). Built-ins: the thirteen String HTML methods (`CreateHTML`), `trimLeft`/`trimRight` and
+`toGMTString` as the same objects as `trimStart`/`trimEnd`/`toUTCString`, `escape`/`unescape`, `getYear`/`setYear`.
+Also here: class fields and methods defined on a proxy, a non-extensible object or over a non-configurable property go
+through `CreateDataPropertyOrThrow` (traps and `TypeError`s); `eval` code does not refuse private names its caller's
+class declares; a `Function`-constructor function has no binding of its own `anonymous` name; a parenthesized
+assignment target names nothing.

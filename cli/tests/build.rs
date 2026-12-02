@@ -2350,6 +2350,27 @@ fn generators_and_async_functions_have_arguments() {
     );
 }
 
+/// Annex B (D-418): a sloppy block-level function also creates a function-level `var`, assigned when
+/// the declaration is evaluated (not where a `let` of the name, a strict body or a parameter forbids
+/// it); a function as an `if` branch is block-wrapped; and the legacy String HTML methods,
+/// `trimLeft`/`trimRight`, `escape`/`unescape`, `getYear`/`setYear` and `toGMTString` exist.
+#[test]
+fn annex_b_block_functions_and_legacy_builtins() {
+    check(
+        "annex-b",
+        "var r = [typeof f]; { r.push(typeof f); function f() {} } r.push(typeof f); \
+         function outer() { var s = [typeof g]; if (true) function g() {} s.push(typeof g); return s.join('-'); } \
+         r.push(outer()); function lx() { let q = 1; { function q() {} } return typeof q; } r.push(lx()); \
+         function sw(x) { switch (x) { case 1: function z() {} } return typeof z; } r.push(sw(1), sw(2)); \
+         (function () { 'use strict'; { function st() {} } r.push(typeof st); })(); \
+         r.push('x'.anchor('a\"b'), 'y'.fontsize(3), String.prototype.trimLeft === String.prototype.trimStart); \
+         r.push(escape('a b\\u0100'), unescape('%41%u0042'), new Date(2000, 0, 1).getYear(), \
+           Date.prototype.toGMTString === Date.prototype.toUTCString); \
+         return r.join('|');",
+        "undefined|function|function|undefined-function|number|function|undefined|undefined|<a name=\"a&quot;b\">x</a>|<font size=\"3\">y</font>|true|a%20b%u0100|AB|100|true",
+    );
+}
+
 /// A `var` in a `for-in`/`for-of` head is hoisted to the function: `undefined` before the loop and
 /// after one that never ran, destructured names included.
 #[test]

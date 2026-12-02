@@ -80,6 +80,7 @@ pub fn early_errors(program: &Program<'_>, unit: Unit) -> Vec<String> {
         },
         private_names: Vec::new(),
         pending_method: None,
+        permissive,
     };
     checker.declare_top_level(&program.body, true);
     for directive in &program.directives {
@@ -189,6 +190,8 @@ struct Checker {
     /// The private names each enclosing class declares, innermost last.
     private_names: Vec<HashSet<String>>,
     pending_method: Option<Method>,
+    /// Checking `eval` code, which inherits its caller's private names and permissions.
+    permissive: bool,
 }
 
 impl Checker {
@@ -500,6 +503,11 @@ impl Checker {
     }
 
     fn check_private_reference(&mut self, name: &str) {
+        // `eval` code sees the private names of the classes around the call, which this unit
+        // cannot see — so it refuses nothing it might lexically have.
+        if self.permissive {
+            return;
+        }
         if !self.private_names.iter().any(|names| names.contains(name)) {
             self.error(format!(
                 "Private field '#{name}' must be declared in an enclosing class"
