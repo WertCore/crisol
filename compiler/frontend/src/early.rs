@@ -59,6 +59,16 @@ pub enum Unit {
 /// The early errors in `program`, as messages; empty when it has none.
 #[must_use]
 pub fn early_errors(program: &Program<'_>, unit: Unit) -> Vec<String> {
+    early_errors_in_classes(program, unit, Vec::new())
+}
+
+/// [`early_errors`] for code nested in classes declaring `private_names` (outermost first) — a direct
+/// `eval` inside a class body, which may name the class's private names (D-417).
+pub fn early_errors_in_classes(
+    program: &Program<'_>,
+    unit: Unit,
+    private_names: Vec<HashSet<String>>,
+) -> Vec<String> {
     let strict = match unit {
         Unit::Module => true,
         Unit::DirectEval { strict } => strict,
@@ -78,7 +88,7 @@ pub fn early_errors(program: &Program<'_>, unit: Unit) -> Vec<String> {
             loops: 0,
             breakables: 0,
         },
-        private_names: Vec::new(),
+        private_names,
         pending_method: None,
         permissive,
     };

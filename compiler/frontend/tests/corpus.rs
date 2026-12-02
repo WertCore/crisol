@@ -338,16 +338,16 @@ fn unfaithful_programs_are_reported_not_guessed() {
         // (D-282), so it is no longer here.
         // Instance fields lower in every constructor now — base or derived, implicit or explicit
         // (D-252/D-263/D-266).
-        // Static *methods* and *fields* lower now (D-261); a static **block** does not — it runs
-        // arbitrary statements at class definition, which the class lowering does not synthesise.
+        // Static methods, fields (D-261) and blocks (D-417, run by the static initialiser) lower now;
+        // an auto-accessor (`accessor x`, from the decorators proposal) does not.
         (
-            "class C { static { } }",
+            "class C { accessor x = 1; }",
             "class member that is not a method",
         ),
         // `yield` in every expression position lowers now — call and spread-call arguments, binary
         // operands, conditional and logical branches, array elements, object values, computed keys,
         // and `new` arguments, each spilling its live operands across the suspension (D-276 through
-        // D-283). So no `yield` case is here any more; a static block remains the stand-in for a
+        // D-283). So no `yield` case is here any more; an auto-accessor remains the stand-in for a
         // construct genuinely still refused.
     ];
 

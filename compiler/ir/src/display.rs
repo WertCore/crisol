@@ -158,6 +158,15 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             write!(f, "define {object}.{key:?} = {value}")
         }
         Op::ComputedDefine { object, key, value } => write!(f, "define {object}[{key}] = {value}"),
+        Op::PrivateStore {
+            object,
+            name,
+            value,
+            add,
+        } => {
+            let verb = if *add { "private-add" } else { "private-set" };
+            write!(f, "{verb} {object}[{name}] = {value}")
+        }
         Op::DefineAccessor {
             object,
             key,

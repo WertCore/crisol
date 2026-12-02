@@ -86,13 +86,41 @@ impl PropertyKey {
         self.symbol != Self::NOT_A_SYMBOL
     }
 
-    /// Where the symbol lives, when this names one.
+    /// Where the symbol lives, when this names one — a private name's cell included.
     #[must_use]
     pub const fn symbol_address(&self) -> Option<Address> {
         if self.is_symbol() {
-            return Address::new(self.symbol);
+            return Address::new(self.symbol & !Self::PRIVATE);
         }
         None
+    }
+
+    /// The bit a [private name](PropertyKey::private)'s `symbol` field carries over its address.
+    ///
+    /// Above the 48 bits an [`Address`] holds, and short of [`PropertyKey::NOT_A_SYMBOL`] once or-ed
+    /// onto one, so a private key is a symbol key equal to no ordinary symbol key — the same cell
+    /// named as a plain symbol is a different property.
+    const PRIVATE: u64 = 1 << 62;
+
+    /// A key naming the **private name** whose cell is at `address` (D-417): the `#x` of one
+    /// evaluation of one class. Compared and hashed like a symbol key, by the cell, so two classes'
+    /// `#x` — or two evaluations of one class — are different properties. No reflection path reports
+    /// one ([`PropertyKey::is_private`]) and no program value converts to one: only the private
+    /// element operations make them.
+    #[must_use]
+    pub fn private(address: Address) -> Self {
+        let symbol = address.get() | Self::PRIVATE;
+        Self {
+            text: PRIVATE_TEXT.with(Arc::clone),
+            symbol,
+            hash: fnv1a(&symbol.to_le_bytes()),
+        }
+    }
+
+    /// Whether this names a private name — a property every reflection path skips (D-417).
+    #[must_use]
+    pub const fn is_private(&self) -> bool {
+        self.is_symbol() && self.symbol & Self::PRIVATE != 0
     }
 
     /// The cached hash.
@@ -147,6 +175,12 @@ impl From<&str> for PropertyKey {
     fn from(name: &str) -> Self {
         Self::new(name)
     }
+}
+
+thread_local! {
+    /// The text every private key shares: a private element is looked up on every `this.#x`, and an
+    /// allocation per lookup for a description nothing reads would be most of the cost of one.
+    static PRIVATE_TEXT: Arc<str> = Arc::from("#");
 }
 
 /// FNV-1a, 64-bit.

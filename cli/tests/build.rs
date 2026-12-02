@@ -16724,6 +16724,103 @@ fn private_class_members() {
     );
 }
 
+/// Private names are unique per class evaluation, invisible to reflection, and brand-checked (D-417).
+#[test]
+fn private_names_are_real() {
+    // No reflection path sees a private element, and no string names one.
+    check(
+        "private-name-hidden-from-reflection",
+        "class C { #x = 1; static #s = 2; #m() {} static has(o) { return #x in o; } } var c = new C(); \
+         return [Object.getOwnPropertyNames(c).length, Reflect.ownKeys(c).length, \
+         Object.getOwnPropertySymbols(c).length, JSON.stringify(c), c['#x'], '#x' in c, \
+         Object.prototype.hasOwnProperty.call(C, '#s'), Object.keys(Object.assign({}, c)).length, \
+         Reflect.ownKeys(C.prototype).join()].join();",
+        "0,0,0,{},,false,false,0,constructor",
+    );
+    // Reading, writing, or calling a private member on an object without it is a TypeError.
+    check(
+        "private-name-brand-checks",
+        "class C { #x = 1; #m() { return 1; } get #g() { return 1; } \
+         static r(o) { return o.#x; } static w(o) { o.#x = 2; } static c(o) { return o.#m(); } \
+         static g(o) { return o.#g; } } var out = []; \
+         for (var f of [C.r, C.w, C.c, C.g]) { try { f({}); out.push('no'); } catch (e) { out.push(e instanceof TypeError); } } \
+         return out.join();",
+        "true,true,true,true",
+    );
+    // A private method is not writable, a getter-only accessor refuses a write, and `#x in` a
+    // primitive throws.
+    check(
+        "private-name-kind-errors",
+        "class C { #m() {} get #g() { return 1; } set #s(v) {} \
+         a() { this.#m = 1; } b() { this.#g = 1; } c() { return this.#s; } static d() { return #m in 1; } } \
+         var c = new C(); var out = []; \
+         for (var f of [() => c.a(), () => c.b(), () => c.c(), () => C.d()]) { try { f(); out.push('no'); } catch (e) { out.push(e instanceof TypeError); } } \
+         return out.join();",
+        "true,true,true,true",
+    );
+    // Two evaluations of one class expression own distinct private names.
+    check(
+        "private-name-per-evaluation",
+        "function make() { return class { #p = 1; static get(o) { return o.#p; } static has(o) { return #p in o; } }; } \
+         var A = make(), B = make(); var crossed; try { A.get(new B()); crossed = 'read'; } catch (e) { crossed = e.constructor.name; } \
+         return [A.get(new A()), A.has(new B()), B.has(new B()), crossed].join();",
+        "1,false,true,TypeError",
+    );
+    // A constructor returning an object that already has the field: the second add throws; a
+    // non-extensible one cannot gain a private field at all.
+    check(
+        "private-name-field-add-checks",
+        "class Base { constructor(o) { return o; } } class D extends Base { #f = 3; static get(o) { return o.#f; } } \
+         var o = {}; new D(o); var again, frozen; try { new D(o); again = 'added'; } catch (e) { again = e.constructor.name; } \
+         try { new D(Object.preventExtensions({})); frozen = 'added'; } catch (e) { frozen = e.constructor.name; } \
+         return [D.get(o), Object.keys(o).length, again, frozen].join();",
+        "3,0,TypeError,TypeError",
+    );
+    // A proxy never forwards private access to its target, and a private field stays writable on a
+    // frozen object.
+    check(
+        "private-name-proxy-and-frozen",
+        "class C { #x = 1; static get(o) { return o.#x; } static set(o, v) { o.#x = v; } } var c = new C(); \
+         var traps = 0; var p = new Proxy(c, { get() { traps++; }, has() { traps++; } }); var r; \
+         try { C.get(p); r = 'read'; } catch (e) { r = e.constructor.name; } \
+         Object.freeze(c); C.set(c, 5); return [r, traps, C.get(c)].join();",
+        "TypeError,0,5",
+    );
+    // A nested class sees the outer class's names; an inner `#x` shadows the outer one.
+    check(
+        "private-name-nested-classes",
+        "class Outer { #o = 40; #x = 'outer'; test() { var self = this; \
+         var Inner = class { #x = 'inner'; read(i) { return self.#o + 2 + ':' + i.#x; } }; \
+         return new Inner().read(new Inner()); } } return new Outer().test();",
+        "42:inner",
+    );
+    // Private methods and accessors, static ones included, mutually recursive and named.
+    check(
+        "private-methods-recursive-and-static",
+        "class C { #n = 3; #even(k) { return k === 0 ? true : this.#odd(k - 1); } #odd(k) { return k === 0 ? false : this.#even(k - 1); } \
+         get #g() { return this.#n; } set #g(v) { this.#n = v; } static #s() { return 'S'; } static get #sg() { return 'G'; } \
+         run() { this.#g += 2; return [this.#even(4), this.#odd(4), this.#g, C.#s(), C.#sg, this.#even.name, #s in C, #s in this].join(); } } \
+         return new C().run();",
+        "true,false,5,S,G,#even,true,false",
+    );
+    // Static fields and `static {}` blocks run in source order with the class as `this`, after the
+    // class's own name is bound.
+    check(
+        "static-initialiser-this-and-blocks",
+        "var log = []; var n = 0; class C { static #p = 5; static a = this.#p + 1; static { var v = 3; let w = 4; \
+         log.push(this.a + v + w); n++; } static b = C.#p + ++n; static f = () => this.b; } \
+         return [log.join(), C.a, C.b, C.f(), n].join();",
+        "13,6,7,7,2",
+    );
+    // A direct eval inside a class body sees the class's private names.
+    check(
+        "private-name-direct-eval",
+        "class C { #x = 7; static #y = 8; m() { return eval('this.#x'); } static s() { return eval('this.#y'); } } \
+         return new C().m() * 10 + C.s();",
+        "78",
+    );
+}
+
 /// `++`/`--` on a member target — public, computed, or private (D-275).
 #[test]
 fn update_of_member_targets() {

@@ -199,6 +199,13 @@ pub enum BinaryOp {
     /// Not [`BinaryOp::Add`], whose `ToPrimitive` takes the *default* hint — `valueOf` first —
     /// where a substitution takes the string hint, `toString` first. Either can throw.
     Concat,
+    /// `PrivateGet` of a private field, or the brand check before a private method or accessor
+    /// (D-417): the value `left` holds under the private name `right`, or a `TypeError` when it
+    /// has none. No proxy trap and no prototype chain. Internal, like [`BinaryOp::Concat`].
+    PrivateGet,
+    /// `#x in obj` (D-417): whether `right` holds the private name `left` — a `TypeError` when
+    /// `right` is not an object.
+    PrivateIn,
 }
 
 impl BinaryOp {
@@ -232,7 +239,7 @@ impl BinaryOp {
     pub const fn is_always_boolean(self) -> bool {
         matches!(
             self,
-            Self::InstanceOf | Self::LooseEqual | Self::LooseNotEqual | Self::In
+            Self::InstanceOf | Self::LooseEqual | Self::LooseNotEqual | Self::In | Self::PrivateIn
         )
     }
 
@@ -257,6 +264,8 @@ impl BinaryOp {
             Self::LooseNotEqual => "!=",
             Self::In => "in",
             Self::Concat => "concat",
+            Self::PrivateGet => "private-get",
+            Self::PrivateIn => "private-in",
         }
     }
 }
@@ -306,6 +315,12 @@ pub enum UnaryOp {
     /// A read or write of a `let`, `const` or `class` binding before its declaration ran — its
     /// temporal dead zone (D-409): a `ReferenceError`. The operand is the binding's name.
     ThrowUninitialized,
+    /// A fresh private name (D-417) — one per private identifier per class evaluation, the key its
+    /// elements live under. The operand (the `#name` text) is unused but for diagnostics.
+    PrivateName,
+    /// A private element used against its kind (D-417) — assigning to a private method or a
+    /// getter-only accessor, reading a setter-only one: a `TypeError`. The operand is the message.
+    ThrowTypeError,
 }
 
 impl UnaryOp {
@@ -326,6 +341,8 @@ impl UnaryOp {
             Self::ToObject => "to-object",
             Self::ThrowConstAssign => "throw-const-assign",
             Self::ThrowUninitialized => "throw-uninitialized",
+            Self::PrivateName => "private-name",
+            Self::ThrowTypeError => "throw-type-error",
         }
     }
 }
@@ -692,6 +709,20 @@ pub enum Op {
         /// What to write.
         value: ValueId,
     },
+    /// Writes a private element (D-417): `PrivateSet` of a private field — a `TypeError` when
+    /// `object` does not have it — or, with `add`, `PrivateFieldAdd` (a field initialiser, or a
+    /// class's brand) — a `TypeError` when `object` already has it or is not extensible. No proxy
+    /// trap, no prototype chain, and never visible to reflection.
+    PrivateStore {
+        /// The object holding the element.
+        object: ValueId,
+        /// The private name (made by [`UnaryOp::PrivateName`]).
+        name: ValueId,
+        /// What to write.
+        value: ValueId,
+        /// `PrivateFieldAdd` rather than `PrivateSet`.
+        add: bool,
+    },
     /// Sets `object`'s `[[Prototype]]`. `class B extends A` links `B.prototype` to `A.prototype`
     /// and `B` to `A`, which is what makes an instance inherit the parent's methods and a static
     /// call reach the parent's statics.
@@ -854,9 +885,13 @@ impl Op {
                         | UnaryOp::BitNot
                         | UnaryOp::ToObject
                         | UnaryOp::ThrowConstAssign
-                        | UnaryOp::ThrowUninitialized,
+                        | UnaryOp::ThrowUninitialized
+                        | UnaryOp::PrivateName
+                        | UnaryOp::ThrowTypeError,
                     ..
                 }
+                // Adding an element can grow the object; a refusal allocates its `TypeError`.
+                | Self::PrivateStore { .. }
                 // A proxy's `has` trap, a getter on `@@unscopables`, or one on the unscopables
                 // object itself — all user code (D-405).
                 | Self::WithHas { .. }
@@ -965,6 +1000,12 @@ impl Op {
             } => vec![*entry, *arguments],
             Self::ComputedDefine { object, key, value } => vec![*object, *key, *value],
             Self::SetPrototype { object, prototype } => vec![*object, *prototype],
+            Self::PrivateStore {
+                object,
+                name,
+                value,
+                ..
+            } => vec![*object, *name, *value],
             Self::ParamGet { arguments, .. } => vec![*arguments],
             Self::ParamSet {
                 arguments, value, ..

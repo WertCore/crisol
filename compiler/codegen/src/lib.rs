@@ -168,6 +168,9 @@ const HELPER_SYMBOLS: &[(BinaryOp, &str)] = &[
     (BinaryOp::LooseNotEqual, "crisol_loose_not_equal"),
     (BinaryOp::In, "crisol_in"),
     (BinaryOp::Concat, "crisol_concat"),
+    // Private elements (D-417).
+    (BinaryOp::PrivateGet, "crisol_private_get"),
+    (BinaryOp::PrivateIn, "crisol_private_in"),
 ];
 
 /// The runtime symbols an object operation calls.
@@ -238,6 +241,9 @@ const BIND_GLOBAL_VAR_SYMBOL: &str = "crisol_bind_global_var";
 const BIND_GLOBAL_FUNCTION_SYMBOL: &str = "crisol_bind_global_function";
 // Whether an identifier inside a `with` body resolves on the statement's object (D-405).
 const WITH_HAS_SYMBOL: &str = "crisol_with_has";
+// A private element's `PrivateSet` and `PrivateFieldAdd` (D-417).
+const PRIVATE_SET_SYMBOL: &str = "crisol_private_set";
+const PRIVATE_ADD_SYMBOL: &str = "crisol_private_add";
 
 /// The runtime symbol each unary operator calls when its operand's type is not known.
 ///
@@ -259,6 +265,11 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
     (
         crisol_ir::UnaryOp::ThrowUninitialized,
         "crisol_throw_uninitialized",
+    ),
+    (crisol_ir::UnaryOp::PrivateName, "crisol_private_name"),
+    (
+        crisol_ir::UnaryOp::ThrowTypeError,
+        "crisol_throw_type_error",
     ),
 ];
 
@@ -360,6 +371,10 @@ struct ObjectHelpers<T> {
     array_initialize: T,
     /// `crisol_computed_define(object, key, value)` — an object literal's `{ [k]: v }`
     computed_define: T,
+    /// `crisol_private_set(object, name, value)` — `PrivateSet` of a private field (D-417)
+    private_set: T,
+    /// `crisol_private_add(object, name, value)` — `PrivateFieldAdd` (D-417)
+    private_add: T,
     /// `crisol_create_arguments(argc, argv, callee, mode) -> arguments object` — `mode` 0 sloppy
     /// unmapped, 1 strict (throwing `callee`), `2 + n` mapped over `n` parameters (D-399)
     create_arguments: T,
@@ -714,6 +729,8 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         precompiled_dynamic: declare(PRECOMPILED_DYNAMIC_SYMBOL, &computed_store)?,
         array_initialize: declare(ARRAY_INITIALIZE_SYMBOL, &computed_store)?,
         computed_define: declare(COMPUTED_DEFINE_SYMBOL, &computed_store)?,
+        private_set: declare(PRIVATE_SET_SYMBOL, &computed_store)?,
+        private_add: declare(PRIVATE_ADD_SYMBOL, &computed_store)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
         // (arguments, index) -> value and (arguments, index, value): the computed load/store shapes.
         param_get: declare(PARAM_GET_SYMBOL, &computed_load)?,
@@ -1004,6 +1021,8 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         BIND_GLOBAL_VAR_SYMBOL,
         BIND_GLOBAL_FUNCTION_SYMBOL,
         WITH_HAS_SYMBOL,
+        PRIVATE_SET_SYMBOL,
+        PRIVATE_ADD_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -1434,6 +1453,12 @@ impl Backend for Cranelift {
             computed_define: self
                 .module
                 .declare_func_in_func(self.objects.computed_define, &mut context.func),
+            private_set: self
+                .module
+                .declare_func_in_func(self.objects.private_set, &mut context.func),
+            private_add: self
+                .module
+                .declare_func_in_func(self.objects.private_add, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
@@ -2615,6 +2640,23 @@ impl Lowering<'_> {
                     .call(self.objects.computed_define, &[object, key, value]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::PrivateStore {
+                object,
+                name,
+                value,
+                add,
+            } => {
+                let object = self.value(*object);
+                let name = self.value(*name);
+                let value = self.value(*value);
+                let helper = if *add {
+                    self.objects.private_add
+                } else {
+                    self.objects.private_set
+                };
+                let call = self.builder.ins().call(helper, &[object, name, value]);
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::PropertyStore {
                 object,
                 key,
@@ -3211,6 +3253,12 @@ impl Jit {
             computed_define: self
                 .module
                 .declare_func_in_func(self.objects.computed_define, &mut context.func),
+            private_set: self
+                .module
+                .declare_func_in_func(self.objects.private_set, &mut context.func),
+            private_add: self
+                .module
+                .declare_func_in_func(self.objects.private_add, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),

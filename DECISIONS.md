@@ -7537,7 +7537,7 @@ fields and `yield` in expression position remain the open class/generator gaps.
 
 **Private fields and methods, modelled as properties keyed by the name with its `#` kept.**
 
-Status: Accepted
+Status: Superseded by D-417
 
 `#x`, `this.#x`, `#x in obj`, private methods and accessors, and their static forms all lower now.
 A private member is an ordinary property whose key is the name with the `#` left on — `"#x"` — which
@@ -10609,3 +10609,40 @@ rejects a BigInt, a Number typed array's element store uses `ToNumber` (a BigInt
 `%TypedArray%` answers `IsConstructor`. Not done: `Float16Array`/`getFloat16`, immutable `ArrayBuffer`s, the
 `[[Set]]` receiver cases with a typed array on a prototype chain, and argument-before-`new.target.prototype`
 ordering (crisol reads the prototype when it allocates the receiver).
+## D-417
+
+**Private names are real: one unforgeable key per class evaluation, brand-checked, invisible to reflection.**
+D-274 stored `#x` as the string property `"#x"`, so `obj["#x"]` forged access, `hasOwnProperty`/`ownKeys`/`for-in`
+saw it, two classes (or two evaluations of one class expression) shared one `#x`, and nothing was brand-checked.
+
+*The key.* Evaluating a class makes a fresh **private name** for each private field (`UnaryOp::PrivateName`, a
+bare heap cell tagged as a symbol) and keeps it in a hidden binding of the enclosing scope (` #x@<n>`, numbered per
+class so a nested class never shadows an outer one's). Elements live on the object as ordinary slots keyed by
+`PropertyKey::private(cell)` — a symbol key with bit 62 set, so it compares and hashes by the cell, equals no
+symbol key, and costs no allocation (a shared `"#"` text). No program value converts to such a key; only the private
+operations build one, and `own_symbol_keys` — the one place a reflection path lists symbol-keyed properties — skips
+it, which covers `getOwnPropertySymbols`, `Reflect.ownKeys`, `Object.assign`/spread, `freeze`, and proxy
+invariants. Like any symbol key, the cell is pinned once a shape names it (D-192), so a class evaluated in a loop
+leaves one small cell and one shape branch per evaluation that adds elements.
+
+*The operations* bypass proxies and the prototype chain: `BinaryOp::PrivateGet` (`PrivateGet`, a `TypeError` when
+absent), `Op::PrivateStore` (`PrivateSet`, or with `add` `PrivateFieldAdd` — a `TypeError` when already present or,
+per the `nonextensible-applies-to-private` change test262 carries, when the object is not extensible) and
+`BinaryOp::PrivateIn` (`#x in o`, a `TypeError` for a primitive). A private field on a frozen object stays writable,
+since freezing reaches only visible keys.
+
+*Methods and accessors are not copied per instance.* Each class gets at most two more private names, an instance
+and a static **brand**; the constructor adds the instance brand before its first field (`FieldKey::Brand`, where
+the specification runs `PrivateMethodOrAccessorAdd`), the static initialiser adds the static one to the class. A
+private method's closure (and an accessor's getter/setter) sits in a hidden **cell** the class scope owns — a cell
+because a sibling lowered earlier captures it — so `this.#m()` is a brand check plus a cell read and a call,
+`this.#g` the brand check and a getter call; assigning a method, a getter-only accessor, or reading a setter-only one
+is a `TypeError` (`UnaryOp::ThrowTypeError`). Private names resolve lexically through a stack of class scopes in the
+lowering; a direct `eval` inside a class is early-checked and lowered with the enclosing classes' names.
+
+*Static elements run in a static initialiser.* Static fields and `static {}` blocks (refused before) run, in source
+order, in one synthetic method called with the class as `this` — so `static y = this.#x`, `static f = () => this`
+and a block's `this` are the class — after the class's inner name is bound (it was written only after the statics,
+so `static z = C.#x` hit the dead zone). The escape pass walks static fields and blocks one level deep, as instance
+initialisers already were (D-272). `super.x` inside a static element still reads the parent's prototype rather than
+the parent class, the same gap static methods have.

@@ -105,6 +105,13 @@ use typed::*;
 pub const SYMBOLS: &[&str] = &[
     "crisol_add",
     "crisol_concat",
+    // Private elements (D-417).
+    "crisol_private_get",
+    "crisol_private_in",
+    "crisol_private_set",
+    "crisol_private_add",
+    "crisol_private_name",
+    "crisol_throw_type_error",
     "crisol_subtract",
     "crisol_multiply",
     "crisol_divide",
@@ -19919,7 +19926,12 @@ fn own_symbol_keys(object: u64) -> Vec<PropertyKey> {
             .borrow()
             .properties(shape)
             .into_iter()
-            .filter(|(key, slot)| key.is_symbol() && !runtime.heap.is_deleted(handle, slot.index()))
+            // A private element is not a property any reflection reports (D-417).
+            .filter(|(key, slot)| {
+                key.is_symbol()
+                    && !key.is_private()
+                    && !runtime.heap.is_deleted(handle, slot.index())
+            })
             .map(|(key, _)| key.clone())
             .collect()
     })
@@ -37183,6 +37195,180 @@ pub extern "C" fn crisol_throw_uninitialized(name: u64) -> u64 {
         &format!("Cannot access '{text}' before initialization"),
         "ReferenceError",
     )
+}
+
+/// A private element used against its kind (D-417) — an assignment to a private method or a
+/// getter-only accessor, a read of a setter-only one: a `TypeError` carrying `message`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_throw_type_error(message: u64) -> u64 {
+    let text = text_of(message).unwrap_or_default();
+    raise(&text, "TypeError")
+}
+
+// ---- Private names (D-417) ---------------------------------------------------------------------
+//
+// A private name is a cell made once per private identifier per class evaluation, kept in a hidden
+// class-scope binding only the class's own code can read. Its elements are properties keyed by
+// `PropertyKey::private` of that cell — compared by the cell, so two evaluations of one class (or
+// two classes that both say `#x`) never share one — and these entry points are the only way to
+// reach them: no proxy trap runs, no prototype is walked, and every reflection path skips the key.
+
+/// `UnaryOp::PrivateName` — a fresh private name. The operand (the `#name` text) is unused: nothing
+/// reads a private name's description, so none is stored.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_private_name(_description: u64) -> u64 {
+    let cell = with_runtime(|runtime| {
+        let shape = runtime.shapes.borrow().root();
+        runtime.heap.scope().alloc(shape, 0).handle()
+    });
+    // Tagged as a symbol, as `new_symbol` does, so no path that takes an object for an object can
+    // mistake it for one; and no program value ever holds it.
+    cell.to_value().as_address().map_or_else(
+        || Value::UNDEFINED.to_bits(),
+        |at| Value::symbol(at).to_bits(),
+    )
+}
+
+/// The key a private name's elements live under, when `name` is one.
+fn private_key_of(name: u64) -> Option<PropertyKey> {
+    let value = Value::from_bits(name);
+    if value.kind() != crisol_value::Kind::Symbol {
+        return None;
+    }
+    value.as_address().map(PropertyKey::private)
+}
+
+/// The handle of `object` when it can hold private elements — any object, a proxy included (its
+/// elements are its own, never its target's) — or `None` for a primitive.
+fn private_holder(object: u64) -> Option<GcRef> {
+    if Value::from_bits(object).kind() != crisol_value::Kind::Object {
+        return None;
+    }
+    handle_of(object)
+}
+
+/// `PrivateElementFind`: the slot `object` keeps `key` in, if it has the element.
+fn private_slot(handle: GcRef, key: &PropertyKey) -> Option<u32> {
+    with_runtime(|runtime| {
+        let shape = runtime.heap.shape_of(handle)?;
+        let slot = runtime.shapes.borrow().lookup(shape, key)?;
+        Some(slot.index())
+    })
+}
+
+/// `PrivateGet` of a field, or the brand check a private method or accessor makes first
+/// (`BinaryOp::PrivateGet`): the element's value, or a `TypeError` when `object` does not have it.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_private_get(object: u64, name: u64) -> u64 {
+    let found = private_holder(object)
+        .zip(private_key_of(name))
+        .and_then(|(handle, key)| {
+            let slot = private_slot(handle, &key)?;
+            with_runtime(|runtime| runtime.heap.get(handle, slot))
+        });
+    found.map_or_else(
+        || {
+            raise(
+                "cannot read a private member from an object whose class did not declare it",
+                "TypeError",
+            )
+        },
+        Value::to_bits,
+    )
+}
+
+/// `PrivateSet` of a field (`Op::PrivateStore`): a `TypeError` when `object` does not have it. A
+/// private field stays writable on a frozen object — freezing reaches only the visible properties.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_private_set(object: u64, name: u64, value: u64) -> u64 {
+    let stored = private_holder(object)
+        .zip(private_key_of(name))
+        .and_then(|(handle, key)| {
+            let slot = private_slot(handle, &key)?;
+            with_runtime(|runtime| runtime.heap.set(handle, slot, Value::from_bits(value)));
+            Some(())
+        });
+    match stored {
+        Some(()) => Value::UNDEFINED.to_bits(),
+        None => raise(
+            "cannot write a private member to an object whose class did not declare it",
+            "TypeError",
+        ),
+    }
+}
+
+/// `PrivateFieldAdd` (`Op::PrivateStore` with `add`) — a field initialiser, or a class's brand
+/// before its private methods: a `TypeError` when `object` already has the element (a constructor
+/// returning an object that was initialised already) or is not extensible.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_private_add(object: u64, name: u64, value: u64) -> u64 {
+    let (Some(handle), Some(key)) = (private_holder(object), private_key_of(name)) else {
+        return raise("cannot add a private member to a non-object", "TypeError");
+    };
+    if private_slot(handle, &key).is_some() {
+        return raise(
+            "cannot initialize a private member twice on the same object",
+            "TypeError",
+        );
+    }
+    if !is_extensible(object) {
+        return raise(
+            "cannot add a private member to a non-extensible object",
+            "TypeError",
+        );
+    }
+    // The shape is about to name the cell, and a shape outlives the objects using it (D-192).
+    pin_key_symbol(&key);
+    with_rooted(&[object, value], || {
+        with_runtime(|runtime| {
+            let Some(current) = runtime.heap.shape_of(handle) else {
+                return;
+            };
+            let (shape, slot, width) = {
+                let mut shapes = runtime.shapes.borrow_mut();
+                let shape = shapes.add(current, &key);
+                let Some(slot) = shapes.lookup(shape, &key) else {
+                    return;
+                };
+                (shape, slot.index(), shapes.len(shape) as usize)
+            };
+            if shape != current {
+                runtime.heap.transition(handle, shape, width);
+            }
+            runtime.heap.set(handle, slot, Value::from_bits(value));
+            runtime.heap.set_attributes(
+                handle,
+                slot,
+                crisol_value::Attributes {
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                    accessor: false,
+                },
+            );
+        });
+    });
+    Value::UNDEFINED.to_bits()
+}
+
+/// `#x in object` (`BinaryOp::PrivateIn`): whether `object` has the element — a `TypeError` when it
+/// is not an object.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_private_in(name: u64, object: u64) -> u64 {
+    let Some(handle) = private_holder(object) else {
+        return raise(
+            "the right side of a private `in` must be an object",
+            "TypeError",
+        );
+    };
+    let has = private_key_of(name).is_some_and(|key| private_slot(handle, &key).is_some());
+    boolean(has).to_bits()
 }
 
 /// Appends to an array a literal is building.

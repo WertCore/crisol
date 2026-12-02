@@ -151,6 +151,12 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_throw_const_assign,
         crisol_throw_uninitialized,
         crisol_with_has,
+        crisol_private_name,
+        crisol_private_get,
+        crisol_private_set,
+        crisol_private_add,
+        crisol_private_in,
+        crisol_throw_type_error,
     ]
 }
 

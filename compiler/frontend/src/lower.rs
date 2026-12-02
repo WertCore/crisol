@@ -172,13 +172,25 @@ fn parse_script<'a>(
 ///
 /// [`ParseFailed`] when the source does not parse — which the caller throws as a `SyntaxError`.
 pub fn lower_eval(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
+    lower_eval_in_classes(name, source, Vec::new())
+}
+
+/// [`lower_eval`] for a direct eval inside classes declaring `private_names` (outermost first), whose
+/// source may name them (D-417). A private reference in the unit lowered here throws — only the
+/// inline lowering, inside the class, resolves it.
+fn lower_eval_in_classes(
+    name: &str,
+    source: &str,
+    private_names: Vec<std::collections::HashSet<String>>,
+) -> Result<Lowered, ParseFailed> {
     let allocator = Allocator::default();
     let parsed = parse_script(&allocator, source)?;
     // Eval code is checked without refusing `new.target`/`super`: a direct eval inherits its caller's
     // permission for them, which this unit cannot see (D-410).
-    let early = crate::early::early_errors(
+    let early = crate::early::early_errors_in_classes(
         &parsed.program,
         crate::early::Unit::DirectEval { strict: false },
+        private_names,
     );
     if !early.is_empty() {
         return Err(ParseFailed { errors: early });
@@ -988,6 +1000,38 @@ enum LogicalTarget {
 enum FieldKey {
     Named(String),
     Computed(String),
+    /// `#x = 1`: the hidden slot holding the private name, and the `#x` text a field's anonymous
+    /// function is named by (D-417).
+    Private(String, String),
+    /// The class's brand — added before any field when the class has private methods or
+    /// accessors, which are then reached through it rather than copied onto the object (D-417).
+    /// The hidden slot holding the brand's private name.
+    Brand(String),
+}
+
+/// A static field or a `static {}` block — what a class's static initialiser runs, in source order,
+/// with the constructor as `this` (D-417).
+enum StaticElement<'s, 'a> {
+    Field(FieldKey, Option<&'s Expression<'a>>),
+    Block(&'s oxc_ast::ast::StaticBlock<'a>),
+}
+
+/// What a private identifier names inside its class (D-417). Every slot here is a hidden binding of
+/// the scope enclosing the class, named so no identifier can spell it and numbered per class so a
+/// nested class never shadows an outer one's.
+#[derive(Clone)]
+struct PrivateBinding {
+    /// The slot of the private name an object is checked against: the field's own name, or — for a
+    /// method or accessor — the class's (static or instance) brand.
+    key: String,
+    /// A field, rather than a method or accessor.
+    field: bool,
+    /// A private method's closure slot — a cell, since sibling methods capture it before it is made.
+    method: Option<String>,
+    /// A private accessor's getter slot (a cell).
+    getter: Option<String>,
+    /// A private accessor's setter slot (a cell).
+    setter: Option<String>,
 }
 
 /// How an immutable binding refuses an assignment (D-408).
@@ -1129,6 +1173,11 @@ struct Lowering {
     /// Hands out distinct names for the generator-local slots a `yield` in expression position
     /// spills its live operands into (D-276). Module-wide, so two generators never collide.
     spill_counter: u32,
+    /// The private names of the classes being lowered, innermost last (D-417): a private identifier
+    /// resolves lexically, to the nearest enclosing class that declares it.
+    private_scopes: Vec<HashMap<String, PrivateBinding>>,
+    /// Numbers each class's hidden private slots apart.
+    private_counter: u32,
     /// Set while lowering an ES module's body (D-294): this module's index into the registry, used to
     /// store its exports. `None` for a script, where `export` is a syntax error the parser already
     /// rejected.
@@ -1272,6 +1321,8 @@ impl Lowering {
             binds_new_target: Vec::new(),
             pending_labels: Vec::new(),
             spill_counter: 0,
+            private_scopes: Vec::new(),
+            private_counter: 0,
             scopes: vec![Scope {
                 function: 0,
                 current: entry,
@@ -2260,29 +2311,12 @@ impl Lowering {
                 self.propagate(stored);
                 if update.prefix { after } else { before }
             }
-            // `this.#x++` — the private field, keyed with its `#` kept (D-274/D-275).
+            // `this.#x++` — `PrivateGet`, step, `PrivateSet` (D-275, D-417).
             Target::PrivateFieldExpression(member) => {
                 let object = self.expression(&member.object);
-                let key = PropertyKey::new(&private_key(&member.field));
-                let before = self.emit(
-                    Type::Unknown,
-                    Op::PropertyLoad {
-                        object,
-                        key: key.clone(),
-                    },
-                );
-                let before = self.propagate(before);
+                let before = self.private_get(object, &member.field);
                 let after = step(self, before);
-                let stored = self.emit(
-                    Type::Unknown,
-                    Op::PropertyStore {
-                        object,
-                        key,
-                        value: after,
-                        strict: false,
-                    },
-                );
-                self.propagate(stored);
+                self.private_set(object, &member.field, after);
                 if update.prefix { after } else { before }
             }
             _ => {
@@ -2872,20 +2906,10 @@ impl Lowering {
                 );
                 self.propagate(outcome);
             }
-            // `this.#x = v` — a private field write, keyed the same as its read (D-274).
+            // `this.#x = v`, or `[this.#x] = v` — `PrivateSet` (D-417).
             Target::PrivateFieldExpression(member) => {
                 let object = self.expression(&member.object);
-                let key = private_key(&member.field);
-                let outcome = self.emit(
-                    Type::Unknown,
-                    Op::PropertyStore {
-                        object,
-                        key: PropertyKey::new(&key),
-                        value,
-                        strict: false,
-                    },
-                );
-                self.propagate(outcome);
+                self.private_set(object, &member.field, value);
             }
             Target::ArrayAssignmentTarget(array) => {
                 let elements: Vec<ArrayElement<'_, '_>> = array
@@ -4944,7 +4968,13 @@ impl Lowering {
         } else {
             texts[0].clone()
         };
-        let source = match lower_eval("eval", &parse_text) {
+        // The private names of the classes around the call are the eval's too (D-417).
+        let private_names = self
+            .private_scopes
+            .iter()
+            .map(|scope| scope.keys().cloned().collect())
+            .collect();
+        let source = match lower_eval_in_classes("eval", &parse_text, private_names) {
             Ok(unit) if unit.is_faithful() => parse_text,
             Ok(_) => return None,
             Err(failed) => syntax_error_source(&failed),
@@ -6272,17 +6302,10 @@ impl Lowering {
                     }
                     // `this.#m()` is a method call too, so it passes its receiver — otherwise a
                     // private method that calls another (`this.#a()` inside `#b`) would run with
-                    // `this` undefined (D-274).
+                    // `this` undefined (D-274, D-417).
                     Expression::PrivateFieldExpression(member) => {
                         let object = self.expression(&member.object);
-                        let key = private_key(&member.field);
-                        let method = self.emit(
-                            Type::Unknown,
-                            Op::PropertyLoad {
-                                object,
-                                key: PropertyKey::new(&key),
-                            },
-                        );
+                        let method = self.private_get(object, &member.field);
                         (method, object)
                     }
                     // `f()` inside a `with` body whose object has `f` calls it with the object as
@@ -6899,19 +6922,10 @@ impl Lowering {
                 result
             }
             Expression::TaggedTemplateExpression(tagged) => self.tagged_template(tagged),
-            // `obj.#x` — a private field read. Modelled as an ordinary property keyed by the name
-            // with its `#` kept, which a program cannot write as an identifier (D-274).
+            // `obj.#x` — `PrivateGet` under the class's private name for `#x` (D-417).
             Expression::PrivateFieldExpression(member) => {
                 let object = self.expression(&member.object);
-                let key = private_key(&member.field);
-                let value = self.emit(
-                    Type::Unknown,
-                    Op::PropertyLoad {
-                        object,
-                        key: PropertyKey::new(&key),
-                    },
-                );
-                self.propagate(value)
+                self.private_get(object, &member.field)
             }
             // `new.target`: the constructor for a `new` call, `undefined` otherwise. A generator or
             // async body can never be constructed, so it is `undefined` there; the top level has no
@@ -6931,20 +6945,10 @@ impl Lowering {
             // `import(specifier [, options])` and `import.meta` (D-411).
             Expression::ImportExpression(import) => self.dynamic_import(import),
             Expression::ImportMeta(meta) => self.import_meta(meta.span.start),
-            // `#x in obj` — the brand check, asked as the ordinary `in` against that key (D-274).
+            // `#x in obj` — the ergonomic brand check (D-417).
             Expression::PrivateInExpression(expression) => {
-                let key = private_key(&expression.left);
-                let key = self.emit(Type::String, Op::Const(Constant::String(key)));
                 let object = self.expression(&expression.right);
-                let result = self.emit(
-                    Type::Bool,
-                    Op::Binary {
-                        op: BinaryOp::In,
-                        left: key,
-                        right: object,
-                    },
-                );
-                self.propagate(result)
+                self.private_in(&expression.left, object)
             }
             other => {
                 self.note(expression_kind(other), 0);
@@ -7428,19 +7432,11 @@ impl Lowering {
                 self.propagate(outcome);
                 combined
             }
-            // `this.#x += y` — read, combine, write, all keyed by the mangled name (D-274). The
-            // object is evaluated once, so a side-effecting receiver runs a single time.
+            // `this.#x += y` — `PrivateGet`, combine, `PrivateSet` (D-417). The object is evaluated
+            // once, so a side-effecting receiver runs a single time.
             oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) => {
                 let object = self.expression(&member.object);
-                let key = private_key(&member.field);
-                let current = self.emit(
-                    Type::Unknown,
-                    Op::PropertyLoad {
-                        object,
-                        key: PropertyKey::new(&key),
-                    },
-                );
-                let current = self.propagate(current);
+                let current = self.private_get(object, &member.field);
                 // `this.#x += await v`: receiver and loaded value survive the suspension (D-289).
                 let spills = (self.scope().generator.is_some()
                     && self.expression_may_yield(&assignment.right))
@@ -7461,16 +7457,7 @@ impl Lowering {
                     },
                 );
                 let combined = self.propagate(combined);
-                let outcome = self.emit(
-                    Type::Unknown,
-                    Op::PropertyStore {
-                        object,
-                        key: PropertyKey::new(&key),
-                        value: combined,
-                        strict: false,
-                    },
-                );
-                self.propagate(outcome);
+                self.private_set(object, &member.field, combined);
                 combined
             }
             _ => {
@@ -7699,6 +7686,7 @@ impl Lowering {
         match expression {
             Expression::StaticMemberExpression(member) => self.chain_static(member, short),
             Expression::ComputedMemberExpression(member) => self.chain_computed(member, short),
+            Expression::PrivateFieldExpression(member) => self.chain_private(member, short),
             Expression::CallExpression(call) => self.chain_call(call, short),
             Expression::ParenthesizedExpression(inner) => self.chain_expr(&inner.expression, short),
             other => self.expression(other),
@@ -7762,17 +7750,8 @@ impl Lowering {
         if member.optional {
             self.short_circuit_if_nullish(object, short);
         }
-        // The private name keeps its `#` as an ordinary property key, the same as a non-optional
-        // `this.#x` read (D-274/D-280).
-        let key = private_key(&member.field);
-        let value = self.emit(
-            Type::Unknown,
-            Op::PropertyLoad {
-                object,
-                key: PropertyKey::new(&key),
-            },
-        );
-        self.propagate(value)
+        // The same `PrivateGet` a non-optional `this.#x` read is (D-280, D-417).
+        self.private_get(object, &member.field)
     }
 
     fn chain_call(&mut self, call: &oxc_ast::ast::CallExpression<'_>, short: BlockId) -> ValueId {
@@ -7801,6 +7780,14 @@ impl Lowering {
                 let key = self.expression(&member.expression);
                 let method = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 (self.propagate(method), object)
+            }
+            // `o?.#m()` / `o.#m?.()` — a private method called on its receiver (D-417).
+            Expression::PrivateFieldExpression(member) => {
+                let object = self.chain_expr(&member.object, short);
+                if member.optional {
+                    self.short_circuit_if_nullish(object, short);
+                }
+                (self.private_get(object, &member.field), object)
             }
             // `f?.()` inside a `with` body: the object as `this` when it has `f` (D-405).
             Expression::Identifier(identifier) if !self.with_scopes.is_empty() => {
@@ -9153,6 +9140,10 @@ impl Lowering {
             self.bind(" superproto", proto_slot, proto);
             parent_prototype = Some(proto);
         }
+        // The class's private names, made fresh for this evaluation — so a class expression evaluated
+        // twice has two distinct `#x`s — and in scope for every member, the heritage aside (D-417).
+        let (private_names, instance_brand, static_brand) = self.declare_private_names(class);
+        self.private_scopes.push(private_names);
 
         let shape = crisol_value::Shapes::new().root();
         let prototype = self.emit(Type::Object(None), Op::CreateObject { shape });
@@ -9176,7 +9167,8 @@ impl Lowering {
         // it does (D-261).
         let mut static_methods: Vec<(String, oxc_ast::ast::MethodDefinitionKind, ValueId)> =
             Vec::new();
-        let mut static_fields: Vec<(FieldKey, Option<&Expression<'_>>)> = Vec::new();
+        // Static fields and `static {}` blocks, in source order, for the static initialiser (D-417).
+        let mut static_fields: Vec<StaticElement<'_, '_>> = Vec::new();
         // Static *computed* members — `static [k]() {}`, `static get [k]() {}`. The key is a value
         // evaluated at definition (above), paired with its kind and closure, and installed on the
         // constructor once it exists (D-270), the same deferral the named statics use.
@@ -9192,14 +9184,27 @@ impl Lowering {
                 // private, or computed. A private name keeps its `#` and is otherwise an ordinary
                 // named field (D-274).
                 oxc_ast::ast::ClassElement::PropertyDefinition(property) => {
-                    let named = property
-                        .key
-                        .static_name()
-                        .map(|key| key.to_string())
-                        .or_else(|| private_member_name(&property.key));
+                    // `#x = v`: added under the class's private name for `#x` (D-417).
+                    if let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &property.key {
+                        let slot_name = self
+                            .private_binding(field.name.as_str())
+                            .map(|binding| binding.key)
+                            .unwrap_or_default();
+                        let key = FieldKey::Private(slot_name, private_key(field));
+                        if property.r#static {
+                            static_fields.push(StaticElement::Field(key, property.value.as_ref()));
+                        } else {
+                            fields.push((key, property.value.as_ref()));
+                        }
+                        continue;
+                    }
+                    let named = property.key.static_name().map(|key| key.to_string());
                     match named {
                         Some(name) if property.r#static => {
-                            static_fields.push((FieldKey::Named(name), property.value.as_ref()));
+                            static_fields.push(StaticElement::Field(
+                                FieldKey::Named(name),
+                                property.value.as_ref(),
+                            ));
                         }
                         Some(name) => {
                             fields.push((FieldKey::Named(name), property.value.as_ref()));
@@ -9219,7 +9224,7 @@ impl Lowering {
                             self.bind(&slot_name, slot, key_value);
                             let field = (FieldKey::Computed(slot_name), property.value.as_ref());
                             if property.r#static {
-                                static_fields.push(field);
+                                static_fields.push(StaticElement::Field(field.0, field.1));
                             } else {
                                 fields.push(field);
                             }
@@ -9227,18 +9232,47 @@ impl Lowering {
                     }
                     continue;
                 }
+                // `static { … }` — run with the static fields, in source order (D-417).
+                oxc_ast::ast::ClassElement::StaticBlock(block) => {
+                    static_fields.push(StaticElement::Block(block));
+                    continue;
+                }
                 _ => {
                     self.note("class member that is not a method", class.span.start);
                     continue;
                 }
             };
-            // A method name, a private one (`#m() {}`, `get #x() {}`) keeping its `#` as an
-            // ordinary named member (D-274), or a computed one that falls to the `else`.
-            let named = method
-                .key
-                .static_name()
-                .map(|key| key.to_string())
-                .or_else(|| private_member_name(&method.key));
+            // `#m() {}`, `get #x() {}`: the closure goes into the cell `declare_private_names` made
+            // for it, never onto the prototype or the constructor — an object reaches it only by
+            // passing the class's brand check (D-417).
+            if let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &method.key {
+                let binding = self.private_binding(field.name.as_str());
+                let (cell, label) = match method.kind {
+                    oxc_ast::ast::MethodDefinitionKind::Get => (
+                        binding.and_then(|binding| binding.getter),
+                        format!("get #{}", field.name),
+                    ),
+                    oxc_ast::ast::MethodDefinitionKind::Set => (
+                        binding.and_then(|binding| binding.setter),
+                        format!("set #{}", field.name),
+                    ),
+                    _ => (
+                        binding.and_then(|binding| binding.method),
+                        format!("#{}", field.name),
+                    ),
+                };
+                self.next_js_name = Some(label);
+                let (id, captures) =
+                    self.lower_method(&format!("{name}.#{}", field.name), &method.value);
+                let closure = self.close_over(id, &captures);
+                if let Some(cell) = cell {
+                    let slot = self.slot(&cell);
+                    self.write(slot, closure);
+                }
+                continue;
+            }
+            // A method name, or a computed one that falls to the `else`.
+            let named = method.key.static_name().map(|key| key.to_string());
             let Some(method_name) = named else {
                 // A computed member — `[k]() {}`, `get [k]() {}`, `static [k]() {}`. The key is
                 // evaluated here, in source order with the other members, whatever it lands on: a
@@ -9340,6 +9374,10 @@ impl Lowering {
             }
         }
 
+        // Every instance gains the brand before its first field (D-417).
+        if let Some(brand) = instance_brand {
+            fields.insert(0, (FieldKey::Brand(brand), None));
+        }
         let constructor = match constructor_method {
             Some(method) => {
                 // The fields are injected into the constructor body — at the top for a base class,
@@ -9466,44 +9504,31 @@ impl Lowering {
             object: constructor,
             lock_prototype: true,
         });
-        for (field_name, initialiser) in static_fields {
-            // A field named at definition names an anonymous function or class it is initialised
-            // with (NamedEvaluation, D-407); a private one by its `#name`.
-            let value = match (initialiser, &field_name) {
-                (Some(expression), FieldKey::Named(name))
-                    if is_anonymous_definition(expression) =>
-                {
-                    self.named_value(expression, name)
-                }
-                (Some(expression), _) => self.value_expression(expression),
-                (None, _) => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
-            };
-            match field_name {
-                FieldKey::Named(name) => {
-                    self.emit_effect(Op::PropertyDefine {
-                        object: constructor,
-                        key: PropertyKey::new(&name),
-                        value,
-                    });
-                }
-                // The key, computed at definition and parked in a slot, read back here in the same
-                // scope that filled it (D-270).
-                FieldKey::Computed(slot_name) => {
-                    let slot = self.slot(&slot_name);
-                    let key = self.read(slot);
-                    self.emit_effect(Op::ComputedDefine {
-                        object: constructor,
-                        key,
-                        value,
-                    });
-                }
-            }
-        }
         // The inner name now has its value: written through the cell the methods captured, so a
-        // method reading the class name sees the finished constructor (D-271).
+        // method reading the class name sees the finished constructor (D-271) — and before the
+        // static elements run, which may name it (`static y = C.#x`), as the specification
+        // initialises the binding (D-417).
         if let Some(slot) = name_slot {
             self.write(slot, constructor);
         }
+        // The static brand, then the static fields and blocks in source order, run by a static
+        // initialiser called with the constructor as `this` — what a static initialiser's `this`
+        // and an arrow inside one see (D-417).
+        if static_brand.is_some() || !static_fields.is_empty() {
+            let (id, captures) =
+                self.static_initializer(name, static_brand.as_deref(), &static_fields);
+            let initialiser = self.close_over(id, &captures);
+            let ran = self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: initialiser,
+                    this_value: constructor,
+                    args: Vec::new(),
+                },
+            );
+            self.propagate(ran);
+        }
+        self.private_scopes.pop();
         // An expression's inner name was scoped to the body: put the enclosing meaning back, so
         // `var C = 1; (class C {}); C` is still `1` and the name does not escape (D-273). The slot
         // and its cell live on, reachable only through the methods that captured them.
@@ -9518,6 +9543,366 @@ impl Lowering {
             }
         }
         constructor
+    }
+
+    // ---- Private names (D-417) -----------------------------------------------------------------
+
+    /// Makes the private names a class declares, before any of its members is lowered, and answers
+    /// what each private identifier binds to: a field gets a fresh private name in a hidden slot; a
+    /// method or accessor gets a cell for its closure (written when the member is lowered — a cell,
+    /// because a sibling method lowered earlier captures it) and is reached through the class's
+    /// instance or static **brand**, one private name per class per placement. Also answers the
+    /// brand slots, instance then static, when the class has any.
+    fn declare_private_names(
+        &mut self,
+        class: &oxc_ast::ast::Class<'_>,
+    ) -> (
+        HashMap<String, PrivateBinding>,
+        Option<String>,
+        Option<String>,
+    ) {
+        let id = self.private_counter;
+        self.private_counter += 1;
+        let mut names: HashMap<String, PrivateBinding> = HashMap::new();
+        let mut instance_brand = None;
+        let mut static_brand = None;
+        for element in &class.body.body {
+            match element {
+                oxc_ast::ast::ClassElement::PropertyDefinition(property) => {
+                    let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &property.key else {
+                        continue;
+                    };
+                    let slot_name = format!(" #{}@{id}", field.name);
+                    self.new_private_name(&slot_name, &private_key(field));
+                    names.insert(
+                        field.name.to_string(),
+                        PrivateBinding {
+                            key: slot_name,
+                            field: true,
+                            method: None,
+                            getter: None,
+                            setter: None,
+                        },
+                    );
+                }
+                oxc_ast::ast::ClassElement::MethodDefinition(method) => {
+                    let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &method.key else {
+                        continue;
+                    };
+                    let brand = if method.r#static {
+                        &mut static_brand
+                    } else {
+                        &mut instance_brand
+                    };
+                    let brand = match brand {
+                        Some(existing) => String::clone(existing),
+                        None => {
+                            let placement = if method.r#static { "static" } else { "" };
+                            let slot_name = format!(" {placement}brand@{id}");
+                            self.new_private_name(&slot_name, "brand");
+                            *brand = Some(slot_name.clone());
+                            slot_name
+                        }
+                    };
+                    let suffix = match method.kind {
+                        oxc_ast::ast::MethodDefinitionKind::Get => " get",
+                        oxc_ast::ast::MethodDefinitionKind::Set => " set",
+                        _ => "",
+                    };
+                    let cell_name = format!(" #{}@{id}{suffix}", field.name);
+                    self.shared.insert(cell_name.clone());
+                    let slot = self.declare(&cell_name);
+                    self.make_cell(slot);
+                    let binding =
+                        names
+                            .entry(field.name.to_string())
+                            .or_insert_with(|| PrivateBinding {
+                                key: brand,
+                                field: false,
+                                method: None,
+                                getter: None,
+                                setter: None,
+                            });
+                    match method.kind {
+                        oxc_ast::ast::MethodDefinitionKind::Get => binding.getter = Some(cell_name),
+                        oxc_ast::ast::MethodDefinitionKind::Set => binding.setter = Some(cell_name),
+                        _ => binding.method = Some(cell_name),
+                    }
+                }
+                _ => {}
+            }
+        }
+        (names, instance_brand, static_brand)
+    }
+
+    /// A fresh private name in the hidden slot `slot_name`.
+    fn new_private_name(&mut self, slot_name: &str, text: &str) {
+        let text = self.emit(Type::String, Op::Const(Constant::String(text.to_owned())));
+        let name = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::PrivateName,
+                operand: text,
+            },
+        );
+        let slot = self.declare(slot_name);
+        self.write(slot, name);
+    }
+
+    /// `PrivateFieldAdd(object, name, value)` for the private name in the hidden slot `slot_name` —
+    /// a field's initial value, or (with `None`) the brand, whose value is never read.
+    fn private_add(&mut self, object: ValueId, slot_name: &str, value: Option<ValueId>) {
+        let name = self.read_hidden(slot_name);
+        let added = self.emit(
+            Type::Unknown,
+            Op::PrivateStore {
+                object,
+                name,
+                value: value.unwrap_or(name),
+                add: true,
+            },
+        );
+        self.propagate(added);
+    }
+
+    /// The binding `#name` resolves to — the nearest enclosing class that declares it.
+    fn private_binding(&self, name: &str) -> Option<PrivateBinding> {
+        self.private_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .cloned()
+    }
+
+    /// Reads a hidden class-scope binding, capturing it as any outer name is.
+    fn read_hidden(&mut self, name: &str) -> ValueId {
+        let slot = self.slot(name);
+        self.read(slot)
+    }
+
+    /// Throws a `TypeError` carrying `message`, as the next step of the current block.
+    fn throw_type_error(&mut self, message: &str) -> ValueId {
+        let text = self.emit(
+            Type::String,
+            Op::Const(Constant::String(message.to_owned())),
+        );
+        let thrown = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ThrowTypeError,
+                operand: text,
+            },
+        );
+        self.propagate(thrown)
+    }
+
+    /// The private name `#name` is checked against, or a `TypeError` when no enclosing class
+    /// declares it — which only a standalone lowering of `eval` code can reach; the early errors
+    /// refuse it everywhere else, and the eval is lowered again inline, inside its class.
+    fn private_key_value(&mut self, name: &str) -> Result<(PrivateBinding, ValueId), ValueId> {
+        let Some(binding) = self.private_binding(name) else {
+            return Err(self.throw_type_error(&format!("#{name} is not declared by a class")));
+        };
+        let key = self.read_hidden(&binding.key);
+        Ok((binding, key))
+    }
+
+    /// `object.#name` — `PrivateGet`: a field's value; a method's closure, or an accessor's getter
+    /// called on `object`, once `object` has passed the class's brand check (D-417).
+    fn private_get(
+        &mut self,
+        object: ValueId,
+        field: &oxc_ast::ast::PrivateIdentifier<'_>,
+    ) -> ValueId {
+        let name = field.name.as_str();
+        let (binding, key) = match self.private_key_value(name) {
+            Ok(found) => found,
+            Err(thrown) => return thrown,
+        };
+        let found = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op: BinaryOp::PrivateGet,
+                left: object,
+                right: key,
+            },
+        );
+        let found = self.propagate(found);
+        if binding.field {
+            return found;
+        }
+        if let Some(method) = &binding.method {
+            return self.read_hidden(method);
+        }
+        match &binding.getter {
+            Some(getter) => {
+                let getter = self.read_hidden(getter);
+                let result = self.emit(
+                    Type::Unknown,
+                    Op::Call {
+                        callee: getter,
+                        this_value: object,
+                        args: Vec::new(),
+                    },
+                );
+                self.propagate(result)
+            }
+            None => self.throw_type_error(&format!("#{name} was defined without a getter")),
+        }
+    }
+
+    /// `object.#name = value` — `PrivateSet`: a field written; an accessor's setter called on
+    /// `object` once it has passed the brand check; a method, or an accessor without a setter, a
+    /// `TypeError` (D-417).
+    fn private_set(
+        &mut self,
+        object: ValueId,
+        field: &oxc_ast::ast::PrivateIdentifier<'_>,
+        value: ValueId,
+    ) {
+        let name = field.name.as_str();
+        let Ok((binding, key)) = self.private_key_value(name) else {
+            return;
+        };
+        if binding.field {
+            let stored = self.emit(
+                Type::Unknown,
+                Op::PrivateStore {
+                    object,
+                    name: key,
+                    value,
+                    add: false,
+                },
+            );
+            self.propagate(stored);
+            return;
+        }
+        let found = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op: BinaryOp::PrivateGet,
+                left: object,
+                right: key,
+            },
+        );
+        self.propagate(found);
+        match &binding.setter {
+            Some(setter) => {
+                let setter = self.read_hidden(setter);
+                let result = self.emit(
+                    Type::Unknown,
+                    Op::Call {
+                        callee: setter,
+                        this_value: object,
+                        args: vec![value],
+                    },
+                );
+                self.propagate(result);
+            }
+            None if binding.method.is_some() => {
+                self.throw_type_error(&format!("#{name} is a private method, not writable"));
+            }
+            None => {
+                self.throw_type_error(&format!("#{name} was defined without a setter"));
+            }
+        }
+    }
+
+    /// `#name in object` — whether `object` has the field, or the brand of the class that declares
+    /// the method or accessor; a `TypeError` for a non-object (D-417).
+    fn private_in(
+        &mut self,
+        field: &oxc_ast::ast::PrivateIdentifier<'_>,
+        object: ValueId,
+    ) -> ValueId {
+        let key = match self.private_key_value(field.name.as_str()) {
+            Ok((_, key)) => key,
+            Err(thrown) => return thrown,
+        };
+        let result = self.emit(
+            Type::Bool,
+            Op::Binary {
+                op: BinaryOp::PrivateIn,
+                left: key,
+                right: object,
+            },
+        );
+        self.propagate(result)
+    }
+
+    /// A class's static initialiser (D-417): a method-like function, called once with the constructor
+    /// as `this`, that adds the static brand and then runs the static fields and `static {}` blocks in
+    /// source order. A function rather than code inline in the class's scope because each of those is,
+    /// in the specification, evaluated as a method of the class: `this` is the constructor, and an
+    /// arrow or a direct `eval` inside sees that `this` too.
+    fn static_initializer(
+        &mut self,
+        name: &str,
+        brand: Option<&str>,
+        elements: &[StaticElement<'_, '_>],
+    ) -> (FunctionId, Vec<String>) {
+        let index = self.functions.len();
+        let mut function = Function::new(&format!("{name}.<static>"));
+        function.id = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
+        let entry = function.entry;
+        self.functions.push(function);
+        self.scopes.push(Scope {
+            function: index,
+            current: entry,
+            terminated: false,
+            slots: HashMap::new(),
+            next_slot: 0,
+            captures: Vec::new(),
+            cells: std::collections::HashSet::new(),
+            breaks: Vec::new(),
+            handlers: Vec::new(),
+            continues: Vec::new(),
+            generator: None,
+            value_types: Vec::new(),
+            finalizers: Vec::new(),
+            labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
+            returns_this: false,
+        });
+        let this_slot = self.declare("this");
+        self.functions[index].this_slot = Some(this_slot);
+        if let Some(brand) = brand {
+            let this = self.read(this_slot);
+            self.private_add(this, brand, None);
+        }
+        for element in elements {
+            match element {
+                StaticElement::Field(key, initialiser) => {
+                    self.emit_field_init(this_slot, key, *initialiser);
+                }
+                StaticElement::Block(block) => {
+                    let saved = self.enter_lexical(lexical_names(&block.body));
+                    self.hoist(&block.body);
+                    for statement in &block.body {
+                        self.statement(statement);
+                    }
+                    self.leave_lexical(saved);
+                }
+            }
+            if self.scope().terminated {
+                break;
+            }
+        }
+        if !self.scope().terminated {
+            self.terminate(Terminator::Return(None));
+        }
+        let scope = self.scopes.pop().expect("just pushed");
+        let names: Vec<String> = scope
+            .captures
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let slots: Vec<u32> = scope.captures.iter().map(|(_, slot)| *slot).collect();
+        self.functions[index].captures = slots;
+        (
+            FunctionId(u32::try_from(index).expect("functions fit in u32")),
+            names,
+        )
     }
 
     /// The empty constructor a class without one still has.
@@ -9577,35 +9962,57 @@ impl Lowering {
     /// initialiser. Run at the top of a class's constructor (D-252).
     fn emit_field_inits(&mut self, this_slot: u32, fields: &[(FieldKey, Option<&Expression<'_>>)]) {
         for (field_name, initialiser) in fields {
-            let value = match (initialiser, field_name) {
-                (Some(expression), FieldKey::Named(name))
-                    if is_anonymous_definition(expression) =>
-                {
-                    self.named_value(expression, name)
-                }
-                (Some(expression), _) => self.expression(expression),
-                (None, _) => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
-            };
+            self.emit_field_init(this_slot, field_name, *initialiser);
+        }
+    }
+
+    /// One field of [`Lowering::emit_field_inits`] — an instance field in the constructor, or a static
+    /// one in the static initialiser (D-417), `this` being the object either way.
+    fn emit_field_init(
+        &mut self,
+        this_slot: u32,
+        field_name: &FieldKey,
+        initialiser: Option<&Expression<'_>>,
+    ) {
+        // The brand goes on first — `PrivateMethodOrAccessorAdd` for the class's private methods and
+        // accessors, ahead of every field (D-417).
+        if let FieldKey::Brand(slot_name) = field_name {
             let this = self.read(this_slot);
-            match field_name {
-                FieldKey::Named(name) => {
-                    self.emit_effect(Op::PropertyDefine {
-                        object: this,
-                        key: PropertyKey::new(name),
-                        value,
-                    });
-                }
-                // The key was computed once at definition and left in this slot; the constructor
-                // captures it by reading it here (D-270).
-                FieldKey::Computed(slot_name) => {
-                    let slot = self.slot(slot_name);
-                    let key = self.read(slot);
-                    self.emit_effect(Op::ComputedDefine {
-                        object: this,
-                        key,
-                        value,
-                    });
-                }
+            self.private_add(this, slot_name, None);
+            return;
+        }
+        let value = match (initialiser, field_name) {
+            (Some(expression), FieldKey::Named(name) | FieldKey::Private(_, name))
+                if is_anonymous_definition(expression) =>
+            {
+                self.named_value(expression, name)
+            }
+            (Some(expression), _) => self.expression(expression),
+            (None, _) => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+        };
+        let this = self.read(this_slot);
+        match field_name {
+            FieldKey::Private(slot_name, _) => {
+                self.private_add(this, slot_name, Some(value));
+            }
+            FieldKey::Brand(_) => {}
+            FieldKey::Named(name) => {
+                self.emit_effect(Op::PropertyDefine {
+                    object: this,
+                    key: PropertyKey::new(name),
+                    value,
+                });
+            }
+            // The key was computed once at definition and left in this slot; the constructor
+            // captures it by reading it here (D-270).
+            FieldKey::Computed(slot_name) => {
+                let slot = self.slot(slot_name);
+                let key = self.read(slot);
+                self.emit_effect(Op::ComputedDefine {
+                    object: this,
+                    key,
+                    value,
+                });
             }
         }
     }
@@ -10207,27 +10614,11 @@ impl Lowering {
     }
 }
 
-/// The property key a private member maps to: its name with the `#` kept (D-274).
-///
-/// The `#` is deliberate. A JavaScript program cannot write `#x` as an ordinary property name, so
-/// a field stored under `"#x"` is one no `obj.x`, `obj["x"]`, or object literal can reach — which
-/// is most of what privacy asks for. What this does *not* model is a hard brand: `obj["#x"]` can
-/// still forge access, the field is enumerable like every other property this engine stores, and
-/// two classes that both declare `#x` share the key rather than owning distinct ones. Access is
-/// lexically confined to the declaring class either way, so those gaps show only under deliberate
-/// probing, not in the private state the feature is used for.
+/// A private identifier's source spelling, `#` included — the name a field initialiser's anonymous
+/// function takes, and a private name's diagnostic text. Not a key: a private element is keyed by its
+/// class evaluation's private name (D-417).
 fn private_key(field: &oxc_ast::ast::PrivateIdentifier<'_>) -> String {
     format!("#{}", field.name)
-}
-
-/// The mangled key for a class member whose name is private (`#x`), or `None` for any other key —
-/// so a member's name resolves as "static name, else private name, else computed" (D-274).
-fn private_member_name(key: &oxc_ast::ast::PropertyKey<'_>) -> Option<String> {
-    if let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = key {
-        Some(private_key(field))
-    } else {
-        None
-    }
 }
 
 /// The binary operator a compound assignment applies, or `None` for plain `=` and the logical

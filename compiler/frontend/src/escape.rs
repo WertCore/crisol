@@ -227,16 +227,19 @@ impl<'a> Visit<'a> for Escape {
         // mentions is captured there — even though the initialiser is not written inside a
         // function body and so would otherwise be counted at the enclosing depth. `class C { x =
         // n }` captures `n`, and `class C { x = C.id }` captures the class's own name. A *static*
-        // field runs at class definition, in the enclosing scope, so it is left at the current
-        // depth. The computed key runs at definition in both cases; walking it one level too deep
-        // only costs a spare cell, which the pass already trades for simplicity everywhere else.
-        if property.r#static {
-            oxc_ast_visit::walk::walk_property_definition(self, property);
-        } else {
-            self.depth += 1;
-            oxc_ast_visit::walk::walk_property_definition(self, property);
-            self.depth -= 1;
-        }
+        // field runs in the class's static initialiser, a function too (D-417). The computed key
+        // runs at definition; walking it one level too deep only costs a spare cell, which the
+        // pass already trades for simplicity everywhere else.
+        self.depth += 1;
+        oxc_ast_visit::walk::walk_property_definition(self, property);
+        self.depth -= 1;
+    }
+
+    /// A `static {}` block runs in the class's static initialiser, a function (D-417).
+    fn visit_static_block(&mut self, block: &oxc_ast::ast::StaticBlock<'a>) {
+        self.depth += 1;
+        oxc_ast_visit::walk::walk_static_block(self, block);
+        self.depth -= 1;
     }
 
     fn visit_function_body(&mut self, body: &oxc_ast::ast::FunctionBody<'a>) {
