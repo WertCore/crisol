@@ -17887,6 +17887,15 @@ fn with_statement_resolves_names_on_its_object() {
         "with-in-strict-code-is-refused",
         "function f() { 'use strict'; with ({}) {} } return 'ran';",
     );
+    // A tag named through the object gets it as `this`; strict-mode `with` is a `SyntaxError`, also
+    // when it reaches the build inside an `eval`.
+    check(
+        "with-tag-and-strict-eval",
+        "var o = { t: function () { return this === o; } }; var r = []; with (o) { r.push(t`a`); } \
+         try { eval('\"use strict\"; with ({}) {}'); r.push('ran'); } catch (e) { r.push(e.constructor.name); } \
+         return r.join();",
+        "true,SyntaxError",
+    );
 }
 
 /// **Every acceptance case has its own name.** The name is the scratch directory under the temp

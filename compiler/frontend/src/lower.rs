@@ -125,7 +125,7 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
     lowering.shared = crate::escape::shared_variables(&parsed.program);
     lowering.script_globals = crate::escape::observes_global_object(&parsed.program);
     lowering.program(&parsed.program);
-    Ok(lowering.finish())
+    lowering.finish_checked()
 }
 
 /// Parses `source` as a **Script** — no top-level `return` — reporting every early error.
@@ -168,7 +168,7 @@ pub fn lower_eval(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
     lowering.completion = Some(0);
     lowering.publish_vars = !lowering.strict;
     lowering.program(&parsed.program);
-    Ok(lowering.finish())
+    lowering.finish_checked()
 }
 
 /// Which `CreateDynamicFunction` constructor is building the function (§20.2.1.1.1).
@@ -231,7 +231,7 @@ pub fn lower_dynamic_function(
     // The one function in the source is the first lowered, so it is the one this names.
     lowering.next_js_name = Some("anonymous".to_owned());
     lowering.program(program);
-    Ok(lowering.finish())
+    lowering.finish_checked()
 }
 
 /// A unit that throws the `SyntaxError` a build-time parse found (D-383): the error belongs to the
@@ -457,7 +457,15 @@ pub fn lower_modules(entry: &std::path::Path) -> Result<Lowered, ModuleError> {
         init_ids.push(id);
     }
     lowering.build_module_driver(&init_ids, &order);
-    Ok(lowering.finish())
+    lowering
+        .finish_checked()
+        .map_err(|failed| ModuleError::Parse {
+            path: paths
+                .first()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            errors: failed.errors,
+        })
 }
 
 /// The module specifiers an ES module statically names — every `import` and `export … from`. Parsed as
@@ -981,6 +989,8 @@ struct Lowering {
     /// rather than per-scope, so a function nested in the body sees them too. Empty — and every
     /// identifier lowered exactly as without `with` — everywhere else.
     with_scopes: Vec<WithScope>,
+    /// Early errors found while lowering — `SyntaxError`s the parser does not report.
+    early_errors: Vec<String>,
     /// Hands out the distinct hidden slot names the `with` objects live under.
     with_counter: u32,
 }
@@ -1101,6 +1111,7 @@ impl Lowering {
             module_imports: HashMap::new(),
             mapped: HashMap::new(),
             with_scopes: Vec::new(),
+            early_errors: Vec::new(),
             with_counter: 0,
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
@@ -1109,6 +1120,19 @@ impl Lowering {
         let this_slot = lowering.declare("this");
         lowering.functions[0].this_slot = Some(this_slot);
         lowering
+    }
+
+    /// [`Lowering::finish`], unless lowering found an **early error** the parser leaves to semantic
+    /// analysis (`with` in strict code) — which is a `SyntaxError` for the whole unit, exactly as a
+    /// parse error is.
+    fn finish_checked(self) -> Result<Lowered, ParseFailed> {
+        if self.early_errors.is_empty() {
+            Ok(self.finish())
+        } else {
+            Err(ParseFailed {
+                errors: self.early_errors,
+            })
+        }
     }
 
     fn finish(mut self) -> Lowered {
@@ -4703,10 +4727,13 @@ impl Lowering {
     /// for the body's identifiers to ask first. A function nested in the body captures the slot
     /// like any other outer name, so its free identifiers ask the same object at call time.
     fn with_statement(&mut self, statement: &oxc_ast::ast::WithStatement<'_>) {
-        // An early error in strict code, which the parser leaves to semantic analysis: refused
-        // here, so the build fails rather than running a body strict code cannot have.
+        // An early error in strict code, which the parser leaves to semantic analysis: the unit is
+        // a `SyntaxError`, as a parse error makes it.
         if self.strict {
-            self.note("`with` in strict code", statement.span.start);
+            self.early_errors.push(format!(
+                "`with` is not allowed in strict mode (byte {})",
+                statement.span.start
+            ));
             return;
         }
         let value = self.expression(&statement.object);
@@ -8917,6 +8944,18 @@ impl Lowering {
                 let key = self.expression(&member.expression);
                 let callee = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 (self.propagate(callee), object)
+            }
+            // A tag named inside a `with` body that its object has is called with the object as
+            // `this`, as a call through the same reference is (D-405).
+            Expression::Identifier(identifier) if !self.with_scopes.is_empty() => {
+                let name = identifier.name.as_str();
+                let target = self.with_reference(name);
+                let callee = self.name_get(name, target);
+                let this_value = match target {
+                    Some(target) => self.read(target),
+                    None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                };
+                (callee, this_value)
             }
             other => {
                 let callee = self.expression(other);
