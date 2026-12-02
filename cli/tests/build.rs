@@ -2213,6 +2213,30 @@ fn sloppy_assignment_to_an_undeclared_name_makes_a_global() {
     );
 }
 
+/// A primitive keeps no property a sloppy assignment gives it (an inherited setter still runs);
+/// `Reflect.set` reports a refusal as `false` and propagates a setter's throw; `Symbol` and `BigInt`
+/// are constructors that refuse `new`; a bound function passes a subclass `new.target` through.
+#[test]
+fn primitive_stores_reflect_and_constructors_follow_the_specification() {
+    check(
+        "primitive-store-reflect-constructors",
+        "var r = []; var sym = Symbol('66'); sym.a = 0; r.push(String(sym.a)); sym.toString = 0; r.push(sym.toString()); \
+         var s = 'abc'; s.x = 1; r.push(String(s.x)); \
+         try { new Symbol(); r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         try { new BigInt(1); r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         var o = {}; Object.defineProperty(o, 'p', { set() { throw new RangeError('s'); } }); \
+         try { Reflect.set(o, 'p', 1); r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         var k = Symbol('k'), t = {}; r.push(Reflect.set(t, k, 42), t[k], Reflect.set(Object.freeze({ a: 1 }), 'a', 2)); \
+         try { Reflect.has({}, { toString() { throw new RangeError('k'); } }); r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         try { Reflect.apply(function () {}, null); r.push('no'); } catch (e) { r.push(e.constructor.name); } \
+         class Foo { constructor(a, b) { this.sum = a + b; } } class Bar extends Foo {} \
+         var bar = Reflect.construct(Foo.bind(null, 1), [3], Bar); r.push(bar instanceof Bar, bar.sum); \
+         var e = new Error('m', { cause: 1 }); r.push(Object.getOwnPropertyDescriptor(e, 'cause').configurable); \
+         return r.join();",
+        "undefined,Symbol(66),undefined,TypeError,TypeError,RangeError,true,42,false,RangeError,TypeError,true,4,true",
+    );
+}
+
 /// `%Iterator.prototype%` carries the `Iterator` tag, so anything inheriting from it reads
 /// `[object Iterator]`; the array iterator and generator prototypes name themselves, and deleting
 /// the array iterator's own tag uncovers the inherited one.

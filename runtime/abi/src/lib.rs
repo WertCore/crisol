@@ -3398,10 +3398,14 @@ const REGEXP_ORIGINAL_FLAGS: &str = "[[OriginalFlags]]";
 extern "C" fn make_symbol(
     _closure: u64,
     _this_value: u64,
-    _new_target: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // `Symbol` is a constructor that refuses to construct: `new Symbol()` is a `TypeError`.
+    if !Value::from_bits(new_target).is_undefined() {
+        return raise("Symbol is not a constructor", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let given = unsafe { argument(argc, argv, 0) };
     // `? ToString(description)`: an object is asked through `ToPrimitive` (string hint), and a
@@ -8436,8 +8440,26 @@ fn install_error_cause(error: u64, options: u64) -> Option<u64> {
         }
         if let Some(target) = handle_of(error) {
             with_rooted(&[cause], || {
+                // `CreateNonEnumerableDataPropertyOrThrow`: writable and configurable, not enumerable.
                 with_runtime(|runtime| {
-                    runtime.define_hidden(target, "cause", Value::from_bits(cause))
+                    runtime.define_hidden(target, "cause", Value::from_bits(cause));
+                    let key = PropertyKey::new("cause");
+                    if let Some(slot) = runtime
+                        .heap
+                        .shape_of(target)
+                        .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key))
+                    {
+                        runtime.heap.set_attributes(
+                            target,
+                            slot.index(),
+                            crisol_value::Attributes {
+                                writable: true,
+                                enumerable: false,
+                                configurable: true,
+                                accessor: false,
+                            },
+                        );
+                    }
                 });
             });
         }
@@ -8664,10 +8686,14 @@ extern "C" fn to_number_global(
 extern "C" fn bigint_global(
     _closure: u64,
     _this_value: u64,
-    _new_target: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // A constructor that refuses to construct: `new BigInt(1)` is a `TypeError`.
+    if !Value::from_bits(new_target).is_undefined() {
+        return raise("BigInt is not a constructor", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`. `BigInt()` with no
     // argument coerces `undefined`, which is a `TypeError`.
     let value = unsafe { argument(argc, argv, 0) };
@@ -9170,6 +9196,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Object.prototype", "propertyIsEnumerable", 1),
     ("Object.prototype", "toLocaleString", 0),
     ("Object.prototype", "toString", 0),
+    ("Error.prototype", "toString", 0),
     ("Object.prototype", "valueOf", 0),
     ("Promise", "all", 1),
     ("Promise", "allSettled", 1),
@@ -18097,9 +18124,16 @@ extern "C" fn bound_call(
             if all.is_empty() {
                 all.push(Value::UNDEFINED.to_bits());
             }
+            // `new.target` is the target only when it was the bound function itself; a subclass's
+            // (`Reflect.construct(bound, args, Sub)`) is passed through, so the instance is a `Sub`.
+            let new_target = if new_target == closure {
+                target
+            } else {
+                new_target
+            };
             return with_rooted(&all, || {
                 // SAFETY: `all` holds `count` values and at least one slot.
-                unsafe { construct_with(target, target, count, all.as_ptr()) }
+                unsafe { construct_with(target, new_target, count, all.as_ptr()) }
             });
         }
         call_value(target, receiver, &all)
@@ -18610,9 +18644,10 @@ extern "C" fn reflect_set(
         } else {
             target
         };
-        // A proxy, or a receiver other than the target, takes `OrdinarySet` over the internal
-        // methods; the plain case keeps the assignment path (and its typed-array elements).
-        if receiver != target || proxy_parts(target).is_some() {
+        // `OrdinarySet` over the internal methods — which answers `false` for a refused write and
+        // propagates what a setter throws — for everything but a typed array, whose element writes
+        // the assignment path below owns.
+        if receiver != target || proxy_parts(target).is_some() || !is_typed_array(target) {
             let property = match to_property_key(key) {
                 Ok(Some(property)) => property,
                 Ok(None) => return Value::FALSE.to_bits(),
@@ -18891,6 +18926,13 @@ extern "C" fn reflect_apply(
         let receiver = unsafe { argument(argc, argv, 1) };
         // SAFETY: as above.
         let list = unsafe { argument(argc, argv, 2) };
+        // `CreateListFromArrayLike`: anything but an object is a `TypeError`.
+        if Value::from_bits(list).kind() != crisol_value::Kind::Object {
+            return raise(
+                "Reflect.apply needs an array-like argument list",
+                "TypeError",
+            );
+        }
         let length = match indexed_length(list) {
             Ok(length) => length,
             Err(thrown) => return thrown,
@@ -25231,12 +25273,12 @@ unsafe fn property_store<const STRICT: bool>(
     // **A primitive receiver has nowhere to put a property** (`OrdinarySet` with a non-object
     // receiver), so strict code raises unless a setter up the wrapper's chain takes the write.
     // Sloppy code keeps the path it always had.
-    if STRICT && Value::from_bits(object).kind() != crisol_value::Kind::Object {
+    if Value::from_bits(object).kind() != crisol_value::Kind::Object {
         // SAFETY: the caller promises `length` readable UTF-8 bytes at `key`.
         let Some(name) = (unsafe { key_text(key, length) }) else {
             return Value::UNDEFINED.to_bits();
         };
-        return primitive_store_strict(object, &PropertyKey::new(&name), value);
+        return primitive_store::<STRICT>(object, &PropertyKey::new(&name), value);
     }
     let Some(handle) = handle_of(object) else {
         return nullish_access(object);
@@ -25500,12 +25542,12 @@ unsafe fn property_store<const STRICT: bool>(
     Value::UNDEFINED.to_bits()
 }
 
-/// A strict-code write to a property of a primitive (D-385). `OrdinarySet` with a non-object
+/// A write to a property of a primitive (D-385; sloppy code too, D-404). `OrdinarySet` with a non-object
 /// receiver can only succeed through a **setter** found on the wrapper's prototype chain — which is
 /// called with the primitive as `this` — and otherwise returns `false`, which strict code raises.
 /// A string's own `length` and indices are non-writable, so they refuse before any setter is asked.
 /// `null` and `undefined` are the `TypeError` they always were.
-fn primitive_store_strict(object: u64, key: &PropertyKey, value: u64) -> u64 {
+fn primitive_store<const STRICT: bool>(object: u64, key: &PropertyKey, value: u64) -> u64 {
     enum Found {
         Setter(u64),
         Proxy(GcRef),
@@ -25523,6 +25565,9 @@ fn primitive_store_strict(object: u64, key: &PropertyKey, value: u64) -> u64 {
                         text_of(object).is_some_and(|text| index < text.encode_utf16().count())
                     }));
             if own {
+                if !STRICT {
+                    return Value::UNDEFINED.to_bits();
+                }
                 return raise(
                     &format!(
                         "cannot assign to read-only property {} of a string",
@@ -25575,8 +25620,12 @@ fn primitive_store_strict(object: u64, key: &PropertyKey, value: u64) -> u64 {
                 }
             }
         }
-        Found::Proxy(parent) => return proxy_parent_store::<true>(object, parent, key, value),
+        Found::Proxy(parent) => return proxy_parent_store::<STRICT>(object, parent, key, value),
         Found::Nothing => {}
+    }
+    // Sloppy code drops the write: a primitive has nowhere to keep a property.
+    if !STRICT {
+        return Value::UNDEFINED.to_bits();
     }
     let what = match held.kind() {
         crisol_value::Kind::String => "a string",
@@ -27134,8 +27183,8 @@ fn symbol_property_store_with<const STRICT: bool>(
     if let Some((target, handler)) = proxy_parts(object) {
         return proxy_store::<STRICT>(object, target, handler, key, value);
     }
-    if STRICT && Value::from_bits(object).kind() != crisol_value::Kind::Object {
-        return primitive_store_strict(object, key, value);
+    if Value::from_bits(object).kind() != crisol_value::Kind::Object {
+        return primitive_store::<STRICT>(object, key, value);
     }
     let Some(handle) = handle_of(object) else {
         return Value::UNDEFINED.to_bits();
@@ -29276,7 +29325,7 @@ pub extern "C" fn crisol_computed_store_strict(object: u64, key: u64, value: u64
 
 /// The body of both computed stores, specialised on strictness at compile time (D-385).
 fn computed_store<const STRICT: bool>(object: u64, key: u64, value: u64) -> u64 {
-    if STRICT && Value::from_bits(object).kind() != crisol_value::Kind::Object {
+    if Value::from_bits(object).kind() != crisol_value::Kind::Object {
         // `ToPropertyKey` runs before the write is refused, so a key whose `toString` throws
         // reports that instead.
         if Value::from_bits(object).is_nullish() {
@@ -29285,7 +29334,7 @@ fn computed_store<const STRICT: bool>(object: u64, key: u64, value: u64) -> u64 
         // Rooted across `ToPropertyKey`, which can run user code that allocates: the receiver may be
         // a heap string and the value any object, both held only in registers here.
         return with_rooted(&[object, key, value], || match to_property_key(key) {
-            Ok(Some(name)) => primitive_store_strict(object, &name, value),
+            Ok(Some(name)) => primitive_store::<STRICT>(object, &name, value),
             Ok(None) => Value::UNDEFINED.to_bits(),
             Err(thrown) => thrown,
         });
@@ -35390,8 +35439,8 @@ fn is_callable(value: u64) -> bool {
 ///
 /// Small enough to name, which is the point: everything else reachable through
 /// [`GLOBAL_NATIVES`] is a constructor, so the list that has to stay correct is the short one.
-/// `Symbol` is here because `new Symbol()` is a `TypeError` — a symbol exists to be unequal to
-/// everything, and a wrapper for one would have an identity of its own.
+/// `Symbol` and `BigInt` are **not** here: they are constructors (`IsConstructor` is true) whose
+/// `[[Construct]]` throws a `TypeError`, which their natives raise when `new.target` is set.
 const NOT_CONSTRUCTORS: &[&str] = &[
     "eval",
     "parseInt",
@@ -35402,8 +35451,6 @@ const NOT_CONSTRUCTORS: &[&str] = &[
     "encodeURIComponent",
     "decodeURI",
     "decodeURIComponent",
-    "Symbol",
-    "BigInt",
 ];
 
 /// The globals that own methods but are not functions themselves.
@@ -36420,6 +36467,17 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
     if handle_of(object).is_none() {
         return raise("the right side of `in` must be an object", "TypeError");
     }
+    // `ToPropertyKey` of an object key runs its `toString`/`@@toPrimitive`, which may throw — and
+    // the key it names is what is looked up.
+    let key = if Value::from_bits(key).kind() == crisol_value::Kind::Object {
+        match with_rooted(&[object, key], || to_property_key(key)) {
+            Ok(Some(property)) => with_rooted(&[object], || key_value(&property)),
+            Ok(None) => return Value::FALSE.to_bits(),
+            Err(thrown) => return thrown,
+        }
+    } else {
+        key
+    };
     if let Some((target, handler)) = proxy_parts(object) {
         let Some(name) = key_of(Value::from_bits(key)) else {
             return Value::FALSE.to_bits();
