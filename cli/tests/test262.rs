@@ -231,8 +231,20 @@ fn attempt_module(case: &Path, source: &str, is_async: bool, work: &Path, index:
     let Some(directory) = case.parent() else {
         return Outcome::Crashed;
     };
-    let entry = directory.join(format!("__crisol_case_{index}.js"));
-    if std::fs::write(&entry, source).is_err() {
+    let entry_name = format!("__crisol_case_{index}.js");
+    let entry = directory.join(&entry_name);
+    // **A case that imports itself** (`import * as ns from "./<this file>.js"`) means the module it
+    // is — and that is the entry, which carries the harness. Importing the bare file instead ran it
+    // as a separate module with no `assert` in scope, before the harness had run at all.
+    let source = case.file_name().and_then(|name| name.to_str()).map_or_else(
+        || source.to_owned(),
+        |own| {
+            source
+                .replace(&format!("\"./{own}\""), &format!("\"./{entry_name}\""))
+                .replace(&format!("'./{own}'"), &format!("'./{entry_name}'"))
+        },
+    );
+    if std::fs::write(&entry, &source).is_err() {
         return Outcome::Crashed;
     }
     let build_dir = work.join(format!("module{index}"));

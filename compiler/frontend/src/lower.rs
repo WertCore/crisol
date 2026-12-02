@@ -9532,8 +9532,30 @@ fn collect_var_names_of(statement: &Statement<'_>, into: &mut Vec<String>) {
             }
             collect_var_names_of(&statement.body, into);
         }
-        Statement::ForInStatement(statement) => collect_var_names_of(&statement.body, into),
-        Statement::ForOfStatement(statement) => collect_var_names_of(&statement.body, into),
+        // A `var` in a `for-in`/`for-of` head is the function's too, and `undefined` until the
+        // first iteration writes it — a loop that never runs leaves it so.
+        Statement::ForInStatement(statement) => {
+            if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) =
+                &statement.left
+                && declaration.kind.is_var()
+            {
+                for declarator in &declaration.declarations {
+                    collect_binding_names(&declarator.id, into);
+                }
+            }
+            collect_var_names_of(&statement.body, into);
+        }
+        Statement::ForOfStatement(statement) => {
+            if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) =
+                &statement.left
+                && declaration.kind.is_var()
+            {
+                for declarator in &declaration.declarations {
+                    collect_binding_names(&declarator.id, into);
+                }
+            }
+            collect_var_names_of(&statement.body, into);
+        }
         Statement::WhileStatement(statement) => collect_var_names_of(&statement.body, into),
         Statement::DoWhileStatement(statement) => collect_var_names_of(&statement.body, into),
         Statement::LabeledStatement(statement) => collect_var_names_of(&statement.body, into),

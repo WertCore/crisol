@@ -1415,8 +1415,9 @@ fn global_and_constructor_prototype_attributes() {
          return [d.writable, d.enumerable, d.configurable, n.writable, n.configurable, \
                  p.writable, p.configurable, RegExp.prototype === old, new F().a, \
                  Object.keys(globalThis).join('')].join();",
-        // `F` is a top-level function declaration, an enumerable global property (D-380).
-        "true,false,true,false,false,false,false,true,1,Fzz",
+        // The script's own function and `var`s are enumerable global properties, functions
+        // first (D-380, D-406).
+        "true,false,true,false,false,false,false,true,1,Fdnpoldzz",
     );
 }
 
@@ -2234,6 +2235,21 @@ fn top_level_declarations_are_global_object_properties() {
          var toString = function () { return 'T'; }; r.push(String(this)); \
          return r.join();",
         "1,true,true,false,false,function,false,2,9,false,42,42,43,100,true,true,true,1002,T",
+    );
+}
+
+/// A `var` in a `for-in`/`for-of` head is hoisted to the function: `undefined` before the loop and
+/// after one that never ran, destructured names included.
+#[test]
+fn for_in_and_for_of_head_vars_are_hoisted() {
+    check(
+        "for-head-var-hoist",
+        "var r = [typeof k]; for (var k in {}) {} r.push(typeof k); \
+         function f() { r.push(typeof q); for (var q in { a: 1 }) {} r.push(q); for (var z of []) {} r.push(typeof z); } f(); \
+         for (var { p: dp, q: [dq] } of []) {} r.push(typeof dp, typeof dq); \
+         for (var n of [1, 2]) {} r.push(n); \
+         return r.join();",
+        "undefined,undefined,undefined,a,undefined,undefined,undefined,2",
     );
 }
 
