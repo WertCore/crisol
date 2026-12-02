@@ -10677,3 +10677,17 @@ so the getter ignores a reassigned global), `%IteratorHelperPrototype%[Symbol.to
 `Iterator.prototype` is non-writable. New natives are appended to `ITERATOR_PROTOTYPE_NATIVES` and
 `ITERATOR_STATIC_NATIVES`; every base is `.len()`-computed, so later tables shift consistently. Confirmed by acceptance
 (`iterator_helpers_cover_the_full_surface`) under GC stress, and by test262 `built-ins/Iterator`.
+
+## D-424
+
+**Temporal and Intl come from crates, linked only into programs that use them; a from-scratch implementation is
+future scope.** Temporal (~6,500 test262 cases) and Intl (~3,300) are each a large subsystem with data (time zones,
+calendars, locales). For now they are implemented by binding mature Rust crates — `temporal_rs` (with its ICU4X
+calendar dependencies) for Temporal, ICU4X for Intl — behind runtime-archive cargo features reached only through an
+`enable` entry point the program's entry calls when the program can reach `Temporal`/`Intl` (the D-382 mechanism the
+run-time compiler uses), so every other program dead-strips them and pays nothing in size or start-up. Compiled-in data
+is trimmed to what the bindings need.
+
+**Future scope:** replace both with crisol's own implementations — no external dependency, data shaped for size —
+once conformance is otherwise complete; the bindings are written against narrow internal interfaces so the swap does
+not touch the JavaScript-facing layer.
