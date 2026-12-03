@@ -18720,4 +18720,21 @@ fn agents_share_memory_and_wake_each_other() {
          return 0;",
         "true,2000,ok,ok\n0",
     );
+    // The agent machinery comes only with the run-time compiler, which the build links only for a
+    // program it sees start an agent: one that reaches `start` by a computed key is told the flag.
+    check(
+        "agents-not-linked",
+        "var key = 'st' + 'art'; \
+         try { $262.agent[key]('1'); return 'started'; } \
+         catch (e) { return e.constructor.name + ':' + (e.message.indexOf('--dynamic-code') >= 0); }",
+        "TypeError:true",
+    );
+    let detect = |source: &str| {
+        let lowered = crisol_frontend::lower("t", source).expect("parses");
+        crisol::build::needs_dynamic_code(&lowered)
+    };
+    assert!(detect("$262.agent.start('1'); return 0;"));
+    assert!(!detect(
+        "$262.agent.sleep(1); return $262.agent.monotonicNow() >= 0;"
+    ));
 }
