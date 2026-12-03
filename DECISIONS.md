@@ -10914,9 +10914,15 @@ not at a module's top level; `export { x }` of a name the module does not declar
 
 The test262 runner writes a module case under its own file name into a private directory beside copies of the
 siblings it names (transitively), so a fixture that imports the case back reaches the harnessed entry, and nothing is
-written into the checkout.
+written into the checkout. A sibling that is itself a test (not a `_FIXTURE`) is written assembled with its own
+harness, as the global script a test262 host runs ahead of every module would give it.
 
-Not done: `import source` (source phase — no source-phase module records), `type: 'bytes'` (needs immutable
-`ArrayBuffer`), `import()` inside `eval` code (the run-time compiler has no module table), a fixture that imports
-*another* test file (it runs without the harness, which a module case's entry carries), `await` inside a destructuring
-default (a general suspension gap, not a module one), and `super` property access (refused elsewhere).
+**An `await` (or `yield`) in a binding pattern's default** — `export var { x = await y } = {}`, a `catch ({ x = await
+y })` parameter — suspends: the object pattern parks its source object in a slot when one of its defaults may
+suspend and reads it back for each property and the rest copy, the default takes the suspending path, and an array
+pattern's iterator record and `[[Done]]` already live in slots. Nothing else of the pattern is a compiler temporary
+across the suspension; a pattern without such a default lowers exactly as before.
+
+Not done: `import source` (source phase — no source-phase module records, no `$262.AbstractModuleSource`),
+`type: 'bytes'` (needs immutable `ArrayBuffer`), `import()` inside `eval` code (the run-time compiler has no module
+table), and `super` property assignment in a constructor (refused elsewhere).
