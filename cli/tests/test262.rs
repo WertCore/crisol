@@ -189,13 +189,13 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
             phase == "parse" || phase == "early" || phase == "resolution"
         });
         return Some(attempt_module(
+            root,
             case,
             &source,
             is_async,
             work,
             index,
-            load_negative,
-            runtime_negative,
+            (load_negative, runtime_negative),
         ));
     }
 
@@ -208,7 +208,7 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
     if source.contains("import")
         && let (Some(parent), Some(own)) = (case.parent(), case.file_name())
     {
-        copy_referenced(parent, &source, &directory, own);
+        copy_referenced(root, parent, &source, &directory, own);
     }
     // Under its own name, so an `import()` of itself reaches it.
     let file = directory.join(case.file_name().unwrap_or(std::ffi::OsStr::new("main.js")));
@@ -291,13 +291,13 @@ fn judge(binary: &Path, is_async: bool, runtime_negative: Option<&str>) -> Outco
 /// case back (`instn-iee-bndng-*`) reaches the harnessed entry rather than the bare file, which ran
 /// as a second module with no `assert` in scope. The checkout is never written to.
 fn attempt_module(
+    root: &Path,
     case: &Path,
     source: &str,
     is_async: bool,
     work: &Path,
     index: usize,
-    load_negative: bool,
-    runtime_negative: Option<&str>,
+    (load_negative, runtime_negative): (bool, Option<&str>),
 ) -> Outcome {
     let (Some(directory), Some(own)) = (case.parent(), case.file_name()) else {
         return Outcome::Crashed;
@@ -307,7 +307,7 @@ fn attempt_module(
     let outcome = (|| {
         let sources = build_dir.join("src");
         std::fs::create_dir_all(&sources).ok()?;
-        copy_referenced(directory, source, &sources, own);
+        copy_referenced(root, directory, source, &sources, own);
         let entry = sources.join(own);
         std::fs::write(&entry, source).ok()?;
         let binary = build_dir.join("main");
@@ -332,8 +332,9 @@ fn attempt_module(
 }
 
 /// Copies into `into` every file of `directory` that `source` names as a quoted `./name` — and,
-/// transitively, every file those name — except `own`, the case itself, which the caller writes.
-fn copy_referenced(directory: &Path, source: &str, into: &Path, own: &std::ffi::OsStr) {
+/// transitively, every file those name — except `own`, the case itself, which the caller writes. A
+/// sibling *test* is written assembled with its harness (`root`'s), a fixture as it is.
+fn copy_referenced(root: &Path, directory: &Path, source: &str, into: &Path, own: &std::ffi::OsStr) {
     let mut pending = vec![source.to_owned()];
     let mut seen: Vec<String> = Vec::new();
     while let Some(text) = pending.pop() {
@@ -355,7 +356,17 @@ fn copy_referenced(directory: &Path, source: &str, into: &Path, own: &std::ffi::
                 seen.push(name.to_owned());
                 let from = directory.join(name);
                 if let Ok(contents) = std::fs::read_to_string(&from) {
-                    if std::fs::write(into.join(name), &contents).is_ok() {
+                    // **Another test file** (not a `_FIXTURE`) that the case imports runs with its
+                    // own harness, as it would were the harness the global script a test262 runner
+                    // makes of it; bare, its `assert` is an unbound name.
+                    let written = if name.contains("_FIXTURE") {
+                        contents.clone()
+                    } else {
+                        parse(&contents)
+                            .and_then(|metadata| assemble(root, &from, &metadata))
+                            .unwrap_or_else(|| contents.clone())
+                    };
+                    if std::fs::write(into.join(name), &written).is_ok() {
                         pending.push(contents);
                     }
                 } else {
