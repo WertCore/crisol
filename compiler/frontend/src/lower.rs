@@ -172,26 +172,24 @@ fn parse_script<'a>(
 ///
 /// [`ParseFailed`] when the source does not parse — which the caller throws as a `SyntaxError`.
 pub fn lower_eval(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
-    lower_eval_in_classes(name, source, Vec::new())
+    // Global code: no `super`, `new.target` or private name is in scope (D-423).
+    lower_eval_unit(name, source, crate::early::Unit::Global, Vec::new())
 }
 
 /// [`lower_eval`] for a direct eval inside classes declaring `private_names` (outermost first), whose
 /// source may name them (D-417). A private reference in the unit lowered here throws — only the
 /// inline lowering, inside the class, resolves it.
-fn lower_eval_in_classes(
+fn lower_eval_unit(
     name: &str,
     source: &str,
+    unit: crate::early::Unit,
     private_names: Vec<std::collections::HashSet<String>>,
 ) -> Result<Lowered, ParseFailed> {
     let allocator = Allocator::default();
     let parsed = parse_script(&allocator, source)?;
-    // Eval code is checked without refusing `new.target`/`super`: a direct eval inherits its caller's
-    // permission for them, which this unit cannot see (D-410).
-    let early = crate::early::early_errors_in_classes(
-        &parsed.program,
-        crate::early::Unit::DirectEval { strict: false },
-        private_names,
-    );
+    // A direct eval is checked with its caller's permissions for `new.target`/`super` (D-410,
+    // D-423); an indirect one as global code.
+    let early = crate::early::early_errors_in_classes(&parsed.program, unit, private_names);
     if !early.is_empty() {
         return Err(ParseFailed { errors: early });
     }
@@ -1085,6 +1083,23 @@ struct GenState {
     is_async_generator: bool,
 }
 
+/// What the code around a direct `eval` lets it contain (D-423).
+#[derive(Clone, Copy, Default)]
+struct EvalPermits {
+    /// Inside a derived class constructor's own body, where `super()` is allowed.
+    super_call: bool,
+    /// Inside a class field initialiser, where `arguments` is an error.
+    in_field: bool,
+}
+
+/// A value a class definition keeps live across its members (D-423): the value itself, or the
+/// generator local it was spilled to when a member may suspend in between.
+#[derive(Clone, Copy)]
+enum Held {
+    Value(ValueId),
+    Slot(u32),
+}
+
 /// One active `try … finally` (D-253). Every way out of the protected region — falling off the end,
 /// `return`, `throw`, `break`, `continue` — routes to `entry`, which runs the finally block once and
 /// then replays the completion recorded in `completion`/`value`. Nested finallys chain: an outer
@@ -1155,6 +1170,10 @@ struct Lowering {
     strict: bool,
     /// Set just before a derived class's explicit constructor is lowered, and taken by it.
     derived_constructor_pending: bool,
+    /// What a direct `eval` here may contain (D-423): `super()` only in a derived constructor's own
+    /// body, and neither `super()` nor `arguments` in a class field initialiser. Arrows inherit both;
+    /// every other function resets them.
+    eval_permits: EvalPermits,
     /// The slot holding the script's **completion value**, when the program's result is that value
     /// rather than what a top-level `return` hands back — run-time code (`eval`, `new Function`,
     /// D-381). Every expression statement lowered directly in the program function writes here.
@@ -1335,6 +1354,7 @@ impl Lowering {
             function_kinds: HashMap::new(),
             strict: false,
             derived_constructor_pending: false,
+            eval_permits: EvalPermits::default(),
             completion: None,
             completion_depth: 1,
             publish_vars: false,
@@ -2476,6 +2496,11 @@ impl Lowering {
                 self.bind_pattern(&assignment.left, resolved, hoisted, span);
             }
             oxc_ast::ast::BindingPattern::ObjectPattern(object) => {
+                // `RequireObjectCoercible`: a named property's read throws on `null`/`undefined`
+                // by itself, but `{}` and `{ ...rest }` read none (D-423).
+                if object.properties.is_empty() {
+                    self.require_coercible(value);
+                }
                 for property in &object.properties {
                     let read = self.read_binding_key(value, &property.key, property.computed, span);
                     self.bind_pattern(&property.value, read, hoisted, span);
@@ -2968,6 +2993,9 @@ impl Lowering {
                 self.destructure_iterable(value, &elements, rest, false, span);
             }
             Target::ObjectAssignmentTarget(object) => {
+                if object.properties.is_empty() {
+                    self.require_coercible(value);
+                }
                 for property in &object.properties {
                     match property {
                         Property::AssignmentTargetPropertyIdentifier(shorthand) => {
@@ -4452,7 +4480,62 @@ impl Lowering {
             self.terminate(Terminator::Return(Some(done)));
             return;
         }
+        // A derived constructor's `return v`, once every `finally` has run: an object is the
+        // result, `undefined` means the `this` binding, and anything else is a `TypeError` thrown
+        // by the construction rather than the body — no `catch` in it sees it (D-423).
+        let value = match value {
+            Some(value) if self.scope().returns_this => Some(self.derived_return(value)),
+            other => other,
+        };
         self.terminate(Terminator::Return(value));
+    }
+
+    /// What a derived constructor's `return value` answers (D-423): `value` when it is an object,
+    /// the `this` binding when it is `undefined`, and otherwise a `TypeError`.
+    fn derived_return(&mut self, value: ValueId) -> ValueId {
+        let out = self.temporary();
+        self.write(out, value);
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let is_undefined = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: value,
+                right: undefined,
+            },
+        );
+        let use_this = self.new_block();
+        let check = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: is_undefined,
+            then_block: use_this,
+            then_args: Vec::new(),
+            else_block: check,
+            else_args: Vec::new(),
+        });
+        self.switch_to(use_this);
+        let this_slot = self.slot("this");
+        let this = self.read(this_slot);
+        self.write(out, this);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(check);
+        // `require_object`'s test, but the failure leaves the function directly.
+        let handlers = std::mem::take(&mut self.scope_mut().handlers);
+        self.require_object(
+            value,
+            "a derived constructor may only return an object or undefined",
+        );
+        self.scope_mut().handlers = handlers;
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(out)
     }
 
     /// `break`/`continue` to `target`, running any finallys the jump crosses first (D-253). A jump
@@ -5237,7 +5320,12 @@ impl Lowering {
             .iter()
             .map(|scope| scope.keys().cloned().collect())
             .collect();
-        let source = match lower_eval_in_classes("eval", &parse_text, private_names) {
+        let unit = crate::early::Unit::DirectEval {
+            strict: false,
+            super_call: self.eval_permits.super_call,
+            in_field: self.eval_permits.in_field,
+        };
+        let source = match lower_eval_unit("eval", &parse_text, unit, private_names) {
             Ok(unit) if unit.is_faithful() => parse_text,
             Ok(_) => return None,
             Err(failed) => syntax_error_source(&failed),
@@ -5440,6 +5528,27 @@ impl Lowering {
         self.propagate(stored);
     }
 
+    /// Whether `arguments` already resolves to a binding of the function that owns it here — that
+    /// function's own (bound lazily) or a parameter or variable named `arguments` from it inward.
+    /// An *enclosing* function's `arguments` does not count: a nested function has its own, so
+    /// `function f() { arguments; return function () { return arguments.length; }; }` used to read
+    /// `f`'s from the inner function (D-423).
+    fn arguments_bound(&self) -> bool {
+        let Some(owner) = self.binds_arguments.last() else {
+            return self.resolves("arguments");
+        };
+        let Some(depth) = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.function == *owner)
+        else {
+            return self.resolves("arguments");
+        };
+        self.scopes[depth..]
+            .iter()
+            .any(|scope| scope.slots.contains_key("arguments"))
+    }
+
     fn resolves(&self, name: &str) -> bool {
         self.scopes
             .iter()
@@ -5448,7 +5557,7 @@ impl Lowering {
 
     fn slot(&mut self, name: &str) -> u32 {
         if name == "arguments"
-            && !self.resolves(name)
+            && !self.arguments_bound()
             && let Some(slot) = self.bind_arguments()
         {
             return slot;
@@ -5953,6 +6062,42 @@ impl Lowering {
         self.tdz.insert((function, slot), false);
     }
 
+    /// Puts the parameters a non-simple list binds through a pattern or a default in their dead
+    /// zone before any default runs, so `(x = x)` throws a `ReferenceError` rather than reading an
+    /// outer `x` (D-423), and answers their names for [`Self::leave_tdz`] once all are bound. A plain
+    /// parameter's slot is where the argument arrives, so it is left alone; a simple list has no
+    /// default to observe anything.
+    fn enter_parameter_tdz(&mut self, params: &oxc_ast::ast::FormalParameters<'_>) -> Vec<String> {
+        let mut names = Vec::new();
+        for param in &params.items {
+            if param.initializer.is_some()
+                || !matches!(
+                    param.pattern,
+                    oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                )
+            {
+                collect_binding_names(&param.pattern, &mut names);
+            }
+        }
+        if let Some(rest) = &params.rest
+            && !names.is_empty()
+        {
+            collect_binding_names(&rest.rest.argument, &mut names);
+        }
+        if !params.items.iter().any(|param| param.initializer.is_some()) {
+            return Vec::new();
+        }
+        for name in &names {
+            let slot = self.declare(name);
+            if self.shared.contains(name) {
+                self.make_cell(slot);
+                self.scope_mut().predeclared.insert(slot);
+            }
+            self.enter_tdz(name);
+        }
+        names
+    }
+
     /// Records that the declaration of the lexical binding `name` has run, so uses lowered from
     /// here on need no dead-zone check (D-409).
     fn leave_tdz(&mut self, name: &str) {
@@ -6110,7 +6255,9 @@ impl Lowering {
                     };
                     self.lower_yield_delegate(delegating.argument.as_ref());
                 } else {
-                    let value = self.expression(&statement.expression);
+                    // `value_expression`: nothing is live at a statement's start, so the expression
+                    // may suspend where that shape allows it (`yield 1, yield 2;`, D-423).
+                    let value = self.value_expression(&statement.expression);
                     // Run-time code's result is the last expression statement's value (D-381) —
                     // only one in the program function itself, not in a nested function's body.
                     if let Some(slot) = self.completion
@@ -6556,7 +6703,7 @@ impl Lowering {
                     // call happens, something comes back, and only `this` is wrong.
                     Expression::ComputedMemberExpression(member) => {
                         let object = self.expression(&member.object);
-                        let key = self.expression(&member.expression);
+                        let (object, key) = self.computed_key_after(object, &member.expression);
                         let method = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                         (method, object)
                     }
@@ -7166,7 +7313,7 @@ impl Lowering {
                 } else {
                     self.expression(&member.object)
                 };
-                let key = self.expression(&member.expression);
+                let (object, key) = self.computed_key_after(object, &member.expression);
                 let value = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 self.propagate(value)
             }
@@ -8203,6 +8350,10 @@ impl Lowering {
     ) -> (FunctionId, Vec<String>) {
         let strict = self.strict || body.is_some_and(|body| has_use_strict(&body.directives));
         let was = std::mem::replace(&mut self.strict, strict);
+        let permits = self.eval_permits;
+        if binds_this {
+            self.eval_permits = EvalPermits::default();
+        }
         let lowered = self.lower_generator_inner(
             name,
             params,
@@ -8212,6 +8363,7 @@ impl Lowering {
             is_async_generator,
             binds_this,
         );
+        self.eval_permits = permits;
         self.strict = was;
         let kind = if is_async_generator {
             3
@@ -8306,6 +8458,22 @@ impl Lowering {
         // resulting binding onto the generator object for the body to read (D-259).
         let mut parameter_slots = Vec::with_capacity(params.items.len());
         let mut parameter_names = Vec::new();
+        // An async function's parameters are evaluated as part of its body: a default or a pattern
+        // that throws rejects the promise it returns rather than throwing at the call (D-423).
+        let rejects = (is_async && !is_async_generator)
+            && (params.rest.is_some()
+                || params.items.iter().any(|param| {
+                    param.initializer.is_some()
+                        || !matches!(
+                            param.pattern,
+                            oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                        )
+                }));
+        let reject_block = rejects.then(|| self.new_block());
+        if let Some(block) = reject_block {
+            self.scope_mut().handlers.push(block);
+        }
+        let pending = self.enter_parameter_tdz(params);
         for param in &params.items {
             match (&param.pattern, &param.initializer) {
                 (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) => {
@@ -8329,6 +8497,12 @@ impl Lowering {
             let gathered = self.rest_parameter(index, params.items.len());
             self.bind_pattern(&rest.rest.argument, gathered, false, rest.rest.span.start);
             self.collect_binding_names(&rest.rest.argument, &mut parameter_names);
+        }
+        for name in pending {
+            self.leave_tdz(&name);
+        }
+        if reject_block.is_some() {
+            self.scope_mut().handlers.pop();
         }
         if wants_arguments {
             // Bound now if a default did not already (`slot` binds it lazily), and passed on.
@@ -8387,6 +8561,36 @@ impl Lowering {
             generator
         };
         self.terminate(Terminator::Return(Some(result)));
+        if let Some(block) = reject_block {
+            // `Promise.reject(error)` for a parameter that threw.
+            self.switch_to(block);
+            let error = self.emit(Type::Unknown, Op::CaughtValue);
+            let promise = self.emit(
+                Type::Unknown,
+                Op::GlobalLoad {
+                    name: PropertyKey::new("Promise"),
+                },
+            );
+            let promise = self.propagate(promise);
+            let reject = self.emit(
+                Type::Unknown,
+                Op::PropertyLoad {
+                    object: promise,
+                    key: PropertyKey::new("reject"),
+                },
+            );
+            let reject = self.propagate(reject);
+            let rejected = self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: reject,
+                    this_value: promise,
+                    args: vec![error],
+                },
+            );
+            let rejected = self.propagate(rejected);
+            self.terminate(Terminator::Return(Some(rejected)));
+        }
 
         let scope = self.scopes.pop().expect("just pushed");
         let names: Vec<String> = scope
@@ -8611,8 +8815,10 @@ impl Lowering {
     /// temporary is live across the suspension (the resume block is entered from the entry
     /// dispatch, not from before the `yield`).
     fn lower_yield(&mut self, argument: Option<&Expression<'_>>, is_await: bool) -> ValueId {
+        // The operand is the first thing evaluated, so it may itself suspend — `yield await v`,
+        // `yield yield v` (D-423).
         let value = match argument {
-            Some(argument) => self.expression(argument),
+            Some(argument) => self.value_expression(argument),
             None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
         };
         // **An async generator's `yield v` awaits `v` first** (`AsyncGeneratorYield`, D-389): the
@@ -8797,30 +9003,713 @@ impl Lowering {
         sent
     }
 
-    /// Lowers `yield* inner` at statement level (D-262, D-393): steps the inner iterator and yields
-    /// each value, as `for (const v of inner) yield v` would.
+    /// `yield* inner` (D-423), the specification's delegation loop: the inner iterator and its
+    /// `next` are read once; each `next(v)` the delegating generator receives is forwarded as
+    /// `next(v)`, a `throw(e)` to the inner `throw` (closing the iterator and throwing a `TypeError`
+    /// when it has none), a `return(v)` to the inner `return` (returning `v` when it has none); each
+    /// result must be an object, and the value of the inner result that is `done` is the value of
+    /// the expression — or, under a forwarded `return`, what the delegating generator returns.
     ///
-    /// Recorded gaps: a `.next(v)` sent in is not forwarded to the inner iterator, a `.throw(e)` is
-    /// raised at the delegating `yield` (closing the inner one) rather than forwarded to it, and the
-    /// inner's return value is not produced — statement-level delegation discards it anyway.
-    fn lower_yield_delegate(&mut self, argument: Option<&Expression<'_>>) {
+    /// In an async generator the inner iterator is `inner[Symbol.asyncIterator]()` and every result
+    /// is awaited; a sync iterator standing in for a missing async one gets the effect of
+    /// `CreateAsyncFromSyncIterator` instead — its results are not awaited, their values are. The
+    /// loop's state lives in generator locals, since every turn suspends.
+    ///
+    /// Recorded shortcut: a sync generator yields the inner result's `value` rather than handing the
+    /// inner result object itself through.
+    fn lower_yield_delegate(&mut self, argument: Option<&Expression<'_>>) -> ValueId {
+        let is_async = self
+            .scope()
+            .generator
+            .as_ref()
+            .is_some_and(|generator| generator.is_async_generator);
         let source = match argument {
-            Some(argument) => self.expression(argument),
+            Some(argument) => self.value_expression(argument),
             None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
         };
-        // Stepped one value at a time and closed when left early, through the `for-of` loop
-        // (D-393): `yield* endless()` no longer drains before yielding, and a `return()` on the
-        // delegating generator closes the inner iterator.
-        let record = self.emit(Type::Unknown, Op::IterateOpen { object: source });
-        let record = self.propagate(record);
-        self.iteration_loop(
-            record,
-            &mut Self::sync_step,
-            &mut Self::sync_close,
-            &mut |this, value, _exit, _step| {
-                this.yield_value(value, false);
+        let source_slot = self.temporary();
+        self.write(source_slot, source);
+        let iterator_slot = self.temporary();
+        let wrapped_slot = is_async.then(|| self.temporary());
+        if let Some(wrapped_slot) = wrapped_slot {
+            // `GetIterator(inner, async)`: `inner[Symbol.asyncIterator]`, or a sync iterator from
+            // `inner[Symbol.iterator]` when that is nullish.
+            let source = self.read(source_slot);
+            let key = self.well_known_symbol_value("asyncIterator");
+            let method = self.emit(
+                Type::Unknown,
+                Op::ComputedLoad {
+                    object: source,
+                    key,
+                },
+            );
+            let method = self.propagate(method);
+            let method_slot = self.temporary();
+            self.write(method_slot, method);
+            let nullish = self.is_nullish(method);
+            let sync_block = self.new_block();
+            let async_block = self.new_block();
+            let join = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: nullish,
+                then_block: sync_block,
+                then_args: Vec::new(),
+                else_block: async_block,
+                else_args: Vec::new(),
+            });
+            for (block, wrapped) in [(sync_block, true), (async_block, false)] {
+                self.switch_to(block);
+                let method = if wrapped {
+                    let source = self.read(source_slot);
+                    let key = self.well_known_symbol_value("iterator");
+                    let method = self.emit(
+                        Type::Unknown,
+                        Op::ComputedLoad {
+                            object: source,
+                            key,
+                        },
+                    );
+                    self.propagate(method)
+                } else {
+                    self.read(method_slot)
+                };
+                let source = self.read(source_slot);
+                let iterator = self.emit(
+                    Type::Unknown,
+                    Op::Call {
+                        callee: method,
+                        this_value: source,
+                        args: Vec::new(),
+                    },
+                );
+                let iterator = self.propagate(iterator);
+                self.write(iterator_slot, iterator);
+                let flag = self.emit(Type::Bool, Op::Const(Constant::Bool(wrapped)));
+                self.write(wrapped_slot, flag);
+                self.terminate(Terminator::Jump {
+                    target: join,
+                    args: Vec::new(),
+                });
+            }
+            self.switch_to(join);
+        } else {
+            let source = self.read(source_slot);
+            let key = self.well_known_symbol_value("iterator");
+            let method = self.emit(
+                Type::Unknown,
+                Op::ComputedLoad {
+                    object: source,
+                    key,
+                },
+            );
+            let method = self.propagate(method);
+            let source = self.read(source_slot);
+            let iterator = self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: method,
+                    this_value: source,
+                    args: Vec::new(),
+                },
+            );
+            let iterator = self.propagate(iterator);
+            self.write(iterator_slot, iterator);
+        }
+        let iterator = self.read(iterator_slot);
+        self.require_object(iterator, "the iterator is not an object");
+        let iterator = self.read(iterator_slot);
+        let next = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: iterator,
+                key: PropertyKey::new("next"),
             },
         );
+        let next = self.propagate(next);
+        let next_slot = self.temporary();
+        self.write(next_slot, next);
+        // What the delegating generator was resumed with, and how: 0 `next`, 1 `throw`, 2 `return`.
+        let received_slot = self.temporary();
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.write(received_slot, undefined);
+        let mode_slot = self.temporary();
+        let zero = self.emit(Type::Number, Op::Const(Constant::Number(0.0)));
+        self.write(mode_slot, zero);
+        let inner_slot = self.temporary();
+        let result_slot = self.temporary();
+
+        let head = self.new_block();
+        let got = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Jump {
+            target: head,
+            args: Vec::new(),
+        });
+        self.switch_to(head);
+        let forward_next = self.new_block();
+        let other = self.new_block();
+        let forward_throw = self.new_block();
+        let forward_return = self.new_block();
+        let is_next = self.mode_is(mode_slot, 0.0);
+        self.terminate(Terminator::Branch {
+            condition: is_next,
+            then_block: forward_next,
+            then_args: Vec::new(),
+            else_block: other,
+            else_args: Vec::new(),
+        });
+        self.switch_to(other);
+        let is_throw = self.mode_is(mode_slot, 1.0);
+        self.terminate(Terminator::Branch {
+            condition: is_throw,
+            then_block: forward_throw,
+            then_args: Vec::new(),
+            else_block: forward_return,
+            else_args: Vec::new(),
+        });
+
+        // `next(received)`, through the `next` read once.
+        self.switch_to(forward_next);
+        let next = self.read(next_slot);
+        self.delegate_call(next, iterator_slot, received_slot, inner_slot);
+        self.terminate(Terminator::Jump {
+            target: got,
+            args: Vec::new(),
+        });
+
+        // `throw(received)`: forwarded, or — with no `throw` to forward to — the iterator closed and
+        // a `TypeError` raised, since the inner iterator never learned of the error.
+        self.switch_to(forward_throw);
+        let iterator = self.read(iterator_slot);
+        let method = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: iterator,
+                key: PropertyKey::new("throw"),
+            },
+        );
+        let method = self.propagate(method);
+        let method_slot = self.temporary();
+        self.write(method_slot, method);
+        let missing = self.is_nullish(method);
+        let call_throw = self.new_block();
+        let no_throw = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: missing,
+            then_block: no_throw,
+            then_args: Vec::new(),
+            else_block: call_throw,
+            else_args: Vec::new(),
+        });
+        self.switch_to(call_throw);
+        let method = self.read(method_slot);
+        self.delegate_call(method, iterator_slot, received_slot, inner_slot);
+        self.terminate(Terminator::Jump {
+            target: got,
+            args: Vec::new(),
+        });
+        self.switch_to(no_throw);
+        self.delegate_close(iterator_slot, wrapped_slot);
+        self.throw_type_error("the delegated iterator has no throw method");
+        self.terminate(Terminator::Jump {
+            target: exit,
+            args: Vec::new(),
+        });
+
+        // `return(received)`: forwarded, or — with no `return` — the delegating generator returns.
+        // An async generator awaits a value it is returned with first (`AsyncGeneratorYield`).
+        self.switch_to(forward_return);
+        if is_async {
+            let received = self.read(received_slot);
+            let received = self.yield_value(received, true);
+            self.write(received_slot, received);
+        }
+        let iterator = self.read(iterator_slot);
+        let method = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: iterator,
+                key: PropertyKey::new("return"),
+            },
+        );
+        let method = self.propagate(method);
+        self.write(method_slot, method);
+        let missing = self.is_nullish(method);
+        let call_return = self.new_block();
+        let no_return = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: missing,
+            then_block: no_return,
+            then_args: Vec::new(),
+            else_block: call_return,
+            else_args: Vec::new(),
+        });
+        self.switch_to(call_return);
+        let method = self.read(method_slot);
+        self.delegate_call(method, iterator_slot, received_slot, inner_slot);
+        self.terminate(Terminator::Jump {
+            target: got,
+            args: Vec::new(),
+        });
+        self.switch_to(no_return);
+        let received = self.read(received_slot);
+        let received = if is_async {
+            self.yield_value(received, true)
+        } else {
+            received
+        };
+        self.emit_return(Some(received));
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: exit,
+                args: Vec::new(),
+            });
+        }
+
+        // The inner result: awaited (an async iterator's), required to be an object, then `done`.
+        self.switch_to(got);
+        if let Some(wrapped_slot) = wrapped_slot {
+            let wrapped = self.read(wrapped_slot);
+            let awaiting = self.new_block();
+            let checked = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: wrapped,
+                then_block: checked,
+                then_args: Vec::new(),
+                else_block: awaiting,
+                else_args: Vec::new(),
+            });
+            self.switch_to(awaiting);
+            let inner = self.read(inner_slot);
+            let inner = self.yield_value(inner, true);
+            self.write(inner_slot, inner);
+            self.terminate(Terminator::Jump {
+                target: checked,
+                args: Vec::new(),
+            });
+            self.switch_to(checked);
+        }
+        let inner = self.read(inner_slot);
+        self.require_object(inner, "the iterator result is not an object");
+        let inner = self.read(inner_slot);
+        let done = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: inner,
+                key: PropertyKey::new("done"),
+            },
+        );
+        let done = self.propagate(done);
+        let finished = self.new_block();
+        let more = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: done,
+            then_block: finished,
+            then_args: Vec::new(),
+            else_block: more,
+            else_args: Vec::new(),
+        });
+
+        // Done: the value is the expression's — or, under a forwarded `return`, the generator's.
+        self.switch_to(finished);
+        let value = self.delegate_value(inner_slot, wrapped_slot);
+        self.write(result_slot, value);
+        let returning = self.mode_is(mode_slot, 2.0);
+        let finish_return = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: returning,
+            then_block: finish_return,
+            then_args: Vec::new(),
+            else_block: exit,
+            else_args: Vec::new(),
+        });
+        self.switch_to(finish_return);
+        let value = self.read(result_slot);
+        let value = if is_async {
+            self.yield_value(value, true)
+        } else {
+            value
+        };
+        self.emit_return(Some(value));
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: exit,
+                args: Vec::new(),
+            });
+        }
+
+        // Not done: yield the value — not awaited again in an async generator — and loop with what
+        // the generator is resumed with.
+        self.switch_to(more);
+        let value = self.delegate_value(inner_slot, wrapped_slot);
+        self.delegate_suspend(value, received_slot, mode_slot);
+        self.terminate(Terminator::Jump {
+            target: head,
+            args: Vec::new(),
+        });
+
+        self.switch_to(exit);
+        self.read(result_slot)
+    }
+
+    /// Whether the `yield*` resumption mode in `slot` is `mode`.
+    fn mode_is(&mut self, slot: u32, mode: f64) -> ValueId {
+        let held = self.read(slot);
+        let wanted = self.emit(Type::Number, Op::Const(Constant::Number(mode)));
+        self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: held,
+                right: wanted,
+            },
+        )
+    }
+
+    /// `method.call(iterator, received)` for `yield*`, its result left in `inner_slot`.
+    fn delegate_call(
+        &mut self,
+        method: ValueId,
+        iterator_slot: u32,
+        received_slot: u32,
+        inner_slot: u32,
+    ) {
+        let iterator = self.read(iterator_slot);
+        let received = self.read(received_slot);
+        let inner = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee: method,
+                this_value: iterator,
+                args: vec![received],
+            },
+        );
+        let inner = self.propagate(inner);
+        self.write(inner_slot, inner);
+    }
+
+    /// The `value` of the inner result in `inner_slot` — awaited when a sync iterator stands in for
+    /// an async one (`CreateAsyncFromSyncIterator`).
+    fn delegate_value(&mut self, inner_slot: u32, wrapped_slot: Option<u32>) -> ValueId {
+        let inner = self.read(inner_slot);
+        let value = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: inner,
+                key: PropertyKey::new("value"),
+            },
+        );
+        let value = self.propagate(value);
+        let Some(wrapped_slot) = wrapped_slot else {
+            return value;
+        };
+        let out = self.temporary();
+        self.write(out, value);
+        let wrapped = self.read(wrapped_slot);
+        let awaiting = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: wrapped,
+            then_block: awaiting,
+            then_args: Vec::new(),
+            else_block: join,
+            else_args: Vec::new(),
+        });
+        self.switch_to(awaiting);
+        let value = self.read(out);
+        let value = self.yield_value(value, true);
+        self.write(out, value);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(out)
+    }
+
+    /// Closes the `yield*` iterator in `iterator_slot` with a normal completion — its `return()`
+    /// called when it has one, the result awaited for an async iterator and required to be an object.
+    fn delegate_close(&mut self, iterator_slot: u32, wrapped_slot: Option<u32>) {
+        let iterator = self.read(iterator_slot);
+        let method = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: iterator,
+                key: PropertyKey::new("return"),
+            },
+        );
+        let method = self.propagate(method);
+        let method_slot = self.temporary();
+        self.write(method_slot, method);
+        let missing = self.is_nullish(method);
+        let call = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: missing,
+            then_block: join,
+            then_args: Vec::new(),
+            else_block: call,
+            else_args: Vec::new(),
+        });
+        self.switch_to(call);
+        let method = self.read(method_slot);
+        let iterator = self.read(iterator_slot);
+        let result = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee: method,
+                this_value: iterator,
+                args: Vec::new(),
+            },
+        );
+        let result = self.propagate(result);
+        let result_slot = self.temporary();
+        self.write(result_slot, result);
+        if let Some(wrapped_slot) = wrapped_slot {
+            let wrapped = self.read(wrapped_slot);
+            let awaiting = self.new_block();
+            let checked = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: wrapped,
+                then_block: checked,
+                then_args: Vec::new(),
+                else_block: awaiting,
+                else_args: Vec::new(),
+            });
+            self.switch_to(awaiting);
+            let result = self.read(result_slot);
+            let result = self.yield_value(result, true);
+            self.write(result_slot, result);
+            self.terminate(Terminator::Jump {
+                target: checked,
+                args: Vec::new(),
+            });
+            self.switch_to(checked);
+        }
+        let result = self.read(result_slot);
+        self.require_object(result, "the iterator's return() result is not an object");
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+    }
+
+    /// Suspends a `yield*` on `value` — a `yield` the delegation loop resumes itself: what the
+    /// generator was resumed with goes to `received_slot` and how (0 `next`, 1 `throw`, 2 `return`)
+    /// to `mode_slot`, where [`Self::yield_value`] would raise or return on the spot.
+    fn delegate_suspend(&mut self, value: ValueId, received_slot: u32, mode_slot: u32) {
+        let this_slot = self.slot("this");
+        let this = self.read(this_slot);
+        self.emit_effect(Op::PropertyStore {
+            object: this,
+            key: PropertyKey::new(GEN_YIELDED_KEY),
+            value,
+            strict: false,
+        });
+        if self
+            .scope()
+            .generator
+            .as_ref()
+            .is_some_and(|generator| generator.is_async_generator)
+        {
+            let this = self.read(this_slot);
+            let flag = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+            self.emit_effect(Op::PropertyStore {
+                object: this,
+                key: PropertyKey::new(GEN_AWAITING_KEY),
+                value: flag,
+                strict: false,
+            });
+        }
+        let state = {
+            let generator = self
+                .scope_mut()
+                .generator
+                .as_mut()
+                .expect("yield* is lowered only inside a generator");
+            let state = generator.next_state;
+            generator.next_state += 1;
+            state
+        };
+        let this = self.read(this_slot);
+        let state_const = self.emit(Type::Number, Op::Const(Constant::Number(f64::from(state))));
+        self.emit_effect(Op::PropertyStore {
+            object: this,
+            key: PropertyKey::new(GEN_STATE_KEY),
+            value: state_const,
+            strict: false,
+        });
+        let signal = self.emit(Type::Number, Op::Const(Constant::Number(GEN_YIELD_SIGNAL)));
+        self.terminate(Terminator::Return(Some(signal)));
+
+        let resume = self.new_block();
+        self.scope_mut()
+            .generator
+            .as_mut()
+            .expect("checked above")
+            .resumes
+            .push((state, resume));
+        self.switch_to(resume);
+        let this = self.read(this_slot);
+        let sent = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: this,
+                key: PropertyKey::new(GEN_SENT_KEY),
+            },
+        );
+        self.write(received_slot, sent);
+        let this = self.read(this_slot);
+        let throwing = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: this,
+                key: PropertyKey::new(GEN_THROW_KEY),
+            },
+        );
+        let this = self.read(this_slot);
+        let cleared = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.emit_effect(Op::PropertyStore {
+            object: this,
+            key: PropertyKey::new(GEN_THROW_KEY),
+            value: cleared,
+            strict: false,
+        });
+        let this = self.read(this_slot);
+        let returning = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: this,
+                key: PropertyKey::new(GEN_RETURNING_KEY),
+            },
+        );
+        let join = self.new_block();
+        for (condition, mode) in [(throwing, 1.0), (returning, 2.0)] {
+            let set = self.new_block();
+            let rest = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition,
+                then_block: set,
+                then_args: Vec::new(),
+                else_block: rest,
+                else_args: Vec::new(),
+            });
+            self.switch_to(set);
+            let mode = self.emit(Type::Number, Op::Const(Constant::Number(mode)));
+            self.write(mode_slot, mode);
+            self.terminate(Terminator::Jump {
+                target: join,
+                args: Vec::new(),
+            });
+            self.switch_to(rest);
+        }
+        let mode = self.emit(Type::Number, Op::Const(Constant::Number(0.0)));
+        self.write(mode_slot, mode);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+    }
+
+    /// Throws a `TypeError` when `value` is `null` or `undefined` — `RequireObjectCoercible`.
+    fn require_coercible(&mut self, value: ValueId) {
+        let nullish = self.is_nullish(value);
+        let fail = self.new_block();
+        let ok = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: nullish,
+            then_block: fail,
+            then_args: Vec::new(),
+            else_block: ok,
+            else_args: Vec::new(),
+        });
+        self.switch_to(fail);
+        self.throw_type_error("cannot destructure null or undefined");
+        self.terminate(Terminator::Jump {
+            target: ok,
+            args: Vec::new(),
+        });
+        self.switch_to(ok);
+    }
+
+    /// Throws a `TypeError` carrying `message` unless `value` is an object (or a function).
+    fn require_object(&mut self, value: ValueId, message: &str) {
+        let kind = self.emit(
+            Type::String,
+            Op::Unary {
+                op: UnaryOp::TypeOf,
+                operand: value,
+            },
+        );
+        let function = self.emit(
+            Type::String,
+            Op::Const(Constant::String("function".to_owned())),
+        );
+        let is_function = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: kind,
+                right: function,
+            },
+        );
+        let ok = self.new_block();
+        let not_function = self.new_block();
+        let maybe_null = self.new_block();
+        let fail = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: is_function,
+            then_block: ok,
+            then_args: Vec::new(),
+            else_block: not_function,
+            else_args: Vec::new(),
+        });
+        self.switch_to(not_function);
+        let object = self.emit(
+            Type::String,
+            Op::Const(Constant::String("object".to_owned())),
+        );
+        let is_object = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: kind,
+                right: object,
+            },
+        );
+        self.terminate(Terminator::Branch {
+            condition: is_object,
+            then_block: maybe_null,
+            then_args: Vec::new(),
+            else_block: fail,
+            else_args: Vec::new(),
+        });
+        self.switch_to(maybe_null);
+        let null = self.emit(Type::Null, Op::Const(Constant::Null));
+        let is_null = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: value,
+                right: null,
+            },
+        );
+        self.terminate(Terminator::Branch {
+            condition: is_null,
+            then_block: fail,
+            then_args: Vec::new(),
+            else_block: ok,
+            else_args: Vec::new(),
+        });
+        self.switch_to(fail);
+        self.throw_type_error(message);
+        self.terminate(Terminator::Jump {
+            target: ok,
+            args: Vec::new(),
+        });
+        self.switch_to(ok);
     }
 
     /// Whether an expression is a `yield` that [`Self::lower_yield`] can handle here (not a
@@ -8855,6 +9744,17 @@ impl Lowering {
         let slot = self.declare(&name);
         self.write(slot, value);
         slot
+    }
+
+    /// `object[key]`'s key, evaluated after `object` — which, when the key may suspend (`o[yield]`),
+    /// is spilled across the suspension and read back (D-423). Answers both.
+    fn computed_key_after(&mut self, object: ValueId, key: &Expression<'_>) -> (ValueId, ValueId) {
+        if self.scope().generator.is_some() && self.expression_may_yield(key) {
+            let slot = self.spill(object);
+            let key = self.value_expression(key);
+            return (self.reload(slot), key);
+        }
+        (object, self.expression(key))
     }
 
     /// Reads back a value [`Self::spill`] parked, after the suspension it had to survive (D-276).
@@ -8955,11 +9855,27 @@ impl Lowering {
         if let Expression::ParenthesizedExpression(inner) = expression {
             return self.value_expression(&inner.expression);
         }
+        // `a, b`: each operand's value is dropped before the next runs, so any may suspend.
+        if let Expression::SequenceExpression(sequence) = expression {
+            let mut result = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            for expression in &sequence.expressions {
+                result = self.value_expression(expression);
+            }
+            return result;
+        }
         if self.is_plain_yield(expression) {
             let Expression::YieldExpression(yield_expression) = expression else {
                 unreachable!("is_plain_yield checked the shape")
             };
             return self.lower_yield(yield_expression.argument.as_ref(), false);
+        }
+        // `v = yield* inner`: the delegation keeps its state in generator locals, so it is safe
+        // wherever a plain `yield` is (D-423).
+        if let Expression::YieldExpression(delegating) = expression
+            && delegating.delegate
+            && self.scope().generator.is_some()
+        {
+            return self.lower_yield_delegate(delegating.argument.as_ref());
         }
         if self.is_plain_await(expression) {
             let Expression::AwaitExpression(await_expression) = expression else {
@@ -9031,6 +9947,13 @@ impl Lowering {
         // Strict if the enclosing code is, or its own directive prologue says so.
         let strict = self.strict || body.is_some_and(|body| has_use_strict(&body.directives));
         let was = std::mem::replace(&mut self.strict, strict);
+        let permits = self.eval_permits;
+        if binds_this {
+            self.eval_permits = EvalPermits {
+                super_call: self.derived_constructor_pending,
+                in_field: false,
+            };
+        }
         let lowered = self.lower_function_inner(
             name,
             params,
@@ -9039,6 +9962,7 @@ impl Lowering {
             binds_this,
             constructor_fields,
         );
+        self.eval_permits = permits;
         self.strict = was;
         if binds_this && !strict {
             self.functions[lowered.0.0 as usize].sloppy_this = true;
@@ -9129,6 +10053,7 @@ impl Lowering {
             && body.is_some_and(|body| maps_arguments(params, body));
         let mut parameter_slots = Vec::with_capacity(params.items.len());
         let mut shared_parameters = Vec::new();
+        let pending = self.enter_parameter_tdz(params);
         for param in &params.items {
             match (&param.pattern, &param.initializer) {
                 // A plain parameter with no default: its slot *is* the binding, and the incoming
@@ -9166,6 +10091,9 @@ impl Lowering {
         if let Some(rest) = &params.rest {
             let gathered = self.rest_parameter(index, params.items.len());
             self.bind_pattern(&rest.rest.argument, gathered, false, rest.rest.span.start);
+        }
+        for name in pending {
+            self.leave_tdz(&name);
         }
 
         // A shared parameter arrives as a plain value — the caller has no cell to pass — so it
@@ -9395,10 +10323,11 @@ impl Lowering {
         // `extends`: evaluate the parent once and expose it to the methods as the grammar-illegal
         // names ` super` (the parent constructor) and ` superproto` (its prototype), which a
         // method or the constructor captures exactly when it writes `super`.
+        // `value_expression`: nothing is live yet, so `class extends (yield) {}` may suspend here.
         let parent = class
             .heritage
             .as_ref()
-            .map(|heritage| self.expression(&heritage.expression));
+            .map(|heritage| self.value_expression(&heritage.expression));
         let mut parent_prototype = None;
         if let Some(parent) = parent {
             let proto = self.emit(
@@ -9419,6 +10348,12 @@ impl Lowering {
         let (private_names, instance_brand, static_brand) = self.declare_private_names(class);
         self.private_scopes.push(private_names);
 
+        // Inside a generator a computed key may suspend (`[yield]`), so what the class keeps live
+        // across its members — the prototype, the parent, the static members awaiting the
+        // constructor — is held in generator locals there and read back at each use (D-423).
+        // Elsewhere a value is held as itself, which costs nothing.
+        let suspends = self.scope().generator.is_some();
+        let parent = parent.map(|parent| self.hold(parent, suspends));
         let shape = crisol_value::Shapes::new().root();
         let prototype = self.emit(Type::Object(None), Op::CreateObject { shape });
         // An instance inherits the parent's methods through the prototype chain:
@@ -9429,6 +10364,7 @@ impl Lowering {
                 prototype: parent_prototype,
             });
         }
+        let prototype = self.hold(prototype, suspends);
         // The explicit constructor's definition, stashed rather than lowered in the loop: its field
         // initialisers are not all collected until the loop finishes, and a base class injects them
         // into its body (D-263).
@@ -9439,15 +10375,14 @@ impl Lowering {
         // Static methods and fields go on the constructor, which does not exist until after this
         // loop — so they are collected (the methods already lowered to closures) and installed once
         // it does (D-261).
-        let mut static_methods: Vec<(String, oxc_ast::ast::MethodDefinitionKind, ValueId)> =
+        let mut static_methods: Vec<(String, oxc_ast::ast::MethodDefinitionKind, Held)> =
             Vec::new();
         // Static fields and `static {}` blocks, in source order, for the static initialiser (D-417).
         let mut static_fields: Vec<StaticElement<'_, '_>> = Vec::new();
         // Static *computed* members — `static [k]() {}`, `static get [k]() {}`. The key is a value
         // evaluated at definition (above), paired with its kind and closure, and installed on the
         // constructor once it exists (D-270), the same deferral the named statics use.
-        let mut static_computed: Vec<(ValueId, oxc_ast::ast::MethodDefinitionKind, ValueId)> =
-            Vec::new();
+        let mut static_computed: Vec<(Held, oxc_ast::ast::MethodDefinitionKind, Held)> = Vec::new();
 
         // One synthetic slot per computed field key, named apart from any identifier by its space.
         let mut computed_field_slots = 0usize;
@@ -9472,7 +10407,13 @@ impl Lowering {
                         }
                         continue;
                     }
-                    let named = property.key.static_name().map(|key| key.to_string());
+                    // A numeric key is named by its canonical string (`0.0000001` is `"1e-7"`), which the
+                    // computed path's `ToPropertyKey` produces (D-423).
+                    let named = property
+                        .key
+                        .static_name()
+                        .filter(|_| !matches!(property.key, Key::NumericLiteral(_)))
+                        .map(|key| key.to_string());
                     match named {
                         Some(name) if property.r#static => {
                             static_fields.push(StaticElement::Field(
@@ -9488,7 +10429,7 @@ impl Lowering {
                         // parked in a slot the constructor reads so it is computed once rather than
                         // per instance (D-270).
                         None => {
-                            let Some(key_value) = self.property_key_value(&property.key) else {
+                            let Some(key_value) = self.class_key_value(&property.key) else {
                                 self.note("computed class field", property.span.start);
                                 continue;
                             };
@@ -9546,14 +10487,20 @@ impl Lowering {
                 continue;
             }
             // A method name, or a computed one that falls to the `else`.
-            let named = method.key.static_name().map(|key| key.to_string());
+            // A numeric key is named by its canonical string (`0.0000001` is `"1e-7"`), which the
+            // computed path's `ToPropertyKey` produces (D-423).
+            let named = method
+                .key
+                .static_name()
+                .filter(|_| !matches!(method.key, Key::NumericLiteral(_)))
+                .map(|key| key.to_string());
             let Some(method_name) = named else {
                 // A computed member — `[k]() {}`, `get [k]() {}`, `static [k]() {}`. The key is
                 // evaluated here, in source order with the other members, whatever it lands on: a
                 // method goes through the computed store, an accessor through the computed accessor
                 // operation (D-270), and a `static` one is parked until the constructor it belongs
                 // on exists (D-261).
-                let Some(computed_key) = self.property_key_value(&method.key) else {
+                let Some(computed_key) = self.class_key_value(&method.key) else {
                     self.note("computed method name", method.span.start);
                     continue;
                 };
@@ -9571,9 +10518,12 @@ impl Lowering {
                     });
                 }
                 if method.r#static {
-                    static_computed.push((computed_key, method.kind, closure));
+                    let key = self.hold(computed_key, suspends);
+                    let closure = self.hold(closure, suspends);
+                    static_computed.push((key, method.kind, closure));
                     continue;
                 }
+                let prototype = self.fetch(prototype);
                 let absent = self.placeholder();
                 match method.kind {
                     oxc_ast::ast::MethodDefinitionKind::Get => {
@@ -9613,9 +10563,11 @@ impl Lowering {
             // A static method goes on the constructor, which is not built yet — collected and
             // installed below (D-261).
             if method.r#static {
+                let closure = self.hold(closure, suspends);
                 static_methods.push((method_name, method.kind, closure));
                 continue;
             }
+            let prototype = self.fetch(prototype);
             // A class body's accessors are accessors, exactly as a literal's are — and a
             // class method is **not** enumerable, which `crisol_define_accessor` does not
             // arrange, so that difference is recorded rather than quietly wrong (D-213).
@@ -9652,12 +10604,13 @@ impl Lowering {
         if let Some(brand) = instance_brand {
             fields.insert(0, (FieldKey::Brand(brand), None));
         }
+        let has_parent = parent.is_some();
         let constructor = match constructor_method {
             Some(method) => {
                 // The fields are injected into the constructor body — at the top for a base class,
                 // after `super()` for a derived one, which `lower_function` tells apart by whether
                 // the body calls `super` (D-263/D-266).
-                self.derived_constructor_pending = parent.is_some();
+                self.derived_constructor_pending = has_parent;
                 let (id, captures) = self.lower_function(
                     &format!("{name}.constructor"),
                     &method.value.params,
@@ -9672,7 +10625,7 @@ impl Lowering {
                 // No explicit constructor: the class still needs one, because `new` has to call
                 // something. A base class's runs the field initialisers; a derived class's calls
                 // `super()` first so the parent runs before the fields (D-252).
-                let (id, captures) = if parent.is_some() {
+                let (id, captures) = if has_parent {
                     self.implicit_derived_constructor(name, &fields)
                 } else {
                     self.implicit_constructor(name, &fields)
@@ -9680,6 +10633,7 @@ impl Lowering {
                 self.close_over(id, &captures)
             }
         };
+        let prototype = self.fetch(prototype);
         self.emit_effect(Op::PropertyStore {
             object: constructor,
             key: PropertyKey::new("prototype"),
@@ -9696,6 +10650,7 @@ impl Lowering {
         // A static call reaches the parent's statics through the constructor's own chain:
         // `B.[[Prototype]] = A`.
         if let Some(parent) = parent {
+            let parent = self.fetch(parent);
             self.emit_effect(Op::SetPrototype {
                 object: constructor,
                 prototype: parent,
@@ -9707,6 +10662,7 @@ impl Lowering {
         // constructor, which is right for the `static x = 5` and `static y = Name.other` that make up
         // nearly all of them and recorded as a gap for the rest.
         for (method_name, kind, closure) in static_methods {
+            let closure = self.fetch(closure);
             match kind {
                 oxc_ast::ast::MethodDefinitionKind::Get => {
                     let absent = self.placeholder();
@@ -9739,6 +10695,8 @@ impl Lowering {
         // constructor now that it exists, an accessor through the computed accessor operation and a
         // method through the computed store (D-270).
         for (key, kind, closure) in static_computed {
+            let key = self.fetch(key);
+            let closure = self.fetch(closure);
             let absent = self.placeholder();
             match kind {
                 oxc_ast::ast::MethodDefinitionKind::Get => {
@@ -9817,6 +10775,94 @@ impl Lowering {
             }
         }
         constructor
+    }
+
+    /// Keeps `value` for use later in the same class definition: as itself, or — when something in
+    /// between may suspend a generator — in a generator local (D-423).
+    fn hold(&mut self, value: ValueId, suspends: bool) -> Held {
+        if suspends {
+            Held::Slot(self.spill(value))
+        } else {
+            Held::Value(value)
+        }
+    }
+
+    /// The value [`Self::hold`] kept, read back where it is used.
+    fn fetch(&mut self, held: Held) -> ValueId {
+        match held {
+            Held::Value(value) => value,
+            Held::Slot(slot) => self.reload(slot),
+        }
+    }
+
+    /// A class member's computed key — which inside a generator may suspend, since the class holds
+    /// its live values in generator locals there (D-423).
+    ///
+    /// Coerced with `ToPropertyKey` here, where the class is defined, so a key whose conversion
+    /// throws throws now and in source order — not when a field is first initialised.
+    fn class_key_value(&mut self, key: &Key<'_>) -> Option<ValueId> {
+        let value = match key.as_expression() {
+            Some(expression) if self.scope().generator.is_some() => {
+                self.value_expression(expression)
+            }
+            _ => self.property_key_value(key)?,
+        };
+        if matches!(key, Key::NumericLiteral(_) | Key::StringLiteral(_)) {
+            return Some(value);
+        }
+        Some(self.property_key_of(value))
+    }
+
+    /// `ToPropertyKey(value)`: a symbol as it is, anything else converted to a string (D-423).
+    fn property_key_of(&mut self, value: ValueId) -> ValueId {
+        let out = self.temporary();
+        self.write(out, value);
+        let kind = self.emit(
+            Type::String,
+            Op::Unary {
+                op: UnaryOp::TypeOf,
+                operand: value,
+            },
+        );
+        let symbol = self.emit(
+            Type::String,
+            Op::Const(Constant::String("symbol".to_owned())),
+        );
+        let is_symbol = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: kind,
+                right: symbol,
+            },
+        );
+        let convert = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: is_symbol,
+            then_block: join,
+            then_args: Vec::new(),
+            else_block: convert,
+            else_args: Vec::new(),
+        });
+        self.switch_to(convert);
+        let empty = self.emit(Type::String, Op::Const(Constant::String(String::new())));
+        let text = self.emit(
+            Type::String,
+            Op::Binary {
+                op: BinaryOp::Concat,
+                left: empty,
+                right: value,
+            },
+        );
+        let text = self.propagate(text);
+        self.write(out, text);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(out)
     }
 
     // ---- Private names (D-417) -----------------------------------------------------------------
@@ -10140,6 +11186,7 @@ impl Lowering {
         });
         let this_slot = self.declare("this");
         self.functions[index].this_slot = Some(this_slot);
+        let permits = std::mem::take(&mut self.eval_permits);
         if let Some(brand) = brand {
             let this = self.read(this_slot);
             self.private_add(this, brand, None);
@@ -10159,6 +11206,7 @@ impl Lowering {
                 break;
             }
         }
+        self.eval_permits = permits;
         if !self.scope().terminated {
             self.terminate(Terminator::Return(None));
         }
@@ -10252,6 +11300,13 @@ impl Lowering {
             self.private_add(this, slot_name, None);
             return;
         }
+        let permits = std::mem::replace(
+            &mut self.eval_permits,
+            EvalPermits {
+                super_call: false,
+                in_field: true,
+            },
+        );
         let value = match (initialiser, field_name) {
             (Some(expression), FieldKey::Named(name) | FieldKey::Private(_, name))
                 if is_anonymous_definition(expression) =>
@@ -10261,6 +11316,7 @@ impl Lowering {
             (Some(expression), _) => self.expression(expression),
             (None, _) => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
         };
+        self.eval_permits = permits;
         let this = self.read(this_slot);
         match field_name {
             FieldKey::Private(slot_name, _) => {

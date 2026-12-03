@@ -1335,6 +1335,10 @@ thread_local! {
     /// intrinsic, not whatever `Array.prototype.values` holds when the object is made.
     static ARRAY_VALUES_INTRINSIC: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
+    /// `%ArrayIteratorPrototype%.next` as installed — what the array fast path of iteration
+    /// stands in for, so a program that replaces it is iterated by the protocol (D-423).
+    static ARRAY_ITERATOR_NEXT_INTRINSIC: std::cell::Cell<Option<GcRef>> =
+        const { std::cell::Cell::new(None) };
     /// `%ThrowTypeError%`, the getter and setter of a strict `arguments.callee`.
     static THROW_TYPE_ERROR: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
@@ -1493,7 +1497,7 @@ type IntrinsicCell = std::thread::LocalKey<std::cell::Cell<Option<GcRef>>>;
 /// **The one list of what a realm is.** The collector roots each of these, and a realm's record
 /// is exactly their values: adding an intrinsic means adding it here, or a second realm would
 /// share it with the first and the collector would not see it.
-static REALM_CELLS: [&IntrinsicCell; 45] = [
+static REALM_CELLS: [&IntrinsicCell; 46] = [
     &ARRAY_PROTOTYPE,
     &GLOBALS,
     &FUNCTION_PROTOTYPE,
@@ -1511,6 +1515,7 @@ static REALM_CELLS: [&IntrinsicCell; 45] = [
     &SET_PROTOTYPE,
     &SYMBOL_PROTOTYPE,
     &ARRAY_VALUES_INTRINSIC,
+    &ARRAY_ITERATOR_NEXT_INTRINSIC,
     &THROW_TYPE_ERROR,
     &ARRAY_ITERATOR_PROTOTYPE,
     &ITERATOR_PROTOTYPE,
@@ -7533,7 +7538,8 @@ fn async_drive(generator: u64, promise: u64, sent: u64) {
             value
         } else {
             let wrapper = with_rooted(&[value], new_promise_object);
-            with_rooted(&[wrapper, value], || settle_promise(wrapper, value, false));
+            // `PromiseResolve`: a thenable is adopted, its `then` called in a job (D-423).
+            with_rooted(&[wrapper, value], || resolve_promise(wrapper, value));
             wrapper
         };
         with_rooted(&[awaited, generator, promise], || {
@@ -7616,7 +7622,7 @@ extern "C" fn async_resume_call(
 // Yield and await share the one suspension; the body records which it was in `GEN_AWAITING`, and the
 // driver reads it to tell "surface this value" (yield) from "await it and resume" (await). `yield x`
 // and `return x` await `x` first, and a rejected await is thrown into the body at the await (D-389).
-// Recorded shortcut, the one the sync generator takes: `throw` does not resume a `catch`.
+// `throw` on a generator suspended at a `yield` raises there, as the sync one does (D-423).
 
 /// `crisol_async_generator(generator)` — turns the generator a `function*` outer stub made into an
 /// async one: its brand and async prototype, so its methods answer promises. It keeps the generator
@@ -7722,8 +7728,8 @@ extern "C" fn async_gen_return(
     })
 }
 
-/// `%AsyncGeneratorPrototype%.throw(value)` — finishes it and answers a rejected promise. The
-/// uncaught form (no inner `catch`), as the sync `throw` is.
+/// `%AsyncGeneratorPrototype%.throw(value)` — a promise for the generator's next result once `value`
+/// is thrown at the `yield` it is suspended at; one not started, or finished, finishes and rejects.
 extern "C" fn async_gen_throw(
     _closure: u64,
     this_value: u64,
@@ -7736,6 +7742,24 @@ extern "C" fn async_gen_throw(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
+    let done = is_truthy(Value::from_bits(property_of(this_value, GEN_DONE)));
+    let started = Value::from_bits(property_of(this_value, GEN_STATE))
+        .as_number()
+        .is_some_and(|state| state != 0.0);
+    // Suspended at a `yield`: the throw is raised there, so the body's own `catch` — or a `yield*`
+    // forwarding it to its inner iterator — runs, as the sync `throw` does (D-423).
+    if started && !done {
+        return with_rooted(&[this_value, value], || {
+            let promise = new_promise_object();
+            with_rooted(&[promise], || {
+                if let Some(handle) = handle_of(this_value) {
+                    with_runtime(|runtime| runtime.define_hidden(handle, GEN_THROW, boolean(true)));
+                }
+                async_gen_drive(this_value, promise, value);
+            });
+            promise
+        });
+    }
     set_generator_done(this_value);
     with_rooted(&[this_value, value], || {
         let promise = new_promise_object();
@@ -7789,7 +7813,8 @@ fn async_gen_drive(generator: u64, promise: u64, sent: u64) {
             value
         } else {
             let wrapper = with_rooted(&[value], new_promise_object);
-            with_rooted(&[wrapper, value], || settle_promise(wrapper, value, false));
+            // `PromiseResolve`: a thenable is adopted, its `then` called in a job (D-423).
+            with_rooted(&[wrapper, value], || resolve_promise(wrapper, value));
             wrapper
         };
         with_rooted(&[awaited, generator, promise], || {
@@ -22889,6 +22914,22 @@ impl Runtime {
                 ARRAY_VALUES_INTRINSIC.with(|intrinsic| {
                     intrinsic.set(method.as_address().map(GcRef::from_address));
                 });
+                if let Some(iterator_prototype) =
+                    ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get)
+                {
+                    let named = PropertyKey::new("next");
+                    let next = self
+                        .heap
+                        .shape_of(iterator_prototype)
+                        .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
+                        .and_then(|slot| self.heap.get(iterator_prototype, slot.index()));
+                    ARRAY_ITERATOR_NEXT_INTRINSIC.with(|intrinsic| {
+                        intrinsic.set(
+                            next.and_then(|next| next.as_address())
+                                .map(GcRef::from_address),
+                        );
+                    });
+                }
             }
             self.define_keyed(prototype, &key, method);
         }
@@ -31329,7 +31370,7 @@ const ITERATION_RECORD_NEXT: &str = "[[NextMethod]]";
 #[must_use]
 pub extern "C" fn crisol_iterate_open(value: u64) -> u64 {
     let own_iterator = iterator_key().is_some_and(|key| symbol_own_slot(value, &key).is_some());
-    if !own_iterator && elements_of(value).is_some() {
+    if !own_iterator && elements_of(value).is_some() && default_array_iteration(value) {
         return value;
     }
     if !own_iterator && Value::from_bits(value).kind() == crisol_value::Kind::String {
@@ -31378,6 +31419,46 @@ pub extern "C" fn crisol_iterate_open(value: u64) -> u64 {
             })
         })
     })
+}
+
+/// Whether walking `value`'s elements is what iterating it by the protocol would do (D-423): it is
+/// an ordinary array inheriting from `%Array.prototype%`, whose `[Symbol.iterator]` is still
+/// `%Array.prototype.values%`, and `%ArrayIteratorPrototype%.next` is still the built-in. Anything
+/// else — `delete Array.prototype[Symbol.iterator]`, a replaced `next`, an array-like with another
+/// prototype — is iterated through the protocol, which observes the change.
+fn default_array_iteration(value: u64) -> bool {
+    let (Some(handle), Some(array_prototype), Some(values), Some(key)) = (
+        handle_of(value),
+        ARRAY_PROTOTYPE.with(std::cell::Cell::get),
+        ARRAY_VALUES_INTRINSIC.with(std::cell::Cell::get),
+        iterator_key(),
+    ) else {
+        return false;
+    };
+    let own = |object: GcRef, key: &PropertyKey| {
+        with_runtime(|runtime| {
+            let shape = runtime.heap.shape_of(object)?;
+            let slot = runtime.shapes.borrow().lookup(shape, key)?;
+            if runtime.heap.is_deleted(object, slot.index()) {
+                return None;
+            }
+            runtime.heap.get(object, slot.index())
+        })
+    };
+    if with_runtime(|runtime| runtime.heap.prototype_of(handle)) != Some(array_prototype)
+        || own(array_prototype, &key) != Some(values.to_value())
+    {
+        return false;
+    }
+    match (
+        ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get),
+        ARRAY_ITERATOR_NEXT_INTRINSIC.with(std::cell::Cell::get),
+    ) {
+        (Some(iterator_prototype), Some(next)) => {
+            own(iterator_prototype, &PropertyKey::new("next")) == Some(next.to_value())
+        }
+        _ => true,
+    }
 }
 
 /// One `for-of` turn (D-392): the next value, or the hole marker when the walk is done. An array

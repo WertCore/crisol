@@ -51,6 +51,11 @@ pub enum Unit {
     DirectEval {
         /// Whether the caller is strict.
         strict: bool,
+        /// Whether the caller is a derived constructor's own body, where `super()` is allowed.
+        super_call: bool,
+        /// Whether the caller is a class field initialiser, where `arguments` is an error and
+        /// `super()` is too (D-423).
+        in_field: bool,
     },
     /// Code an indirect `eval` or `Function` compiles: global scope.
     Global,
@@ -71,7 +76,7 @@ pub fn early_errors_in_classes(
 ) -> Vec<String> {
     let strict = match unit {
         Unit::Module => true,
-        Unit::DirectEval { strict } => strict,
+        Unit::DirectEval { strict, .. } => strict,
         Unit::Script | Unit::Global => false,
     } || has_use_strict(program);
     let permissive = matches!(unit, Unit::DirectEval { .. });
@@ -82,15 +87,18 @@ pub fn early_errors_in_classes(
         context: Context {
             new_target: permissive,
             super_property: permissive,
-            super_call: permissive,
-            in_field: false,
+            super_call: match unit {
+                Unit::DirectEval { super_call, .. } => super_call,
+                _ => false,
+            },
+            in_field: matches!(unit, Unit::DirectEval { in_field: true, .. }),
             labels: Vec::new(),
             loops: 0,
             breakables: 0,
+            in_parameters: false,
         },
         private_names,
         pending_method: None,
-        permissive,
     };
     if unit == Unit::Module {
         checker.declare_module_top_level(&program.body);
@@ -196,6 +204,9 @@ struct Context {
     loops: u32,
     /// How many loops or `switch`es enclose this point.
     breakables: u32,
+    /// Inside a parameter list — where a `yield` or `await` expression is an error, since the
+    /// parameters are evaluated before the generator or async body can suspend (D-423).
+    in_parameters: bool,
 }
 
 /// What kind of method the next function visited is the body of.
@@ -213,8 +224,6 @@ struct Checker {
     /// The private names each enclosing class declares, innermost last.
     private_names: Vec<HashSet<String>>,
     pending_method: Option<Method>,
-    /// Checking `eval` code, which inherits its caller's private names and permissions.
-    permissive: bool,
 }
 
 impl Checker {
@@ -453,7 +462,9 @@ impl Checker {
         }
         scope.parameters = seen;
         self.with_scope(scope, |checker| {
+            checker.context.in_parameters = true;
             checker.visit_formal_parameters(params);
+            checker.context.in_parameters = false;
             if let Some(body) = body {
                 checker.declare_top_level(&body.statements, true);
                 for directive in &body.directives {
@@ -587,11 +598,8 @@ impl Checker {
     }
 
     fn check_private_reference(&mut self, name: &str) {
-        // `eval` code sees the private names of the classes around the call, which this unit
-        // cannot see — so it refuses nothing it might lexically have.
-        if self.permissive {
-            return;
-        }
+        // `eval` code is checked with the private names of the classes around the call, which the
+        // caller passes in (D-417), so an undeclared one is its `SyntaxError` too (D-423).
         if !self.private_names.iter().any(|names| names.contains(name)) {
             self.error(format!(
                 "Private field '#{name}' must be declared in an enclosing class"
@@ -1050,6 +1058,20 @@ impl<'a> Visit<'a> for Checker {
             return;
         }
         walk::walk_call_expression(self, call);
+    }
+
+    fn visit_yield_expression(&mut self, expression: &oxc_ast::ast::YieldExpression<'a>) {
+        if self.context.in_parameters {
+            self.error("Yield expression not allowed in formal parameter".to_owned());
+        }
+        walk::walk_yield_expression(self, expression);
+    }
+
+    fn visit_await_expression(&mut self, expression: &oxc_ast::ast::AwaitExpression<'a>) {
+        if self.context.in_parameters {
+            self.error("Await expression not allowed in formal parameter".to_owned());
+        }
+        walk::walk_await_expression(self, expression);
     }
 
     fn visit_super(&mut self, _super: &oxc_ast::ast::Super) {

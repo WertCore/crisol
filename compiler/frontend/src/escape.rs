@@ -213,6 +213,36 @@ impl<'a> Visit<'a> for Escape {
         oxc_ast_visit::walk::walk_class(self, class);
     }
 
+    /// **A parameter bound by a default or a pattern starts in its dead zone** (D-423), and a
+    /// closure in an earlier default — `(f = () => y, y = 2)` — captures it before its value is
+    /// written, so it is counted as assigned: when a function mentions it, it gets a cell. A
+    /// default runs inside the function, so the names it mentions are walked one level deep.
+    fn visit_formal_parameters(&mut self, params: &oxc_ast::ast::FormalParameters<'a>) {
+        if params.items.iter().any(|param| param.initializer.is_some()) {
+            for param in &params.items {
+                if param.initializer.is_some()
+                    || !matches!(
+                        param.pattern,
+                        oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                    )
+                {
+                    let mut names = Vec::new();
+                    crate::lower::collect_binding_names(&param.pattern, &mut names);
+                    self.assigned.extend(names);
+                }
+            }
+            if let Some(rest) = &params.rest {
+                let mut names = Vec::new();
+                crate::lower::collect_binding_names(&rest.rest.argument, &mut names);
+                self.assigned.extend(names);
+            }
+        }
+        // Defaults run in the function, so what they mention is captured there.
+        self.depth += 1;
+        oxc_ast_visit::walk::walk_formal_parameters(self, params);
+        self.depth -= 1;
+    }
+
     fn visit_update_expression(&mut self, update: &UpdateExpression<'a>) {
         // `n++` is an assignment, and forgetting it would leave the most common mutation of a
         // captured variable — a loop counter — silently copied.
@@ -246,9 +276,8 @@ impl<'a> Visit<'a> for Escape {
         // The *body*, not the whole function, because `ScopeFlags` is not reachable from this
         // crate's dependencies and the body is where "inside a function" begins anyway.
         //
-        // A default parameter value — `function f(a = n) {}` — mentions `n` outside the body
-        // and would be missed. That cannot reach here: the lowering has no destructuring or
-        // defaults, so such a parameter is already refused as unsupported.
+        // A default parameter value — `function f(a = n) {}` — runs in the function too, which
+        // `visit_formal_parameters` counts.
         self.depth += 1;
         oxc_ast_visit::walk::walk_function_body(self, body);
         self.depth -= 1;

@@ -16948,6 +16948,65 @@ fn private_names_are_real() {
     );
 }
 
+/// `yield*` forwards `next`/`throw`/`return` to the inner iterator and produces its result; a
+/// nested function has its own `arguments`; parameters bound by defaults start in their dead zone;
+/// `await` adopts a thenable (D-423).
+#[test]
+fn delegation_arguments_and_parameter_dead_zone() {
+    check(
+        "yield-star-forwards-sync",
+        "var log = []; function* inner() { var x = yield 1; log.push('got ' + x); \
+         try { yield 2; } catch (e) { log.push('caught ' + e); } return 'R'; } \
+         function* outer() { var v = yield* inner(); log.push('v ' + v); return v + '!'; } \
+         var g = outer(); log.push(g.next('a').value); log.push(g.next('b').value); \
+         var r = g.throw('E'); log.push(r.value + ':' + r.done); \
+         var h = outer(); h.next(); r = h.return('X'); log.push(r.value + ':' + r.done); \
+         var noThrow = { [Symbol.iterator]() { return this; }, next() { return { value: 0, done: false }; }, \
+           return() { log.push('closed'); return {}; } }; \
+         function* d() { yield* noThrow; } var k = d(); k.next(); \
+         try { k.throw(1); } catch (e) { log.push(e.constructor.name); } \
+         function* spread() { yield* [10, 20]; } log.push([...spread()].join('+')); \
+         return log.join();",
+        "1,got b,2,caught E,v R,R!:true,X:true,closed,TypeError,10+20",
+    );
+    check(
+        "yield-star-forwards-async",
+        "var log = []; async function* src() { var x = yield 'p'; log.push('sent ' + x); \
+         try { yield 'q'; } catch (e) { log.push('caught ' + e); } return 'done'; } \
+         async function* outer() { var v = yield* src(); log.push('v ' + v); } \
+         function* sync() { yield 's1'; return 's2'; } \
+         async function* fromSync() { return yield* sync(); } \
+         (async function () { var it = outer(); log.push((await it.next()).value); \
+           log.push((await it.next(7)).value); var r = await it.throw('T'); log.push(r.done); \
+           var f = fromSync(); log.push((await f.next()).value); r = await f.next(); log.push(r.value + ':' + r.done); \
+           print(log.join()); })(); \
+         return 0;",
+        "p,sent 7,q,caught T,v done,true,s1,s2:true\n0",
+    );
+    check(
+        "nested-function-own-arguments",
+        "function outer() { var n = arguments.length; return function () { return n + ':' + arguments.length; }; } \
+         return outer()(1, 2, 3);",
+        "0:3",
+    );
+    check(
+        "parameter-default-dead-zone",
+        "var x = 'outer'; var out = []; function f(x = x) { return x; } \
+         try { f(); out.push('no'); } catch (e) { out.push(e.constructor.name); } \
+         function g(a = () => b, b = 2) { return a(); } out.push(g()); \
+         function h(a, b = a + 1, { c } = { c: b }) { return a + b + c; } out.push(h(1)); \
+         class C { *m(y = y) {} } try { C.prototype.m(); out.push('no'); } catch (e) { out.push(e.constructor.name); } \
+         return out.join();",
+        "ReferenceError,2,5,ReferenceError",
+    );
+    check(
+        "await-adopts-thenable",
+        "var out = []; (async function () { out.push(await { then(resolve) { resolve(5); } }); \
+         print(out.join()); })(); return 0;",
+        "5\n0",
+    );
+}
+
 /// `++`/`--` on a member target — public, computed, or private (D-275).
 #[test]
 fn update_of_member_targets() {

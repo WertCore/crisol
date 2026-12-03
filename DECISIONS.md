@@ -10691,6 +10691,7 @@ is trimmed to what the bindings need.
 **Future scope:** replace both with crisol's own implementations — no external dependency, data shaped for size —
 once conformance is otherwise complete; the bindings are written against narrow internal interfaces so the swap does
 not touch the JavaScript-facing layer.
+
 ## D-421
 
 **D-412 verified; symbol keys on number/boolean primitives, `[Symbol.asyncDispose]`, and async-generator receiver/return fixes.**
@@ -10769,3 +10770,49 @@ is entered only when the expression names one of them, so every other loop lower
 `GetPrototypeFromConstructor` falls back to the constructor's intrinsic default. With one realm the receiver used to
 inherit `%Object.prototype%` there (the constructor body only repairs an unlinked receiver); a built-in now takes its
 own `prototype`, as `Reflect.construct(SuppressedError, [], proxy)` requires.
+
+## D-423
+
+**Class areas after D-417: `yield*` is the specification's loop, and the general gaps the class suites exposed.** The
+predecessor's D-417 (real private names) was verified, then the remaining `language/{statements,expressions}/class`
+failures were fixed by group. Most were not class-specific — the class directories replicate the generator,
+destructuring and eval suites per method kind — so the fixes are general.
+
+*`yield*`* (`lower_yield_delegate`) was a `for-of` that yielded each value. It is now the delegation loop: `GetIterator`
+(in an async generator `[Symbol.asyncIterator]`, else a sync iterator with the effect of
+`CreateAsyncFromSyncIterator` — results not awaited, values awaited), `next` read once, each resumption forwarded —
+`next(v)`, `throw(e)` to the inner `throw` (or the iterator closed and a `TypeError`), `return(v)` to the inner
+`return` (or the generator returns `v`) — every inner result required to be an object, and the `done` result's value
+is the expression's (or, under a forwarded `return`, the generator's). Its suspension (`delegate_suspend`) reads the
+throw/return flags itself rather than raising on the spot as `yield_value` does. All loop state lives in generator
+locals, so `v = yield* g` and `return yield* g` work wherever a plain `yield` does. Recorded shortcut: a sync generator
+yields the inner result's `value` rather than passing the result object through. `%AsyncGeneratorPrototype%.throw`
+now resumes a generator suspended at a `yield` (the body's `catch`, or a delegating `yield*`, sees it), and `await`
+of a non-promise goes through `resolve_promise`, so a thenable is adopted (its `then` called in a job).
+
+*Generators elsewhere.* A `yield`/`await` operand may itself suspend (`yield await v`); an expression statement and a
+comma expression are suspension-safe positions; `o[yield]` spills `o`; inside a generator a class definition holds what
+it keeps live across members (prototype, parent, static members awaiting the constructor) in generator locals
+(`Held`, free elsewhere), so `[yield]` computed keys and `extends (yield)` work. `yield`/`await` in a parameter list is
+an early `SyntaxError`.
+
+*Functions.* A nested function binds its own `arguments` (`arguments_bound`): an enclosing function's lazily bound
+`arguments` used to resolve from inside it. Parameters bound by a default or a pattern start in the dead zone
+(`enter_parameter_tdz`), so `(x = x)` is a `ReferenceError` rather than the outer `x`; the escape pass counts such
+parameters as assigned and walks defaults one function deep, so a closure in an earlier default sees the later value.
+`{}`/`{...r}` patterns apply `RequireObjectCoercible`. A derived constructor's `return v` is checked at the function's
+exit, after every `finally`, outside its handlers: an object, `undefined` (the `this` binding), else `TypeError`.
+
+*Iteration.* `crisol_iterate_open`'s array fast path is taken only while it is unobservable
+(`default_array_iteration`): an ordinary array inheriting `%Array.prototype%`, whose `[Symbol.iterator]` is still
+`%Array.prototype.values%`, with `%ArrayIteratorPrototype%.next` (a new realm cell) unchanged. One shape lookup per loop
+start, none per element.
+
+*Eval.* An indirect `eval` is checked as global code (`super`, `new.target`, private names refused); a direct one with
+its caller's permissions (`EvalPermits`): `super()` only in a derived constructor's own body, and neither `super()`
+nor `arguments` in a field initialiser.
+
+Remaining, and why: the derived-constructor `this` dead zone (`this`/return before `super()`, a second `super()` —
+`this` is still allocated up front, D-243); `super` resolves through a fixed ` superproto`, not `[[HomeObject]]`, so
+static elements and object-literal methods see the wrong base and `super.x = v` is refused; `new.target` in a field
+initialiser's direct eval (the parser refuses it in script code); decorators and `accessor` (not implemented).
