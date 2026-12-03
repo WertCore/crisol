@@ -10921,7 +10921,13 @@ harness, as the global script a test262 host runs ahead of every module would gi
 y })` parameter — suspends: the object pattern parks its source object in a slot when one of its defaults may
 suspend and reads it back for each property and the rest copy, the default takes the suspending path, and an array
 pattern's iterator record and `[[Done]]` already live in slots. Nothing else of the pattern is a compiler temporary
-across the suspension; a pattern without such a default lowers exactly as before.
+across the suspension; a pattern without such a default lowers exactly as before. An operand evaluated first in
+its construct takes the suspending path the same way — a member expression's object (`(await p).value`) and a
+destructuring declaration's initialiser (`const { ns } = await import(…)`).
+
+A deferred namespace's asynchronous transitive dependencies include a module already evaluated as a member of a
+cycle whose root is still awaiting: the importer waits for that root before it evaluates, so touching the deferred
+namespace evaluates it synchronously instead of finding its dependency mid-cycle.
 
 Not done: `import source` (source phase — no source-phase module records, no `$262.AbstractModuleSource`),
 `type: 'bytes'` (needs immutable `ArrayBuffer`), `import()` inside `eval` code (the run-time compiler has no module

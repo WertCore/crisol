@@ -1443,10 +1443,14 @@ const RUNTIME: &str = r#"(function (R) {
       }
     }
     seen[seen.length] = m;
-    if (st[m] !== undefined && st[m] !== 4) {
+    // A module evaluated as part of a cycle whose root is still awaiting is as pending as the
+    // root: `run` answers the root's promise for it.
+    var root = roots[m];
+    var rootPending = root !== undefined && root !== m && st[root] === 4;
+    if (st[m] !== undefined && st[m] !== 4 && !rootPending) {
       return;
     }
-    if (awaitsAtTop[m] || st[m] === 4) {
+    if (awaitsAtTop[m] || st[m] === 4 || rootPending) {
       out[out.length] = m;
       return;
     }
