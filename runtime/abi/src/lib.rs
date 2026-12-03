@@ -38832,7 +38832,9 @@ fn to_primitive(value: u64) -> u64 {
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
-    if handle_of(object).is_none() {
+    // A string has a handle but is no object: `"length" in "string"` is a `TypeError` too.
+    if Value::from_bits(object).kind() != crisol_value::Kind::Object || handle_of(object).is_none()
+    {
         return raise("the right side of `in` must be an object", "TypeError");
     }
     // `ToPropertyKey` of an object key runs its `toString`/`@@toPrimitive`, which may throw — and
