@@ -70,21 +70,6 @@ impl Decimal {
             format!("0.{}{text}", "0".repeat(fraction - text.len()))
         }
     }
-
-    /// Compares two values.
-    pub fn compare(&self, other: &Self) -> std::cmp::Ordering {
-        let common = self.exponent.min(other.exponent);
-        let scale = |value: &Self| {
-            &value.digits
-                * BigUint::from(10u8).pow(u32::try_from(value.exponent - common).unwrap_or(0))
-        };
-        scale(self).cmp(&scale(other))
-    }
-
-    /// The value as the nearest `f64`.
-    pub fn to_f64(&self) -> f64 {
-        self.plain().parse().unwrap_or(f64::NAN)
-    }
 }
 
 /// A value a formatter formats: `ToIntlMathematicalValue`'s answer.
@@ -189,6 +174,48 @@ impl Numeric {
         let exponent = exponent - i64::try_from(fraction.len()).unwrap_or(0);
         let exponent = i32::try_from(exponent.clamp(-100_000, 100_000)).unwrap_or(0);
         Self::Finite(negative, Decimal { digits, exponent })
+    }
+}
+
+impl Numeric {
+    /// The value's digits without its sign, as plain decimal text.
+    pub fn plain_text(&self) -> String {
+        match self {
+            Self::Finite(_, value) => value.plain(),
+            _ => "0".to_owned(),
+        }
+    }
+}
+
+/// A decimal formatter for `data_locale` in `numbering` with every option at its default — what
+/// the other formatters format their numbers with.
+pub(in crate::intl) fn plain_record(data_locale: &str, numbering: &str) -> NumberFormatRecord {
+    NumberFormatRecord {
+        locale: data_locale.to_owned(),
+        data_locale: data_locale.to_owned(),
+        numbering_system: numbering.to_owned(),
+        style: Style::Decimal,
+        currency: None,
+        currency_display: "symbol".to_owned(),
+        currency_sign: "standard".to_owned(),
+        unit: None,
+        unit_display: "short".to_owned(),
+        digits: DigitOptions {
+            minimum_integer: 1,
+            minimum_fraction: 0,
+            maximum_fraction: 3,
+            minimum_significant: 1,
+            maximum_significant: 21,
+            rounding_type: RoundingType::FractionDigits,
+            computed_priority: "auto",
+            increment: 1,
+            mode: RoundingMode::HalfExpand,
+            strip_if_integer: false,
+        },
+        notation: Notation::Standard,
+        compact_display: "short".to_owned(),
+        use_grouping: Some("auto".to_owned()),
+        sign_display: "auto".to_owned(),
     }
 }
 
@@ -1258,9 +1285,7 @@ fn range_parts(
         let mut parts = Vec::with_capacity(x_parts.len() + 1);
         let insert = x_parts
             .iter()
-            .position(|(kind, _)| {
-                !matches!(*kind, "literal" | "currency" | "plusSign" | "minusSign")
-            })
+            .position(|(kind, _)| !matches!(*kind, "plusSign" | "minusSign"))
             .unwrap_or(0);
         for (index, part) in x_parts.into_iter().enumerate() {
             if index == insert {

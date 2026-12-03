@@ -7,6 +7,7 @@ use icu_locale::{LocaleCanonicalizer, LocaleExpander};
 use icu_locale_core::Locale;
 
 pub(in crate::intl) use super::icu_number::*;
+pub(in crate::intl) use super::icu_text::*;
 
 /// Whether `tag` is a structurally valid `unicode_locale_id` as ECMA-402 accepts it
 /// (`IsStructurallyValidLanguageTag`, §6.2.1): no grandfathered or private-use-only tags, no
@@ -217,8 +218,6 @@ fn unicode_value_alias(key: &str, value: &str) -> Option<&'static str> {
         ("ks", "tertiary") => "level3",
         ("ms", "imperial") => "uksystem",
         ("kb" | "kc" | "kh" | "kk" | "kn", "yes") => "true",
-        ("ka", "yes") => "noignore",
-        ("ka", "no") => "shifted",
         ("rg" | "sd", "no23") => "no50",
         ("rg" | "sd", "cn11") => "cnbj",
         ("rg" | "sd", "cz10a") => "cz110",
@@ -269,6 +268,9 @@ pub(super) fn maximize(tag: &str) -> String {
     let Ok(mut locale) = Locale::try_from_str(tag) else {
         return tag.to_owned();
     };
+    if locale.id.language.is_unknown() && locale.id.script.is_none() && locale.id.region.is_none() {
+        locale.id.language = icu_locale_core::subtags::language!("en");
+    }
     LocaleExpander::new_extended().maximize(&mut locale.id);
     with_base(tag, &locale.id.to_string())
 }
@@ -278,6 +280,9 @@ pub(super) fn minimize(tag: &str) -> String {
     let Ok(mut locale) = Locale::try_from_str(tag) else {
         return tag.to_owned();
     };
+    if locale.id.language.is_unknown() && locale.id.script.is_none() && locale.id.region.is_none() {
+        locale.id.language = icu_locale_core::subtags::language!("en");
+    }
     LocaleExpander::new_extended().minimize(&mut locale.id);
     with_base(tag, &locale.id.to_string())
 }
@@ -332,7 +337,9 @@ pub(super) fn time_zones() -> Vec<String> {
         .iter()
         .map(|zone| zone.canonical.to_owned())
         .filter(|name| name.contains('/') || name == "UTC")
-        .filter(|name| !name.starts_with("Etc/") || name == "Etc/UTC")
+        .filter(|name| {
+            !name.starts_with("Etc/") || name == "Etc/UTC" || name.starts_with("Etc/GMT")
+        })
         .map(|name| {
             if name == "Etc/UTC" {
                 "UTC".to_owned()

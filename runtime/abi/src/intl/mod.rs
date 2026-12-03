@@ -16,10 +16,10 @@ mod collator;
 mod datetime;
 mod icu;
 mod icu_number;
+mod icu_text;
 mod locale;
 mod misc;
 mod number;
-mod stub;
 
 use std::rc::Rc;
 
@@ -269,6 +269,49 @@ static LOCALE_METHODS: &[(&IntrinsicCell, &str, N, u32)] = &[
         &BIGINT_PROTOTYPE,
         "toLocaleString",
         N::BigInt_toLocaleString,
+        0,
+    ),
+    (
+        &STRING_PROTOTYPE,
+        "localeCompare",
+        N::String_localeCompare,
+        1,
+    ),
+    (&DATE_PROTOTYPE, "toLocaleString", N::Date_toLocaleString, 0),
+    (
+        &DATE_PROTOTYPE,
+        "toLocaleDateString",
+        N::Date_toLocaleDateString,
+        0,
+    ),
+    (
+        &DATE_PROTOTYPE,
+        "toLocaleTimeString",
+        N::Date_toLocaleTimeString,
+        0,
+    ),
+    (
+        &STRING_PROTOTYPE,
+        "toLocaleUpperCase",
+        N::String_toLocaleUpperCase,
+        0,
+    ),
+    (
+        &STRING_PROTOTYPE,
+        "toLocaleLowerCase",
+        N::String_toLocaleLowerCase,
+        0,
+    ),
+    (
+        &ARRAY_PROTOTYPE,
+        "toLocaleString",
+        N::Array_toLocaleString,
+        0,
+    ),
+    (
+        &TYPED_ARRAY_PROTOTYPE,
+        "toLocaleString",
+        N::TypedArray_toLocaleString,
         0,
     ),
 ];

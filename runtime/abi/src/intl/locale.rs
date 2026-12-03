@@ -605,6 +605,11 @@ fn preference_region(record: &LocaleRecord) -> Option<String> {
     {
         return Some(rg[..2].to_ascii_uppercase());
     }
+    if let Some(sd) = keyword(record, "sd")
+        && sd.len() >= 3
+    {
+        return Some(sd[..2].to_ascii_uppercase());
+    }
     icu::subtags(&record.tag)
         .2
         .or_else(|| icu::likely_region(&record.tag))
@@ -673,15 +678,7 @@ pub(super) extern "C" fn get_collations(
             return string_array(&[collation]);
         }
         let language = icu::subtags(&record.tag).0;
-        let list: &[&str] = match language.as_str() {
-            "zh" => &["emoji", "eor", "pinyin", "stroke", "unihan", "zhuyin"],
-            "de" => &["emoji", "eor", "phonebk"],
-            "es" => &["emoji", "eor", "trad"],
-            "ja" => &["emoji", "eor", "unihan"],
-            "ko" => &["emoji", "eor", "searchjl", "unihan"],
-            "ar" => &["compat", "emoji", "eor"],
-            _ => &["emoji", "eor"],
-        };
+        let list = collator::collations_for(&language);
         string_array(list)
     })
 }
@@ -761,7 +758,7 @@ pub(super) extern "C" fn get_week_info(
     _argv: *const u64,
 ) -> u64 {
     getter(this_value, |record| {
-        let (mut first, weekend, minimal) = icu::week_info(&record.tag);
+        let (mut first, weekend, _minimal) = icu::week_info(&record.tag);
         if let Some(fw) = keyword(record, "fw") {
             let days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
             if let Some(position) = days.iter().position(|day| *day == fw) {
@@ -774,7 +771,6 @@ pub(super) extern "C" fn get_week_info(
             let days: Vec<u64> = weekend.iter().map(|day| number(f64::from(*day))).collect();
             let array = array_of_values(&days);
             put(object, "weekend", array);
-            put(object, "minimalDays", number(f64::from(minimal)));
         });
         object
     })

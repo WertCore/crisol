@@ -108,6 +108,11 @@ pub(in crate::intl) fn number_symbols(locale: &str, numbering: &str) -> NumberSy
             symbols.plus = plus;
         }
     }
+    if language_of(locale) == "zh"
+        && (locale.contains("Hant") || locale.contains("-TW") || locale.contains("-HK"))
+    {
+        "非數值".clone_into(&mut symbols.nan);
+    }
     if language_of(locale) == "ar" && numbering == "arab" {
         "٪؜".clone_into(&mut symbols.percent);
         "اس".clone_into(&mut symbols.exponent);
@@ -289,7 +294,7 @@ fn currency_symbol(locale: &str, code: &str, narrow: bool) -> String {
         ("ja", "CNY") => "元",
         ("ko", "KRW") => "₩",
         ("ko", "JPY") => "JP¥",
-        ("en" | "de" | "ja" | "zh" | "fr" | "es" | "it" | "pt" | "nl", "USD") => "$",
+        ("en" | "de" | "ja" | "fr" | "es" | "it" | "pt" | "nl", "USD") => "$",
         (_, "EUR") => "€",
         (_, "GBP") => "£",
         ("en" | "de" | "zh", "JPY") => "¥",
@@ -598,4 +603,181 @@ pub(in crate::intl) fn plural_range(
     end: &'static str,
 ) -> &'static str {
     end
+}
+
+/// The parts of a list of `items` joined by a locale's `kind` (`conjunction`, `disjunction`,
+/// `unit`) pattern at `style`.
+pub(in crate::intl) fn list_parts(
+    locale: &str,
+    kind: &str,
+    style: &str,
+    items: &[String],
+) -> Vec<Part> {
+    use icu_list::ListFormatter;
+    use icu_list::options::{ListFormatterOptions, ListLength};
+    let length = match style {
+        "short" => ListLength::Short,
+        "narrow" => ListLength::Narrow,
+        _ => ListLength::Wide,
+    };
+    let options = ListFormatterOptions::default().with_length(length);
+    let locale = Locale::try_from_str(locale).unwrap_or(Locale::UNKNOWN);
+    let prefs = (&locale).into();
+    let formatter = match kind {
+        "disjunction" => ListFormatter::try_new_or(prefs, options),
+        "unit" => ListFormatter::try_new_unit(prefs, options),
+        _ => ListFormatter::try_new_and(prefs, options),
+    };
+    let Ok(formatter) = formatter else {
+        return items.iter().map(|item| ("element", item.clone())).collect();
+    };
+    // Each element is written through a marker so an empty one still shows as a part.
+    let marked: Vec<String> = items
+        .iter()
+        .map(|item| format!("\u{1}{item}\u{2}"))
+        .collect();
+    let text = formatter
+        .format(marked.iter().map(String::as_str))
+        .write_to_string()
+        .into_owned();
+    let mut parts = Vec::new();
+    let mut rest = text.as_str();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('\u{1}') {
+            let end = after.find('\u{2}').unwrap_or(after.len());
+            parts.push(("element", after[..end].to_owned()));
+            rest = after.get(end + 1..).unwrap_or("");
+        } else {
+            let end = rest.find('\u{1}').unwrap_or(rest.len());
+            parts.push(("literal", rest[..end].to_owned()));
+            rest = &rest[end..];
+        }
+    }
+    parts
+}
+
+/// The English word for a relative time with `numeric: "auto"` (`yesterday`, `next month`).
+pub(in crate::intl) fn relative_word(
+    locale: &str,
+    unit: &str,
+    value: f64,
+    style: &str,
+) -> Option<String> {
+    if language_of(locale) != "en" {
+        return None;
+    }
+    let name = |unit: &str| -> String {
+        if style == "long" {
+            return unit.to_owned();
+        }
+        match unit {
+            "month" => "mo.",
+            "quarter" => "qtr.",
+            "year" => "yr.",
+            "week" => "wk.",
+            "hour" => "hr.",
+            "minute" => "min.",
+            other => other,
+        }
+        .to_owned()
+    };
+    let one = (value.abs() - 1.0).abs() < f64::EPSILON;
+    let text = match unit {
+        "second" if value == 0.0 => "now".to_owned(),
+        "day" if value == 0.0 => "today".to_owned(),
+        "day" if one && value > 0.0 => "tomorrow".to_owned(),
+        "day" if one => "yesterday".to_owned(),
+        "minute" | "hour" | "week" | "month" | "quarter" | "year" if value == 0.0 => {
+            format!("this {}", name(unit))
+        }
+        "week" | "month" | "quarter" | "year" if one && value > 0.0 => {
+            format!("next {}", name(unit))
+        }
+        "week" | "month" | "quarter" | "year" if one => format!("last {}", name(unit)),
+        _ => return None,
+    };
+    Some(text)
+}
+
+/// The text around the number of a relative time: `in ` … ` days`, or … ` days ago`.
+pub(in crate::intl) fn relative_affixes(
+    _locale: &str,
+    unit: &str,
+    past: bool,
+    one: bool,
+    style: &str,
+) -> (String, String) {
+    let name = if style == "long" {
+        if one {
+            unit.to_owned()
+        } else {
+            format!("{unit}s")
+        }
+    } else {
+        match (unit, one) {
+            ("second", _) => "sec.",
+            ("minute", _) => "min.",
+            ("hour", _) => "hr.",
+            ("day", true) => "day",
+            ("day", false) => "days",
+            ("week", _) => "wk.",
+            ("month", _) => "mo.",
+            ("quarter", true) => "qtr.",
+            ("quarter", false) => "qtrs.",
+            ("year", _) => "yr.",
+            _ => unit,
+        }
+        .to_owned()
+    };
+    if past {
+        (String::new(), format!(" {name} ago"))
+    } else {
+        ("in ".to_owned(), format!(" {name}"))
+    }
+}
+
+/// An English display name, where one is known.
+pub(in crate::intl) fn display_name(locale: &str, kind: &str, code: &str) -> Option<String> {
+    if language_of(locale) != "en" {
+        return None;
+    }
+    let name = match (kind, code) {
+        ("language", "en") => "English",
+        ("language", "en-US") => "American English",
+        ("language", "en-GB") => "British English",
+        ("language", "fr") => "French",
+        ("language", "de") => "German",
+        ("language", "es") => "Spanish",
+        ("language", "ja") => "Japanese",
+        ("language", "zh") => "Chinese",
+        ("language", "zh-Hant") => "Traditional Chinese",
+        ("region", "US") => "United States",
+        ("region", "GB") => "United Kingdom",
+        ("region", "DE") => "Germany",
+        ("region", "FR") => "France",
+        ("region", "JP") => "Japan",
+        ("script", "Latn") => "Latin",
+        ("script", "Arab") => "Arabic",
+        ("script", "Cyrl") => "Cyrillic",
+        ("currency", "USD") => "US Dollar",
+        ("currency", "EUR") => "Euro",
+        ("currency", "JPY") => "Japanese Yen",
+        ("calendar", "gregory") => "Gregorian Calendar",
+        ("calendar", "buddhist") => "Buddhist Calendar",
+        ("calendar", "japanese") => "Japanese Calendar",
+        ("dateTimeField", "era") => "era",
+        ("dateTimeField", "year") => "year",
+        ("dateTimeField", "quarter") => "quarter",
+        ("dateTimeField", "month") => "month",
+        ("dateTimeField", "weekOfYear") => "week",
+        ("dateTimeField", "weekday") => "day of the week",
+        ("dateTimeField", "day") => "day",
+        ("dateTimeField", "dayPeriod") => "AM/PM",
+        ("dateTimeField", "hour") => "hour",
+        ("dateTimeField", "minute") => "minute",
+        ("dateTimeField", "second") => "second",
+        ("dateTimeField", "timeZoneName") => "time zone",
+        _ => return None,
+    };
+    Some(name.to_owned())
 }
