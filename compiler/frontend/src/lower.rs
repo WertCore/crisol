@@ -454,6 +454,8 @@ pub fn lower_modules(entry: &std::path::Path) -> Result<Lowered, ModuleError> {
     let mut lowering = Lowering::new("crisol_program");
     // Module code is always strict.
     lowering.strict = true;
+    // A dynamic program's modules export through live namespaces (D-420); any other lowers as before.
+    lowering.live_modules = graph.dynamic(false);
     let init_ids = lowering.lower_graph_modules(&mut graph)?;
     if graph.dynamic(false) {
         lowering.build_dynamic_driver(&graph, &init_ids, None);
@@ -1337,6 +1339,10 @@ struct Lowering {
     script_importer: Option<u32>,
     /// Whether the driver answers the entry module's evaluation promise (D-411).
     async_entry: bool,
+    /// Whether modules are lowered for the dynamic driver (D-420): their exports are read through
+    /// namespace proxies that call live getters, so an init writes its own exports into the hidden
+    /// raw object and registers getters instead of snapshotting.
+    live_modules: bool,
 }
 
 /// An enclosing `with` statement (D-405).
@@ -1470,6 +1476,7 @@ impl Lowering {
             with_counter: 0,
             script_importer: None,
             async_entry: false,
+            live_modules: false,
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
         // global object in a script. Binding it here means a top-level arrow captures it
@@ -1588,7 +1595,7 @@ impl Lowering {
     /// `registry[module_index].name = value` — records one export (D-294).
     fn store_export(&mut self, name: &str, value: ValueId) {
         let index = self.module_index.expect("only while lowering a module");
-        let exports = self.module_slot(index);
+        let exports = self.export_target(index);
         self.emit_effect(Op::PropertyStore {
             object: exports,
             key: PropertyKey::new(name),
@@ -1707,6 +1714,10 @@ impl Lowering {
     /// order so it sees the final value; only a mutation observed across modules after the fact would
     /// differ.
     fn snapshot_exports(&mut self, exports: &[ExportEntry], index: u32) {
+        if self.live_modules {
+            self.register_live_getters(exports, index);
+            return;
+        }
         for entry in exports {
             match entry {
                 ExportEntry::Local { exported, local } => {
@@ -7101,7 +7112,8 @@ impl Lowering {
                 if let Some(value) = self.precompiled_dynamic(&new.callee, &new.arguments, true) {
                     return value;
                 }
-                let callee = self.expression(&new.callee);
+                // The callee is evaluated first, with nothing live: `new (await C)` suspends there.
+                let callee = self.value_expression(&new.callee);
                 let spread = new
                     .arguments
                     .iter()
@@ -8939,7 +8951,7 @@ impl Lowering {
     /// dispatch, not from before the `yield`).
     fn lower_yield(&mut self, argument: Option<&Expression<'_>>, is_await: bool) -> ValueId {
         // The operand is the first thing evaluated, so it may itself suspend — `yield await v`,
-        // `yield yield v` (D-423).
+        // `yield yield v`, `await await x` (D-420, D-423).
         let value = match argument {
             Some(argument) => self.value_expression(argument),
             None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),

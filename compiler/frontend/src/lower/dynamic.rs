@@ -597,6 +597,63 @@ impl Graph {
         }
     }
 
+    /// The specification's `GetExportedNames(module)` (§16.2.1.6.2): local and indirect export
+    /// names, then each `export *` target's except `default`, guarding cycles with `stack`.
+    fn exported_names(&self, module: u32, stack: &mut Vec<u32>) -> Vec<String> {
+        if stack.contains(&module) {
+            return Vec::new();
+        }
+        stack.push(module);
+        let links = &self.links[module as usize];
+        let mut names: Vec<String> = links
+            .locals
+            .iter()
+            .chain(links.indirect.iter().map(|(exported, _, _)| exported))
+            .chain(links.namespaces.iter().map(|(exported, _)| exported))
+            .cloned()
+            .collect();
+        for from in &links.stars {
+            let Some(&target) = self.statics[module as usize].get(from) else {
+                continue;
+            };
+            for name in self.exported_names(target, stack) {
+                if name != "default" && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        names
+    }
+
+    /// Each module's namespace (D-420): its export names sorted by UTF-16 code units, each with the
+    /// module that owns the binding and the binding's export name there — `None` when the export is
+    /// that module's namespace (`export * as ns`). A name `ResolveExport` finds ambiguous or
+    /// unresolvable is not on the namespace, as the specification leaves it off.
+    pub fn namespace_tables(&self) -> Vec<Vec<(String, u32, Option<String>)>> {
+        (0..self.len())
+            .map(|index| {
+                let module = u32::try_from(index).unwrap_or(u32::MAX);
+                let mut names = self.exported_names(module, &mut Vec::new());
+                names.sort_by(|a, b| a.encode_utf16().cmp(b.encode_utf16()));
+                names.dedup();
+                names
+                    .into_iter()
+                    .filter_map(|name| match self.resolve_export(module, &name, &mut Vec::new()) {
+                        Resolution::Binding(owner, binding) => {
+                            let namespace = binding == "*"
+                                && !self.links[owner as usize]
+                                    .locals
+                                    .iter()
+                                    .any(|local| local == "*");
+                            Some((name, owner, (!namespace).then_some(binding)))
+                        }
+                        Resolution::Unresolvable | Resolution::Ambiguous => None,
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     /// Marks every module the entry (module 0) reaches by static edges.
     fn mark_eager(&mut self) {
         if self.paths.is_empty() {
@@ -671,9 +728,126 @@ const RUNTIME: &str = r#"(function (R) {
   var inits = R.f;
   var awaits = R.a;
   var defineProperty = Object.defineProperty;
+  var getOwn = Object.getOwnPropertyDescriptor;
+  var create = Object.create;
+  var preventExtensions = Object.preventExtensions;
+  var sameValue = Object.is;
+  var reflectDefine = Reflect.defineProperty;
+  var reflectDelete = Reflect.deleteProperty;
+  var ReferenceErrorConstructor = ReferenceError;
+  var ProxyConstructor = Proxy;
   var toStringTag = Symbol.toStringTag;
+  var names = R.n;
+  var owners = R.o;
+  var bindings = R.b;
+  var getters = R.g;
+  var raws = R.r;
+  var maps = [];
+  function value(m, k) {
+    var g = getters[m];
+    if (g !== undefined && getOwn(g, k) !== undefined) {
+      var read = g[k];
+      return read();
+    }
+    var raw = raws[m];
+    if (getOwn(raw, k) !== undefined) {
+      return raw[k];
+    }
+    throw new ReferenceErrorConstructor("the binding '" + k + "' is not initialized");
+  }
+  function exported(i, k) {
+    return typeof k === "string" && getOwn(maps[i], k) !== undefined;
+  }
+  function lookup(i, k) {
+    var j = maps[i][k];
+    var b = bindings[i][j];
+    if (b === null) {
+      return R[owners[i][j]];
+    }
+    return value(owners[i][j], b);
+  }
+  function namespace(i) {
+    var target = create(null);
+    var map = create(null);
+    var list = names[i];
+    var keys = [];
+    for (var j = 0; j < list.length; j++) {
+      map[list[j]] = j;
+      keys[j] = list[j];
+      defineProperty(target, list[j], { value: undefined, writable: true, enumerable: true, configurable: false });
+    }
+    keys[list.length] = toStringTag;
+    defineProperty(target, toStringTag, { value: "Module" });
+    preventExtensions(target);
+    maps[i] = map;
+    return new ProxyConstructor(target, {
+      get: function (t, k) {
+        if (typeof k !== "string") {
+          return t[k];
+        }
+        return exported(i, k) ? lookup(i, k) : undefined;
+      },
+      set: function () {
+        return false;
+      },
+      has: function (t, k) {
+        if (typeof k !== "string") {
+          return k in t;
+        }
+        return exported(i, k);
+      },
+      getOwnPropertyDescriptor: function (t, k) {
+        if (typeof k !== "string") {
+          return getOwn(t, k);
+        }
+        if (!exported(i, k)) {
+          return undefined;
+        }
+        return { value: lookup(i, k), writable: true, enumerable: true, configurable: false };
+      },
+      defineProperty: function (t, k, d) {
+        if (typeof k !== "string") {
+          return reflectDefine(t, k, d);
+        }
+        if (!exported(i, k)) {
+          return false;
+        }
+        var current = lookup(i, k);
+        if (getOwn(d, "configurable") !== undefined && d.configurable) {
+          return false;
+        }
+        if (getOwn(d, "enumerable") !== undefined && !d.enumerable) {
+          return false;
+        }
+        if (getOwn(d, "get") !== undefined || getOwn(d, "set") !== undefined) {
+          return false;
+        }
+        if (getOwn(d, "writable") !== undefined && !d.writable) {
+          return false;
+        }
+        if (getOwn(d, "value") !== undefined) {
+          return sameValue(d.value, current);
+        }
+        return true;
+      },
+      deleteProperty: function (t, k) {
+        if (typeof k !== "string") {
+          return reflectDelete(t, k);
+        }
+        return !exported(i, k);
+      },
+      ownKeys: function () {
+        var copy = [];
+        for (var j = 0; j < keys.length; j++) {
+          copy[j] = keys[j];
+        }
+        return copy;
+      }
+    });
+  }
   for (var m = 0; m < inits.length; m++) {
-    defineProperty(R[m], toStringTag, { value: "Module" });
+    raws[m] = R[m];
+    R[m] = namespace(m);
   }
   function fail(i, e) {
     st[i] = 3;
@@ -947,7 +1121,41 @@ impl Lowering {
         let flags = self.emit(Type::Object(None), Op::CreateArray { elements: flags });
         let registry = self.registry();
         self.store_named(registry, "a", flags);
-        for key in ["st", "e", "p", "k", "x"] {
+        // Each namespace's export names, the module owning each binding, and its name there (`null`
+        // for a nested namespace) — what the run-time half builds the namespace proxies from (D-420).
+        let tables = graph.namespace_tables();
+        let mut names = Vec::with_capacity(tables.len());
+        let mut owners = Vec::with_capacity(tables.len());
+        let mut bindings = Vec::with_capacity(tables.len());
+        for table in &tables {
+            let mut row_names = Vec::with_capacity(table.len());
+            let mut row_owners = Vec::with_capacity(table.len());
+            let mut row_bindings = Vec::with_capacity(table.len());
+            for (name, owner, binding) in table {
+                row_names.push(self.emit(Type::String, Op::Const(super::string_constant(name, false))));
+                row_owners.push(self.number(f64::from(*owner)));
+                row_bindings.push(match binding {
+                    Some(binding) => {
+                        self.emit(Type::String, Op::Const(super::string_constant(binding, false)))
+                    }
+                    None => self.emit(Type::Null, Op::Const(Constant::Null)),
+                });
+            }
+            names.push(self.emit(Type::Object(None), Op::CreateArray { elements: row_names }));
+            owners.push(self.emit(Type::Object(None), Op::CreateArray { elements: row_owners }));
+            bindings.push(self.emit(
+                Type::Object(None),
+                Op::CreateArray {
+                    elements: row_bindings,
+                },
+            ));
+        }
+        for (key, rows) in [("n", names), ("o", owners), ("b", bindings)] {
+            let rows = self.emit(Type::Object(None), Op::CreateArray { elements: rows });
+            let registry = self.registry();
+            self.store_named(registry, key, rows);
+        }
+        for key in ["st", "e", "p", "k", "x", "g", "r"] {
             let empty = self.emit(
                 Type::Object(None),
                 Op::CreateArray {
@@ -1112,6 +1320,71 @@ impl Lowering {
         self.propagate(result)
     }
 
+    /// The object a module's own exports are written into: its registry slot, or — when modules are
+    /// live (D-420), where the slot holds the namespace proxy — the hidden raw object behind it.
+    pub(super) fn export_target(&mut self, index: u32) -> ValueId {
+        if !self.live_modules {
+            return self.module_slot(index);
+        }
+        let registry = self.registry();
+        let raws = self.emit(
+            Type::Object(None),
+            Op::PropertyLoad {
+                object: registry,
+                key: PropertyKey::new("r"),
+            },
+        );
+        let key = self.number(f64::from(index));
+        self.emit(
+            Type::Object(None),
+            Op::ComputedLoad { object: raws, key },
+        )
+    }
+
+    /// Where a live module (D-420) would snapshot its exports: instead, one getter per local export
+    /// — `() => local`, closed over the binding itself — registered as `R.g[index]`, so the namespace
+    /// reads the binding's current value every time. Re-exports need nothing here: the namespace
+    /// table already names the module that owns each binding.
+    pub(super) fn register_live_getters(&mut self, exports: &[super::ExportEntry], index: u32) {
+        let shape = crisol_value::Shapes::new().root();
+        let getters = self.emit(Type::Object(None), Op::CreateObject { shape });
+        let null = self.emit(Type::Null, Op::Const(Constant::Null));
+        self.emit_effect(Op::SetPrototype {
+            object: getters,
+            prototype: null,
+        });
+        for entry in exports {
+            let super::ExportEntry::Local { exported, local } = entry else {
+                continue;
+            };
+            if self.module_imports.contains_key(local) {
+                continue;
+            }
+            let source = format!("() => {local}");
+            let allocator = Allocator::default();
+            let parsed = Parser::new(&allocator, &source, SourceType::mjs()).parse();
+            let [oxc_ast::ast::Statement::ExpressionStatement(statement)] =
+                parsed.program.body.as_slice()
+            else {
+                continue;
+            };
+            if !parsed.diagnostics.is_empty() {
+                continue;
+            }
+            let getter = self.expression(&statement.expression);
+            self.store_named(getters, exported, getter);
+        }
+        let registry = self.registry();
+        let table = self.emit(
+            Type::Object(None),
+            Op::PropertyLoad {
+                object: registry,
+                key: PropertyKey::new("g"),
+            },
+        );
+        self.store_indexed(table, index as usize, getters);
+    }
+
     /// `import.meta`: the module's own null-prototype object, made when its init starts.
     pub(super) fn import_meta(&mut self, at: u32) -> ValueId {
         if self.module_index.is_none() {
@@ -1181,6 +1454,7 @@ pub fn lower_script_graph(path: &Path, source: &str) -> Result<Lowered, ParseFai
 
     let mut lowering = Lowering::new("crisol_program");
     lowering.strict = true;
+    lowering.live_modules = true;
     let init_ids = lowering
         .lower_graph_modules(&mut graph)
         .map_err(|error| ParseFailed {

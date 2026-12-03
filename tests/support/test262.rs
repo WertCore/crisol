@@ -131,7 +131,9 @@ pub fn discover_under(directory: &Path) -> Vec<PathBuf> {
                 && !path
                     .file_name()
                     .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.contains("_FIXTURE"))
+                    // `__crisol_…` is a runner's beside-the-test temp entry (D-411) that a killed
+                    // run left behind — never a case.
+                    .is_some_and(|name| name.contains("_FIXTURE") || name.starts_with("__crisol_"))
             {
                 found.push(path);
             }

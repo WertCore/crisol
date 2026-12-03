@@ -64,6 +64,30 @@ pub enum Unit {
     Global,
 }
 
+/// An `import` or `export` declaration anywhere but a module's top level — in a block, a function, a
+/// class method — is a `SyntaxError` (the grammar has them only as a `ModuleItem`, D-420). The parser
+/// accepts them in any statement position, so they are counted here: every module declaration in the
+/// tree against those directly in the body.
+fn nested_module_declaration(program: &Program<'_>) -> Option<String> {
+    struct Counter(usize);
+    impl<'a> Visit<'a> for Counter {
+        fn visit_module_declaration(&mut self, declaration: &oxc_ast::ast::ModuleDeclaration<'a>) {
+            self.0 += 1;
+            walk::walk_module_declaration(self, declaration);
+        }
+    }
+    let top_level = program
+        .body
+        .iter()
+        .filter(|statement| statement.is_module_declaration())
+        .count();
+    let mut counter = Counter(0);
+    counter.visit_program(program);
+    (counter.0 > top_level).then(|| {
+        "an import or export declaration may only appear at the top level of a module".to_owned()
+    })
+}
+
 /// The early errors in `program`, as messages; empty when it has none.
 #[must_use]
 pub fn early_errors(program: &Program<'_>, unit: Unit) -> Vec<String> {
@@ -111,6 +135,9 @@ pub fn early_errors_in_classes(
         pending_method: None,
     };
     if unit == Unit::Module {
+        if let Some(error) = nested_module_declaration(program) {
+            checker.errors.push(error);
+        }
         checker.declare_module_top_level(&program.body);
     } else {
         checker.declare_top_level(&program.body, true);
