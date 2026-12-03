@@ -6767,7 +6767,9 @@ impl Lowering {
                     let proto_slot = self.slot(" superproto");
                     self.read(proto_slot)
                 } else {
-                    self.expression(&member.object)
+                    // The object is evaluated first, so nothing is live if it suspends:
+                    // `(await p).value` (D-420).
+                    self.value_expression(&member.object)
                 };
                 let value = self.emit(
                     Type::Unknown,
@@ -6833,7 +6835,7 @@ impl Lowering {
                         (method, self.read(this_slot))
                     }
                     Expression::StaticMemberExpression(member) => {
-                        let object = self.expression(&member.object);
+                        let object = self.value_expression(&member.object);
                         let method = self.emit(
                             Type::Unknown,
                             Op::PropertyLoad {

@@ -17966,7 +17966,8 @@ fn es_modules() {
         "main.js",
         "42",
     );
-    // An `await` in a destructuring default suspends with the source object parked (D-420).
+    // An `await` in a destructuring default suspends with the source object parked, and one as a
+    // member's object reads the property of what it settles to (D-420).
     check_modules(
         "await-in-binding-default",
         &[(
@@ -17974,11 +17975,12 @@ fn es_modules() {
             "var { a = await Promise.resolve(1), b, ...r } = { b: 2, c: 3 }; \
              let [d = await 4, { e = await 5 } = {}] = []; \
              async function f({ g } = {}) { const { h = await g } = {}; return h; } \
+             print((await Promise.resolve({ v: 8 })).v); \
              try { throw {}; } catch ({ i = await 6 }) { print([a, b, r.c, d, e, i].join()); } \
              f({ g: 7 }).then(print);",
         )],
         "main.js",
-        "1,2,3,4,5,6\n7",
+        "8\n1,2,3,4,5,6\n7",
     );
 }
 
