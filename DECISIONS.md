@@ -11023,3 +11023,51 @@ object key runs its `toString` twice (once for the load, once for the store — 
 shares it); converting the key once needs an extra call on every untyped `a[i]++`, so it waits for an inline
 type-tag check in codegen. And a strict-mode `x++` whose `with`-object binding a getter deletes mid-update should
 be a `ReferenceError` at the store (`*-calls-putvalue-lhs-newvalue-`).
+
+## D-426
+
+**`Intl` binds ICU4X 2.4 behind the runtime archive's `intl` feature, linked only into programs that can reach it.**
+
+Status: Accepted
+
+D-424 decided Intl comes from crates for now. This is how.
+
+- **Link on use (the D-382 mechanism).** `crisol_enable_intl()` (`#[no_mangle]`) installs an `IntlHooks` table — the
+  `Intl` natives, which of them are constructors, and an `install` function — and is the only code that names
+  `runtime/abi/src/intl/`. The build calls it first in the generated `main` when the lowered IR reads the global `Intl`
+  or a property named `toLocaleString`, `toLocaleDateString`, `toLocaleTimeString`, `localeCompare`,
+  `toLocaleUpperCase` or `toLocaleLowerCase` (or the program can compile source at run time). `build_intrinsics` runs
+  the hook's `install` last, so every realm gets `Intl`, and it replaces those locale-sensitive methods on the
+  language's prototypes. Every other program dead-strips ICU4X and its data.
+- **Its own index space.** The `Intl` natives live at `INTL_NATIVES_BASE` (2^20) in the built-in index space, resolved
+  through the hook table by `closure_code`/`is_constructor`, so no static table names them and adding a built-in
+  elsewhere moves nothing.
+- **Internal slots off the object.** An `Intl` object's slots are a Rust record in a thread-local map keyed by its
+  `GcRef` (which carries a generation), so a brand cannot be forged with `defineProperty`; only the cached bound
+  `format`/`compare` function and its target are hidden properties (`INTL_BOUND`/`INTL_TARGET`, in
+  `INTERNAL_PROPERTIES`).
+- **Two layers.** `intl/{locale,number,datetime,collator,misc}.rs` are the ECMA-402 layer — option reading in the
+  specification's order (`GetOption`, `CoerceOptionsToObject`/`GetOptionsObject`, `ResolveLocale` with the lookup
+  matcher, `SetNumberFormatDigitOptions`), and ECMA-402's rounding (`ToRawPrecision`/`ToRawFixed`, every rounding
+  mode, priority and increment) on an exact `BigUint` decimal. `intl/icu*.rs` is the narrow backend over plain Rust
+  values: locale validation/canonicalization/likely subtags (`icu_locale`), decimal symbols and grouping
+  (`icu_decimal`), plural rules (`icu_plurals`), collation (`icu_collator`), case mapping (`icu_casemap`), segmentation
+  (`icu_segmenter`, dictionary model, no LSTM), list patterns (`icu_list`), week data (`icu_calendar`) and IANA zones
+  (`icu_time`). A from-scratch implementation replaces the backend only.
+- **Versions.** ICU4X 2.4 throughout, which satisfies `temporal_rs` 0.2.6's `icu_calendar ^2.2.1` /
+  `icu_locale_core ^2.1`, so D-425 shares one ICU4X build. (The workspace's `icu_normalizer` moved 2.2 → 2.4 with it.)
+- **Data.** ICU4X's full compiled data, trimmed by the linker to the markers the bindings load; no per-locale datagen
+  step. Affix patterns that ICU4X keeps in `icu_experimental` (currency, percent, unit, compact, relative time, display
+  names) are small hand-written tables for en/de/ja/ko/zh with English as the fallback, and the date patterns are
+  CLDR's English ones; a datagen-trimmed `icu_experimental`/`icu_datetime` is the path to more locales.
+
+Measured (debug, macOS arm64): hello world 7,289,704 B before → 7,300,872 B with the feature compiled in but not
+enabled (+11 KB, 0.15%, from feature unification of shared ICU4X/zerovec crates; 7,289,896 B with the feature off);
+a program using `Intl.NumberFormat` 13.6 MB.
+
+test262 intl402 (excluding Temporal, 1,305 cases): 23 → 1,211 passing. Remaining: cross-realm
+`proto-from-ctor-realm` (each constructor); DateTimeFormat's Temporal-object cases (65, Temporal is D-425) and
+non-Gregorian calendars/related years; named time zones format as UTC (no offset rules bound); range collapsing in
+`formatRange`; locale data outside the hand-written tables (pl relative time, en-IN compact, `zh` NaN aside);
+`gv` plural categories through compact notation; `und-150` likely subtags.
+
