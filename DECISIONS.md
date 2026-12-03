@@ -10821,7 +10821,36 @@ collide with it). A use reads that binding and indexes it (`ComputedLoad` with a
 class rather than one per name, at the price of one element load per private access. Private method and accessor
 cells are still one binding each.
 
+*Fields define or throw.* A field's definition is `CreateDataPropertyOrThrow`: the runtime already refused a frozen
+receiver, a non-configurable existing property (`static ['prototype'] = v`) and a proxy's `defineProperty` trap
+(D-407), but the lowering emitted the define as an effect and dropped the refusal. It now propagates it. A computed
+field key is `ToPropertyKey`'d once at definition by `UnaryOp::ToPropertyKey` (`crisol_to_property_key`) — the
+string hint, a symbol kept — where `"" + key` took the default hint and refused a symbol from `@@toPrimitive`.
+In a base class the instance fields now run before the constructor's parameters are bound
+(`InitializeInstanceElements` precedes the body's evaluation, defaults included), so `constructor(o = this.#x)`
+sees the field. An initialiser that names an outer binding a parameter shadows captured it under that name before
+the parameter existed; the parameter names are then dropped from the scope's map so each parameter gets its own
+slot and the capture keeps its own — the initialiser sees the outer binding, as its scope says it should.
+
+*`new.target` in a direct eval.* The parser refuses `new.target` at a script's top level, so eval code naming it
+never parsed. A direct eval whose caller has a `new.target` (a non-arrow function, a field initialiser, an arrow
+inside either — `Unit::DirectEval { new_target }`) is parsed as CommonJS, which allows it, and the one other thing
+CommonJS allows — a `return` outside any function — is refused by a scan of the top level. A field initialiser's
+`new.target` reads `undefined`.
+
+*The async-generator request queue.* `%AsyncGeneratorPrototype%.next`/`return`/`throw` enqueue a request
+(`AsyncGeneratorEnqueue`): an engine array of `(kind, value, promise)` triples on the generator (`__genQueue`), and
+a busy flag (`__genBusy`) held from a request's start until its promise settles, awaits included, so
+`g.next(); g.next(v)` resume the body in order, `v` arriving at the `yield` the first reached. When a request
+settles — synchronously, or in an await's continuation — the next starts. `return(v)` on a finished or unstarted
+generator is main's `AsyncGeneratorAwaitReturn` (D-421) with the generator kept busy until the awaited value
+settles (the resume callback carries `__asyncGenAwaitReturn`; `answer_done_result` is gone). `return(v)` at a
+`yield` awaits `v` first (`AsyncGeneratorYield`'s return resumption): its fulfilment resumes the body as a `return`,
+its rejection — or `PromiseResolve`'s own throw — is raised at the `yield`, where the body's `catch` sees it
+(`__asyncGenReturning`).
+
 Remaining, and why: the derived-constructor `this` dead zone (`this`/return before `super()`, a second `super()` —
-`this` is still allocated up front, D-243); `super` resolves through a fixed ` superproto`, not `[[HomeObject]]`, so
-static elements and object-literal methods see the wrong base and `super.x = v` is refused; `new.target` in a field
-initialiser's direct eval (the parser refuses it in script code); decorators and `accessor` (not implemented).
+`this` is still allocated up front, D-243; `privatefieldset-evaluation-order-1`, `fields-run-once-on-double-super`);
+`super` resolves through a fixed ` superproto`, not `[[HomeObject]]`, so static elements and object-literal methods
+see the wrong base and `super.x = v` is refused (`super-access-from-arrow-func-on-field`); decorators and `accessor`
+(not implemented; `grammar-field-accessor`).

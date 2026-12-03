@@ -56,6 +56,9 @@ pub enum Unit {
         /// Whether the caller is a class field initialiser, where `arguments` is an error and
         /// `super()` is too (D-423).
         in_field: bool,
+        /// Whether the caller has a `new.target` — a non-arrow function or a field initialiser,
+        /// or an arrow inside one; the top level of a script has none (D-423).
+        new_target: bool,
     },
     /// Code an indirect `eval` or `Function` compiles: global scope.
     Global,
@@ -85,7 +88,13 @@ pub fn early_errors_in_classes(
         strict,
         scopes: vec![LexScope::new(ScopeKind::Function)],
         context: Context {
-            new_target: permissive,
+            new_target: matches!(
+                unit,
+                Unit::DirectEval {
+                    new_target: true,
+                    ..
+                }
+            ),
             super_property: permissive,
             super_call: match unit {
                 Unit::DirectEval { super_call, .. } => super_call,

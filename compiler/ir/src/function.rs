@@ -343,6 +343,10 @@ pub enum UnaryOp {
     /// A private element used against its kind (D-417) — assigning to a private method or a
     /// getter-only accessor, reading a setter-only one: a `TypeError`. The operand is the message.
     ThrowTypeError,
+    /// `ToPropertyKey` — a class field's computed key, evaluated once at definition (D-423):
+    /// `ToPrimitive` with the string hint, a symbol kept, anything else `ToString`ed. Either step
+    /// can throw (the exception signal). Internal, like [`UnaryOp::AsyncStart`].
+    ToPropertyKey,
 }
 
 impl UnaryOp {
@@ -365,6 +369,7 @@ impl UnaryOp {
             Self::ThrowUninitialized => "throw-uninitialized",
             Self::PrivateNames => "private-names",
             Self::ThrowTypeError => "throw-type-error",
+            Self::ToPropertyKey => "to-property-key",
         }
     }
 }
@@ -909,7 +914,8 @@ impl Op {
                         | UnaryOp::ThrowConstAssign
                         | UnaryOp::ThrowUninitialized
                         | UnaryOp::PrivateNames
-                        | UnaryOp::ThrowTypeError,
+                        | UnaryOp::ThrowTypeError
+                        | UnaryOp::ToPropertyKey,
                     ..
                 }
                 // Adding an element can grow the object; a refusal allocates its `TypeError`.

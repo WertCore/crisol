@@ -113,7 +113,13 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_private_set",
     "crisol_private_add",
     "crisol_private_names",
+    "crisol_to_property_key",
     "crisol_throw_type_error",
+    // Resource management (D-419).
+    "crisol_using_add",
+    "crisol_await_using_add",
+    "crisol_dispose",
+    "crisol_dispose_async",
     "crisol_subtract",
     "crisol_multiply",
     "crisol_divide",
@@ -7497,6 +7503,10 @@ const ASYNC_REJECTS: &str = "__asyncRejects";
 /// Set on an async generator's await-resume callback that finishes an `AsyncGeneratorAwaitReturn`
 /// rather than resuming the body (D-423).
 const ASYNC_GEN_AWAIT_RETURN: &str = "__asyncGenAwaitReturn";
+/// Set on an async generator's await-resume callback for a `return(value)` at a `yield`, once
+/// `value` is awaited: a fulfilment resumes the body as a `return` of it, a rejection as a throw
+/// (D-423).
+const ASYNC_GEN_RETURNING: &str = "__asyncGenReturning";
 
 /// `crisol_async_start(generator)` — the promise an async function returns.
 ///
@@ -7801,17 +7811,45 @@ fn async_gen_settle(generator: u64, promise: u64, value: u64, rejects: bool) {
 /// there** (D-394), as the sync `return` is (D-392), so its `finally` blocks run — awaiting,
 /// yielding or throwing as they would; one not started, or finished, has none to run and settles
 /// `{ value, done: true }`.
+///
+/// At a `yield` the value is awaited first (`AsyncGeneratorYield`'s return resumption, D-423): the
+/// body returns the fulfilment, or the rejection — or `PromiseResolve`'s own throw — is raised at
+/// the `yield`, where the body's `catch` sees it.
 fn async_gen_start_return(generator: u64, promise: u64, value: u64) {
     let done = is_truthy(Value::from_bits(property_of(generator, GEN_DONE)));
     let started = Value::from_bits(property_of(generator, GEN_STATE))
         .as_number()
         .is_some_and(|state| state != 0.0);
     if started && !done {
-        // The flag is read at the resume point, which the drive reaches synchronously; it is
-        // cleared before anything later can resume the body again.
-        set_generator_returning(generator, value, true);
-        async_gen_drive(generator, promise, value);
-        set_generator_returning(generator, Value::UNDEFINED.to_bits(), false);
+        with_rooted(&[generator, promise, value], || match promise_resolve_with(
+            promise_intrinsic(),
+            value,
+        ) {
+            Ok(wrapper) => with_rooted(&[wrapper], || {
+                let on_fulfilled = async_gen_resume_function(generator, promise, false);
+                with_rooted(&[on_fulfilled], || {
+                    mark_resume(on_fulfilled, ASYNC_GEN_RETURNING)
+                });
+                let on_rejected = with_rooted(&[on_fulfilled], || {
+                    async_gen_resume_function(generator, promise, true)
+                });
+                with_rooted(&[on_fulfilled, on_rejected], || {
+                    mark_resume(on_rejected, ASYNC_GEN_RETURNING);
+                    promise_then(wrapper, on_fulfilled, on_rejected, false);
+                });
+            }),
+            Err(_) => {
+                let reason = crisol_pending_exception();
+                with_rooted(&[reason], || {
+                    if let Some(handle) = handle_of(generator) {
+                        with_runtime(|runtime| {
+                            runtime.define_hidden(handle, GEN_THROW, boolean(true));
+                        });
+                    }
+                    async_gen_drive(generator, promise, reason);
+                });
+            }
+        });
         return;
     }
     set_generator_done(generator);
@@ -7819,32 +7857,35 @@ fn async_gen_start_return(generator: u64, promise: u64, value: u64) {
     // value)`, whose abrupt completion (a throwing `constructor` getter) rejects — and the
     // fulfilment answers `{ value, done: true }`. The generator stays busy until then, so a request
     // made meanwhile waits its turn (D-423).
-    with_rooted(&[generator, promise, value], || {
-        match promise_resolve_with(promise_intrinsic(), value) {
-            Ok(wrapper) => with_rooted(&[wrapper], || {
-                let on_fulfilled = async_gen_resume_function(generator, promise, false);
-                with_rooted(&[on_fulfilled], || mark_await_return(on_fulfilled));
-                let on_rejected = with_rooted(&[on_fulfilled], || {
-                    async_gen_resume_function(generator, promise, true)
-                });
-                with_rooted(&[on_fulfilled, on_rejected], || {
-                    mark_await_return(on_rejected);
-                    promise_then(wrapper, on_fulfilled, on_rejected, false);
-                });
-            }),
-            Err(_) => {
-                let reason = crisol_pending_exception();
-                async_gen_settle(generator, promise, reason, true);
-            }
+    with_rooted(&[generator, promise, value], || match promise_resolve_with(
+        promise_intrinsic(),
+        value,
+    ) {
+        Ok(wrapper) => with_rooted(&[wrapper], || {
+            let on_fulfilled = async_gen_resume_function(generator, promise, false);
+            with_rooted(&[on_fulfilled], || {
+                mark_resume(on_fulfilled, ASYNC_GEN_AWAIT_RETURN);
+            });
+            let on_rejected = with_rooted(&[on_fulfilled], || {
+                async_gen_resume_function(generator, promise, true)
+            });
+            with_rooted(&[on_fulfilled, on_rejected], || {
+                mark_resume(on_rejected, ASYNC_GEN_AWAIT_RETURN);
+                promise_then(wrapper, on_fulfilled, on_rejected, false);
+            });
+        }),
+        Err(_) => {
+            let reason = crisol_pending_exception();
+            async_gen_settle(generator, promise, reason, true);
         }
     });
 }
 
-/// Marks an await-resume callback as finishing an `AsyncGeneratorAwaitReturn`: it settles the
-/// request with `{ value, done: true }` (or rejects it) instead of resuming the body (D-423).
-fn mark_await_return(function: u64) {
+/// Marks an await-resume callback with `flag` — [`ASYNC_GEN_AWAIT_RETURN`] or
+/// [`ASYNC_GEN_RETURNING`] — for what it does when the awaited value settles (D-423).
+fn mark_resume(function: u64, flag: &str) {
     if let Some(handle) = handle_of(function) {
-        with_runtime(|runtime| runtime.define_hidden(handle, ASYNC_GEN_AWAIT_RETURN, Value::TRUE));
+        with_runtime(|runtime| runtime.define_hidden(handle, flag, Value::TRUE));
     }
 }
 
@@ -7894,7 +7935,9 @@ fn async_gen_drive(generator: u64, promise: u64, sent: u64) {
     let done = is_truthy(Value::from_bits(property_of(stepped, "done")));
     let value = property_of(stepped, "value");
     if done {
-        let result = with_rooted(&[generator, promise, value], || iterator_result(value, true));
+        let result = with_rooted(&[generator, promise, value], || {
+            iterator_result(value, true)
+        });
         with_rooted(&[result], || {
             async_gen_settle(generator, promise, result, false);
         });
@@ -7902,7 +7945,9 @@ fn async_gen_drive(generator: u64, promise: u64, sent: u64) {
     }
     if !is_truthy(Value::from_bits(property_of(generator, GEN_AWAITING))) {
         // A yield surfaces to the consumer: resolve with `{ value, done: false }`.
-        let result = with_rooted(&[generator, promise, value], || iterator_result(value, false));
+        let result = with_rooted(&[generator, promise, value], || {
+            iterator_result(value, false)
+        });
         with_rooted(&[result], || {
             async_gen_settle(generator, promise, result, false);
         });
@@ -7970,13 +8015,18 @@ extern "C" fn async_gen_resume_call(
     let generator = property_of(closure, ASYNC_GEN);
     let promise = property_of(closure, ASYNC_PROMISE);
     let rejects = is_truthy(Value::from_bits(property_of(closure, ASYNC_REJECTS)));
+    let await_return = is_truthy(Value::from_bits(property_of(
+        closure,
+        ASYNC_GEN_AWAIT_RETURN,
+    )));
+    let returning = is_truthy(Value::from_bits(property_of(closure, ASYNC_GEN_RETURNING)));
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let settled = unsafe { argument(argc, argv, 0) };
     with_rooted(&[generator, promise, settled], || {
         // A rejected await is thrown into the body at the await (D-389), as an async function's is
         // (D-293): the resume point raises the sent value, so the body's own `try`/`catch` runs, and
         // an uncaught one finishes the body with the exception, which rejects the result promise.
-        if is_truthy(Value::from_bits(property_of(closure, ASYNC_GEN_AWAIT_RETURN))) {
+        if await_return {
             if rejects {
                 async_gen_settle(generator, promise, settled, true);
             } else {
@@ -7985,6 +8035,12 @@ extern "C" fn async_gen_resume_call(
                     async_gen_settle(generator, promise, result, false);
                 });
             }
+        } else if returning && !rejects {
+            // The flag is read at the resume point, which the drive reaches synchronously; it is
+            // cleared before anything later can resume the body again.
+            set_generator_returning(generator, settled, true);
+            async_gen_drive(generator, promise, settled);
+            set_generator_returning(generator, Value::UNDEFINED.to_bits(), false);
         } else {
             if rejects && let Some(handle) = handle_of(generator) {
                 with_runtime(|runtime| runtime.define_hidden(handle, GEN_THROW, boolean(true)));
@@ -39024,6 +39080,34 @@ pub extern "C" fn crisol_private_names(count: u64) -> u64 {
         }
         table.to_value().to_bits()
     })
+}
+
+/// `UnaryOp::ToPropertyKey` — a class field's computed key (D-423): `ToPrimitive` with the string
+/// hint, then a symbol as it is and anything else `ToString`ed. `"" + key` is not it — `+` takes
+/// the default hint and refuses the symbol an object's `@@toPrimitive` may answer.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_to_property_key(value: u64) -> u64 {
+    let primitive = if Value::from_bits(value).kind() == crisol_value::Kind::Object {
+        let primitive = with_rooted(&[value], || to_primitive_text(value));
+        let held = Value::from_bits(primitive);
+        if held.is_exception() {
+            return primitive;
+        }
+        if held.kind() == crisol_value::Kind::Object {
+            return raise("cannot convert the value to a property key", "TypeError");
+        }
+        primitive
+    } else {
+        value
+    };
+    match Value::from_bits(primitive).kind() {
+        crisol_value::Kind::Symbol | crisol_value::Kind::String => primitive,
+        _ => with_rooted(&[primitive], || {
+            let empty = new_string("");
+            with_rooted(&[empty], || crisol_add(empty, primitive))
+        }),
+    }
 }
 
 /// The key a private name's elements live under, when `name` is one.

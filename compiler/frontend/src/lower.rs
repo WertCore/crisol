@@ -160,6 +160,58 @@ fn parse_script<'a>(
     Ok(parsed)
 }
 
+/// [`parse_script`] for a direct `eval` whose caller has a `new.target` (D-423): the parser refuses
+/// `new.target` outside a function in a script, so the text is parsed as CommonJS — a script that
+/// may name `new.target` at its top level — and the one other thing CommonJS allows, a `return`
+/// outside any function, is refused here as the `SyntaxError` it is in `eval` code.
+fn parse_eval_with_new_target<'a>(
+    allocator: &'a Allocator,
+    source: &'a str,
+) -> Result<oxc_parser::ParserReturn<'a>, ParseFailed> {
+    use oxc_ast_visit::Visit;
+
+    struct TopLevelReturn(bool);
+
+    impl<'a> Visit<'a> for TopLevelReturn {
+        fn visit_return_statement(&mut self, _statement: &oxc_ast::ast::ReturnStatement<'a>) {
+            self.0 = true;
+        }
+        fn visit_function(
+            &mut self,
+            _function: &oxc_ast::ast::Function<'a>,
+            _flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+        }
+        fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {}
+    }
+
+    let parsed = Parser::new(allocator, source, SourceType::cjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(ParseFailed {
+            errors: parsed.diagnostics.iter().map(ToString::to_string).collect(),
+        });
+    }
+    let mut check = TopLevelReturn(false);
+    check.visit_program(&parsed.program);
+    if check.0 {
+        return Err(ParseFailed {
+            errors: vec!["A 'return' statement can only be used within a function body".to_owned()],
+        });
+    }
+    let regex_errors = regex_diagnostics(&parsed.program);
+    if !regex_errors.is_empty() {
+        return Err(ParseFailed {
+            errors: regex_errors,
+        });
+    }
+    Ok(parsed)
+}
+
 /// Lowers source text handed to an **indirect `eval`** at run time (D-381).
 ///
 /// Function 0 runs the code with `this` the global object and returns its **completion value** —
@@ -186,7 +238,12 @@ fn lower_eval_unit(
     private_names: Vec<std::collections::HashSet<String>>,
 ) -> Result<Lowered, ParseFailed> {
     let allocator = Allocator::default();
-    let parsed = parse_script(&allocator, source)?;
+    let parsed = match unit {
+        crate::early::Unit::DirectEval {
+            new_target: true, ..
+        } => parse_eval_with_new_target(&allocator, source)?,
+        _ => parse_script(&allocator, source)?,
+    };
     // A direct eval is checked with its caller's permissions for `new.target`/`super` (D-410,
     // D-423); an indirect one as global code.
     let early = crate::early::early_errors_in_classes(&parsed.program, unit, private_names);
@@ -5329,10 +5386,12 @@ impl Lowering {
             .iter()
             .map(|scope| scope.keys().cloned().collect())
             .collect();
+        let new_target = self.eval_permits.in_field || !self.binds_new_target.is_empty();
         let unit = crate::early::Unit::DirectEval {
             strict: false,
             super_call: self.eval_permits.super_call,
             in_field: self.eval_permits.in_field,
+            new_target,
         };
         let source = match lower_eval_unit("eval", &parse_text, unit, private_names) {
             Ok(unit) if unit.is_faithful() => parse_text,
@@ -5378,7 +5437,11 @@ impl Lowering {
 
         self.switch_to(inline);
         let allocator = Allocator::default();
-        let parsed = parse_script(&allocator, &source).ok()?;
+        let parsed = if new_target {
+            parse_eval_with_new_target(&allocator, &source).ok()?
+        } else {
+            parse_script(&allocator, &source).ok()?
+        };
         let body = &parsed.program.body;
         let strict = strict_caller || has_use_strict(&parsed.program.directives);
         let was_strict = std::mem::replace(&mut self.strict, strict);
@@ -10060,6 +10123,32 @@ impl Lowering {
             && constructor_fields.is_empty()
             && !returns_this
             && body.is_some_and(|body| maps_arguments(params, body));
+        // A constructor's instance-field initialisers run before the user's body in a base class
+        // (D-263) and immediately after `super()` returns in a derived one (D-266), which is where
+        // `this` first exists. Which it is falls out of whether the body calls `super`. In a base
+        // class they run before the parameters are bound, too — `InitializeInstanceElements`
+        // precedes the body's evaluation, defaults included — so `constructor(o = this.#x)` sees
+        // the field, and no initialiser can name a parameter (D-423).
+        let fields_after_super = !constructor_fields.is_empty()
+            && body.is_some_and(|body| body.statements.iter().any(is_super_call_statement));
+        if !constructor_fields.is_empty() && !fields_after_super {
+            let this_slot = self.slot("this");
+            self.emit_field_inits(this_slot, constructor_fields);
+            // An initialiser naming an outer binding the parameters shadow captured it under that
+            // name; the parameters get slots of their own, the capture keeps its slot.
+            let mut names = Vec::new();
+            for param in &params.items {
+                collect_binding_names(&param.pattern, &mut names);
+            }
+            if let Some(rest) = &params.rest {
+                collect_binding_names(&rest.rest.argument, &mut names);
+            }
+            let scope = self.scope_mut();
+            for name in names {
+                scope.slots.remove(&name);
+            }
+        }
+
         let mut parameter_slots = Vec::with_capacity(params.items.len());
         let mut shared_parameters = Vec::new();
         let pending = self.enter_parameter_tdz(params);
@@ -10139,16 +10228,6 @@ impl Lowering {
                     slots: parameter_slots.clone(),
                 },
             );
-        }
-
-        // A constructor's instance-field initialisers run before the user's body in a base class
-        // (D-263) and immediately after `super()` returns in a derived one (D-266), which is where
-        // `this` first exists. Which it is falls out of whether the body calls `super`.
-        let fields_after_super = !constructor_fields.is_empty()
-            && body.is_some_and(|body| body.statements.iter().any(is_super_call_statement));
-        if !constructor_fields.is_empty() && !fields_after_super {
-            let this_slot = self.slot("this");
-            self.emit_field_inits(this_slot, constructor_fields);
         }
 
         if let Some(body) = body {
@@ -10821,56 +10900,17 @@ impl Lowering {
         Some(self.property_key_of(value))
     }
 
-    /// `ToPropertyKey(value)`: a symbol as it is, anything else converted to a string (D-423).
+    /// `ToPropertyKey(value)`: `ToPrimitive` with the string hint, then a symbol as it is and
+    /// anything else converted to a string (D-423).
     fn property_key_of(&mut self, value: ValueId) -> ValueId {
-        let out = self.temporary();
-        self.write(out, value);
-        let kind = self.emit(
-            Type::String,
+        let key = self.emit(
+            Type::Unknown,
             Op::Unary {
-                op: UnaryOp::TypeOf,
+                op: UnaryOp::ToPropertyKey,
                 operand: value,
             },
         );
-        let symbol = self.emit(
-            Type::String,
-            Op::Const(Constant::String("symbol".to_owned())),
-        );
-        let is_symbol = self.emit(
-            Type::Bool,
-            Op::Compare {
-                op: CompareOp::StrictEqual,
-                left: kind,
-                right: symbol,
-            },
-        );
-        let convert = self.new_block();
-        let join = self.new_block();
-        self.terminate(Terminator::Branch {
-            condition: is_symbol,
-            then_block: join,
-            then_args: Vec::new(),
-            else_block: convert,
-            else_args: Vec::new(),
-        });
-        self.switch_to(convert);
-        let empty = self.emit(Type::String, Op::Const(Constant::String(String::new())));
-        let text = self.emit(
-            Type::String,
-            Op::Binary {
-                op: BinaryOp::Concat,
-                left: empty,
-                right: value,
-            },
-        );
-        let text = self.propagate(text);
-        self.write(out, text);
-        self.terminate(Terminator::Jump {
-            target: join,
-            args: Vec::new(),
-        });
-        self.switch_to(join);
-        self.read(out)
+        self.propagate(key)
     }
 
     // ---- Private names (D-417) -----------------------------------------------------------------
@@ -11347,23 +11387,33 @@ impl Lowering {
                 self.private_add(this, slot_name, Some(value));
             }
             FieldKey::Brand(_) => {}
+            // `CreateDataPropertyOrThrow`: a refusal — a frozen receiver, a non-configurable
+            // `prototype` under a static field, a proxy's `defineProperty` trap — throws (D-423).
             FieldKey::Named(name) => {
-                self.emit_effect(Op::PropertyDefine {
-                    object: this,
-                    key: PropertyKey::new(name),
-                    value,
-                });
+                let defined = self.emit(
+                    Type::Unknown,
+                    Op::PropertyDefine {
+                        object: this,
+                        key: PropertyKey::new(name),
+                        value,
+                    },
+                );
+                self.propagate(defined);
             }
             // The key was computed once at definition and left in this slot; the constructor
             // captures it by reading it here (D-270).
             FieldKey::Computed(slot_name) => {
                 let slot = self.slot(slot_name);
                 let key = self.read(slot);
-                self.emit_effect(Op::ComputedDefine {
-                    object: this,
-                    key,
-                    value,
-                });
+                let defined = self.emit(
+                    Type::Unknown,
+                    Op::ComputedDefine {
+                        object: this,
+                        key,
+                        value,
+                    },
+                );
+                self.propagate(defined);
             }
         }
     }
