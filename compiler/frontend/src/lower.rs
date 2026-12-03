@@ -10807,6 +10807,13 @@ impl Lowering {
         // constructor, which is right for the `static x = 5` and `static y = Name.other` that make up
         // nearly all of them and recorded as a gap for the rest.
         for (method_name, kind, closure) in static_methods {
+            // `static ['prototype']() {}` — a computed key spelled as a string, which the early
+            // errors let through: defining over the non-configurable `prototype` is a `TypeError`
+            // (D-423).
+            if method_name == "prototype" {
+                self.throw_type_error("Classes may not have a static property named 'prototype'");
+                break;
+            }
             let closure = self.fetch(closure);
             match kind {
                 oxc_ast::ast::MethodDefinitionKind::Get => {
