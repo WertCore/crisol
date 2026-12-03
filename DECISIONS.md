@@ -10720,3 +10720,42 @@ scoping bug, not on `zip`: a top-level `var` whose name is also a closure-captur
 `AsyncGeneratorPrototype` failures need `yield*` delegation that forwards `next`/`throw`/`return` (and
 `CreateAsyncFromSyncIterator` around a sync source) plus a real async-generator request queue — `yield*` is lowered as
 a `for-of` loop (D-262/D-393), a frontend change.
+
+## D-419
+
+**Explicit resource management: `SuppressedError`, `DisposableStack`, `AsyncDisposableStack`, `using` and
+`await using`.**
+
+*One resource stack serves all four.* A scope's `[[DisposeCapability]]` and a stack object's are the same thing:
+a JavaScript array of `(value, method, flags)` triples (`runtime/abi/src/disposable.rs`), appended in declaration
+order and disposed from the end. The flags carry the hint (`async-dispose`), `adopt`'s calling shape (the value is
+the argument, `this` is `undefined` — so `adopt` makes no closure) and `await using`'s `[Symbol.dispose]` fallback
+(the result is ignored and `undefined` awaited, as the specification's wrapper closure does). Errors fold as they
+happen: each later disposal error becomes `SuppressedError(error, previous)`, built directly (prototype from the
+global constructor, as `raise` does for every error kind).
+
+*`using` lowers onto the `try … finally` scaffolding* (D-253). A statement list that directly declares a `using`
+— a block, a `try`/`catch`/`finally` body, a function or generator body, a module body, a switch's case block, a
+`for (using …;;)` head, and each turn of a `for (using … of …)` (inside the loop's targets, so `break`/`continue`
+dispose the turn) — is a *disposal scope*: a temporary holding the stack (`undefined` until the first resource, so
+a scope whose `using` never runs allocates nothing), a finalizer, and a throw landing. Every exit routes through
+the finally, which calls `BinaryOp::Dispose(stack, error-or-hole)` and replays the completion; a disposal error
+propagates instead, replacing it. Each declaration is `BinaryOp::UsingAdd`/`AwaitUsingAdd(stack, value)` before the
+binding is initialized (a `TypeError` for a non-object or a missing/non-callable method; a nullish `using` is
+skipped, a nullish `await using` recorded); `using` bindings are immutable like `const`. **Lists without a `using`
+lower exactly as before** — the check is a scan of the list's own statements, and the IR snapshot is unchanged.
+The finally calls the dispose op twice, once per completion kind, rather than passing the hole through a slot: a
+slot of a suspended body lives on its generator object, where the hole marker reads back as `undefined`.
+
+*The async disposal is a resumable loop in the runtime.* `BinaryOp::DisposeAsync` runs `DisposeResources` over a
+state array (stack, resources left, error, `needsAwait`, `hasAwaited`, promise); an `await` is a reaction pair on
+`PromiseResolve(%Promise%, result)` that records a rejection and resumes the loop. It answers the hole marker when
+it finished without awaiting (no tick — `await-using-does-not-imply-await-if-not-evaluated`), throwing any error,
+or the promise the compiled scope awaits. `AsyncDisposableStack.prototype.disposeAsync` runs the same loop on its
+own promise, rejecting rather than throwing. Deviation: the compiled scope's `await` of that promise adds one tick
+after the last disposal settles; ordering between disposals is exact.
+
+*No new realm cell.* The constructors reach their prototypes through `new.target`; `move` needs
+`%DisposableStack.prototype%` whatever the global says, so each realm's `move` function carries its prototype in an
+internal slot. The natives are a table appended after `COLLECTION_GETTER_NATIVES`; the hidden slots are listed in
+`INTERNAL_PROPERTIES`. A module whose top level declares an `await using` is lowered as a top-level-await module.

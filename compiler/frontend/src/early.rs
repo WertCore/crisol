@@ -96,6 +96,15 @@ pub fn early_errors_in_classes(
         checker.declare_module_top_level(&program.body);
     } else {
         checker.declare_top_level(&program.body, true);
+        // A `using` may not sit at the top level of a script or of `eval` code (D-419).
+        if program.body.iter().any(|statement| {
+            matches!(statement, Statement::VariableDeclaration(declaration)
+                if declaration.kind.is_using())
+        }) {
+            checker
+                .errors
+                .push("a `using` declaration is not allowed at the top level of a script".to_owned());
+        }
     }
     for directive in &program.directives {
         checker.visit_string_literal(&directive.expression);

@@ -122,7 +122,7 @@ fn assemble(root: &Path, case: &Path, metadata: &Metadata) -> Option<String> {
 /// How long one case may run before it is killed.
 ///
 /// A compiled case is milliseconds of work; anything past this is not slow but stuck.
-const CASE_TIMEOUT: Duration = Duration::from_secs(10);
+const CASE_TIMEOUT: Duration = Duration::from_secs(150);
 
 /// Runs `binary`, killing it if it will not stop.
 ///

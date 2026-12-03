@@ -90,9 +90,11 @@ pub mod jit {
 
 mod atomics;
 mod base64;
+mod disposable;
 mod typed;
 use atomics::*;
 use base64::*;
+use disposable::*;
 use typed::*;
 
 /// Every symbol this crate provides to generated code.
@@ -3054,6 +3056,9 @@ const GLOBAL_NATIVES: &[(&str, Native)] = &[
     ("decodeURI", global_decode_uri),
     ("decodeURIComponent", global_decode_uri_component),
     ("SharedArrayBuffer", make_shared_array_buffer),
+    // Explicit resource management (D-419).
+    ("DisposableStack", make_disposable_stack),
+    ("AsyncDisposableStack", make_async_disposable_stack),
 ];
 
 /// The eleven typed-array constructor names, in [`ELEMENT_KINDS`] order.
@@ -8804,6 +8809,18 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("global", "URIError", 1),
     ("global", "AggregateError", 2),
     ("global", "SuppressedError", 3),
+    ("global", "DisposableStack", 0),
+    ("global", "AsyncDisposableStack", 0),
+    ("DisposableStack.prototype", "adopt", 2),
+    ("DisposableStack.prototype", "defer", 1),
+    ("DisposableStack.prototype", "dispose", 0),
+    ("DisposableStack.prototype", "move", 0),
+    ("DisposableStack.prototype", "use", 1),
+    ("AsyncDisposableStack.prototype", "adopt", 2),
+    ("AsyncDisposableStack.prototype", "defer", 1),
+    ("AsyncDisposableStack.prototype", "disposeAsync", 0),
+    ("AsyncDisposableStack.prototype", "move", 0),
+    ("AsyncDisposableStack.prototype", "use", 1),
     ("global", "isFinite", 1),
     ("global", "isNaN", 1),
     ("global", "parseFloat", 1),
@@ -20924,6 +20941,12 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     DV_BUFFER,
     DV_OFFSET,
     DV_LENGTH,
+    // The resource-management slots (D-419).
+    DISPOSABLE_BRAND,
+    ASYNC_DISPOSABLE_BRAND,
+    DISPOSABLE_RESOURCES,
+    DISPOSABLE_DISPOSED,
+    DISPOSABLE_PROTOTYPE_SLOT,
 ];
 
 /// Whether `name` is one of this engine's stand-ins for an internal slot.
@@ -22763,6 +22786,7 @@ impl Runtime {
         // *and* the well-known symbols, and the symbols are made inside `build_globals`.
         self.build_symbol_keyed_methods();
         self.install_date_to_primitive();
+        self.build_disposable_stacks();
     }
 
     /// `$262.createRealm()`: builds a fresh realm — every intrinsic and a global object of its own
@@ -29412,9 +29436,13 @@ fn closure_code(closure: u64) -> *const u8 {
             return *function as *const u8;
         }
         let offset = offset + REGEXP_GETTER_NATIVES.len();
-        return COLLECTION_GETTER_NATIVES
+        if let Some((_, function)) = COLLECTION_GETTER_NATIVES.get(native.wrapping_sub(offset)) {
+            return *function as *const u8;
+        }
+        let offset = offset + COLLECTION_GETTER_NATIVES.len();
+        return DISPOSABLE_NATIVES
             .get(native.wrapping_sub(offset))
-            .map_or(fallback, |(_, function)| *function as *const u8);
+            .map_or(fallback, |function| *function as *const u8);
     }
     #[expect(
         clippy::cast_possible_truncation,

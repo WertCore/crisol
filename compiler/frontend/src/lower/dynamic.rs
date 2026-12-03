@@ -85,6 +85,16 @@ pub(super) fn scan_program(program: &Program<'_>, source: &str) -> Scan {
             }
             walk::walk_for_of_statement(self, statement);
         }
+        // An `await using` awaits its disposal (D-419).
+        fn visit_variable_declaration(
+            &mut self,
+            declaration: &oxc_ast::ast::VariableDeclaration<'a>,
+        ) {
+            if self.depth == 0 && declaration.kind.is_await() {
+                self.tla = true;
+            }
+            walk::walk_variable_declaration(self, declaration);
+        }
         fn visit_import_meta(&mut self, _meta: &oxc_ast::ast::ImportMeta) {
             self.meta = true;
         }

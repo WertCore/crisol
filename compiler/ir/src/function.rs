@@ -206,6 +206,23 @@ pub enum BinaryOp {
     /// `#x in obj` (D-417): whether `right` holds the private name `left` — a `TypeError` when
     /// `right` is not an object.
     PrivateIn,
+    /// A `using` declaration's `AddDisposableResource` (D-419): records `right` on the scope's
+    /// resource stack `left` (`undefined` until the first resource) and answers the stack — or a
+    /// `TypeError` when `right` is neither nullish nor an object with a callable
+    /// `[Symbol.dispose]`. Internal, like [`BinaryOp::Concat`].
+    UsingAdd,
+    /// [`BinaryOp::UsingAdd`] for `await using`: `[Symbol.asyncDispose]`, falling back to
+    /// `[Symbol.dispose]`, and a nullish value is still recorded (its disposal awaits).
+    AwaitUsingAdd,
+    /// `DisposeResources` when a `using` scope is left (D-419): disposes the stack `left` in
+    /// reverse order. `right` is the exception the scope is being left by, or the hole marker;
+    /// answers `undefined`, or the exception signal carrying the (possibly `SuppressedError`-
+    /// wrapped) error.
+    Dispose,
+    /// [`BinaryOp::Dispose`] for a scope holding an `await using`: the hole marker when it finished
+    /// without needing to await (the error, if any, already thrown), else a promise the scope
+    /// awaits, settling once each disposal has been awaited in turn.
+    DisposeAsync,
 }
 
 impl BinaryOp {
@@ -266,6 +283,10 @@ impl BinaryOp {
             Self::Concat => "concat",
             Self::PrivateGet => "private-get",
             Self::PrivateIn => "private-in",
+            Self::UsingAdd => "using-add",
+            Self::AwaitUsingAdd => "await-using-add",
+            Self::Dispose => "dispose",
+            Self::DisposeAsync => "dispose-async",
         }
     }
 }

@@ -18445,6 +18445,82 @@ fn typed_arrays_follow_their_constructor_protocol() {
     );
 }
 
+/// `using` disposes in reverse on every way out of a block, function, loop turn and `for` head,
+/// wrapping disposal errors in `SuppressedError`s (D-419).
+#[test]
+fn using_disposes_on_every_exit() {
+    check(
+        "using-disposes",
+        "var log = []; \
+         function r(n, fail) { return { [Symbol.dispose]() { log.push('d' + n); if (fail) throw new Error('e' + n); } }; } \
+         { using a = r(1), b = r(2); log.push('body'); } \
+         function f() { using a = r(3); return 'ret'; } log.push(f()); \
+         for (const i of [1, 2]) { using x = r('L' + i); if (i === 1) continue; break; } \
+         for (using x of [r('o1'), r('o2')]) log.push('in'); \
+         var i = 0; for (using h = r('h'); i < 2; i++) log.push('t' + i); \
+         try { using a = r(4, true); using b = r(5, true); throw new Error('e6'); } \
+         catch (e) { log.push(e.constructor.name, e.error.message, e.suppressed.error.message, e.suppressed.suppressed.message); } \
+         try { using a = 1; } catch (e) { log.push(e.constructor.name); } \
+         try { using a = {}; } catch (e) { log.push(e.constructor.name); } \
+         { using n = null, u = undefined; } \
+         switch (1) { case 1: { using q = r('sw'); log.push('case'); } } \
+         function* g() { using a = r('gen'); yield 1; yield 2; } for (const v of g()) { log.push('y' + v); break; } \
+         try { (function () { 'use strict'; using c = r('c'); c = 1; })(); } catch (e) { log.push(e.constructor.name); } \
+         return log.join();",
+        "body,d2,d1,d3,ret,dL1,dL2,in,do1,in,do2,t0,t1,dh,d5,d4,SuppressedError,e4,e5,e6,TypeError,TypeError,\
+         case,dsw,y1,dgen,dc,TypeError",
+    );
+}
+
+/// `DisposableStack`: `use`/`adopt`/`defer` in reverse, `move` hands the resources to a fresh
+/// stack, a disposed stack refuses more, and `[Symbol.dispose]` is `dispose` (D-419).
+#[test]
+fn disposable_stack_disposes_in_reverse() {
+    check(
+        "disposable-stack",
+        "var log = []; var s = new DisposableStack(); \
+         s.use({ [Symbol.dispose]() { log.push('use'); } }); s.defer(() => log.push('defer')); \
+         log.push(s.adopt(7, v => log.push('adopt' + v))); \
+         var m = s.move(); log.push(s.disposed, m.disposed, Object.getPrototypeOf(m) === DisposableStack.prototype); \
+         m.dispose(); log.push(m.disposed); m.dispose(); \
+         try { s.use(null); } catch (e) { log.push(e.constructor.name); } \
+         try { DisposableStack(); } catch (e) { log.push(e.constructor.name); } \
+         var t = new DisposableStack(); t.defer(() => { throw 1; }); t.defer(() => { throw 2; }); \
+         try { t.dispose(); } catch (e) { log.push(e.error, e.suppressed); } \
+         log.push(DisposableStack.prototype[Symbol.dispose] === DisposableStack.prototype.dispose, \
+           Object.prototype.toString.call(s), DisposableStack.prototype.adopt.length); \
+         return log.join();",
+        "7,true,false,true,adopt7,defer,use,true,ReferenceError,TypeError,1,2,true,\
+         [object DisposableStack],2",
+    );
+}
+
+/// `await using` and `AsyncDisposableStack` await each disposal in turn, fall back to
+/// `[Symbol.dispose]`, and a block whose `await using` never ran costs no tick (D-419).
+#[test]
+fn await_using_awaits_each_disposal() {
+    check(
+        "await-using",
+        "var log = []; \
+         function d(n) { return { async [Symbol.asyncDispose]() { await null; log.push('a' + n); } }; } \
+         async function f() { \
+           { await using a = d(1), b = d(2); using c = { [Symbol.dispose]() { log.push('s'); } }; log.push('body'); } \
+           log.push('after'); \
+           try { await using x = { [Symbol.dispose]() { throw new Error('sync'); } }; } catch (e) { log.push(e.message); } \
+           var tick = true; Promise.resolve().then(() => { tick = false; }); \
+           out: { if (tick) break out; await using n = null; } log.push(tick); \
+           var s = new AsyncDisposableStack(); s.use(d(3)); s.defer(async () => { throw new Error('late'); }); \
+           s.adopt(4, async v => log.push('adopt' + v)); \
+           try { await s.disposeAsync(); } catch (e) { log.push(e.message); } \
+           log.push(s.disposed, await s.disposeAsync()); \
+           return 'done'; \
+         } \
+         f().then(v => print(log.join() + ' ' + v), e => print('error ' + e)); \
+         return 0;",
+        "body,s,a2,a1,after,sync,true,adopt4,a3,late,true, done\n0",
+    );
+}
+
 /// **Every acceptance case has its own name.** The name is the scratch directory under the temp
 /// dir, and the cases run in parallel: two sharing one deleted each other's half-linked binary, which
 /// surfaced as an intermittent `ld: cannot open output file` on CI.

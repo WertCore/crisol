@@ -1170,6 +1170,10 @@ struct Lowering {
     /// the loop's `enter_loop` (or the switch) drains them, registering each with the construct's
     /// `break`/`continue` targets.
     pending_labels: Vec<String>,
+    /// The resource-stack slot of each enclosing scope that holds a `using` declaration, innermost
+    /// last (D-419). A `using` always sits directly in such a scope, so the innermost is its own —
+    /// in its own function, since every function body that holds one opens its own.
+    using_stacks: Vec<u32>,
     /// Hands out distinct names for the generator-local slots a `yield` in expression position
     /// spills its live operands into (D-276). Module-wide, so two generators never collide.
     spill_counter: u32,
@@ -1320,6 +1324,7 @@ impl Lowering {
             binds_arguments: Vec::new(),
             binds_new_target: Vec::new(),
             pending_labels: Vec::new(),
+            using_stacks: Vec::new(),
             spill_counter: 0,
             private_scopes: Vec::new(),
             private_counter: 0,
@@ -1560,9 +1565,7 @@ impl Lowering {
             self.terminate(Terminator::Return(Some(promise)));
         } else {
             self.hoist(&program.body);
-            for statement in &program.body {
-                self.module_statement(statement);
-            }
+            self.module_statements(&program.body);
             self.snapshot_exports(&exports, index);
         }
         if !self.scope().terminated {
@@ -1575,6 +1578,20 @@ impl Lowering {
         let slots: Vec<u32> = scope.captures.iter().map(|(_, slot)| *slot).collect();
         self.functions[fidx].captures = slots;
         FunctionId(u32::try_from(fidx).unwrap_or(u32::MAX))
+    }
+
+    /// A module body's statements — a disposal scope when the body declares a `using` (D-419), so
+    /// its resources are disposed once the body has run.
+    fn module_statements(&mut self, statements: &[Statement<'_>]) {
+        let mut lower = |this: &mut Self| {
+            for statement in statements {
+                this.module_statement(statement);
+            }
+        };
+        match using_declarations(statements) {
+            Some(is_async) => self.disposal_scope(is_async, &mut lower),
+            None => lower(self),
+        }
     }
 
     /// Snapshots each export into the module's exports object, after the body ran. **Deviation
@@ -1637,9 +1654,7 @@ impl Lowering {
             false,
             |lowering| {
                 lowering.hoist(&program.body);
-                for statement in &program.body {
-                    lowering.module_statement(statement);
-                }
+                lowering.module_statements(&program.body);
                 if !lowering.scope().terminated {
                     lowering.snapshot_exports(exports, index);
                 }
@@ -2343,7 +2358,9 @@ impl Lowering {
         }
         // A `const` is immutable from here on (D-408); `hoist` marked it already for code lowered
         // ahead of the statement.
-        if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const {
+        if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const
+            || declaration.kind.is_using()
+        {
             let mut names = Vec::new();
             for declarator in &declaration.declarations {
                 collect_binding_names(&declarator.id, &mut names);
@@ -2380,6 +2397,10 @@ impl Lowering {
                     Some(init) => self.named_value(init, identifier.name.as_str()),
                     None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
                 };
+                // `using`'s `AddDisposableResource` comes before the binding is initialized (D-419).
+                if declaration.kind.is_using() {
+                    self.add_disposable(declaration.kind.is_await(), value);
+                }
                 if hoisted {
                     // The binding already exists, from the hoist. `slot` finds it; `declare`
                     // would make a second one and leave every reader of the first looking at
@@ -3161,13 +3182,44 @@ impl Lowering {
             &mut Self::sync_step,
             &mut Self::sync_close,
             &mut |this, value, exit, step| {
-                this.bind_loop_variable(&statement.left, value);
-                let labeled = this.enter_loop(exit, step);
-                this.statement(&statement.body);
-                this.leave_loop(labeled);
+                this.for_of_turn(&statement.left, &statement.body, value, exit, step);
             },
         );
         self.leave_lexical(saved);
+    }
+
+    /// One turn of a `for-of` or `for await` body: binds the visited value and runs the body. A
+    /// `using` head is the turn's own disposal scope (D-419) — inside the loop's targets, so a
+    /// `break` or `continue` from the body runs the disposal as it leaves the turn.
+    fn for_of_turn(
+        &mut self,
+        left: &oxc_ast::ast::ForStatementLeft<'_>,
+        body: &Statement<'_>,
+        value: ValueId,
+        exit: BlockId,
+        step: BlockId,
+    ) {
+        let using = match left {
+            oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration)
+                if declaration.kind.is_using() =>
+            {
+                Some(declaration.kind.is_await())
+            }
+            _ => None,
+        };
+        let Some(is_async) = using else {
+            self.bind_loop_variable(left, value);
+            let labeled = self.enter_loop(exit, step);
+            self.statement(body);
+            self.leave_loop(labeled);
+            return;
+        };
+        let labeled = self.enter_loop(exit, step);
+        self.disposal_scope(is_async, &mut |this| {
+            this.bind_loop_variable(left, value);
+            this.statement(body);
+        });
+        self.leave_loop(labeled);
     }
 
     /// `for-of`'s turn: `Op::IterateStep` on the record (D-392).
@@ -3406,10 +3458,7 @@ impl Lowering {
             &mut Self::async_step,
             &mut Self::async_close,
             &mut |this, value, exit, step| {
-                this.bind_loop_variable(&statement.left, value);
-                let labeled = this.enter_loop(exit, step);
-                this.statement(&statement.body);
-                this.leave_loop(labeled);
+                this.for_of_turn(&statement.left, &statement.body, value, exit, step);
             },
         );
         self.leave_lexical(saved);
@@ -3712,6 +3761,9 @@ impl Lowering {
                         self.write_var(name.as_str(), target, value);
                     }
                     Some(name) => {
+                        if declaration.kind.is_using() {
+                            self.add_disposable(declaration.kind.is_await(), value);
+                        }
                         let slot = self.declare(name.as_str());
                         self.bind(name.as_str(), slot, value);
                     }
@@ -3720,7 +3772,9 @@ impl Lowering {
                     // `declare` (hoisted = false).
                     None => self.bind_pattern(&first.id, value, false, declaration.span.start),
                 }
-                if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const {
+                if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const
+                    || declaration.kind.is_using()
+                {
                     let mut names = Vec::new();
                     collect_binding_names(&first.id, &mut names);
                     for name in names {
@@ -3761,7 +3815,17 @@ impl Lowering {
             }
         }
         let saved = self.enter_lexical(names);
-        self.for_statement_body(statement);
+        // A `using` head is disposed once, when the whole loop is left (D-419).
+        match &statement.init {
+            Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration))
+                if declaration.kind.is_using() =>
+            {
+                self.disposal_scope(declaration.kind.is_await(), &mut |this| {
+                    this.for_statement_body(statement);
+                });
+            }
+            _ => self.for_statement_body(statement),
+        }
         self.leave_lexical(saved);
     }
 
@@ -3914,10 +3978,7 @@ impl Lowering {
         self.scope_mut().handlers.push(handler);
         // Each statement list hoists its own declarations (see `Statement::BlockStatement`).
         let saved = self.enter_lexical(block_lexical_names(&statement.block.body));
-        self.hoist(&statement.block.body);
-        for inner in &statement.block.body {
-            self.statement(inner);
-        }
+        self.scoped_statements(&statement.block.body);
         self.leave_lexical(saved);
         self.scope_mut().handlers.pop();
         self.terminate(Terminator::Jump {
@@ -3929,10 +3990,7 @@ impl Lowering {
         let caught_names = self.enter_lexical(catch_parameter_names(catch));
         self.bind_caught(catch);
         let saved = self.enter_lexical(block_lexical_names(&catch.body.body));
-        self.hoist(&catch.body.body);
-        for inner in &catch.body.body {
-            self.statement(inner);
-        }
+        self.scoped_statements(&catch.body.body);
         self.leave_lexical(saved);
         self.leave_lexical(caught_names);
         self.terminate(Terminator::Jump {
@@ -3993,10 +4051,7 @@ impl Lowering {
         let body_handler = catch_entry.unwrap_or(throw_land);
         self.scope_mut().handlers.push(body_handler);
         let saved = self.enter_lexical(block_lexical_names(&statement.block.body));
-        self.hoist(&statement.block.body);
-        for inner in &statement.block.body {
-            self.statement(inner);
-        }
+        self.scoped_statements(&statement.block.body);
         self.leave_lexical(saved);
         self.scope_mut().handlers.pop();
         if !self.scope().terminated {
@@ -4015,10 +4070,7 @@ impl Lowering {
             self.bind_caught(catch);
             self.scope_mut().handlers.push(throw_land);
             let saved = self.enter_lexical(block_lexical_names(&catch.body.body));
-            self.hoist(&catch.body.body);
-            for inner in &catch.body.body {
-                self.statement(inner);
-            }
+            self.scoped_statements(&catch.body.body);
             self.leave_lexical(saved);
             self.scope_mut().handlers.pop();
             self.leave_lexical(caught_names);
@@ -4050,16 +4102,172 @@ impl Lowering {
         // The finally block: run the body, then replay whatever completion brought us here.
         self.switch_to(finally_entry);
         let saved = self.enter_lexical(block_lexical_names(&finally_body.body));
-        self.hoist(&finally_body.body);
-        for inner in &finally_body.body {
-            self.statement(inner);
-        }
+        self.scoped_statements(&finally_body.body);
         self.leave_lexical(saved);
         if !self.scope().terminated {
             self.emit_finally_dispatch(&finalizer, after);
         }
 
         self.switch_to(after);
+    }
+
+    /// Hoists and lowers a statement list — a block's, a `try`'s, a `catch`'s, a `finally`'s — as a
+    /// disposal scope when it declares a `using` (D-419), and exactly as before when it does not.
+    fn scoped_statements(&mut self, statements: &[Statement<'_>]) {
+        let mut lower = |this: &mut Self| {
+            this.hoist(statements);
+            for statement in statements {
+                this.statement(statement);
+            }
+        };
+        match using_declarations(statements) {
+            Some(is_async) => self.disposal_scope(is_async, &mut lower),
+            None => lower(self),
+        }
+    }
+
+    /// A scope holding `using` declarations (D-419): `body` runs inside the `try … finally`
+    /// scaffolding [`Self::try_finally`] builds (D-253), whose finally is `DisposeResources` over the
+    /// scope's resource stack. Every exit — falling off the end, `return`, `break`/`continue`, a
+    /// throw — runs it; a disposal error replaces the completion (suppressing a throw in flight),
+    /// otherwise the completion is replayed. With `is_async` (an `await using` in the scope) the
+    /// disposal's promise is awaited, unless it finished without needing to.
+    fn disposal_scope(&mut self, is_async: bool, body: &mut dyn FnMut(&mut Self)) {
+        // The stack is `undefined` until the first resource, so a scope whose `using` never runs
+        // allocates nothing.
+        let stack = self.temporary();
+        let none = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.write(stack, none);
+        let completion = self.temporary();
+        let value = self.temporary();
+        let finally_entry = self.new_block();
+        let after = self.new_block();
+        let throw_land = self.new_block();
+        let breaks_len = self.scope().breaks.len();
+        let continues_len = self.scope().continues.len();
+        self.scope_mut().finalizers.push(Finalizer {
+            entry: finally_entry,
+            completion,
+            value,
+            breaks_len,
+            continues_len,
+            pending: Vec::new(),
+            next_code: 3.0,
+        });
+        self.scope_mut().handlers.push(throw_land);
+        self.using_stacks.push(stack);
+        body(self);
+        self.using_stacks.pop();
+        self.scope_mut().handlers.pop();
+        if !self.scope().terminated {
+            self.set_completion(completion, 0.0);
+            self.terminate(Terminator::Jump {
+                target: finally_entry,
+                args: Vec::new(),
+            });
+        }
+        let finalizer = self.scope_mut().finalizers.pop().expect("just pushed");
+
+        self.switch_to(throw_land);
+        let caught = self.emit(Type::Unknown, Op::CaughtValue);
+        self.write(value, caught);
+        self.set_completion(completion, 2.0);
+        self.terminate(Terminator::Jump {
+            target: finally_entry,
+            args: Vec::new(),
+        });
+
+        // The disposal is told the exception in flight, or the hole marker. Two calls rather than
+        // one through a slot: a slot of a suspended body lives on its generator object, where the
+        // hole marker would not survive.
+        self.switch_to(finally_entry);
+        let thrown = self.new_block();
+        let normal = self.new_block();
+        let dispatch = self.new_block();
+        self.branch_if_completion(completion, 2.0, thrown, normal);
+        self.switch_to(thrown);
+        let error = self.read(value);
+        self.emit_dispose(stack, error, is_async, dispatch);
+        self.switch_to(normal);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        self.emit_dispose(stack, hole, is_async, dispatch);
+        self.switch_to(dispatch);
+        self.emit_finally_dispatch(&finalizer, after);
+        self.switch_to(after);
+    }
+
+    /// `DisposeResources` over the stack in `stack` with `error` (or the hole marker) in flight,
+    /// then on to `dispatch`: a disposal error propagates; an async scope awaits the promise
+    /// [`BinaryOp::DisposeAsync`] answers, unless it answered the hole marker (D-419).
+    fn emit_dispose(&mut self, stack: u32, error: ValueId, is_async: bool, dispatch: BlockId) {
+        let held = self.read(stack);
+        let op = if is_async {
+            BinaryOp::DisposeAsync
+        } else {
+            BinaryOp::Dispose
+        };
+        let disposed = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op,
+                left: held,
+                right: error,
+            },
+        );
+        let disposed = self.propagate(disposed);
+        if is_async {
+            let wait = self.new_block();
+            let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+            let finished = self.emit(
+                Type::Bool,
+                Op::Compare {
+                    op: CompareOp::StrictEqual,
+                    left: disposed,
+                    right: hole,
+                },
+            );
+            self.terminate(Terminator::Branch {
+                condition: finished,
+                then_block: dispatch,
+                then_args: Vec::new(),
+                else_block: wait,
+                else_args: Vec::new(),
+            });
+            self.switch_to(wait);
+            self.yield_value(disposed, true);
+        }
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: dispatch,
+                args: Vec::new(),
+            });
+        }
+    }
+
+    /// `AddDisposableResource` for a `using` (or, with `is_async`, `await using`) binding of
+    /// `value` (D-419): records it on the innermost disposal scope's stack, raising when it is not
+    /// disposable.
+    fn add_disposable(&mut self, is_async: bool, value: ValueId) {
+        let Some(stack) = self.using_stacks.last().copied() else {
+            self.note("using outside a disposal scope", 0);
+            return;
+        };
+        let held = self.read(stack);
+        let op = if is_async {
+            BinaryOp::AwaitUsingAdd
+        } else {
+            BinaryOp::UsingAdd
+        };
+        let added = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op,
+                left: held,
+                right: value,
+            },
+        );
+        let added = self.propagate(added);
+        self.write(stack, added);
     }
 
     /// Stores a completion code in `slot`.
@@ -4309,7 +4517,18 @@ impl Lowering {
             .flat_map(|case| block_lexical_names(&case.consequent))
             .collect();
         let saved = self.enter_lexical(names);
-        self.switch_statement_body(statement);
+        // A `using` in any case belongs to the one case block (D-419).
+        let using = statement
+            .cases
+            .iter()
+            .filter_map(|case| using_declarations(&case.consequent))
+            .reduce(|first, second| first || second);
+        match using {
+            Some(is_async) => self.disposal_scope(is_async, &mut |this| {
+                this.switch_statement_body(statement);
+            }),
+            None => self.switch_statement_body(statement),
+        }
         self.leave_lexical(saved);
     }
 
@@ -4471,7 +4690,9 @@ impl Lowering {
             {
                 for declarator in &declaration.declarations {
                     collect_binding_names(&declarator.id, &mut lexical);
-                    if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const {
+                    if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const
+                        || declaration.kind.is_using()
+                    {
                         collect_binding_names(&declarator.id, &mut constants);
                     }
                 }
@@ -6014,10 +6235,7 @@ impl Lowering {
                 // understanding that `hoist` bound it, so a block that skipped `hoist` dropped every
                 // function it declared — `{ function f() {} f(); }` read `f is not defined`.
                 let saved = self.enter_lexical(block_lexical_names(&block.body));
-                self.hoist(&block.body);
-                for statement in &block.body {
-                    self.statement(statement);
-                }
+                self.scoped_statements(&block.body);
                 self.leave_lexical(saved);
             }
             Statement::ThrowStatement(statement) => {
@@ -8181,8 +8399,15 @@ impl Lowering {
                     // it; without the hoist a captured `var` read `undefined`. Runs in the start block,
                     // not the entry dispatch, so a resume skips it.
                     lowering.hoist(&body.statements);
-                    for statement in &body.statements {
-                        lowering.statement(statement);
+                    let mut lower = |this: &mut Self| {
+                        for statement in &body.statements {
+                            this.statement(statement);
+                        }
+                    };
+                    // A body declaring a `using` disposes its resources however it is left (D-419).
+                    match using_declarations(&body.statements) {
+                        Some(is_async) => lowering.disposal_scope(is_async, &mut lower),
+                        None => lower(lowering),
                     }
                 } else if let Some(expression) = expression_body {
                     // A concise arrow body — `async x => EXPR` — is `return EXPR`: `value_expression`
@@ -8959,13 +9184,20 @@ impl Lowering {
             self.hoist_annexb(&body.statements, &parameters);
             self.hoist(&body.statements);
             let mut fields_injected = !fields_after_super;
-            for statement in &body.statements {
-                self.statement(statement);
-                if !fields_injected && is_super_call_statement(statement) {
-                    let this_slot = self.slot("this");
-                    self.emit_field_inits(this_slot, constructor_fields);
-                    fields_injected = true;
+            let mut lower = |this: &mut Self| {
+                for statement in &body.statements {
+                    this.statement(statement);
+                    if !fields_injected && is_super_call_statement(statement) {
+                        let this_slot = this.slot("this");
+                        this.emit_field_inits(this_slot, constructor_fields);
+                        fields_injected = true;
+                    }
                 }
+            };
+            // A body declaring a `using` disposes its resources however it is left (D-419).
+            match using_declarations(&body.statements) {
+                Some(is_async) => self.disposal_scope(is_async, &mut lower),
+                None => lower(self),
             }
         } else if let Some(expression) = expression_body {
             // A concise arrow body is an implicit return, not a statement.
@@ -9877,10 +10109,7 @@ impl Lowering {
                 }
                 StaticElement::Block(block) => {
                     let saved = self.enter_lexical(lexical_names(&block.body));
-                    self.hoist(&block.body);
-                    for statement in &block.body {
-                        self.statement(statement);
-                    }
+                    self.scoped_statements(&block.body);
                     self.leave_lexical(saved);
                 }
             }
@@ -10754,6 +10983,21 @@ fn lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
         }
     }
     names
+}
+
+/// Whether `statements` declare a `using` directly — `Some(true)` when any of them is an
+/// `await using` — which makes their scope a disposal scope (D-419). `None` keeps the scope's
+/// lowering exactly what it was.
+fn using_declarations(statements: &[Statement<'_>]) -> Option<bool> {
+    statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::VariableDeclaration(declaration) if declaration.kind.is_using() => {
+                Some(declaration.kind.is_await())
+            }
+            _ => None,
+        })
+        .reduce(|first, second| first || second)
 }
 
 /// A block's lexically declared names (§14.2.2): [`lexical_names`] plus its function declarations,

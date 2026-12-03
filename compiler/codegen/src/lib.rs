@@ -171,6 +171,11 @@ const HELPER_SYMBOLS: &[(BinaryOp, &str)] = &[
     // Private elements (D-417).
     (BinaryOp::PrivateGet, "crisol_private_get"),
     (BinaryOp::PrivateIn, "crisol_private_in"),
+    // Explicit resource management (D-419).
+    (BinaryOp::UsingAdd, "crisol_using_add"),
+    (BinaryOp::AwaitUsingAdd, "crisol_await_using_add"),
+    (BinaryOp::Dispose, "crisol_dispose"),
+    (BinaryOp::DisposeAsync, "crisol_dispose_async"),
 ];
 
 /// The runtime symbols an object operation calls.
