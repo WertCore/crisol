@@ -115,6 +115,13 @@ fn assemble(root: &Path, case: &Path, metadata: &Metadata) -> Option<String> {
         source.push_str(&std::fs::read_to_string(path).ok()?);
         source.push('\n');
     }
+    // In a module the harness's functions are module bindings, not globals; `asyncTest` checks
+    // for a global `$DONE`, as it is in the script the harness normally runs as (D-420).
+    if metadata.flags.iter().any(|flag| flag == "module")
+        && metadata.flags.iter().any(|flag| flag == "async")
+    {
+        source.push_str("globalThis.$DONE = $DONE;\n");
+    }
     source.push_str(&body);
     Some(source)
 }
@@ -195,18 +202,16 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
     let directory = work.join(format!("case{index}"));
     let _ = std::fs::remove_dir_all(&directory);
     std::fs::create_dir_all(&directory).ok()?;
-    // **A script that may call `import()` is written beside the test** (D-411), as a module case is, so
-    // its relative specifiers resolve to the sibling `_FIXTURE.js` modules; the build artifacts still go
-    // under the work directory, and the one temp file is removed after.
-    let beside = std::fs::read_to_string(case)
-        .is_ok_and(|body| body.contains("import"))
-        .then(|| {
-            case.parent().map(|parent| {
-                parent.join(format!("__crisol_case_{}_{index}.js", std::process::id()))
-            })
-        })
-        .flatten();
-    let file = beside.clone().unwrap_or_else(|| directory.join("main.js"));
+    // **A script that may call `import()` gets copies of the siblings it names** (D-411, D-420), as a
+    // module case does, so its relative specifiers resolve to the `_FIXTURE.js` modules; everything
+    // stays under the work directory.
+    if source.contains("import")
+        && let (Some(parent), Some(own)) = (case.parent(), case.file_name())
+    {
+        copy_referenced(parent, &source, &directory, own);
+    }
+    // Under its own name, so an `import()` of itself reaches it.
+    let file = directory.join(case.file_name().unwrap_or(std::ffi::OsStr::new("main.js")));
     std::fs::write(&file, &source).ok()?;
     let binary = directory.join("main");
 
@@ -230,9 +235,6 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
         }
         Ok(()) => judge(&binary, is_async, runtime_negative),
     };
-    if let Some(beside) = beside {
-        let _ = std::fs::remove_file(beside);
-    }
     let _ = std::fs::remove_dir_all(&directory);
     Some(outcome)
 }
@@ -283,10 +285,11 @@ fn judge(binary: &Path, is_async: bool, runtime_negative: Option<&str>) -> Outco
     }
 }
 
-/// Runs a `module`-flagged case (D-295). The assembled harness-plus-test is written **beside the test**
-/// so its relative `import`s resolve to the sibling fixtures, and compiled with `build_modules`; the
-/// build artifacts (object, entry, binary) go under the work directory instead, so the checkout is left
-/// as it was but for the single temp entry, which is removed after.
+/// Runs a `module`-flagged case (D-295, D-420). The assembled harness-plus-test is written, under the
+/// case's own file name, into a private directory beside copies of every sibling it reaches by a
+/// `./…` string — so its relative `import`s resolve to the fixtures, and a fixture that imports the
+/// case back (`instn-iee-bndng-*`) reaches the harnessed entry rather than the bare file, which ran
+/// as a second module with no `assert` in scope. The checkout is never written to.
 fn attempt_module(
     case: &Path,
     source: &str,
@@ -296,29 +299,17 @@ fn attempt_module(
     load_negative: bool,
     runtime_negative: Option<&str>,
 ) -> Outcome {
-    let Some(directory) = case.parent() else {
+    let (Some(directory), Some(own)) = (case.parent(), case.file_name()) else {
         return Outcome::Crashed;
     };
-    let entry_name = format!("__crisol_case_{}_{index}.js", std::process::id());
-    let entry = directory.join(&entry_name);
-    // **A case that imports itself** (`import * as ns from "./<this file>.js"`) means the module it
-    // is — and that is the entry, which carries the harness. Importing the bare file instead ran it
-    // as a separate module with no `assert` in scope, before the harness had run at all.
-    let source = case.file_name().and_then(|name| name.to_str()).map_or_else(
-        || source.to_owned(),
-        |own| {
-            source
-                .replace(&format!("\"./{own}\""), &format!("\"./{entry_name}\""))
-                .replace(&format!("'./{own}'"), &format!("'./{entry_name}'"))
-        },
-    );
-    if std::fs::write(&entry, &source).is_err() {
-        return Outcome::Crashed;
-    }
     let build_dir = work.join(format!("module{index}"));
     let _ = std::fs::remove_dir_all(&build_dir);
     let outcome = (|| {
-        std::fs::create_dir_all(&build_dir).ok()?;
+        let sources = build_dir.join("src");
+        std::fs::create_dir_all(&sources).ok()?;
+        copy_referenced(directory, source, &sources, own);
+        let entry = sources.join(own);
+        std::fs::write(&entry, source).ok()?;
         let binary = build_dir.join("main");
         let runtime = runtime_archive()?;
         Some(
@@ -336,9 +327,43 @@ fn attempt_module(
         )
     })()
     .unwrap_or(Outcome::Crashed);
-    let _ = std::fs::remove_file(&entry);
     let _ = std::fs::remove_dir_all(&build_dir);
     outcome
+}
+
+/// Copies into `into` every file of `directory` that `source` names as a quoted `./name` — and,
+/// transitively, every file those name — except `own`, the case itself, which the caller writes.
+fn copy_referenced(directory: &Path, source: &str, into: &Path, own: &std::ffi::OsStr) {
+    let mut pending = vec![source.to_owned()];
+    let mut seen: Vec<String> = Vec::new();
+    while let Some(text) = pending.pop() {
+        for quote in ['\'', '"'] {
+            let marker = format!("{quote}./");
+            for (at, _) in text.match_indices(&marker) {
+                let rest = &text[at + marker.len()..];
+                let Some(end) = rest.find(quote) else {
+                    continue;
+                };
+                let name = &rest[..end];
+                if name.is_empty()
+                    || name.contains('/')
+                    || std::ffi::OsStr::new(name) == own
+                    || seen.iter().any(|known| known == name)
+                {
+                    continue;
+                }
+                seen.push(name.to_owned());
+                let from = directory.join(name);
+                if let Ok(contents) = std::fs::read_to_string(&from) {
+                    if std::fs::write(into.join(name), &contents).is_ok() {
+                        pending.push(contents);
+                    }
+                } else {
+                    let _ = std::fs::copy(&from, into.join(name));
+                }
+            }
+        }
+    }
 }
 
 /// Which built-in a case is testing, from its path.

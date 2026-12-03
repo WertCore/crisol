@@ -7550,14 +7550,7 @@ fn async_drive(generator: u64, promise: u64, sent: u64) {
     }
     // `await value`: normalise to a promise and resume the body when it settles.
     with_rooted(&[generator, promise, value], || {
-        let awaited = if is_promise(value) {
-            value
-        } else {
-            let wrapper = with_rooted(&[value], new_promise_object);
-            // `PromiseResolve`: a thenable is adopted, its `then` called in a job (D-423).
-            with_rooted(&[wrapper, value], || resolve_promise(wrapper, value));
-            wrapper
-        };
+        let awaited = await_operand(value);
         with_rooted(&[awaited, generator, promise], || {
             let on_fulfilled = async_resume_function(generator, promise, false);
             let on_rejected = with_rooted(&[on_fulfilled], || {
@@ -7568,6 +7561,32 @@ fn async_drive(generator: u64, promise: u64, sent: u64) {
             });
         });
     });
+}
+
+/// `Await(value)`'s `PromiseResolve(%Promise%, value)`: a native promise as itself, a thenable
+/// adopted (its `then` called in a job, so `await thenable` waits for what it resolves to, D-420),
+/// anything else a promise fulfilled with it. An abrupt `PromiseResolve` — a throwing `constructor`
+/// getter on a promise — is a rejected promise, so the await throws it into the body.
+fn await_operand(value: u64) -> u64 {
+    // A primitive has no `then` to look up: fulfilled directly, without a capability's functions.
+    if handle_of(value).is_none() {
+        let wrapper = with_rooted(&[value], new_promise_object);
+        with_rooted(&[wrapper, value], || settle_promise(wrapper, value, false));
+        return wrapper;
+    }
+    match with_rooted(&[value], || {
+        promise_resolve_with(promise_intrinsic(), value)
+    }) {
+        Ok(awaited) => awaited,
+        Err(_) => {
+            let reason = crisol_pending_exception();
+            with_rooted(&[reason], || {
+                let wrapper = new_promise_object();
+                with_rooted(&[wrapper], || settle_promise(wrapper, reason, true));
+                wrapper
+            })
+        }
+    }
 }
 
 /// One resume callback — a native carrying the generator, the result promise, and whether the
@@ -7955,14 +7974,7 @@ fn async_gen_drive(generator: u64, promise: u64, sent: u64) {
     }
     // An await chains: resume the body when `value` settles, still driving the same promise.
     with_rooted(&[generator, promise, value], || {
-        let awaited = if is_promise(value) {
-            value
-        } else {
-            let wrapper = with_rooted(&[value], new_promise_object);
-            // `PromiseResolve`: a thenable is adopted, its `then` called in a job (D-423).
-            with_rooted(&[wrapper, value], || resolve_promise(wrapper, value));
-            wrapper
-        };
+        let awaited = await_operand(value);
         with_rooted(&[awaited, generator, promise], || {
             let on_fulfilled = async_gen_resume_function(generator, promise, false);
             let on_rejected = with_rooted(&[on_fulfilled], || {
@@ -31457,6 +31469,31 @@ pub extern "C" fn crisol_enumerate(object: u64) -> u64 {
             let Some(handle) = handle_of(current) else {
                 break;
             };
+            // **A proxy's traps may throw** — a module namespace's `[[GetOwnProperty]]` does for a
+            // binding in its dead zone (D-420) — and the loop must throw with them, where
+            // `own_keys`/`enumerable_keys` have no error channel and answer nothing.
+            if proxy_parts(current).is_some() {
+                match proxy_enumerable_keys(current) {
+                    Ok((own, enumerable)) => {
+                        for name in own {
+                            if shadowed.contains(&name) {
+                                continue;
+                            }
+                            if enumerable.contains(&name) {
+                                names.push(name.clone());
+                            }
+                            shadowed.push(name);
+                        }
+                    }
+                    Err(thrown) => return thrown,
+                }
+                let next = with_runtime(|runtime| runtime.heap.prototype_of(handle));
+                match next {
+                    Some(parent) => current = parent.to_value().to_bits(),
+                    None => break,
+                }
+                continue;
+            }
             let enumerable = enumerable_keys(current);
             for name in own_keys(current) {
                 if shadowed.contains(&name) {
@@ -31474,6 +31511,26 @@ pub extern "C" fn crisol_enumerate(object: u64) -> u64 {
             }
         }
         names_as_array(&names)
+    })
+}
+
+/// A proxy's own string keys and which of them are enumerable, through its traps — an abrupt trap
+/// answered as the thrown marker.
+fn proxy_enumerable_keys(object: u64) -> Result<(Vec<String>, Vec<String>), u64> {
+    with_rooted(&[object], || {
+        with_holder(|holder| {
+            let keys = own_property_keys(object, holder)?;
+            let mut own = Vec::new();
+            let mut enumerable = Vec::new();
+            for key in keys.iter().filter(|key| !key.is_symbol()) {
+                let name = key.as_str().to_owned();
+                if get_own_property(object, key, holder)?.is_some_and(|found| found.enumerable()) {
+                    enumerable.push(name.clone());
+                }
+                own.push(name);
+            }
+            Ok((own, enumerable))
+        })
     })
 }
 

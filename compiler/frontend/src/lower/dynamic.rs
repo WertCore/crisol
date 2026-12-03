@@ -30,6 +30,36 @@ pub(super) const IMPORT_META: &str = " import.meta";
 /// string no source binding is called.
 const DEFERRED_NAMESPACE: &str = "\u{0}defer";
 
+/// The `type` import attribute's value on a declaration's `with { … }` clause, if any.
+pub(super) fn with_type<'a>(clause: Option<&'a oxc_ast::ast::WithClause<'_>>) -> Option<&'a str> {
+    use oxc_ast::ast::ImportAttributeKey as K;
+    clause?.with_entries.iter().find_map(|entry| {
+        let key = match &entry.key {
+            K::Identifier(name) => name.name.as_str(),
+            K::StringLiteral(literal) => literal.value.as_str(),
+        };
+        (key == "type").then(|| entry.value.value.as_str())
+    })
+}
+
+/// The key a module request is looked up by (D-420): the specifier, or — for one with a `type`
+/// attribute — the specifier and the type, so `import x from './a.json' with { type: 'json' }`
+/// and a plain `import './a.json'` are different modules, as the specification has them.
+pub(super) fn request_key(specifier: &str, module_type: Option<&str>) -> String {
+    match module_type {
+        Some(module_type) => format!("{specifier}\u{0}{module_type}"),
+        None => specifier.to_owned(),
+    }
+}
+
+/// A request key's specifier and module type.
+fn split_request(key: &str) -> (&str, Option<&str>) {
+    match key.split_once('\u{0}') {
+        Some((specifier, module_type)) => (specifier, Some(module_type)),
+        None => (key, None),
+    }
+}
+
 /// What one export on a namespace reads (D-420).
 pub(super) enum TableBinding {
     /// The owning module's binding of this name.
@@ -117,7 +147,19 @@ pub(super) fn scan_program(program: &Program<'_>, source: &str) -> Scan {
         fn visit_import_expression(&mut self, import: &oxc_ast::ast::ImportExpression<'a>) {
             self.imports = true;
             match literal_specifier(&import.source) {
-                Some(specifier) => self.literal.push(specifier),
+                Some(specifier) => {
+                    let module_type = import.options.as_ref().and_then(options_type);
+                    // Options the build cannot read (a variable, a proxy) may still ask for JSON:
+                    // a `.json` specifier is then compiled as a JSON module too.
+                    if module_type.is_none()
+                        && import.options.is_some()
+                        && specifier.ends_with(".json")
+                    {
+                        self.literal.push(request_key(&specifier, Some("json")));
+                    }
+                    self.literal
+                        .push(request_key(&specifier, module_type.as_deref()));
+                }
                 None => self.computed = true,
             }
             walk::walk_import_expression(self, import);
@@ -138,11 +180,45 @@ pub(super) fn scan_program(program: &Program<'_>, source: &str) -> Scan {
     }
     Scan {
         statics: Vec::new(),
+        deferred: Vec::new(),
         dynamics,
         imports: visitor.imports,
         tla: visitor.tla,
         meta: visitor.meta,
     }
+}
+
+/// The `type` an `import()`'s literal options name — `{ with: { type: 'json' } }` — so the build
+/// knows which kind of module the call loads (D-420).
+fn options_type(options: &Expression<'_>) -> Option<String> {
+    use oxc_ast::ast::{ObjectPropertyKind, PropertyKey as K};
+    fn property<'b, 'a>(
+        object: &'b oxc_ast::ast::ObjectExpression<'a>,
+        name: &str,
+    ) -> Option<&'b Expression<'a>> {
+        object
+            .properties
+            .iter()
+            .find_map(|property| match property {
+                ObjectPropertyKind::ObjectProperty(property) if !property.computed => {
+                    let key = match &property.key {
+                        K::StaticIdentifier(identifier) => identifier.name.as_str(),
+                        K::StringLiteral(literal) => literal.value.as_str(),
+                        _ => return None,
+                    };
+                    (key == name).then_some(&property.value)
+                }
+                _ => None,
+            })
+    }
+    let Expression::ObjectExpression(options) = options.without_parentheses() else {
+        return None;
+    };
+    let Expression::ObjectExpression(with) = property(options, "with")?.without_parentheses()
+    else {
+        return None;
+    };
+    literal_specifier(property(with, "type")?)
 }
 
 /// A specifier spelled as a string literal or a template literal with no substitutions.
@@ -211,7 +287,10 @@ fn scan_links(program: &Program<'_>) -> Links {
     let mut deferred = std::collections::HashSet::new();
     for statement in &program.body {
         if let Statement::ImportDeclaration(import) = statement {
-            let from = import.source.value.to_string();
+            let from = request_key(
+                &import.source.value,
+                with_type(import.with_clause.as_deref()),
+            );
             for specifier in import.specifiers.iter().flatten() {
                 let (local, name) = match specifier {
                     S::ImportSpecifier(specifier) => (
@@ -260,7 +339,10 @@ fn scan_links(program: &Program<'_>) -> Links {
                 }
             }
             Statement::ExportFromDeclaration(export) => {
-                let from = export.source.value.to_string();
+                let from = request_key(
+                    &export.source.value,
+                    with_type(export.with_clause.as_deref()),
+                );
                 for specifier in &export.specifiers {
                     links.indirect.push((
                         super::module_export_name(&specifier.exported),
@@ -270,7 +352,10 @@ fn scan_links(program: &Program<'_>) -> Links {
                 }
             }
             Statement::ExportAllDeclaration(export) => {
-                let from = export.source.value.to_string();
+                let from = request_key(
+                    &export.source.value,
+                    with_type(export.with_clause.as_deref()),
+                );
                 match &export.exported {
                     Some(name) => links
                         .namespaces
@@ -304,47 +389,50 @@ fn scan_module(source: &str) -> Result<(Scan, Links), Vec<String>> {
         return Err(parsed.diagnostics.iter().map(ToString::to_string).collect());
     }
     let mut scan = scan_program(&parsed.program, source);
-    // In source order — the order the specification evaluates a module's dependencies in. The
-    // record is a hash map, so each specifier is placed by its first request (D-420).
-    let mut requested: Vec<(u32, String)> = parsed
-        .module_record
-        .requested_modules
-        .iter()
-        .map(|(specifier, requests)| {
-            let first = requests
-                .iter()
-                .map(|request| request.statement_span.start)
-                .min()
-                .unwrap_or(u32::MAX);
-            (first, specifier.to_string())
-        })
-        .collect();
-    requested.sort();
-    scan.statics = requested
-        .into_iter()
-        .map(|(_, specifier)| specifier)
-        .collect();
-    // A specifier every request of which is `import defer` is a deferred dependency.
-    let mut eager = std::collections::HashSet::new();
-    let mut deferred = Vec::new();
+    // Every request in source order — the order the specification evaluates a module's
+    // dependencies in — each keyed by specifier and `type` attribute (D-420). A specifier every
+    // request of which is `import defer` is a deferred dependency.
+    let mut requests = Vec::new();
     for statement in &parsed.program.body {
         use oxc_ast::ast::Statement;
-        let (specifier, defer) = match statement {
+        let (specifier, clause, defer) = match statement {
             Statement::ImportDeclaration(import) => (
                 import.source.value.as_str(),
+                import.with_clause.as_deref(),
                 import.phase == Some(oxc_ast::ast::ImportPhase::Defer),
             ),
-            Statement::ExportFromDeclaration(export) => (export.source.value.as_str(), false),
-            Statement::ExportAllDeclaration(export) => (export.source.value.as_str(), false),
+            Statement::ExportFromDeclaration(export) => (
+                export.source.value.as_str(),
+                export.with_clause.as_deref(),
+                false,
+            ),
+            Statement::ExportAllDeclaration(export) => (
+                export.source.value.as_str(),
+                export.with_clause.as_deref(),
+                false,
+            ),
             _ => continue,
         };
-        if defer {
-            deferred.push(specifier.to_owned());
-        } else {
-            eager.insert(specifier.to_owned());
+        requests.push((request_key(specifier, with_type(clause)), defer));
+    }
+    let eager: std::collections::HashSet<&String> = requests
+        .iter()
+        .filter(|(_, defer)| !defer)
+        .map(|(key, _)| key)
+        .collect();
+    let mut deferred = Vec::new();
+    for (key, defer) in &requests {
+        // A module also imported eagerly is evaluated where that request is, not the deferred one.
+        if *defer && eager.contains(key) {
+            continue;
+        }
+        if !scan.statics.contains(key) {
+            scan.statics.push(key.clone());
+        }
+        if *defer {
+            deferred.push(key.clone());
         }
     }
-    deferred.retain(|specifier| !eager.contains(specifier));
     deferred.dedup();
     scan.deferred = deferred;
     let links = scan_links(&parsed.program);
@@ -379,6 +467,8 @@ pub(super) struct Problem {
 /// The module graph: every module the program can reach, statically or through `import()`.
 pub(super) struct Graph {
     pub paths: Vec<PathBuf>,
+    /// Each module's `type` attribute — `None` for JavaScript, `json` or `text` (D-420).
+    pub types: Vec<Option<String>>,
     pub sources: Vec<String>,
     /// Each module's static specifiers, resolved.
     pub statics: Vec<HashMap<String, u32>>,
@@ -392,17 +482,20 @@ pub(super) struct Graph {
     pub tla: Vec<bool>,
     pub meta: Vec<bool>,
     pub problems: Vec<Option<Problem>>,
+    /// Which modules could not load and were compiled to throw why (set while lowering, D-420).
+    pub failed: Vec<bool>,
     /// Each module's `import`/`export` requests, for the link check.
     links: Vec<Links>,
     /// Whether the startup driver runs the module (reachable from the entry by static edges).
     pub eager: Vec<bool>,
-    index_of: HashMap<PathBuf, u32>,
+    index_of: HashMap<(PathBuf, Option<String>), u32>,
 }
 
 impl Graph {
     fn new() -> Self {
         Self {
             paths: Vec::new(),
+            types: Vec::new(),
             sources: Vec::new(),
             statics: Vec::new(),
             edges: Vec::new(),
@@ -412,6 +505,7 @@ impl Graph {
             tla: Vec::new(),
             meta: Vec::new(),
             problems: Vec::new(),
+            failed: Vec::new(),
             links: Vec::new(),
             eager: Vec::new(),
             index_of: HashMap::new(),
@@ -422,13 +516,15 @@ impl Graph {
         self.paths.len()
     }
 
-    fn add(&mut self, path: PathBuf) -> u32 {
-        if let Some(&index) = self.index_of.get(&path) {
+    fn add(&mut self, path: PathBuf, module_type: Option<&str>) -> u32 {
+        let key = (path, module_type.map(ToOwned::to_owned));
+        if let Some(&index) = self.index_of.get(&key) {
             return index;
         }
         let index = u32::try_from(self.paths.len()).unwrap_or(u32::MAX);
-        self.index_of.insert(path.clone(), index);
-        self.paths.push(path);
+        self.paths.push(key.0.clone());
+        self.types.push(key.1.clone());
+        self.index_of.insert(key, index);
         self.sources.push(String::new());
         self.statics.push(HashMap::new());
         self.edges.push(Vec::new());
@@ -438,6 +534,7 @@ impl Graph {
         self.tla.push(false);
         self.meta.push(false);
         self.problems.push(None);
+        self.failed.push(false);
         self.links.push(Links::default());
         self.eager.push(false);
         index
@@ -445,12 +542,13 @@ impl Graph {
 
     /// Resolves an `import()` specifier from `directory`: only an existing file counts, and one
     /// that does not resolve is simply not known (the `import()` rejects at run time).
-    fn resolve_dynamic(&mut self, directory: &Path, specifier: &str) -> Option<u32> {
+    fn resolve_dynamic(&mut self, directory: &Path, key: &str) -> Option<u32> {
+        let (specifier, module_type) = split_request(key);
         if specifier.is_empty() {
             return None;
         }
         let resolved = directory.join(specifier).canonicalize().ok()?;
-        resolved.is_file().then(|| self.add(resolved))
+        resolved.is_file().then(|| self.add(resolved, module_type))
     }
 
     /// Adds `specifiers` as `import()` targets of a unit in `directory`, on top of the ones
@@ -496,6 +594,23 @@ impl Graph {
         let directory = path
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+        // A JSON or text module is compiled from a module that exports it as `default` (D-420).
+        let source = match self.types[index].as_deref() {
+            None => source,
+            Some(module_type) => match synthetic_source(module_type, &source) {
+                Ok(synthetic) => synthetic,
+                Err((class, message)) => {
+                    self.problems[index] = Some(Problem {
+                        error: ModuleError::Parse {
+                            path: path.display().to_string(),
+                            errors: vec![message],
+                        },
+                        class,
+                    });
+                    return;
+                }
+            },
+        };
         let (scan, links) = match scan_module(&source) {
             Ok(scanned) => scanned,
             Err(errors) => {
@@ -512,11 +627,12 @@ impl Graph {
         };
         let mut map = HashMap::new();
         let mut deps = Vec::new();
-        for specifier in &scan.statics {
+        for key in &scan.statics {
+            let (specifier, module_type) = split_request(key);
             match directory.join(specifier).canonicalize() {
                 Ok(resolved) => {
-                    let target = self.add(resolved);
-                    map.insert(specifier.clone(), target);
+                    let target = self.add(resolved, module_type);
+                    map.insert(key.clone(), target);
                     if !deps.contains(&target) {
                         deps.push(target);
                     }
@@ -526,7 +642,7 @@ impl Graph {
                         self.problems[index] = Some(Problem {
                             error: ModuleError::Unresolved {
                                 importer: path.display().to_string(),
-                                specifier: specifier.clone(),
+                                specifier: specifier.to_owned(),
                                 reason: error.to_string(),
                             },
                             class: "TypeError",
@@ -664,7 +780,8 @@ impl Graph {
                     Resolution::Unresolvable => "does not provide an export named",
                     Resolution::Ambiguous => "provides an ambiguous export named",
                 };
-                failure = Some(format!("the module {from:?} {reason} {name:?}"));
+                let specifier = split_request(from).0;
+                failure = Some(format!("the module {specifier:?} {reason} {name:?}"));
                 break;
             }
             if let Some(message) = failure {
@@ -692,7 +809,12 @@ impl Graph {
             .iter()
             .chain(links.indirect.iter().map(|(exported, _, _)| exported))
             .chain(links.namespaces.iter().map(|(exported, _)| exported))
-            .chain(links.deferred_namespaces.iter().map(|(exported, _)| exported))
+            .chain(
+                links
+                    .deferred_namespaces
+                    .iter()
+                    .map(|(exported, _)| exported),
+            )
             .cloned()
             .collect();
         for from in &links.stars {
@@ -721,21 +843,20 @@ impl Graph {
                 names.dedup();
                 names
                     .into_iter()
-                    .filter_map(|name| match self.resolve_export(module, &name, &mut Vec::new()) {
-                        Resolution::Binding(owner, binding) => {
-                            let local = self.links[owner as usize]
-                                .locals
-                                .iter()
-                                .any(|local| *local == binding);
-                            let binding = match binding.as_str() {
-                                "*" if !local => TableBinding::Namespace,
-                                DEFERRED_NAMESPACE if !local => TableBinding::Deferred,
-                                _ => TableBinding::Name(binding),
-                            };
-                            Some((name, owner, binding))
-                        }
-                        Resolution::Unresolvable | Resolution::Ambiguous => None,
-                    })
+                    .filter_map(
+                        |name| match self.resolve_export(module, &name, &mut Vec::new()) {
+                            Resolution::Binding(owner, binding) => {
+                                let local = self.links[owner as usize].locals.contains(&binding);
+                                let binding = match binding.as_str() {
+                                    "*" if !local => TableBinding::Namespace,
+                                    DEFERRED_NAMESPACE if !local => TableBinding::Deferred,
+                                    _ => TableBinding::Name(binding),
+                                };
+                                Some((name, owner, binding))
+                            }
+                            Resolution::Unresolvable | Resolution::Ambiguous => None,
+                        },
+                    )
                     .collect()
             })
             .collect()
@@ -783,7 +904,7 @@ pub(super) fn module_graph(entry: &Path) -> Result<Graph, ModuleError> {
         .canonicalize()
         .map_err(|error| ModuleError::Io(entry.display().to_string(), error.to_string()))?;
     let mut graph = Graph::new();
-    graph.add(entry);
+    graph.add(entry, None);
     graph.discover();
     graph.link();
     graph.mark_eager();
@@ -795,6 +916,208 @@ pub(super) fn module_graph(entry: &Path) -> Result<Graph, ModuleError> {
         }
     }
     Ok(graph)
+}
+
+/// The module a JSON or text module is compiled from (D-420): `export default` of the text as a
+/// string, or — for JSON, once the text is checked to be JSON — of `JSON.parse` of it, which makes
+/// a `__proto__` key an own property as JSON has it. Another `type` cannot be loaded.
+fn synthetic_source(module_type: &str, text: &str) -> Result<String, (&'static str, String)> {
+    let literal = string_literal(text);
+    match module_type {
+        "json" => {
+            if !json::valid(text) {
+                return Err((
+                    "SyntaxError",
+                    "the JSON module is not valid JSON".to_owned(),
+                ));
+            }
+            Ok(format!("export default JSON.parse({literal});"))
+        }
+        "text" => Ok(format!("export default {literal};")),
+        other => Err((
+            "TypeError",
+            format!("a module of type {other:?} cannot be loaded"),
+        )),
+    }
+}
+
+/// `text` as a double-quoted JavaScript string literal.
+fn string_literal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            ch if (ch as u32) < 0x20 || ch == '\u{2028}' || ch == '\u{2029}' => {
+                out.push_str(&format!("\\u{:04x}", ch as u32));
+            }
+            ch => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A strict JSON validator (RFC 8259), so an invalid JSON module fails to load at build time.
+mod json {
+    /// Whether `text` is one JSON value, surrounded by whitespace only.
+    pub fn valid(text: &str) -> bool {
+        let bytes = text.as_bytes();
+        let mut at = 0;
+        value(bytes, &mut at) && {
+            skip(bytes, &mut at);
+            at == bytes.len()
+        }
+    }
+
+    fn skip(bytes: &[u8], at: &mut usize) {
+        while bytes
+            .get(*at)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        {
+            *at += 1;
+        }
+    }
+
+    fn eat(bytes: &[u8], at: &mut usize, byte: u8) -> bool {
+        skip(bytes, at);
+        if bytes.get(*at) == Some(&byte) {
+            *at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn value(bytes: &[u8], at: &mut usize) -> bool {
+        skip(bytes, at);
+        match bytes.get(*at) {
+            Some(b'{') => {
+                *at += 1;
+                if eat(bytes, at, b'}') {
+                    return true;
+                }
+                loop {
+                    skip(bytes, at);
+                    if !string(bytes, at) || !eat(bytes, at, b':') || !value(bytes, at) {
+                        return false;
+                    }
+                    if eat(bytes, at, b'}') {
+                        return true;
+                    }
+                    if !eat(bytes, at, b',') {
+                        return false;
+                    }
+                }
+            }
+            Some(b'[') => {
+                *at += 1;
+                if eat(bytes, at, b']') {
+                    return true;
+                }
+                loop {
+                    if !value(bytes, at) {
+                        return false;
+                    }
+                    if eat(bytes, at, b']') {
+                        return true;
+                    }
+                    if !eat(bytes, at, b',') {
+                        return false;
+                    }
+                }
+            }
+            Some(b'"') => string(bytes, at),
+            Some(b't') => word(bytes, at, b"true"),
+            Some(b'f') => word(bytes, at, b"false"),
+            Some(b'n') => word(bytes, at, b"null"),
+            Some(b'-' | b'0'..=b'9') => number(bytes, at),
+            _ => false,
+        }
+    }
+
+    fn word(bytes: &[u8], at: &mut usize, expected: &[u8]) -> bool {
+        if bytes[*at..].starts_with(expected) {
+            *at += expected.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn digits(bytes: &[u8], at: &mut usize) -> bool {
+        let start = *at;
+        while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+            *at += 1;
+        }
+        *at > start
+    }
+
+    fn number(bytes: &[u8], at: &mut usize) -> bool {
+        if bytes.get(*at) == Some(&b'-') {
+            *at += 1;
+        }
+        match bytes.get(*at) {
+            Some(b'0') => *at += 1,
+            Some(b'1'..=b'9') => {
+                digits(bytes, at);
+            }
+            _ => return false,
+        }
+        if bytes.get(*at) == Some(&b'.') {
+            *at += 1;
+            if !digits(bytes, at) {
+                return false;
+            }
+        }
+        if matches!(bytes.get(*at), Some(b'e' | b'E')) {
+            *at += 1;
+            if matches!(bytes.get(*at), Some(b'+' | b'-')) {
+                *at += 1;
+            }
+            if !digits(bytes, at) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn string(bytes: &[u8], at: &mut usize) -> bool {
+        if bytes.get(*at) != Some(&b'"') {
+            return false;
+        }
+        *at += 1;
+        loop {
+            match bytes.get(*at) {
+                Some(b'"') => {
+                    *at += 1;
+                    return true;
+                }
+                Some(b'\\') => {
+                    *at += 1;
+                    match bytes.get(*at) {
+                        Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => *at += 1,
+                        Some(b'u') => {
+                            *at += 1;
+                            for _ in 0..4 {
+                                if !bytes.get(*at).is_some_and(u8::is_ascii_hexdigit) {
+                                    return false;
+                                }
+                                *at += 1;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                Some(byte) if *byte < 0x20 => return false,
+                Some(_) => *at += 1,
+                None => return false,
+            }
+        }
+    }
 }
 
 /// The source a module that cannot load is compiled from: an init that throws why.
@@ -850,6 +1173,17 @@ const RUNTIME: &str = r#"(function (R) {
   var awaitsAtTop = R.t;
   var asyncs = R.y;
   var deferred = [];
+  // The modules whose init is running, innermost last, and each module's cycle root: a module
+  // that reaches one still on this stack is in its cycle, and one outside the cycle that imports
+  // it waits for the whole cycle — the root's evaluation — as [[CycleRoot]] has it (D-420).
+  var stack = [];
+  var roots = [];
+  // Which asynchronously lowered bodies have run to their end (`R.done`): one that never had to
+  // wait — its dependencies had all finished — is evaluated as soon as its init returns.
+  var completed = [];
+  R.done = function (i) {
+    completed[i] = true;
+  };
   function value(m, k) {
     var g = getters[m];
     if (g !== undefined && getOwn(g, k) !== undefined) {
@@ -867,7 +1201,7 @@ const RUNTIME: &str = r#"(function (R) {
     if (s === 2 || s === 3) {
       return true;
     }
-    if (s === 1 || s === 4 || asyncs[i]) {
+    if (s === 1 || s === 4 || awaitsAtTop[i]) {
       return false;
     }
     for (var k = 0; k < seen.length; k++) {
@@ -1040,6 +1374,15 @@ const RUNTIME: &str = r#"(function (R) {
   }
   function run(i) {
     var s = st[i];
+    var root = roots[i];
+    if ((s === 2 || s === 4) && root !== undefined && root !== i) {
+      if (st[root] === 4) {
+        return promises[root];
+      }
+      if (st[root] === 3) {
+        throw errors[root];
+      }
+    }
     if (s === 1 || s === 2) {
       return undefined;
     }
@@ -1051,14 +1394,17 @@ const RUNTIME: &str = r#"(function (R) {
     }
     st[i] = 1;
     var r;
+    stack[stack.length] = i;
     try {
       var init = inits[i];
       r = init(R);
     } catch (e) {
+      stack.length = stack.length - 1;
       fail(i, e);
       throw e;
     }
-    if (r === undefined) {
+    stack.length = stack.length - 1;
+    if (r === undefined || completed[i]) {
       st[i] = 2;
       return undefined;
     }
@@ -1070,6 +1416,26 @@ const RUNTIME: &str = r#"(function (R) {
     return p;
   }
   R.run = run;
+  var bad = R.bad;
+  function unloadable(m, seen) {
+    for (var k = 0; k < seen.length; k++) {
+      if (seen[k] === m) {
+        return -1;
+      }
+    }
+    seen[seen.length] = m;
+    if (bad[m]) {
+      return m;
+    }
+    var list = eager[m];
+    for (var j = 0; j < list.length; j++) {
+      var found = unloadable(list[j], seen);
+      if (found >= 0) {
+        return found;
+      }
+    }
+    return -1;
+  }
   function gather(m, out, seen) {
     for (var k = 0; k < seen.length; k++) {
       if (seen[k] === m) {
@@ -1089,8 +1455,21 @@ const RUNTIME: &str = r#"(function (R) {
       gather(list[j], out, seen);
     }
   }
+  function joinCycle(d) {
+    var root = roots[d] === undefined ? d : roots[d];
+    var at = 0;
+    while (stack[at] !== d) {
+      at = at + 1;
+    }
+    for (var k = at + 1; k < stack.length; k++) {
+      roots[stack[k]] = root;
+    }
+  }
   function evaluate(list, pending) {
     for (var k = 0; k < list.length; k++) {
+      if (st[list[k]] === 1) {
+        joinCycle(list[k]);
+      }
       var q = run(list[k]);
       if (q !== undefined) {
         pending[pending.length] = q;
@@ -1110,7 +1489,11 @@ const RUNTIME: &str = r#"(function (R) {
     var list = deps[i];
     for (var k = 0; k < list.length; k++) {
       var d = list[k];
-      if (deferredDeps[i].indexOf(d) >= 0) {
+      var isDeferred = false;
+      for (var e = 0; e < deferredDeps[i].length; e++) {
+        isDeferred = isDeferred || deferredDeps[i][e] === d;
+      }
+      if (isDeferred) {
         deferredAsync([d], pending);
       } else {
         evaluate([d], pending);
@@ -1141,6 +1524,7 @@ const RUNTIME: &str = r#"(function (R) {
           if (key !== "type") {
             throw new SyntaxErrorConstructor("unsupported import attribute: " + key);
           }
+          name = name + "\u0000" + entries[b][1];
         }
       }
     }
@@ -1156,6 +1540,12 @@ const RUNTIME: &str = r#"(function (R) {
     await undefined;
     if (index < 0) {
       throw new TypeErrorConstructor("cannot find module '" + name + "'");
+    }
+    // A module the import reaches — deferred ones too — that could not load fails the whole
+    // import before anything is evaluated: its init throws why.
+    var failedAt = unloadable(index, []);
+    if (failedAt >= 0) {
+      run(failedAt);
     }
     if (phase === 1) {
       throw new SyntaxErrorConstructor("a source text module has no source phase");
@@ -1188,8 +1578,9 @@ impl Lowering {
         // A module whose dependency awaits lowers as an async body too (D-420): it evaluates its
         // dependencies from inside its init, and awaits them there.
         let asynchronous = graph.asynchronous();
-        for index in 0..graph.len() {
+        for (index, &asynchronous) in asynchronous.iter().enumerate() {
             let path = graph.paths[index].display().to_string();
+            graph.failed[index] = graph.problems[index].is_some();
             let thrown = graph.problems[index].take().map(|problem| {
                 let message = match &problem.error {
                     ModuleError::Parse { errors, .. } => {
@@ -1217,6 +1608,7 @@ impl Lowering {
                     return Err(ModuleError::Parse { path, errors });
                 }
                 // A lazily loaded module that does not pass its early errors rejects its `import()`.
+                graph.failed[index] = true;
                 let source = throwing_source("SyntaxError", &errors[0]);
                 graph.edges[index].clear();
                 graph.tla[index] = false;
@@ -1245,7 +1637,7 @@ impl Lowering {
             let (tla, meta) = if thrown.is_some() {
                 (false, false)
             } else {
-                (asynchronous[index], graph.meta[index])
+                (asynchronous, graph.meta[index])
             };
             if thrown.is_some() {
                 graph.edges[index].clear();
@@ -1321,15 +1713,16 @@ impl Lowering {
         let inits = self.emit(Type::Object(None), Op::CreateArray { elements: inits });
         let registry = self.registry();
         self.store_named(registry, "f", inits);
-        // Each module's eager dependencies (`d`) and deferred ones (`dd`), and which modules await at
-        // top level (`t`) or evaluate asynchronously at all (`y`) — what `import defer` reads (D-420).
+        // Each module's dependencies in request order (`d`) and which of them only `import defer`
+        // names (`dd`), and which modules await at top level (`t`) or evaluate asynchronously at all
+        // (`y`) — what `import defer` reads (D-420).
         let asynchronous = graph.asynchronous();
-        for (key, deferred) in [("d", false), ("dd", true)] {
+        for (key, only_deferred) in [("d", false), ("dd", true)] {
             let mut lists = Vec::with_capacity(graph.len());
             for (index, deps) in graph.edges.iter().enumerate() {
                 let elements: Vec<ValueId> = deps
                     .iter()
-                    .filter(|dep| graph.deferred[index].contains(dep) == deferred)
+                    .filter(|dep| !only_deferred || graph.deferred[index].contains(dep))
                     .map(|&dep| self.number(f64::from(dep)))
                     .collect();
                 lists.push(self.emit(Type::Object(None), Op::CreateArray { elements }));
@@ -1338,7 +1731,11 @@ impl Lowering {
             let registry = self.registry();
             self.store_named(registry, key, lists);
         }
-        for (key, flags) in [("t", &graph.tla), ("y", &asynchronous)] {
+        for (key, flags) in [
+            ("t", &graph.tla),
+            ("y", &asynchronous),
+            ("bad", &graph.failed),
+        ] {
             let elements: Vec<ValueId> = flags
                 .iter()
                 .map(|&flag| self.emit(Type::Bool, Op::Const(Constant::Bool(flag))))
@@ -1358,20 +1755,32 @@ impl Lowering {
             let mut row_owners = Vec::with_capacity(table.len());
             let mut row_bindings = Vec::with_capacity(table.len());
             for (name, owner, binding) in table {
-                row_names.push(self.emit(Type::String, Op::Const(super::string_constant(name, false))));
+                row_names
+                    .push(self.emit(Type::String, Op::Const(super::string_constant(name, false))));
                 row_owners.push(self.number(f64::from(*owner)));
                 row_bindings.push(match binding {
-                    TableBinding::Name(binding) => {
-                        self.emit(Type::String, Op::Const(super::string_constant(binding, false)))
-                    }
+                    TableBinding::Name(binding) => self.emit(
+                        Type::String,
+                        Op::Const(super::string_constant(binding, false)),
+                    ),
                     TableBinding::Namespace => self.emit(Type::Null, Op::Const(Constant::Null)),
                     TableBinding::Deferred => {
                         self.emit(Type::Bool, Op::Const(Constant::Bool(true)))
                     }
                 });
             }
-            names.push(self.emit(Type::Object(None), Op::CreateArray { elements: row_names }));
-            owners.push(self.emit(Type::Object(None), Op::CreateArray { elements: row_owners }));
+            names.push(self.emit(
+                Type::Object(None),
+                Op::CreateArray {
+                    elements: row_names,
+                },
+            ));
+            owners.push(self.emit(
+                Type::Object(None),
+                Op::CreateArray {
+                    elements: row_owners,
+                },
+            ));
             bindings.push(self.emit(
                 Type::Object(None),
                 Op::CreateArray {
@@ -1549,6 +1958,52 @@ impl Lowering {
         self.propagate(result)
     }
 
+    /// `R.dn(index)` (D-420): the module's deferred namespace, made once.
+    pub(super) fn deferred_namespace(&mut self, index: u32) -> ValueId {
+        let registry = self.registry();
+        let callee = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: registry,
+                key: PropertyKey::new("dn"),
+            },
+        );
+        let index = self.number(f64::from(index));
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.emit(
+            Type::Object(None),
+            Op::Call {
+                callee,
+                this_value: undefined,
+                args: vec![index],
+            },
+        )
+    }
+
+    /// `R.done(index)` (D-420), at the end of an asynchronously lowered module body: the body ran to
+    /// its end, so a body that never waited counts as evaluated as soon as its init returns.
+    pub(super) fn mark_module_done(&mut self, index: u32) {
+        let registry = self.registry();
+        let callee = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: registry,
+                key: PropertyKey::new("done"),
+            },
+        );
+        let index = self.number(f64::from(index));
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let result = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee,
+                this_value: undefined,
+                args: vec![index],
+            },
+        );
+        self.propagate(result);
+    }
+
     /// `R.deps(index)` (D-420): evaluates the module's static dependencies, from inside its init once
     /// its functions exist and its exports are readable — so a dependency that imports this module
     /// back sees them, as the specification's instantiation before evaluation allows. An async body
@@ -1617,10 +2072,7 @@ impl Lowering {
             },
         );
         let key = self.number(f64::from(index));
-        self.emit(
-            Type::Object(None),
-            Op::ComputedLoad { object: raws, key },
-        )
+        self.emit(Type::Object(None), Op::ComputedLoad { object: raws, key })
     }
 
     /// One getter per local export (D-420) — `() => local`, closed over the binding's cell — registered

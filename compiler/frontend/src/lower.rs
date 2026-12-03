@@ -500,6 +500,22 @@ fn collect_exports(statements: &[Statement<'_>]) -> Vec<LocalExport> {
                     });
                 }
             }
+            // `export default function f` / `export default class C` — the binding `f` / `C`, live,
+            // under `default` (D-420): `f = 2` in the module changes what importers of `default` see.
+            Statement::ExportDefaultDeclaration(declaration) => {
+                use oxc_ast::ast::ExportDefaultDeclarationKind as K;
+                let id = match &declaration.declaration {
+                    K::FunctionDeclaration(function) => function.id.as_ref(),
+                    K::ClassDeclaration(class) => class.id.as_ref(),
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    exports.push(LocalExport {
+                        exported: "default".to_owned(),
+                        local: id.name.to_string(),
+                    });
+                }
+            }
             _ => {}
         }
     }
@@ -507,7 +523,7 @@ fn collect_exports(statements: &[Statement<'_>]) -> Vec<LocalExport> {
 }
 
 /// The names a declaration binds — every declarator of a `var`/`let`/`const`, or a function/class name.
-fn declaration_names(declaration: &oxc_ast::ast::Declaration<'_>) -> Vec<String> {
+pub(crate) fn declaration_names(declaration: &oxc_ast::ast::Declaration<'_>) -> Vec<String> {
     use oxc_ast::ast::Declaration as D;
     let mut names = Vec::new();
     match declaration {
@@ -921,7 +937,7 @@ fn string_constant(value: &str, lone_surrogates: bool) -> Constant {
 }
 
 /// A `ModuleExportName` as a string — an identifier or a string-literal export name.
-fn module_export_name(name: &oxc_ast::ast::ModuleExportName<'_>) -> String {
+pub(crate) fn module_export_name(name: &oxc_ast::ast::ModuleExportName<'_>) -> String {
     use oxc_ast::ast::ModuleExportName as N;
     match name {
         N::IdentifierName(identifier) => identifier.name.to_string(),
@@ -1314,6 +1330,9 @@ enum ModuleImport {
     Default(u32),
     /// `import * as x from 'm'` — the module's whole exports object.
     Namespace(u32),
+    /// `import defer * as x from 'm'` — the module's deferred namespace, which evaluates it on first
+    /// use (D-420).
+    DeferredNamespace(u32),
 }
 
 /// The grammar-illegal name the module registry is bound under, so a module body and any nested
@@ -1489,10 +1508,15 @@ impl Lowering {
     /// If `name` is a binding this module imported, the value it reads now — a live load from the
     /// exporting module's exports object (D-294).
     fn module_import_read(&mut self, name: &str) -> Option<ValueId> {
+        // A parameter or local of the same name shadows the import.
+        if self.resolves(name) {
+            return None;
+        }
         let import = self.module_imports.get(name).cloned()?;
         let loads = !matches!(import, ModuleImport::Namespace(_));
         let value = match import {
             ModuleImport::Namespace(index) => self.module_slot(index),
+            ModuleImport::DeferredNamespace(index) => self.deferred_namespace(index),
             ModuleImport::Default(index) => {
                 let exports = self.module_slot(index);
                 self.emit(
@@ -1683,6 +1707,9 @@ impl Lowering {
             |lowering| {
                 lowering.instantiate_module(program, index, exports, true);
                 lowering.module_statements(&program.body);
+                if !lowering.scope().terminated {
+                    lowering.mark_module_done(index);
+                }
             },
         );
         let fidx = self.functions.len();
@@ -1848,15 +1875,26 @@ impl Lowering {
                     }
                     _ => {}
                 },
-                Statement::ExportDefaultDeclaration(export) => {
-                    if let K::FunctionDeclaration(function) = &export.declaration {
+                Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                    K::FunctionDeclaration(function) => {
                         let name = function
                             .id
                             .as_ref()
                             .map_or_else(|| "default".to_owned(), |id| id.name.to_string());
                         functions.push((name, function, true));
                     }
-                }
+                    K::ClassDeclaration(class) => {
+                        if let Some(id) = &class.id {
+                            let name = id.name.to_string();
+                            let slot = self.declare(&name);
+                            if self.shared.contains(&name) {
+                                self.make_cell(slot);
+                            }
+                            self.enter_tdz(&name);
+                        }
+                    }
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -1876,7 +1914,8 @@ impl Lowering {
                 let slot = self.declare(&name);
                 self.write(slot, closure);
             }
-            if default {
+            // A named one is read through its binding's getter (`collect_exports`).
+            if default && function.id.is_none() {
                 self.store_export("default", closure);
             }
         }
@@ -1910,13 +1949,18 @@ impl Lowering {
         let value = match &declaration.declaration {
             // Made, bound and exported by `hoist_module` before any statement (D-420).
             K::FunctionDeclaration(_) => return,
-            K::ClassDeclaration(class) => {
-                let name = class
-                    .id
-                    .as_ref()
-                    .map_or_else(|| "default".to_owned(), |id| id.name.to_string());
-                self.class(class, &name, None, true)
-            }
+            // `export default class C` binds `C` in the module, hoisted into its dead zone by
+            // `hoist_module` (D-420); an anonymous one is named `default`.
+            K::ClassDeclaration(class) => match &class.id {
+                Some(id) => {
+                    let name = id.name.to_string();
+                    let reuse = self.scope().slots.get(&name).copied();
+                    let value = self.class(class, &name, reuse, false);
+                    self.leave_tdz(&name);
+                    value
+                }
+                None => self.class(class, "default", None, true),
+            },
             // `export default <anonymous function or class>` is named `default` (D-411).
             other => match other.as_expression() {
                 Some(expression) => self.named_value(expression, "default"),
@@ -1934,7 +1978,11 @@ impl Lowering {
         specifiers: &HashMap<String, u32>,
     ) {
         use oxc_ast::ast::ImportDeclarationSpecifier as S;
-        let Some(&from) = specifiers.get(declaration.source.value.as_str()) else {
+        let key = dynamic::request_key(
+            &declaration.source.value,
+            dynamic::with_type(declaration.with_clause.as_deref()),
+        );
+        let Some(&from) = specifiers.get(&key) else {
             return;
         };
         let Some(specs) = &declaration.specifiers else {
@@ -1957,7 +2005,11 @@ impl Lowering {
                 S::ImportNamespaceSpecifier(specifier) => {
                     self.module_imports.insert(
                         specifier.local.name.to_string(),
-                        ModuleImport::Namespace(from),
+                        if declaration.phase == Some(oxc_ast::ast::ImportPhase::Defer) {
+                            ModuleImport::DeferredNamespace(from)
+                        } else {
+                            ModuleImport::Namespace(from)
+                        },
                     );
                 }
             }
@@ -3205,6 +3257,8 @@ impl Lowering {
     fn for_in_statement(&mut self, statement: &oxc_ast::ast::ForInStatement<'_>) {
         let subject = self.expression(&statement.right);
         let names = self.emit(Type::Object(None), Op::Enumerate { object: subject });
+        // A proxy's trap may throw while the names are gathered (D-420).
+        let names = self.propagate(names);
         let saved = self.enter_lexical(loop_head_names(&statement.left));
         self.indexed_loop(names, &statement.left, &statement.body);
         self.leave_lexical(saved);
@@ -5563,6 +5617,11 @@ impl Lowering {
             .any(|scope| scope.slots.contains_key("arguments"))
     }
 
+    /// Whether `name` here is a module import — not shadowed by a nearer binding (D-420).
+    fn imported(&self, name: &str) -> bool {
+        self.module_imports.contains_key(name) && !self.resolves(name)
+    }
+
     fn resolves(&self, name: &str) -> bool {
         self.scopes
             .iter()
@@ -6174,6 +6233,19 @@ impl Lowering {
     /// immutable, a `TypeError` is thrown here where the specification's `SetMutableBinding` would
     /// throw, or — for a sloppy write to a function expression's own name — nothing happens.
     fn assignment_refused(&mut self, name: &str) -> bool {
+        // An imported binding is immutable: assigning it is a `TypeError` (D-420).
+        if self.imported(name) {
+            let text = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+            let thrown = self.emit(
+                Type::Unknown,
+                Op::Unary {
+                    op: UnaryOp::ThrowConstAssign,
+                    operand: text,
+                },
+            );
+            self.propagate(thrown);
+            return true;
+        }
         // An assignment in the dead zone is a `ReferenceError` too (D-409).
         if let Some(owner) = self.binding_owner(name)
             && self.tdz.get(&owner) == Some(&false)
@@ -7586,7 +7658,7 @@ impl Lowering {
                             me.propagate(value)
                         },
                         |me| {
-                            if me.resolves(name) {
+                            if me.resolves(name) || me.imported(name) {
                                 me.identifier_value(name)
                             } else {
                                 me.emit(
@@ -7608,6 +7680,7 @@ impl Lowering {
                 }
                 if let Expression::Identifier(identifier) = &unary.argument
                     && !self.resolves(identifier.name.as_str())
+                    && !self.imported(identifier.name.as_str())
                 {
                     let name = PropertyKey::new(identifier.name.as_str());
                     let value = self.emit(Type::Unknown, Op::GlobalLoadOptional { name });
@@ -12190,7 +12263,7 @@ fn expression_kind(expression: &Expression<'_>) -> &'static str {
 /// *function*, so one inside an `if` belongs to the function around it — and one inside a nested
 /// function belongs to that function, not this one. Walking into a function body would hoist its
 /// locals into the wrong scope, which is worse than not hoisting at all.
-fn collect_var_names(statements: &[Statement<'_>], into: &mut Vec<String>) {
+pub(crate) fn collect_var_names(statements: &[Statement<'_>], into: &mut Vec<String>) {
     for statement in statements {
         collect_var_names_of(statement, into);
     }

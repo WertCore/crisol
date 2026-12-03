@@ -10872,3 +10872,51 @@ Remaining, and why: the derived-constructor `this` dead zone (`this`/return befo
 `super` otherwise resolves through a fixed ` superproto`, not `[[HomeObject]]`, so object-literal methods see the
 wrong base, `class extends null` statics see `null`, and `super.x = v` is refused
 (`super-access-from-arrow-func-on-field`); decorators and `accessor` (not implemented; `grammar-field-accessor`).
+
+## D-420
+
+**ES modules are instantiated before they evaluate: live bindings through namespace proxies, `ResolveExport` at build
+time, each init evaluating its own dependencies; JSON/text modules and `import defer`.**
+
+Status: Accepted
+
+Every module program now builds through the D-411 driver (the separate snapshot driver of D-294 is gone). Each
+module's registry slot holds its **namespace**, a `Proxy` over a non-extensible null-prototype target (names sorted
+by UTF-16 code units, `@@toStringTag` `"Module"`); a property read goes through the namespace table — for each export
+the module that owns the binding and its name there, found by the specification's `ResolveExport` run over the graph
+at build time (indirect re-exports, `export *` with `default` excluded, cycles, ambiguity). A name that resolves
+ambiguous or nowhere is left off the namespace; an import or indirect export of one is a link `SyntaxError`, a build
+failure for a module the entry needs and a rejection for one only `import()` reaches. A local export is read through a
+getter closed over the binding's cell (`() => x`), so bindings are **live** and one in its dead zone throws a
+`ReferenceError` — through `typeof`, `for-in` (a proxy trap's throw now propagates out of `crisol_enumerate`) and
+the namespace's `[[GetOwnProperty]]` alike. `export default function f`/`class C` export the binding `f`/`C` live.
+
+Instantiation precedes evaluation: an init first hoists (exported `var` to `undefined`, `let`/`const`/`class` into
+their dead zone, every function — exported and default ones included — made before any statement), registers its
+getters, and only then evaluates its dependencies (`R.deps`), in source order of their first eager request; so a
+dependency that imports it back sees its functions and finds its other bindings uninitialised. A module whose
+dependency awaits lowers as an async body and awaits only a dependency still pending; one that never had to wait marks
+itself done (`R.done`) and counts as evaluated synchronously. A module that reaches one still on the evaluation stack
+joins that module's cycle (`[[CycleRoot]]`): importing a cycle member waits for, or rethrows the error of, the root.
+
+`await v` is `PromiseResolve(%Promise%, v)`, so a thenable is adopted (its `then` called in a job); a primitive keeps
+the direct path. Import bindings are immutable — assigning one is a `TypeError` — and a parameter or local of the same
+name shadows the import.
+
+Requests are keyed by specifier **and** `type` attribute: `with { type: 'json' }` compiles the file (checked to be
+JSON at build time; invalid is a load `SyntaxError`) as `export default JSON.parse("…")`, `type: 'text'` as
+`export default "…"`; another type fails to load. An `import()` whose options are literal names its type the same way;
+one with options the build cannot read also compiles a `.json` specifier as JSON. `import defer * as ns` binds the
+deferred namespace (`@@toStringTag` `"Deferred Module"`, `then` hidden), which evaluates the module synchronously on
+first property use — a `TypeError` while it, or an asynchronous dependency, is still evaluating — and the importer
+first evaluates the deferred module's asynchronous transitive dependencies. Early errors added: an `import`/`export`
+not at a module's top level; `export { x }` of a name the module does not declare.
+
+The test262 runner writes a module case under its own file name into a private directory beside copies of the
+siblings it names (transitively), so a fixture that imports the case back reaches the harnessed entry, and nothing is
+written into the checkout.
+
+Not done: `import source` (source phase — no source-phase module records), `type: 'bytes'` (needs immutable
+`ArrayBuffer`), `import()` inside `eval` code (the run-time compiler has no module table), a fixture that imports
+*another* test file (it runs without the harness, which a module case's entry carries), `await` inside a destructuring
+default (a general suspension gap, not a module one), and `super` property access (refused elsewhere).

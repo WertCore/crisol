@@ -88,6 +88,63 @@ fn nested_module_declaration(program: &Program<'_>) -> Option<String> {
     })
 }
 
+/// An `export { x }` (no `from`) of a name the module does not declare at its top level — neither a
+/// `var` anywhere in its body, nor a top-level lexical declaration, function, class or import — is
+/// a `SyntaxError` (§16.2.1.1, D-420): `export { Number }` cannot reach the global.
+fn unresolvable_local_export(program: &Program<'_>) -> Option<String> {
+    use oxc_ast::ast::{ExportDefaultDeclarationKind as K, ImportDeclarationSpecifier as S};
+    let mut declared = Vec::new();
+    crate::lower::collect_var_names(&program.body, &mut declared);
+    for statement in &program.body {
+        match statement {
+            Statement::FunctionDeclaration(function) => {
+                declared.extend(function.id.as_ref().map(|id| id.name.to_string()));
+            }
+            Statement::ClassDeclaration(class) => {
+                declared.extend(class.id.as_ref().map(|id| id.name.to_string()));
+            }
+            Statement::VariableDeclaration(declaration) => {
+                for declarator in &declaration.declarations {
+                    crate::lower::collect_binding_names(&declarator.id, &mut declared);
+                }
+            }
+            Statement::ExportDeclaration(export) => {
+                declared.extend(crate::lower::declaration_names(&export.declaration));
+            }
+            Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                K::FunctionDeclaration(function) => {
+                    declared.extend(function.id.as_ref().map(|id| id.name.to_string()));
+                }
+                K::ClassDeclaration(class) => {
+                    declared.extend(class.id.as_ref().map(|id| id.name.to_string()));
+                }
+                _ => {}
+            },
+            Statement::ImportDeclaration(import) => {
+                for specifier in import.specifiers.iter().flatten() {
+                    let local = match specifier {
+                        S::ImportSpecifier(specifier) => &specifier.local,
+                        S::ImportDefaultSpecifier(specifier) => &specifier.local,
+                        S::ImportNamespaceSpecifier(specifier) => &specifier.local,
+                    };
+                    declared.push(local.name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    program.body.iter().find_map(|statement| {
+        let Statement::ExportNamedDeclaration(export) = statement else {
+            return None;
+        };
+        export.specifiers.iter().find_map(|specifier| {
+            let local = crate::lower::module_export_name(&specifier.local);
+            (!declared.contains(&local))
+                .then(|| format!("export '{local}' is not defined in the module"))
+        })
+    })
+}
+
 /// The early errors in `program`, as messages; empty when it has none.
 #[must_use]
 pub fn early_errors(program: &Program<'_>, unit: Unit) -> Vec<String> {
@@ -136,6 +193,9 @@ pub fn early_errors_in_classes(
     };
     if unit == Unit::Module {
         if let Some(error) = nested_module_declaration(program) {
+            checker.errors.push(error);
+        }
+        if let Some(error) = unresolvable_local_export(program) {
             checker.errors.push(error);
         }
         checker.declare_module_top_level(&program.body);
