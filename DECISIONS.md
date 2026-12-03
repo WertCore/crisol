@@ -10812,6 +10812,15 @@ start, none per element.
 its caller's permissions (`EvalPermits`): `super()` only in a derived constructor's own body, and neither `super()`
 nor `arguments` in a field initialiser.
 
+*Private names scale.* D-417 gave each private name its own hidden binding, made by its own call and captured by
+every function using it, so a class with ~6,000 private fields (test262's `start-unicode-*-class` cases) took
+minutes to compile and failed to link on Linux. A class evaluation now makes all its private names — one per field,
+plus the brands — in one call, `crisol_private_names(count)` (`UnaryOp::PrivateNames`), into an engine array held in
+one hidden binding (` private-names@<n>`, spelled without `#` so no private member's cell name — ` #x@<n>` — can
+collide with it). A use reads that binding and indexes it (`ComputedLoad` with a constant index): one capture per
+class rather than one per name, at the price of one element load per private access. Private method and accessor
+cells are still one binding each.
+
 Remaining, and why: the derived-constructor `this` dead zone (`this`/return before `super()`, a second `super()` —
 `this` is still allocated up front, D-243); `super` resolves through a fixed ` superproto`, not `[[HomeObject]]`, so
 static elements and object-literal methods see the wrong base and `super.x = v` is refused; `new.target` in a field
