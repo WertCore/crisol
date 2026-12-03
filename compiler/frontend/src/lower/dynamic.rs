@@ -14,7 +14,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crisol_ir::{Constant, FunctionId, Op, Terminator, Type, ValueId};
+use crisol_ir::{CompareOp, Constant, FunctionId, Op, Terminator, Type, ValueId};
 use crisol_value::PropertyKey;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{Expression, Program};
@@ -26,11 +26,27 @@ use super::{Lowered, Lowering, MODULE_REGISTRY, ModuleError, ParseFailed};
 /// The hidden slot a module that reads `import.meta` keeps its object in.
 pub(super) const IMPORT_META: &str = " import.meta";
 
+/// The binding name `ResolveExport` answers for an export that is a module's deferred namespace — a
+/// string no source binding is called.
+const DEFERRED_NAMESPACE: &str = "\u{0}defer";
+
+/// What one export on a namespace reads (D-420).
+pub(super) enum TableBinding {
+    /// The owning module's binding of this name.
+    Name(String),
+    /// The owning module's namespace (`export * as ns`, `export { ns }` of an `import * as ns`).
+    Namespace,
+    /// The owning module's deferred namespace (`export { ns }` of an `import defer * as ns`).
+    Deferred,
+}
+
 /// What one unit (module or script) asks of the module system, read off its AST.
 #[derive(Default)]
 pub(super) struct Scan {
-    /// The specifiers its `import`/`export … from` declarations name, in the parser's order.
+    /// The specifiers its `import`/`export … from` declarations name, in source order.
     pub statics: Vec<String>,
+    /// Those of [`Scan::statics`] only `import defer` names (D-420): linked, not evaluated with it.
+    pub deferred: Vec<String>,
     /// String-literal `import()` specifiers, then — when some `import()` is computed — the hints
     /// spelled `import('…')` in its comments.
     pub dynamics: Vec<String>,
@@ -175,6 +191,8 @@ pub(super) struct Links {
     locals: Vec<String>,
     /// `export * as ns from 'm'` and `export { ns }` of an `import * as ns`: export name, specifier.
     namespaces: Vec<(String, String)>,
+    /// `export { ns }` of an `import defer * as ns`: export name, specifier (D-420).
+    deferred_namespaces: Vec<(String, String)>,
     /// `export { x as y } from 'm'` and `export { y }` of an imported `x`: export name, specifier,
     /// imported name.
     indirect: Vec<(String, String, String)>,
@@ -190,6 +208,7 @@ fn scan_links(program: &Program<'_>) -> Links {
     let mut links = Links::default();
     // Local name → where an import binds it from: (specifier, Some(imported name) | None for `* as`).
     let mut imported: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut deferred = std::collections::HashSet::new();
     for statement in &program.body {
         if let Statement::ImportDeclaration(import) = statement {
             let from = import.source.value.to_string();
@@ -208,6 +227,9 @@ fn scan_links(program: &Program<'_>) -> Links {
                 };
                 if let Some(name) = &name {
                     links.imports.push((from.clone(), name.clone()));
+                }
+                if import.phase == Some(oxc_ast::ast::ImportPhase::Defer) {
+                    deferred.insert(local.clone());
                 }
                 imported.insert(local, (from.clone(), name));
             }
@@ -228,6 +250,9 @@ fn scan_links(program: &Program<'_>) -> Links {
                     match imported.get(&local) {
                         Some((from, Some(name))) => {
                             links.indirect.push((exported, from.clone(), name.clone()));
+                        }
+                        Some((from, None)) if deferred.contains(&local) => {
+                            links.deferred_namespaces.push((exported, from.clone()));
                         }
                         Some((from, None)) => links.namespaces.push((exported, from.clone())),
                         None => links.locals.push(exported),
@@ -279,12 +304,49 @@ fn scan_module(source: &str) -> Result<(Scan, Links), Vec<String>> {
         return Err(parsed.diagnostics.iter().map(ToString::to_string).collect());
     }
     let mut scan = scan_program(&parsed.program, source);
-    scan.statics = parsed
+    // In source order — the order the specification evaluates a module's dependencies in. The
+    // record is a hash map, so each specifier is placed by its first request (D-420).
+    let mut requested: Vec<(u32, String)> = parsed
         .module_record
         .requested_modules
-        .keys()
-        .map(ToString::to_string)
+        .iter()
+        .map(|(specifier, requests)| {
+            let first = requests
+                .iter()
+                .map(|request| request.statement_span.start)
+                .min()
+                .unwrap_or(u32::MAX);
+            (first, specifier.to_string())
+        })
         .collect();
+    requested.sort();
+    scan.statics = requested
+        .into_iter()
+        .map(|(_, specifier)| specifier)
+        .collect();
+    // A specifier every request of which is `import defer` is a deferred dependency.
+    let mut eager = std::collections::HashSet::new();
+    let mut deferred = Vec::new();
+    for statement in &parsed.program.body {
+        use oxc_ast::ast::Statement;
+        let (specifier, defer) = match statement {
+            Statement::ImportDeclaration(import) => (
+                import.source.value.as_str(),
+                import.phase == Some(oxc_ast::ast::ImportPhase::Defer),
+            ),
+            Statement::ExportFromDeclaration(export) => (export.source.value.as_str(), false),
+            Statement::ExportAllDeclaration(export) => (export.source.value.as_str(), false),
+            _ => continue,
+        };
+        if defer {
+            deferred.push(specifier.to_owned());
+        } else {
+            eager.insert(specifier.to_owned());
+        }
+    }
+    deferred.retain(|specifier| !eager.contains(specifier));
+    deferred.dedup();
+    scan.deferred = deferred;
     let links = scan_links(&parsed.program);
     Ok((scan, links))
 }
@@ -322,6 +384,8 @@ pub(super) struct Graph {
     pub statics: Vec<HashMap<String, u32>>,
     /// Each module's static dependencies, deduplicated, in specifier order.
     pub edges: Vec<Vec<u32>>,
+    /// Those of [`Graph::edges`] only `import defer` names (D-420): not evaluated before the module.
+    pub deferred: Vec<Vec<u32>>,
     /// For a unit that calls `import()`: every specifier string it can resolve, and to what.
     pub known: Vec<Vec<(String, u32)>>,
     pub imports: Vec<bool>,
@@ -342,6 +406,7 @@ impl Graph {
             sources: Vec::new(),
             statics: Vec::new(),
             edges: Vec::new(),
+            deferred: Vec::new(),
             known: Vec::new(),
             imports: Vec::new(),
             tla: Vec::new(),
@@ -357,12 +422,6 @@ impl Graph {
         self.paths.len()
     }
 
-    /// Whether the program needs the dynamic driver: some unit calls `import()` or awaits at top
-    /// level. `script_imports` is the entry script's own `import()`.
-    pub fn dynamic(&self, script_imports: bool) -> bool {
-        script_imports || self.imports.iter().chain(&self.tla).any(|flag| *flag)
-    }
-
     fn add(&mut self, path: PathBuf) -> u32 {
         if let Some(&index) = self.index_of.get(&path) {
             return index;
@@ -373,6 +432,7 @@ impl Graph {
         self.sources.push(String::new());
         self.statics.push(HashMap::new());
         self.edges.push(Vec::new());
+        self.deferred.push(Vec::new());
         self.known.push(Vec::new());
         self.imports.push(false);
         self.tla.push(false);
@@ -482,6 +542,18 @@ impl Graph {
                 .collect();
             self.known[index] = self.known_table(&directory, statics, &scan.dynamics);
         }
+        // A module some other specifier imports eagerly is not deferred.
+        let mut deferred: Vec<u32> = scan
+            .deferred
+            .iter()
+            .filter_map(|specifier| map.get(specifier).copied())
+            .collect();
+        deferred.retain(|target| {
+            !map.iter()
+                .any(|(specifier, other)| other == target && !scan.deferred.contains(specifier))
+        });
+        deferred.dedup();
+        self.deferred[index] = deferred;
         self.sources[index] = source;
         self.statics[index] = map;
         self.edges[index] = deps;
@@ -522,6 +594,16 @@ impl Graph {
         {
             return match statics.get(from) {
                 Some(&target) => Resolution::Binding(target, "*".to_owned()),
+                None => Resolution::Binding(module, name.to_owned()),
+            };
+        }
+        if let Some((_, from)) = links
+            .deferred_namespaces
+            .iter()
+            .find(|(exported, _)| exported == name)
+        {
+            return match statics.get(from) {
+                Some(&target) => Resolution::Binding(target, DEFERRED_NAMESPACE.to_owned()),
                 None => Resolution::Binding(module, name.to_owned()),
             };
         }
@@ -610,6 +692,7 @@ impl Graph {
             .iter()
             .chain(links.indirect.iter().map(|(exported, _, _)| exported))
             .chain(links.namespaces.iter().map(|(exported, _)| exported))
+            .chain(links.deferred_namespaces.iter().map(|(exported, _)| exported))
             .cloned()
             .collect();
         for from in &links.stars {
@@ -629,7 +712,7 @@ impl Graph {
     /// module that owns the binding and the binding's export name there — `None` when the export is
     /// that module's namespace (`export * as ns`). A name `ResolveExport` finds ambiguous or
     /// unresolvable is not on the namespace, as the specification leaves it off.
-    pub fn namespace_tables(&self) -> Vec<Vec<(String, u32, Option<String>)>> {
+    pub fn namespace_tables(&self) -> Vec<Vec<(String, u32, TableBinding)>> {
         (0..self.len())
             .map(|index| {
                 let module = u32::try_from(index).unwrap_or(u32::MAX);
@@ -640,18 +723,39 @@ impl Graph {
                     .into_iter()
                     .filter_map(|name| match self.resolve_export(module, &name, &mut Vec::new()) {
                         Resolution::Binding(owner, binding) => {
-                            let namespace = binding == "*"
-                                && !self.links[owner as usize]
-                                    .locals
-                                    .iter()
-                                    .any(|local| local == "*");
-                            Some((name, owner, (!namespace).then_some(binding)))
+                            let local = self.links[owner as usize]
+                                .locals
+                                .iter()
+                                .any(|local| *local == binding);
+                            let binding = match binding.as_str() {
+                                "*" if !local => TableBinding::Namespace,
+                                DEFERRED_NAMESPACE if !local => TableBinding::Deferred,
+                                _ => TableBinding::Name(binding),
+                            };
+                            Some((name, owner, binding))
                         }
                         Resolution::Unresolvable | Resolution::Ambiguous => None,
                     })
                     .collect()
             })
             .collect()
+    }
+
+    /// Which modules evaluate asynchronously (D-420): one that awaits at top level, and one with a
+    /// static dependency that does, since its body runs only once that dependency has settled.
+    fn asynchronous(&self) -> Vec<bool> {
+        let mut flags = self.tla.clone();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (index, edges) in self.edges.iter().enumerate() {
+                if !flags[index] && edges.iter().any(|&dep| flags[dep as usize]) {
+                    flags[index] = true;
+                    changed = true;
+                }
+            }
+        }
+        flags
     }
 
     /// Marks every module the entry (module 0) reaches by static edges.
@@ -726,7 +830,6 @@ const RUNTIME: &str = r#"(function (R) {
   var promises = R.p;
   var deps = R.d;
   var inits = R.f;
-  var awaits = R.a;
   var defineProperty = Object.defineProperty;
   var getOwn = Object.getOwnPropertyDescriptor;
   var create = Object.create;
@@ -742,7 +845,11 @@ const RUNTIME: &str = r#"(function (R) {
   var bindings = R.b;
   var getters = R.g;
   var raws = R.r;
-  var maps = [];
+  var eager = R.d;
+  var deferredDeps = R.dd;
+  var awaitsAtTop = R.t;
+  var asyncs = R.y;
+  var deferred = [];
   function value(m, k) {
     var g = getters[m];
     if (g !== undefined && getOwn(g, k) !== undefined) {
@@ -755,64 +862,116 @@ const RUNTIME: &str = r#"(function (R) {
     }
     throw new ReferenceErrorConstructor("the binding '" + k + "' is not initialized");
   }
-  function exported(i, k) {
-    return typeof k === "string" && getOwn(maps[i], k) !== undefined;
-  }
-  function lookup(i, k) {
-    var j = maps[i][k];
-    var b = bindings[i][j];
-    if (b === null) {
-      return R[owners[i][j]];
+  function ready(i, seen) {
+    var s = st[i];
+    if (s === 2 || s === 3) {
+      return true;
     }
-    return value(owners[i][j], b);
+    if (s === 1 || s === 4 || asyncs[i]) {
+      return false;
+    }
+    for (var k = 0; k < seen.length; k++) {
+      if (seen[k] === i) {
+        return true;
+      }
+    }
+    seen[seen.length] = i;
+    var list = eager[i];
+    for (var j = 0; j < list.length; j++) {
+      if (!ready(list[j], seen)) {
+        return false;
+      }
+    }
+    return true;
   }
-  function namespace(i) {
+  function evaluateSync(i) {
+    var s = st[i];
+    if (s === 2) {
+      return;
+    }
+    if (s === 3) {
+      throw errors[i];
+    }
+    if (!ready(i, [])) {
+      throw new TypeErrorConstructor("a deferred module cannot be evaluated synchronously now");
+    }
+    run(i);
+  }
+  function namespace(i, lazy) {
     var target = create(null);
     var map = create(null);
     var list = names[i];
     var keys = [];
+    var n = 0;
     for (var j = 0; j < list.length; j++) {
+      if (lazy && list[j] === "then") {
+        continue;
+      }
       map[list[j]] = j;
-      keys[j] = list[j];
+      keys[n] = list[j];
+      n = n + 1;
       defineProperty(target, list[j], { value: undefined, writable: true, enumerable: true, configurable: false });
     }
-    keys[list.length] = toStringTag;
-    defineProperty(target, toStringTag, { value: "Module" });
+    keys[n] = toStringTag;
+    defineProperty(target, toStringTag, { value: lazy ? "Deferred Module" : "Module" });
     preventExtensions(target);
-    maps[i] = map;
+    function symbolLike(k) {
+      if (typeof k !== "string") {
+        return true;
+      }
+      return lazy && k === "then";
+    }
+    function exported(k) {
+      if (lazy) {
+        evaluateSync(i);
+      }
+      return getOwn(map, k) !== undefined;
+    }
+    function lookup(k) {
+      var j = map[k];
+      var b = bindings[i][j];
+      var o = owners[i][j];
+      if (b === null) {
+        return R[o];
+      }
+      if (b === true) {
+        return deferredNamespace(o);
+      }
+      return value(o, b);
+    }
     return new ProxyConstructor(target, {
       get: function (t, k) {
-        if (typeof k !== "string") {
+        if (symbolLike(k)) {
           return t[k];
         }
-        return exported(i, k) ? lookup(i, k) : undefined;
+        return exported(k) ? lookup(k) : undefined;
       },
       set: function () {
         return false;
       },
       has: function (t, k) {
-        if (typeof k !== "string") {
+        if (symbolLike(k)) {
           return k in t;
         }
-        return exported(i, k);
+        return exported(k);
       },
       getOwnPropertyDescriptor: function (t, k) {
-        if (typeof k !== "string") {
+        if (symbolLike(k)) {
           return getOwn(t, k);
         }
-        if (!exported(i, k)) {
+        if (!exported(k)) {
           return undefined;
         }
-        return { value: lookup(i, k), writable: true, enumerable: true, configurable: false };
+        return { value: lookup(k), writable: true, enumerable: true, configurable: false };
       },
       defineProperty: function (t, k, d) {
-        if (typeof k !== "string") {
+        if (symbolLike(k)) {
           return reflectDefine(t, k, d);
         }
-        if (!exported(i, k)) {
+        if (!exported(k)) {
           return false;
         }
-        var current = lookup(i, k);
+        var current = lookup(k);
         if (getOwn(d, "configurable") !== undefined && d.configurable) {
           return false;
         }
@@ -831,12 +990,15 @@ const RUNTIME: &str = r#"(function (R) {
         return true;
       },
       deleteProperty: function (t, k) {
-        if (typeof k !== "string") {
+        if (symbolLike(k)) {
           return reflectDelete(t, k);
         }
-        return !exported(i, k);
+        return !exported(k);
       },
       ownKeys: function () {
+        if (lazy) {
+          evaluateSync(i);
+        }
         var copy = [];
         for (var j = 0; j < keys.length; j++) {
           copy[j] = keys[j];
@@ -845,21 +1007,31 @@ const RUNTIME: &str = r#"(function (R) {
       }
     });
   }
+  function deferredNamespace(i) {
+    var ns = deferred[i];
+    if (ns === undefined) {
+      ns = namespace(i, true);
+      deferred[i] = ns;
+    }
+    return ns;
+  }
+  R.dn = deferredNamespace;
   for (var m = 0; m < inits.length; m++) {
     raws[m] = R[m];
-    R[m] = namespace(m);
+    R[m] = namespace(m, false);
   }
   function fail(i, e) {
     st[i] = 3;
     errors[i] = e;
   }
-  async function finish(i, pending, n) {
+  async function all(pending, n) {
+    for (var k = 0; k < n; k++) {
+      await pending[k];
+    }
+  }
+  async function finish(i, p) {
     try {
-      for (var k = 0; k < n; k++) {
-        await pending[k];
-      }
-      var init = inits[i];
-      await init(R);
+      await p;
     } catch (e) {
       fail(i, e);
       throw e;
@@ -878,33 +1050,19 @@ const RUNTIME: &str = r#"(function (R) {
       return promises[i];
     }
     st[i] = 1;
-    var list = deps[i];
-    var pending = [];
-    var n = 0;
+    var r;
     try {
-      for (var k = 0; k < list.length; k++) {
-        var q = run(list[k]);
-        if (q !== undefined) {
-          pending[n] = q;
-          n = n + 1;
-        }
-      }
+      var init = inits[i];
+      r = init(R);
     } catch (e) {
       fail(i, e);
       throw e;
     }
-    if (n === 0 && !awaits[i]) {
-      var init = inits[i];
-      try {
-        init(R);
-      } catch (e) {
-        fail(i, e);
-        throw e;
-      }
+    if (r === undefined) {
       st[i] = 2;
       return undefined;
     }
-    var p = finish(i, pending, n);
+    var p = finish(i, r);
     if (st[i] === 1) {
       st[i] = 4;
       promises[i] = p;
@@ -912,6 +1070,54 @@ const RUNTIME: &str = r#"(function (R) {
     return p;
   }
   R.run = run;
+  function gather(m, out, seen) {
+    for (var k = 0; k < seen.length; k++) {
+      if (seen[k] === m) {
+        return;
+      }
+    }
+    seen[seen.length] = m;
+    if (st[m] !== undefined && st[m] !== 4) {
+      return;
+    }
+    if (awaitsAtTop[m] || st[m] === 4) {
+      out[out.length] = m;
+      return;
+    }
+    var list = eager[m];
+    for (var j = 0; j < list.length; j++) {
+      gather(list[j], out, seen);
+    }
+  }
+  function evaluate(list, pending) {
+    for (var k = 0; k < list.length; k++) {
+      var q = run(list[k]);
+      if (q !== undefined) {
+        pending[pending.length] = q;
+      }
+    }
+  }
+  function deferredAsync(list, pending) {
+    var out = [];
+    var seen = [];
+    for (var k = 0; k < list.length; k++) {
+      gather(list[k], out, seen);
+    }
+    evaluate(out, pending);
+  }
+  R.deps = function (i) {
+    var pending = [];
+    var list = deps[i];
+    for (var k = 0; k < list.length; k++) {
+      var d = list[k];
+      if (deferredDeps[i].indexOf(d) >= 0) {
+        deferredAsync([d], pending);
+      } else {
+        evaluate([d], pending);
+      }
+    }
+    return pending.length === 0 ? undefined : all(pending, pending.length);
+  };
   R.import = async function (from, specifier, options, phase) {
     var name = `${specifier}`;
     if (options !== undefined) {
@@ -954,6 +1160,14 @@ const RUNTIME: &str = r#"(function (R) {
     if (phase === 1) {
       throw new SyntaxErrorConstructor("a source text module has no source phase");
     }
+    if (phase === 2) {
+      var waiting = [];
+      deferredAsync([index], waiting);
+      for (var w = 0; w < waiting.length; w++) {
+        await waiting[w];
+      }
+      return deferredNamespace(index);
+    }
     var p = run(index);
     if (p !== undefined) {
       await p;
@@ -971,6 +1185,9 @@ impl Lowering {
         graph: &mut Graph,
     ) -> Result<Vec<FunctionId>, ModuleError> {
         let mut init_ids = Vec::with_capacity(graph.len());
+        // A module whose dependency awaits lowers as an async body too (D-420): it evaluates its
+        // dependencies from inside its init, and awaits them there.
+        let asynchronous = graph.asynchronous();
         for index in 0..graph.len() {
             let path = graph.paths[index].display().to_string();
             let thrown = graph.problems[index].take().map(|problem| {
@@ -1018,15 +1235,17 @@ impl Lowering {
                 continue;
             }
             self.shared = crate::escape::shared_variables(&parsed.program);
+            // Cloned, not taken: the namespace tables built after every module resolve `export *`
+            // through these maps.
             let statics = if thrown.is_some() {
                 HashMap::new()
             } else {
-                std::mem::take(&mut graph.statics[index])
+                graph.statics[index].clone()
             };
             let (tla, meta) = if thrown.is_some() {
                 (false, false)
             } else {
-                (graph.tla[index], graph.meta[index])
+                (asynchronous[index], graph.meta[index])
             };
             if thrown.is_some() {
                 graph.edges[index].clear();
@@ -1102,25 +1321,32 @@ impl Lowering {
         let inits = self.emit(Type::Object(None), Op::CreateArray { elements: inits });
         let registry = self.registry();
         self.store_named(registry, "f", inits);
-        let mut lists = Vec::with_capacity(graph.len());
-        for deps in &graph.edges {
-            let elements: Vec<ValueId> = deps
-                .iter()
-                .map(|&dep| self.number(f64::from(dep)))
-                .collect();
-            lists.push(self.emit(Type::Object(None), Op::CreateArray { elements }));
+        // Each module's eager dependencies (`d`) and deferred ones (`dd`), and which modules await at
+        // top level (`t`) or evaluate asynchronously at all (`y`) — what `import defer` reads (D-420).
+        let asynchronous = graph.asynchronous();
+        for (key, deferred) in [("d", false), ("dd", true)] {
+            let mut lists = Vec::with_capacity(graph.len());
+            for (index, deps) in graph.edges.iter().enumerate() {
+                let elements: Vec<ValueId> = deps
+                    .iter()
+                    .filter(|dep| graph.deferred[index].contains(dep) == deferred)
+                    .map(|&dep| self.number(f64::from(dep)))
+                    .collect();
+                lists.push(self.emit(Type::Object(None), Op::CreateArray { elements }));
+            }
+            let lists = self.emit(Type::Object(None), Op::CreateArray { elements: lists });
+            let registry = self.registry();
+            self.store_named(registry, key, lists);
         }
-        let lists = self.emit(Type::Object(None), Op::CreateArray { elements: lists });
-        let registry = self.registry();
-        self.store_named(registry, "d", lists);
-        let flags: Vec<ValueId> = graph
-            .tla
-            .iter()
-            .map(|&tla| self.emit(Type::Bool, Op::Const(Constant::Bool(tla))))
-            .collect();
-        let flags = self.emit(Type::Object(None), Op::CreateArray { elements: flags });
-        let registry = self.registry();
-        self.store_named(registry, "a", flags);
+        for (key, flags) in [("t", &graph.tla), ("y", &asynchronous)] {
+            let elements: Vec<ValueId> = flags
+                .iter()
+                .map(|&flag| self.emit(Type::Bool, Op::Const(Constant::Bool(flag))))
+                .collect();
+            let flags = self.emit(Type::Object(None), Op::CreateArray { elements });
+            let registry = self.registry();
+            self.store_named(registry, key, flags);
+        }
         // Each namespace's export names, the module owning each binding, and its name there (`null`
         // for a nested namespace) — what the run-time half builds the namespace proxies from (D-420).
         let tables = graph.namespace_tables();
@@ -1135,10 +1361,13 @@ impl Lowering {
                 row_names.push(self.emit(Type::String, Op::Const(super::string_constant(name, false))));
                 row_owners.push(self.number(f64::from(*owner)));
                 row_bindings.push(match binding {
-                    Some(binding) => {
+                    TableBinding::Name(binding) => {
                         self.emit(Type::String, Op::Const(super::string_constant(binding, false)))
                     }
-                    None => self.emit(Type::Null, Op::Const(Constant::Null)),
+                    TableBinding::Namespace => self.emit(Type::Null, Op::Const(Constant::Null)),
+                    TableBinding::Deferred => {
+                        self.emit(Type::Bool, Op::Const(Constant::Bool(true)))
+                    }
                 });
             }
             names.push(self.emit(Type::Object(None), Op::CreateArray { elements: row_names }));
@@ -1320,12 +1549,65 @@ impl Lowering {
         self.propagate(result)
     }
 
-    /// The object a module's own exports are written into: its registry slot, or — when modules are
-    /// live (D-420), where the slot holds the namespace proxy — the hidden raw object behind it.
-    pub(super) fn export_target(&mut self, index: u32) -> ValueId {
-        if !self.live_modules {
-            return self.module_slot(index);
+    /// `R.deps(index)` (D-420): evaluates the module's static dependencies, from inside its init once
+    /// its functions exist and its exports are readable — so a dependency that imports this module
+    /// back sees them, as the specification's instantiation before evaluation allows. An async body
+    /// awaits what that answers (its dependencies' promise, or `undefined`).
+    pub(super) fn evaluate_dependencies(&mut self, index: u32, awaits: bool) {
+        let registry = self.registry();
+        let callee = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: registry,
+                key: PropertyKey::new("deps"),
+            },
+        );
+        let index = self.number(f64::from(index));
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let result = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee,
+                this_value: undefined,
+                args: vec![index],
+            },
+        );
+        let result = self.propagate(result);
+        if !awaits {
+            return;
         }
+        // Only a pending dependency is awaited: a body whose dependencies all finished runs on
+        // without giving up its turn, so it evaluates before a sibling that comes after it.
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let settled = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: result,
+                right: undefined,
+            },
+        );
+        let wait = self.new_block();
+        let after = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: settled,
+            then_block: after,
+            then_args: Vec::new(),
+            else_block: wait,
+            else_args: Vec::new(),
+        });
+        self.switch_to(wait);
+        self.yield_value(result, true);
+        self.terminate(Terminator::Jump {
+            target: after,
+            args: Vec::new(),
+        });
+        self.switch_to(after);
+    }
+
+    /// The hidden raw object a module's by-value exports are written into, `R.r[index]` (D-420) — the
+    /// registry slot itself holds the namespace proxy.
+    pub(super) fn export_target(&mut self, index: u32) -> ValueId {
         let registry = self.registry();
         let raws = self.emit(
             Type::Object(None),
@@ -1341,11 +1623,11 @@ impl Lowering {
         )
     }
 
-    /// Where a live module (D-420) would snapshot its exports: instead, one getter per local export
-    /// — `() => local`, closed over the binding itself — registered as `R.g[index]`, so the namespace
-    /// reads the binding's current value every time. Re-exports need nothing here: the namespace
-    /// table already names the module that owns each binding.
-    pub(super) fn register_live_getters(&mut self, exports: &[super::ExportEntry], index: u32) {
+    /// One getter per local export (D-420) — `() => local`, closed over the binding's cell — registered
+    /// as `R.g[index]`, so the namespace reads the binding's current value every time, and a binding
+    /// still in its dead zone throws. Re-exports need nothing here: the namespace table already names
+    /// the module that owns each binding.
+    pub(super) fn register_live_getters(&mut self, exports: &[super::LocalExport], index: u32) {
         let shape = crisol_value::Shapes::new().root();
         let getters = self.emit(Type::Object(None), Op::CreateObject { shape });
         let null = self.emit(Type::Null, Op::Const(Constant::Null));
@@ -1353,10 +1635,7 @@ impl Lowering {
             object: getters,
             prototype: null,
         });
-        for entry in exports {
-            let super::ExportEntry::Local { exported, local } = entry else {
-                continue;
-            };
+        for super::LocalExport { exported, local } in exports {
             if self.module_imports.contains_key(local) {
                 continue;
             }
@@ -1454,7 +1733,6 @@ pub fn lower_script_graph(path: &Path, source: &str) -> Result<Lowered, ParseFai
 
     let mut lowering = Lowering::new("crisol_program");
     lowering.strict = true;
-    lowering.live_modules = true;
     let init_ids = lowering
         .lower_graph_modules(&mut graph)
         .map_err(|error| ParseFailed {

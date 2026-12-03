@@ -438,9 +438,10 @@ impl std::error::Error for ModuleError {}
 /// Lowers an ES module and everything it statically imports into one program (D-294).
 ///
 /// Every module in the graph becomes an *init* function; the synthetic entry (`crisol_program`,
-/// function 0) builds a registry — one exports object per module — and calls each init in dependency
-/// order, passing the registry. Imports read from it, exports write into it. Every module lowers into
-/// one pass, so their `FunctionId`s are already sequential and nothing renumbers closures.
+/// function 0) builds a registry — one namespace per module — and the run-time half that evaluates
+/// the entry, each init evaluating its own dependencies (D-411, D-420). Imports read live bindings
+/// through the namespaces. Every module lowers into one pass, so their `FunctionId`s are already
+/// sequential and nothing renumbers closures.
 ///
 /// # Errors
 ///
@@ -454,35 +455,8 @@ pub fn lower_modules(entry: &std::path::Path) -> Result<Lowered, ModuleError> {
     let mut lowering = Lowering::new("crisol_program");
     // Module code is always strict.
     lowering.strict = true;
-    // A dynamic program's modules export through live namespaces (D-420); any other lowers as before.
-    lowering.live_modules = graph.dynamic(false);
     let init_ids = lowering.lower_graph_modules(&mut graph)?;
-    if graph.dynamic(false) {
-        lowering.build_dynamic_driver(&graph, &init_ids, None);
-    } else {
-        // Post-order over the edges from the entry: a module's dependencies come before it, which is
-        // the order they must be evaluated in. Iterative, since a deep import chain should not
-        // overflow.
-        let edges = &graph.edges;
-        let mut order = Vec::with_capacity(graph.len());
-        let mut visited = vec![false; graph.len()];
-        let mut stack = vec![(0_u32, 0_usize)];
-        visited[0] = true;
-        while let Some((module, next)) = stack.pop() {
-            let children = &edges[module as usize];
-            if next < children.len() {
-                stack.push((module, next + 1));
-                let child = children[next];
-                if !visited[child as usize] {
-                    visited[child as usize] = true;
-                    stack.push((child, 0));
-                }
-            } else {
-                order.push(module);
-            }
-        }
-        lowering.build_module_driver(&init_ids, &order);
-    }
+    lowering.build_dynamic_driver(&graph, &init_ids, None);
     lowering
         .finish_checked()
         .map_err(|failed| ModuleError::Parse {
@@ -495,34 +469,23 @@ pub fn lower_modules(entry: &std::path::Path) -> Result<Lowered, ModuleError> {
         })
 }
 
-/// One name a module exports, and where its value comes from (D-294).
-enum ExportEntry {
-    /// `export const x` / `export { x }` / `export { x as y }` — a local binding, under its export name.
-    Local { exported: String, local: String },
-    /// `export { x as y } from 'm'` — module `from`'s export `imported`, under `exported`.
-    Reexport {
-        exported: String,
-        from: u32,
-        imported: String,
-    },
-    /// `export * as ns from 'm'` — module `from`'s whole exports object, under `exported`.
-    ReexportNamespace { exported: String, from: u32 },
-    /// `export * from 'm'` — every own export of module `from` (except `default`, by spec).
-    Star { from: u32 },
+/// A local binding a module exports, under its export name (D-294) — `export const x`, `export { x }`,
+/// `export { x as y }`. Re-exports need no entry: the namespace tables name the module that owns
+/// each binding (D-420).
+struct LocalExport {
+    exported: String,
+    local: String,
 }
 
-/// Collects every name a module body exports, ahead of lowering, so each can be snapshot at the end.
-fn collect_exports(
-    statements: &[Statement<'_>],
-    specifiers: &HashMap<String, u32>,
-) -> Vec<ExportEntry> {
+/// Collects every local binding a module body exports, ahead of lowering, so each gets its getter.
+fn collect_exports(statements: &[Statement<'_>]) -> Vec<LocalExport> {
     let mut exports = Vec::new();
     for statement in statements {
         match statement {
             // `export const x = …` / `export function f …` / `export class C …`.
             Statement::ExportDeclaration(declaration) => {
                 for name in declaration_names(&declaration.declaration) {
-                    exports.push(ExportEntry::Local {
+                    exports.push(LocalExport {
                         exported: name.clone(),
                         local: name,
                     });
@@ -531,34 +494,10 @@ fn collect_exports(
             // `export { a, b as c }` — local bindings under their export names.
             Statement::ExportNamedDeclaration(declaration) => {
                 for specifier in &declaration.specifiers {
-                    exports.push(ExportEntry::Local {
+                    exports.push(LocalExport {
                         exported: module_export_name(&specifier.exported),
                         local: module_export_name(&specifier.local),
                     });
-                }
-            }
-            // `export { x as y } from 'm'` — re-export another module's binding.
-            Statement::ExportFromDeclaration(declaration) => {
-                if let Some(&from) = specifiers.get(declaration.source.value.as_str()) {
-                    for specifier in &declaration.specifiers {
-                        exports.push(ExportEntry::Reexport {
-                            exported: module_export_name(&specifier.exported),
-                            from,
-                            imported: module_export_name(&specifier.local),
-                        });
-                    }
-                }
-            }
-            // `export * from 'm'` / `export * as ns from 'm'`.
-            Statement::ExportAllDeclaration(declaration) => {
-                if let Some(&from) = specifiers.get(declaration.source.value.as_str()) {
-                    match &declaration.exported {
-                        Some(exported) => exports.push(ExportEntry::ReexportNamespace {
-                            exported: module_export_name(exported),
-                            from,
-                        }),
-                        None => exports.push(ExportEntry::Star { from }),
-                    }
                 }
             }
             _ => {}
@@ -1339,10 +1278,6 @@ struct Lowering {
     script_importer: Option<u32>,
     /// Whether the driver answers the entry module's evaluation promise (D-411).
     async_entry: bool,
-    /// Whether modules are lowered for the dynamic driver (D-420): their exports are read through
-    /// namespace proxies that call live getters, so an init writes its own exports into the hidden
-    /// raw object and registers getters instead of snapshotting.
-    live_modules: bool,
 }
 
 /// An enclosing `with` statement (D-405).
@@ -1476,7 +1411,6 @@ impl Lowering {
             with_counter: 0,
             script_importer: None,
             async_entry: false,
-            live_modules: false,
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
         // global object in a script. Binding it here means a top-level arrow captures it
@@ -1556,6 +1490,7 @@ impl Lowering {
     /// exporting module's exports object (D-294).
     fn module_import_read(&mut self, name: &str) -> Option<ValueId> {
         let import = self.module_imports.get(name).cloned()?;
+        let loads = !matches!(import, ModuleImport::Namespace(_));
         let value = match import {
             ModuleImport::Namespace(index) => self.module_slot(index),
             ModuleImport::Default(index) => {
@@ -1579,20 +1514,16 @@ impl Lowering {
                 )
             }
         };
+        // A live namespace reads through a getter, which throws for a binding still in its dead
+        // zone (D-420).
+        if loads {
+            return Some(self.propagate(value));
+        }
         Some(value)
     }
 
-    /// Reads a binding by name as an expression would — an import through the registry, otherwise a
-    /// local slot. Used to snapshot an exported local into the exports object.
-    fn read_binding(&mut self, name: &str) -> ValueId {
-        if let Some(value) = self.module_import_read(name) {
-            return value;
-        }
-        let slot = self.slot(name);
-        self.read(slot)
-    }
-
-    /// `registry[module_index].name = value` — records one export (D-294).
+    /// Records one export by value in the module's hidden raw exports object (D-294, D-420) — what
+    /// `export default` with no binding of its own writes.
     fn store_export(&mut self, name: &str, value: ValueId) {
         let index = self.module_index.expect("only while lowering a module");
         let exports = self.export_target(index);
@@ -1658,7 +1589,14 @@ impl Lowering {
                 self.register_imports(declaration, specifiers);
             }
         }
-        let exports = collect_exports(&program.body, specifiers);
+        let exports = collect_exports(&program.body);
+        // An export is read through a getter closed over the binding (D-420), so the binding is a
+        // cell the getter and the module share.
+        for entry in &exports {
+            if !self.module_imports.contains_key(&entry.local) {
+                self.shared.insert(entry.local.clone());
+            }
+        }
         if meta {
             self.make_import_meta();
         }
@@ -1679,9 +1617,8 @@ impl Lowering {
             let promise = self.propagate(promise);
             self.terminate(Terminator::Return(Some(promise)));
         } else {
-            self.hoist(&program.body);
+            self.instantiate_module(program, index, &exports, false);
             self.module_statements(&program.body);
-            self.snapshot_exports(&exports, index);
         }
         if !self.scope().terminated {
             self.terminate(Terminator::Return(None));
@@ -1709,61 +1646,33 @@ impl Lowering {
         }
     }
 
-    /// Snapshots each export into the module's exports object, after the body ran. **Deviation
-    /// (D-294): bindings are snapshot, not live** — an importer runs after this module in dependency
-    /// order so it sees the final value; only a mutation observed across modules after the fact would
-    /// differ.
-    fn snapshot_exports(&mut self, exports: &[ExportEntry], index: u32) {
-        if self.live_modules {
-            self.register_live_getters(exports, index);
-            return;
-        }
-        for entry in exports {
-            match entry {
-                ExportEntry::Local { exported, local } => {
-                    let value = self.read_binding(local);
-                    self.store_export(exported, value);
-                }
-                ExportEntry::Reexport {
-                    exported,
-                    from,
-                    imported,
-                } => {
-                    let source = self.module_slot(*from);
-                    let value = self.emit(
-                        Type::Unknown,
-                        Op::PropertyLoad {
-                            object: source,
-                            key: PropertyKey::new(imported),
-                        },
-                    );
-                    self.store_export(exported, value);
-                }
-                ExportEntry::ReexportNamespace { exported, from } => {
-                    let namespace = self.module_slot(*from);
-                    self.store_export(exported, namespace);
-                }
-                ExportEntry::Star { from } => {
-                    let own = self.module_slot(index);
-                    let source = self.module_slot(*from);
-                    self.emit_effect(Op::ObjectExtend {
-                        object: own,
-                        source,
-                    });
-                }
-            }
-        }
+    /// What a module does before its statements (D-420): hoist its declarations and make its
+    /// functions, register the getters its namespace reads its exports through, then evaluate its
+    /// dependencies — from here, so one that imports this module back already sees its functions and
+    /// finds its other bindings in their dead zone, as the specification's instantiation of the
+    /// whole graph before evaluation has it. An async body awaits a dependency still pending.
+    fn instantiate_module(
+        &mut self,
+        program: &Program<'_>,
+        index: u32,
+        exports: &[LocalExport],
+        awaits: bool,
+    ) {
+        self.hoist_module(&program.body);
+        self.register_live_getters(exports, index);
+        self.evaluate_dependencies(index, awaits);
     }
 
-    /// A module body that awaits at top level, as an async function with no parameters (D-411): the
-    /// generator-shaped body runs the module's statements and then snapshots its exports, and the
-    /// outer stub starts it and answers its promise.
+    /// A module body that evaluates asynchronously (D-411, D-420) — it awaits at top level, or a
+    /// dependency does — as an async function with no parameters: the generator-shaped body
+    /// instantiates the module and runs its statements, and the outer stub starts it and answers its
+    /// promise.
     fn lower_async_module_body(
         &mut self,
         name: &str,
         program: &Program<'_>,
         index: u32,
-        exports: &[ExportEntry],
+        exports: &[LocalExport],
     ) -> (FunctionId, Vec<String>) {
         let (body_id, body_captures) = self.lower_generator_body_with(
             &format!("{name}~async"),
@@ -1772,11 +1681,8 @@ impl Lowering {
             false,
             false,
             |lowering| {
-                lowering.hoist(&program.body);
+                lowering.instantiate_module(program, index, exports, true);
                 lowering.module_statements(&program.body);
-                if !lowering.scope().terminated {
-                    lowering.snapshot_exports(exports, index);
-                }
             },
         );
         let fidx = self.functions.len();
@@ -1851,44 +1757,14 @@ impl Lowering {
         }
     }
 
-    /// Lowers the declaration an `export` wraps — `export const x = …`, `export function f …`,
-    /// `export class C …` — exactly as the bare declaration would, so its binding exists for the
-    /// end-of-module snapshot (a function/class name is already made by `hoist`).
+    /// Lowers the declaration an `export` wraps — `export const x = …`, `export class C …` — exactly
+    /// as the bare declaration would. `export function f` has nothing left to do here: `hoist_module`
+    /// made it with the module's other functions, before any statement (D-420).
     fn module_declaration(&mut self, declaration: &oxc_ast::ast::Declaration<'_>) {
         use oxc_ast::ast::Declaration as D;
         match declaration {
             D::VariableDeclaration(variable) => self.variable_declaration(variable),
-            D::FunctionDeclaration(function) => {
-                // `export function f` is wrapped in an `ExportDeclaration`, so `hoist` — which scans for
-                // a bare `FunctionDeclaration` — never lowered it; do it here. (A forward reference to an
-                // exported function, before its line, is the one thing this misses.)
-                if let Some(id) = &function.id {
-                    let name = id.name.to_string();
-                    let (fid, captures) = if function.generator || function.r#async {
-                        self.lower_generator(
-                            &name,
-                            &function.params,
-                            function.body.as_deref(),
-                            None,
-                            function.r#async,
-                            function.r#async && function.generator,
-                            true,
-                        )
-                    } else {
-                        self.lower_function(
-                            &name,
-                            &function.params,
-                            function.body.as_deref(),
-                            None,
-                            true,
-                            &[],
-                        )
-                    };
-                    let closure = self.close_over(fid, &captures);
-                    let slot = self.declare(&name);
-                    self.write(slot, closure);
-                }
-            }
+            D::FunctionDeclaration(_) => {}
             D::ClassDeclaration(class) => {
                 let name = class
                     .id
@@ -1899,52 +1775,141 @@ impl Lowering {
                     .as_ref()
                     .and_then(|_| self.scope().slots.get(&name).copied());
                 let _ = self.class(class, &name, reuse, false);
+                self.leave_tdz(&name);
             }
             _ => self.note("exported declaration", 0),
         }
+    }
+
+    /// A function declaration's closure: lowered, then closed over what it captures.
+    fn function_declaration_value(
+        &mut self,
+        name: &str,
+        function: &oxc_ast::ast::Function<'_>,
+    ) -> ValueId {
+        let (id, captures) = if function.generator || function.r#async {
+            self.lower_generator(
+                name,
+                &function.params,
+                function.body.as_deref(),
+                None,
+                function.r#async,
+                function.r#async && function.generator,
+                true,
+            )
+        } else {
+            self.lower_function(
+                name,
+                &function.params,
+                function.body.as_deref(),
+                None,
+                true,
+                &[],
+            )
+        };
+        self.close_over(id, &captures)
+    }
+
+    /// `hoist` for a module body (D-420): the bindings an `export`ed declaration makes are hoisted like
+    /// the bare declaration's — `var` to `undefined`, `let`/`const`/`class` into their dead zone — and
+    /// every exported function, `export default function` included, is made before any statement
+    /// runs, as the specification's module environment instantiates them. A forward reference in the
+    /// module, or a module importing this one in a cycle, sees them.
+    fn hoist_module(&mut self, body: &[Statement<'_>]) {
+        use oxc_ast::ast::Declaration as D;
+        use oxc_ast::ast::ExportDefaultDeclarationKind as K;
+        let mut functions: Vec<(String, &oxc_ast::ast::Function<'_>, bool)> = Vec::new();
+        for statement in body {
+            match statement {
+                Statement::ExportDeclaration(export) => match &export.declaration {
+                    D::VariableDeclaration(variable) => {
+                        let mut names = Vec::new();
+                        for declarator in &variable.declarations {
+                            pattern_names(&declarator.id, &mut names);
+                        }
+                        for name in names {
+                            self.hoist_exported_binding(&name, variable.kind);
+                        }
+                    }
+                    D::ClassDeclaration(class) => {
+                        if let Some(id) = &class.id {
+                            let name = id.name.to_string();
+                            let slot = self.declare(&name);
+                            if self.shared.contains(&name) {
+                                self.make_cell(slot);
+                            }
+                            self.enter_tdz(&name);
+                        }
+                    }
+                    D::FunctionDeclaration(function) => {
+                        if let Some(id) = &function.id {
+                            functions.push((id.name.to_string(), function, false));
+                        }
+                    }
+                    _ => {}
+                },
+                Statement::ExportDefaultDeclaration(export) => {
+                    if let K::FunctionDeclaration(function) = &export.declaration {
+                        let name = function
+                            .id
+                            .as_ref()
+                            .map_or_else(|| "default".to_owned(), |id| id.name.to_string());
+                        functions.push((name, function, true));
+                    }
+                }
+                _ => {}
+            }
+        }
+        // Every name first, then every body, as `hoist` does.
+        for (name, function, _) in &functions {
+            if function.id.is_some() {
+                let slot = self.declare(name);
+                if self.shared.contains(name) {
+                    self.make_cell(slot);
+                }
+            }
+        }
+        self.hoist(body);
+        for (name, function, default) in functions {
+            let closure = self.function_declaration_value(&name, function);
+            if function.id.is_some() {
+                let slot = self.declare(&name);
+                self.write(slot, closure);
+            }
+            if default {
+                self.store_export("default", closure);
+            }
+        }
+    }
+
+    /// One binding of an `export var/let/const`, hoisted as `hoist` hoists the bare declaration's.
+    fn hoist_exported_binding(&mut self, name: &str, kind: oxc_ast::ast::VariableDeclarationKind) {
+        let slot = self.declare(name);
+        let shared = self.shared.contains(name);
+        if kind.is_var() {
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            self.write(slot, undefined);
+            if shared {
+                self.make_cell(slot);
+            }
+            return;
+        }
+        if shared {
+            self.make_cell(slot);
+            self.scope_mut().predeclared.insert(slot);
+        }
+        if kind == oxc_ast::ast::VariableDeclarationKind::Const {
+            self.mark_immutable(name, Immutable::Const);
+        }
+        self.enter_tdz(name);
     }
 
     /// `export default <expr | function | class>` — evaluate it and store it as the `default` export.
     fn lower_export_default(&mut self, declaration: &oxc_ast::ast::ExportDefaultDeclaration<'_>) {
         use oxc_ast::ast::ExportDefaultDeclarationKind as K;
         let value = match &declaration.declaration {
-            K::FunctionDeclaration(function) => {
-                let name = function
-                    .id
-                    .as_ref()
-                    .map_or("default", |id| id.name.as_str());
-                // `export default function f` binds `f` in the module too (D-411), before its body is
-                // lowered so the body's own references to `f` resolve to it.
-                let binding = function
-                    .id
-                    .as_ref()
-                    .map(|id| self.declare(id.name.as_str()));
-                let (id, captures) = if function.generator || function.r#async {
-                    self.lower_generator(
-                        name,
-                        &function.params,
-                        function.body.as_deref(),
-                        None,
-                        function.r#async,
-                        function.r#async && function.generator,
-                        true,
-                    )
-                } else {
-                    self.lower_function(
-                        name,
-                        &function.params,
-                        function.body.as_deref(),
-                        None,
-                        true,
-                        &[],
-                    )
-                };
-                let closure = self.close_over(id, &captures);
-                if let Some(slot) = binding {
-                    self.write(slot, closure);
-                }
-                closure
-            }
+            // Made, bound and exported by `hoist_module` before any statement (D-420).
+            K::FunctionDeclaration(_) => return,
             K::ClassDeclaration(class) => {
                 let name = class
                     .id
@@ -1997,43 +1962,6 @@ impl Lowering {
                 }
             }
         }
-    }
-
-    /// Builds the driver — function 0, `crisol_program` — from the modules' init ids and the order to
-    /// run them in (D-294): make the registry and one exports object per module, then call each init in
-    /// dependency order with the registry.
-    fn build_module_driver(&mut self, init_ids: &[FunctionId], order: &[u32]) {
-        let shape = crisol_value::Shapes::new().root();
-        let registry = self.emit(Type::Object(None), Op::CreateObject { shape });
-        let registry_slot = self.declare(MODULE_REGISTRY);
-        self.write(registry_slot, registry);
-        for index in 0..init_ids.len() {
-            let exports = self.emit(Type::Object(None), Op::CreateObject { shape });
-            let registry = self.read(registry_slot);
-            #[expect(clippy::cast_precision_loss, reason = "a module count is tiny")]
-            let key = self.emit(Type::Number, Op::Const(Constant::Number(index as f64)));
-            self.emit_effect(Op::ComputedStore {
-                object: registry,
-                key,
-                value: exports,
-                strict: false,
-            });
-        }
-        for &index in order {
-            let callee = self.close_over(init_ids[index as usize], &[]);
-            let registry = self.read(registry_slot);
-            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
-            let result = self.emit(
-                Type::Unknown,
-                Op::Call {
-                    callee,
-                    this_value: undefined,
-                    args: vec![registry],
-                },
-            );
-            self.propagate(result);
-        }
-        self.terminate(Terminator::Return(None));
     }
 
     fn scope(&self) -> &Scope {
