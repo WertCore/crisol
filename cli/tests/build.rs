@@ -16948,6 +16948,23 @@ fn private_names_are_real() {
     );
 }
 
+/// A class's private names live in one table per evaluation, in a hidden slot no private member's
+/// name can spell — `#names` included, as a field and as a method (D-423).
+#[test]
+fn private_name_table_survives_any_member_name() {
+    check(
+        "private-names-member-named-names",
+        "class A { #names = 1; #x = 2; static #s = 3; #m() { return this.#names + this.#x; } \
+           get #g() { return this.#x * 10; } \
+           sum() { return this.#m() + this.#g + A.#s; } has(o) { return #names in o; } } \
+         class B { #a = 'a'; #names() { return this.#a + '!'; } call() { return this.#names(); } \
+           static check(o) { try { o.#names(); return 'no'; } catch (e) { return e.constructor.name; } } } \
+         var a = new A(), b = new B(); \
+         return [a.sum(), a.has(a), a.has(b), b.call(), B.check(a), B.check(b)].join();",
+        "26,true,false,a!,TypeError,no",
+    );
+}
+
 /// `yield*` forwards `next`/`throw`/`return` to the inner iterator and produces its result; a
 /// nested function has its own `arguments`; parameters bound by defaults start in their dead zone;
 /// `await` adopts a thenable (D-423).
@@ -16976,9 +16993,9 @@ fn delegation_arguments_and_parameter_dead_zone() {
          async function* outer() { var v = yield* src(); log.push('v ' + v); } \
          function* sync() { yield 's1'; return 's2'; } \
          async function* fromSync() { return yield* sync(); } \
-         (async function () { var it = outer(); log.push((await it.next()).value); \
-           log.push((await it.next(7)).value); var r = await it.throw('T'); log.push(r.done); \
-           var f = fromSync(); log.push((await f.next()).value); r = await f.next(); log.push(r.value + ':' + r.done); \
+         (async function () { var it = outer(); var r = await it.next(); log.push(r.value); \
+           r = await it.next(7); log.push(r.value); r = await it.throw('T'); log.push(r.done); \
+           var f = fromSync(); r = await f.next(); log.push(r.value); r = await f.next(); log.push(r.value + ':' + r.done); \
            print(log.join()); })(); \
          return 0;",
         "p,sent 7,q,caught T,v done,true,s1,s2:true\n0",

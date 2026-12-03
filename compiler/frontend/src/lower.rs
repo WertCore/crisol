@@ -10891,7 +10891,9 @@ impl Lowering {
     ) {
         let id = self.private_counter;
         self.private_counter += 1;
-        let table = format!(" #names@{id}");
+        // No `#`: every `" #…"` hidden name is a private method or accessor cell, so a member
+        // named `#names` must not be able to spell the table's slot.
+        let table = format!(" private-names@{id}");
         let mut count = 0u32;
         let mut fresh = || {
             let key = PrivateKey {
