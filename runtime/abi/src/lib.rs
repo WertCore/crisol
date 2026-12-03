@@ -92,6 +92,8 @@ mod agents;
 mod atomics;
 mod base64;
 mod disposable;
+#[cfg(feature = "intl")]
+mod intl;
 mod typed;
 use agents::*;
 use atomics::*;
@@ -1687,6 +1689,38 @@ pub extern "C" fn crisol_enable_realms() {
         intrinsic_in_realm: intrinsic_in_realm_now,
         relink: relink_now,
     });
+}
+
+/// `Intl` (D-426), installed by [`crisol_enable_intl`].
+///
+/// **Reached only through this table**, as the realm machinery is: the natives, the ICU4X bindings
+/// behind them and their compiled data are named from nowhere else, so a program whose entry point
+/// does not call `crisol_enable_intl` leaves every byte of them to dead stripping.
+struct IntlHooks {
+    /// The `Intl` natives, addressed from [`INTL_NATIVES_BASE`] in the built-in index space.
+    natives: &'static [Native],
+    /// Which of them are constructors (`Intl.NumberFormat`, …).
+    constructors: &'static [usize],
+    /// Builds `Intl` into the realm being built, and the locale-sensitive methods onto its
+    /// prototypes.
+    install: fn(&Runtime),
+}
+
+static INTL_HOOKS: std::sync::OnceLock<IntlHooks> = std::sync::OnceLock::new();
+
+/// Where the `Intl` natives begin in the built-in index space: far past every static table, so
+/// adding a built-in anywhere else never moves them (D-426).
+const INTL_NATIVES_BASE: usize = 1 << 20;
+
+/// Installs `Intl` (D-426). Called from the entry point of a program that names `Intl` or a
+/// locale-sensitive method, before anything else; idempotent. Without the `intl` feature it does
+/// nothing and `Intl` stays absent.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_enable_intl() {
+    #[cfg(feature = "intl")]
+    {
+        let _ = INTL_HOOKS.set(intl::hooks());
+    }
 }
 
 /// The installed realm machinery, once a program has asked for it.
@@ -21659,7 +21693,17 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     DISPOSABLE_RESOURCES,
     DISPOSABLE_DISPOSED,
     DISPOSABLE_PROTOTYPE_SLOT,
+    // `Intl` (D-426): a bound `format`/`compare`'s formatter, and the bound function a formatter
+    // caches.
+    INTL_TARGET,
+    INTL_BOUND,
 ];
+
+/// The `Intl` object a bound `format`/`compare` function closes over (D-426).
+const INTL_TARGET: &str = "[[IntlTarget]]";
+/// The bound function an `Intl` formatter hands out from its `format`/`compare` getter, cached
+/// so every read answers the same function (D-426).
+const INTL_BOUND: &str = "[[IntlBound]]";
 
 /// Whether `name` is one of this engine's stand-ins for an internal slot.
 fn is_internal_property(name: &str) -> bool {
@@ -23504,6 +23548,10 @@ impl Runtime {
         self.build_symbol_keyed_methods();
         self.install_date_to_primitive();
         self.build_disposable_stacks();
+        // `Intl` (D-426), only when the program's entry point asked for it.
+        if let Some(hooks) = INTL_HOOKS.get() {
+            (hooks.install)(self);
+        }
     }
 
     /// `$262.createRealm()`: builds a fresh realm — every intrinsic and a global object of its own
@@ -30129,6 +30177,12 @@ fn closure_code(closure: u64) -> *const u8 {
             reason = "checked negative, and the count of built-ins is tiny"
         )]
         let native = (-index - 1.0) as usize;
+        if native >= INTL_NATIVES_BASE {
+            return INTL_HOOKS
+                .get()
+                .and_then(|hooks| hooks.natives.get(native - INTL_NATIVES_BASE))
+                .map_or(fallback, |function| *function as *const u8);
+        }
         if let Some((_, function)) = NATIVES.iter().chain(GLOBAL_NATIVES.iter()).nth(native) {
             return *function as *const u8;
         }
@@ -38541,6 +38595,11 @@ fn is_constructor(value: u64) -> bool {
         reason = "checked negative, and the count of built-ins is tiny"
     )]
     let native = (-index - 1.0) as usize;
+    if native >= INTL_NATIVES_BASE {
+        return INTL_HOOKS
+            .get()
+            .is_some_and(|hooks| hooks.constructors.contains(&(native - INTL_NATIVES_BASE)));
+    }
     // Before the globals is [`NATIVES`], which is every prototype method.
     let Some(global) = native.checked_sub(NATIVES.len()) else {
         return false;
