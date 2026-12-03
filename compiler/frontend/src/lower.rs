@@ -10813,11 +10813,11 @@ fn collect_var_names_of(statement: &Statement<'_>, into: &mut Vec<String>) {
     use oxc_ast::ast::ForStatementInit;
 
     match statement {
+        // Every name a `var` binds — destructured ones too, which were left unhoisted and so got
+        // a cell-less slot on first write while a closure expected the shared cell.
         Statement::VariableDeclaration(declaration) if declaration.kind.is_var() => {
             for declarator in &declaration.declarations {
-                if let Some(name) = declarator.id.get_identifier_name() {
-                    into.push(name.to_string());
-                }
+                collect_binding_names(&declarator.id, into);
             }
         }
         Statement::BlockStatement(block) => collect_var_names(&block.body, into),
@@ -10832,9 +10832,7 @@ fn collect_var_names_of(statement: &Statement<'_>, into: &mut Vec<String>) {
                 && declaration.kind.is_var()
             {
                 for declarator in &declaration.declarations {
-                    if let Some(name) = declarator.id.get_identifier_name() {
-                        into.push(name.to_string());
-                    }
+                    collect_binding_names(&declarator.id, into);
                 }
             }
             collect_var_names_of(&statement.body, into);

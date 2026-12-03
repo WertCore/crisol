@@ -2371,6 +2371,19 @@ fn annex_b_block_functions_and_legacy_builtins() {
     );
 }
 
+/// A destructuring `var` hoists every name it binds, so a closure sharing one of them (a name another
+/// function also assigns) reads the value the destructuring wrote.
+#[test]
+fn destructured_vars_are_hoisted_and_shared() {
+    check(
+        "destructured-var-hoist",
+        "function make(n) { var a = n; var b = [n]; return { a: a, b: b }; } var r = [typeof a]; \
+         for (var { k } of [{ k: 1 }, { k: 2 }]) { var { a, b: [c] } = make(k); (function () { r.push(a, c); })(); } \
+         return r.join();",
+        "undefined,1,1,2,2",
+    );
+}
+
 /// A `var` in a `for-in`/`for-of` head is hoisted to the function: `undefined` before the loop and
 /// after one that never ran, destructured names included.
 #[test]
