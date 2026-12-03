@@ -273,6 +273,9 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
     ),
     (crisol_ir::UnaryOp::PrivateNames, "crisol_private_names"),
     (crisol_ir::UnaryOp::ToPropertyKey, "crisol_to_property_key"),
+    (crisol_ir::UnaryOp::ToNumeric, "crisol_to_numeric"),
+    (crisol_ir::UnaryOp::Increment, "crisol_increment"),
+    (crisol_ir::UnaryOp::Decrement, "crisol_decrement"),
     (
         crisol_ir::UnaryOp::ThrowTypeError,
         "crisol_throw_type_error",
@@ -2021,6 +2024,21 @@ impl Lowering<'_> {
                     }
                     // `+x` on a number is the identity — `ToNumber` of a number is itself.
                     crisol_ir::UnaryOp::ToNumber if self.is_number(*operand) => Some(value),
+                    // `ToNumeric` of a number is itself, and a number's `++`/`--` is one add (D-427).
+                    crisol_ir::UnaryOp::ToNumeric if self.is_number(*operand) => Some(value),
+                    crisol_ir::UnaryOp::Increment | crisol_ir::UnaryOp::Decrement
+                        if self.is_number(*operand) =>
+                    {
+                        let unpacked = self.as_f64(value);
+                        let delta = if matches!(op, crisol_ir::UnaryOp::Increment) {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        let one = self.builder.ins().f64const(delta);
+                        let stepped = self.builder.ins().fadd(unpacked, one);
+                        Some(self.box_f64(stepped))
+                    }
                     // `void x` evaluates its operand and gives `undefined`. The operand was
                     // already emitted above, so its side effects have happened.
                     crisol_ir::UnaryOp::Throw => {

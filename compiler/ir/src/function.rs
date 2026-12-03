@@ -347,6 +347,14 @@ pub enum UnaryOp {
     /// `ToPrimitive` with the string hint, a symbol kept, anything else `ToString`ed. Either step
     /// can throw (the exception signal). Internal, like [`UnaryOp::AsyncStart`].
     ToPropertyKey,
+    /// `ToNumeric` — the old value an update expression steps and a postfix one answers: a number
+    /// or a BigInt. An object converts with the number hint and may throw (D-427).
+    ToNumeric,
+    /// `++`'s step: `ToNumeric`, then plus one of the matching kind, so a BigInt stays a BigInt
+    /// (D-427).
+    Increment,
+    /// `--`'s step, as [`UnaryOp::Increment`] (D-427).
+    Decrement,
 }
 
 impl UnaryOp {
@@ -370,6 +378,9 @@ impl UnaryOp {
             Self::PrivateNames => "private-names",
             Self::ThrowTypeError => "throw-type-error",
             Self::ToPropertyKey => "to-property-key",
+            Self::ToNumeric => "to-numeric",
+            Self::Increment => "++",
+            Self::Decrement => "--",
         }
     }
 }
@@ -915,7 +926,10 @@ impl Op {
                         | UnaryOp::ThrowUninitialized
                         | UnaryOp::PrivateNames
                         | UnaryOp::ThrowTypeError
-                        | UnaryOp::ToPropertyKey,
+                        | UnaryOp::ToPropertyKey
+                        | UnaryOp::ToNumeric
+                        | UnaryOp::Increment
+                        | UnaryOp::Decrement,
                     ..
                 }
                 // Adding an element can grow the object; a refusal allocates its `TypeError`.

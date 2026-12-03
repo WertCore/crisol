@@ -2332,26 +2332,44 @@ impl Lowering {
     /// The operand goes through `+`, not a numeric add: `i` may not be a number, and `ToNumber`
     /// is what the specification applies. That is the same helper `i + 1` uses, so the two
     /// spellings cannot disagree.
-    fn update(&mut self, update: &oxc_ast::ast::UpdateExpression<'_>) -> ValueId {
+    fn update(&mut self, update: &oxc_ast::ast::UpdateExpression<'_>, discarded: bool) -> ValueId {
         use oxc_ast::ast::SimpleAssignmentTarget as Target;
-        let op = if matches!(update.operator, oxc_ast::ast::UpdateOperator::Increment) {
-            BinaryOp::Add
-        } else {
-            BinaryOp::Subtract
-        };
-        // The step, `before (+/-) 1`. A plain `+ 1`, as the variable form has always used — right
-        // for the numeric counter that is nearly every `++`, with the same gap for a string or a
-        // BigInt operand that a variable's `++` has, so the two forms agree (D-275).
-        let step = |me: &mut Self, before: ValueId| -> ValueId {
-            let one = me.emit(Type::Number, Op::Const(Constant::Number(1.0)));
-            me.emit(
+        let increment = matches!(update.operator, oxc_ast::ast::UpdateOperator::Increment);
+        // A postfix update whose value nobody reads steps exactly as a prefix one does.
+        let prefix = update.prefix || discarded;
+        // **`ToNumeric`, then one step of the matching kind** (D-427): a BigInt counter stays a
+        // BigInt, and `x++` answers the *converted* old value (`"5"++` answers `5`). The prefix
+        // form is one operation — a single add on a known number, one runtime call otherwise —
+        // and the postfix one converts first so it can answer the old value. Both can throw (an
+        // object's `valueOf`, a symbol), so the first operation is checked. Answers
+        // `(answer, new value)`.
+        let step = |me: &mut Self, before: ValueId| -> (ValueId, ValueId) {
+            let op = if increment {
+                UnaryOp::Increment
+            } else {
+                UnaryOp::Decrement
+            };
+            if prefix {
+                let after = me.emit(
+                    Type::Unknown,
+                    Op::Unary {
+                        op,
+                        operand: before,
+                    },
+                );
+                let after = me.propagate(after);
+                return (after, after);
+            }
+            let old = me.emit(
                 Type::Unknown,
-                Op::Binary {
-                    op,
-                    left: before,
-                    right: one,
+                Op::Unary {
+                    op: UnaryOp::ToNumeric,
+                    operand: before,
                 },
-            )
+            );
+            let old = me.propagate(old);
+            let after = me.emit(Type::Unknown, Op::Unary { op, operand: old });
+            (old, after)
         };
         // `++x` answers the new value, `x++` the old. A member target evaluates its object (and a
         // computed key) once, so `a[i()]++` calls `i` a single time, and its load and store are
@@ -2362,26 +2380,25 @@ impl Lowering {
                 // Inside a `with` body: resolved once, read and written through it (D-405).
                 if let Some(target) = self.with_reference(name) {
                     let before = self.name_get(name, Some(target));
-                    let after = step(self, before);
-                    let after = self.propagate(after);
+                    let (answer, after) = step(self, before);
                     self.name_put(name, Some(target), after);
-                    return if update.prefix { after } else { before };
+                    return answer;
                 }
                 // Strict code with no binding for the name reads and writes the global, so a
                 // missing one is a `ReferenceError` (D-385).
                 if self.strict_unresolved(name) {
                     let before = self.global_read(name);
-                    let after = step(self, before);
+                    let (answer, after) = step(self, before);
                     self.global_store(name, after);
-                    return if update.prefix { after } else { before };
+                    return answer;
                 }
                 let slot = self.slot(name);
                 let before = self.read(slot);
-                let after = step(self, before);
+                let (answer, after) = step(self, before);
                 if !self.assignment_refused(name) {
                     self.write(slot, after);
                 }
-                if update.prefix { after } else { before }
+                answer
             }
             Target::StaticMemberExpression(member) => {
                 let object = self.expression(&member.object);
@@ -2394,7 +2411,7 @@ impl Lowering {
                     },
                 );
                 let before = self.propagate(before);
-                let after = step(self, before);
+                let (answer, after) = step(self, before);
                 let stored = self.emit(
                     Type::Unknown,
                     Op::PropertyStore {
@@ -2405,14 +2422,14 @@ impl Lowering {
                     },
                 );
                 self.propagate(stored);
-                if update.prefix { after } else { before }
+                answer
             }
             Target::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
                 let before = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 let before = self.propagate(before);
-                let after = step(self, before);
+                let (answer, after) = step(self, before);
                 let stored = self.emit(
                     Type::Unknown,
                     Op::ComputedStore {
@@ -2423,15 +2440,15 @@ impl Lowering {
                     },
                 );
                 self.propagate(stored);
-                if update.prefix { after } else { before }
+                answer
             }
             // `this.#x++` — `PrivateGet`, step, `PrivateSet` (D-275, D-417).
             Target::PrivateFieldExpression(member) => {
                 let object = self.expression(&member.object);
                 let before = self.private_get(object, &member.field);
-                let after = step(self, before);
+                let (answer, after) = step(self, before);
                 self.private_set(object, &member.field, after);
-                if update.prefix { after } else { before }
+                answer
             }
             _ => {
                 self.note(
@@ -4101,7 +4118,12 @@ impl Lowering {
             }
         }
         if let Some(step) = &statement.update {
-            self.value_expression(step);
+            // The step's value is discarded, so `i++` there costs what `++i` does (D-427).
+            if let Expression::UpdateExpression(update) = step {
+                self.update(update, true);
+            } else {
+                self.value_expression(step);
+            }
         }
         self.terminate(Terminator::Jump {
             target: header,
@@ -6401,6 +6423,11 @@ impl Lowering {
                         unreachable!("matched the shape just above")
                     };
                     self.lower_yield_delegate(delegating.argument.as_ref());
+                } else if let Expression::UpdateExpression(update) = &statement.expression
+                    && self.completion.is_none()
+                {
+                    // `i++;` — nobody reads the value, so it steps as `++i` does (D-427).
+                    self.update(update, true);
                 } else {
                     // `value_expression`: nothing is live at a statement's start, so the expression
                     // may suspend where that shape allows it (`yield 1, yield 2;`, D-423).
@@ -7467,7 +7494,7 @@ impl Lowering {
                 let value = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 self.propagate(value)
             }
-            Expression::UpdateExpression(update) => self.update(update),
+            Expression::UpdateExpression(update) => self.update(update, false),
             Expression::ParenthesizedExpression(inner) => self.expression(&inner.expression),
             Expression::ChainExpression(chain) => self.chain(chain),
             // `(a, b, c)` — evaluate each for its effects, answer the last (D-268).

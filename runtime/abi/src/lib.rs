@@ -31332,6 +31332,52 @@ pub extern "C" fn crisol_negate(value: u64) -> u64 {
     from_number(-to_number(value))
 }
 
+/// `ToNumeric(value)` — a number or a BigInt, the operand an update expression steps and a postfix
+/// one answers (`x++` on `"5"` answers `5`, on `1n` answers `1n`). An object converts with the
+/// number hint and may throw; a symbol refuses (D-427).
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_to_numeric(value: u64) -> u64 {
+    let value = match numeric_operand(value) {
+        Ok(value) => value,
+        Err(thrown) => return thrown,
+    };
+    if Value::from_bits(value).is_bigint() {
+        return value;
+    }
+    from_number(to_number(value))
+}
+
+/// One step of `++`/`--`: `ToNumeric`, then `Number::add` or `BigInt::add` with the matching
+/// one — so a BigInt counter stays a BigInt rather than throwing on a mixed `+ 1` (D-427).
+fn numeric_step(value: u64, delta: i8) -> u64 {
+    let value = match numeric_operand(value) {
+        Ok(value) => value,
+        Err(thrown) => return thrown,
+    };
+    if Value::from_bits(value).is_bigint() {
+        return bigint_of(value).map_or_else(
+            || Value::UNDEFINED.to_bits(),
+            |v| new_bigint(&(v + i32::from(delta))),
+        );
+    }
+    from_number(to_number(value) + f64::from(delta))
+}
+
+/// `++` on any value — see [`numeric_step`].
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_increment(value: u64) -> u64 {
+    numeric_step(value, 1)
+}
+
+/// `--` on any value — see [`numeric_step`].
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_decrement(value: u64) -> u64 {
+    numeric_step(value, -1)
+}
+
 /// `~value` — `ToNumeric`, then the bitwise complement: `ToInt32` of a number inverted, or
 /// `-x - 1` for a BigInt. An object converts with the number hint first and may throw.
 #[unsafe(no_mangle)]

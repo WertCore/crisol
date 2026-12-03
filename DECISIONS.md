@@ -10999,3 +10999,27 @@ for `filter`, `reduce`, `reduceRight`, `forEach`, `every`, `some`, `map`, and `f
 are not typed-array bugs: each steps a BigInt with `++`, which still lowers to `x + 1` (the D-275 gap) and throws
 "Cannot mix BigInt and other types". The fix belongs in the frontend/codegen (`ToNumeric` then a BigInt-aware step, with
 a number fast path so a counter does not get slower), not here.
+
+## D-427
+
+**`++` and `--` are `ToNumeric` then a step of the operand's own kind.**
+
+Status: Accepted
+
+Until now an update expression lowered to `x + 1` (the D-275 gap): a BigInt counter threw "Cannot mix BigInt and other
+types", `x++` on `"5"` answered the string rather than `5`, and a plain variable's step was not checked for the
+exception signal, so a throwing `valueOf` stored the signal into the variable. Three internal unary operators replace
+it: `ToNumeric`, `Increment` and `Decrement` (`crisol_to_numeric`, `crisol_increment`, `crisol_decrement`). The step
+converts once and adds one of the matching kind (`Number::add` or `BigInt::add`).
+
+*The cost stays where it was.* A prefix update is one operation — on a value the IR proved a number, a single `fadd`;
+otherwise one runtime call, as `+ 1` was. A postfix update needs the converted old value as its answer, so it is
+`ToNumeric` (the identity on a known number) then the step; but when nothing reads the answer — an expression statement
+`i++;` outside run-time code's completion value, or a `for` loop's update clause — it is lowered as the prefix form,
+so the common counter pays nothing extra. Every form now checks the first operation for the exception signal.
+
+Measured: `language/expressions/{postfix,prefix}-{increment,decrement}` 134/142. Not fixed: `base[key]++` with an
+object key runs its `toString` twice (once for the load, once for the store — the `*_A6_T3` cases; `a[k] op= v`
+shares it); converting the key once needs an extra call on every untyped `a[i]++`, so it waits for an inline
+type-tag check in codegen. And a strict-mode `x++` whose `with`-object binding a getter deletes mid-update should
+be a `ReferenceError` at the store (`*-calls-putvalue-lhs-newvalue-`).
