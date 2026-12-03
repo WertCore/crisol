@@ -3396,14 +3396,11 @@ const ASYNC_ITERATOR_INTERNAL_NATIVES: &[Native] = &[
     from_async_reject_slot,
     async_iterator_dispose,
     answer_undefined,
-    answer_done_result,
 ];
 /// Index of [`async_iterator_dispose`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`] (D-421).
 const ASYNC_ITERATOR_DISPOSE: usize = 21;
 /// Index of [`answer_undefined`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`] (D-421).
 const ANSWER_UNDEFINED: usize = 22;
-/// Index of [`answer_done_result`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`] (D-421).
-const ANSWER_DONE_RESULT: usize = 23;
 /// Index of [`async_drain_step`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
 const ASYNC_DRAIN_STEP: usize = 0;
 /// Index of [`async_drain_reject`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
@@ -7213,6 +7210,12 @@ const ASYNC_GENERATOR_BRAND: &str = "__asyncGenerator";
 /// the async-generator driver reads it — a plain generator's suspensions are all yields and an async
 /// function's all awaits, so each ignores it (D-267).
 const GEN_AWAITING: &str = "__genAwaiting";
+/// An async generator's pending requests (D-423): an engine array of `(kind, value, promise)`
+/// triples, `kind` 0 `next`, 1 `return`, 2 `throw` — `AsyncGeneratorRequest`s, in call order.
+const GEN_QUEUE: &str = "__genQueue";
+/// Set while an async generator works on a request — from its start until that request's promise
+/// settles, awaits included — so a request made meanwhile waits in [`GEN_QUEUE`] (D-423).
+const GEN_BUSY: &str = "__genBusy";
 
 /// What the body returns to report what it did: `1` for a return or fall-off, anything else for a
 /// `yield` (the frontend uses `0`). A thrown exception is the exception signal, handled first.
@@ -7491,6 +7494,9 @@ extern "C" fn generator_throw(
 const ASYNC_GEN: &str = "__asyncGen";
 const ASYNC_PROMISE: &str = "__asyncPromise";
 const ASYNC_REJECTS: &str = "__asyncRejects";
+/// Set on an async generator's await-resume callback that finishes an `AsyncGeneratorAwaitReturn`
+/// rather than resuming the body (D-423).
+const ASYNC_GEN_AWAIT_RETURN: &str = "__asyncGenAwaitReturn";
 
 /// `crisol_async_start(generator)` — the promise an async function returns.
 ///
@@ -7661,19 +7667,11 @@ extern "C" fn async_gen_next(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let sent = unsafe { argument(argc, argv, 0) };
-    with_rooted(&[this_value, sent], || {
-        let promise = new_promise_object();
-        with_rooted(&[promise, this_value, sent], || {
-            async_gen_drive(this_value, promise, sent);
-        });
-        promise
-    })
+    async_gen_enqueue(this_value, 0.0, sent)
 }
 
 /// `%AsyncGeneratorPrototype%.return(value)` — a promise for the generator's result once it has
-/// returned. A generator suspended at a `yield` is resumed **as a `return value` there** (D-394), as
-/// the sync `return` is (D-392), so its `finally` blocks run — awaiting, yielding or throwing as
-/// they would; one not started, or finished, has none to run and settles `{ value, done: true }`.
+/// returned.
 extern "C" fn async_gen_return(
     _closure: u64,
     this_value: u64,
@@ -7686,50 +7684,11 @@ extern "C" fn async_gen_return(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    let done = is_truthy(Value::from_bits(property_of(this_value, GEN_DONE)));
-    let started = Value::from_bits(property_of(this_value, GEN_STATE))
-        .as_number()
-        .is_some_and(|state| state != 0.0);
-    if started && !done {
-        return with_rooted(&[this_value, value], || {
-            let promise = new_promise_object();
-            with_rooted(&[promise], || {
-                // The flag is read at the resume point, which the drive reaches synchronously;
-                // it is cleared before anything later can resume the body again.
-                set_generator_returning(this_value, value, true);
-                async_gen_drive(this_value, promise, value);
-                set_generator_returning(this_value, Value::UNDEFINED.to_bits(), false);
-            });
-            promise
-        });
-    }
-    set_generator_done(this_value);
-    with_rooted(&[this_value, value], || {
-        let promise = new_promise_object();
-        // `AsyncGeneratorAwaitReturn` (D-421): the value is awaited — `PromiseResolve(%Promise%,
-        // value)`, whose abrupt completion (a throwing `constructor` getter) rejects — and the
-        // fulfilment answers `{ value, done: true }`.
-        with_rooted(&[promise, value], || {
-            match promise_resolve_with(promise_intrinsic(), value) {
-                Ok(wrapper) => with_rooted(&[wrapper], || {
-                    let on_fulfilled = internal_async_native(ANSWER_DONE_RESULT);
-                    perform_promise_then(
-                        wrapper,
-                        on_fulfilled,
-                        Value::UNDEFINED.to_bits(),
-                        false,
-                        promise,
-                    );
-                }),
-                Err(_) => reject_with_pending(promise),
-            }
-        });
-        promise
-    })
+    async_gen_enqueue(this_value, 1.0, value)
 }
 
 /// `%AsyncGeneratorPrototype%.throw(value)` — a promise for the generator's next result once `value`
-/// is thrown at the `yield` it is suspended at; one not started, or finished, finishes and rejects.
+/// is thrown at the `yield` it is suspended at.
 extern "C" fn async_gen_throw(
     _closure: u64,
     this_value: u64,
@@ -7742,30 +7701,170 @@ extern "C" fn async_gen_throw(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    let done = is_truthy(Value::from_bits(property_of(this_value, GEN_DONE)));
-    let started = Value::from_bits(property_of(this_value, GEN_STATE))
-        .as_number()
-        .is_some_and(|state| state != 0.0);
-    // Suspended at a `yield`: the throw is raised there, so the body's own `catch` — or a `yield*`
-    // forwarding it to its inner iterator — runs, as the sync `throw` does (D-423).
-    if started && !done {
-        return with_rooted(&[this_value, value], || {
-            let promise = new_promise_object();
-            with_rooted(&[promise], || {
-                if let Some(handle) = handle_of(this_value) {
-                    with_runtime(|runtime| runtime.define_hidden(handle, GEN_THROW, boolean(true)));
-                }
-                async_gen_drive(this_value, promise, value);
-            });
-            promise
-        });
-    }
-    set_generator_done(this_value);
-    with_rooted(&[this_value, value], || {
+    async_gen_enqueue(this_value, 2.0, value)
+}
+
+/// `AsyncGeneratorEnqueue` (D-423): records the request and its promise, and starts it unless the
+/// generator is already working on an earlier one — then it waits its turn, so `g.next(); g.next(v)`
+/// called together resume the body in order, `v` arriving at the `yield` the first one reached.
+fn async_gen_enqueue(generator: u64, kind: f64, value: u64) -> u64 {
+    with_rooted(&[generator, value], || {
         let promise = new_promise_object();
-        with_rooted(&[promise, value], || settle_promise(promise, value, true));
+        with_rooted(&[promise], || {
+            let mut queue = property_of(generator, GEN_QUEUE);
+            if handle_of(queue).is_none() {
+                queue = with_new_array(0, |array| array.to_value().to_bits());
+                with_rooted(&[queue], || {
+                    if let Some(handle) = handle_of(generator) {
+                        with_runtime(|runtime| {
+                            runtime.define_hidden(handle, GEN_QUEUE, Value::from_bits(queue));
+                        });
+                    }
+                });
+            }
+            if let Some(queue) = handle_of(queue) {
+                with_runtime(|runtime| {
+                    let mut entries = runtime
+                        .heap
+                        .with_elements(queue, <[Value]>::to_vec)
+                        .unwrap_or_default();
+                    entries.extend([
+                        Value::number(kind),
+                        Value::from_bits(value),
+                        Value::from_bits(promise),
+                    ]);
+                    runtime.heap.replace_elements(queue, entries);
+                });
+            }
+            async_gen_resume_next(generator);
+        });
         promise
     })
+}
+
+/// Starts queued requests while the generator is idle (D-423): each runs until its promise settles
+/// or the body awaits — then the await's continuation, once it settles the promise, comes back here.
+fn async_gen_resume_next(generator: u64) {
+    with_rooted(&[generator], || {
+        loop {
+            if is_truthy(Value::from_bits(property_of(generator, GEN_BUSY))) {
+                return;
+            }
+            let Some(queue) = handle_of(property_of(generator, GEN_QUEUE)) else {
+                return;
+            };
+            let request = with_runtime(|runtime| {
+                let mut entries = runtime.heap.with_elements(queue, <[Value]>::to_vec)?;
+                if entries.len() < 3 {
+                    return None;
+                }
+                let request: Vec<Value> = entries.drain(..3).collect();
+                runtime.heap.replace_elements(queue, entries);
+                Some(request)
+            });
+            let Some(request) = request else {
+                return;
+            };
+            let kind = request[0].as_number().unwrap_or(0.0);
+            let value = request[1].to_bits();
+            let promise = request[2].to_bits();
+            set_async_gen_busy(generator, true);
+            with_rooted(&[value, promise], || {
+                if kind == 1.0 {
+                    async_gen_start_return(generator, promise, value);
+                } else if kind == 2.0 {
+                    async_gen_start_throw(generator, promise, value);
+                } else {
+                    async_gen_drive(generator, promise, value);
+                }
+            });
+        }
+    });
+}
+
+fn set_async_gen_busy(generator: u64, busy: bool) {
+    if let Some(handle) = handle_of(generator) {
+        with_runtime(|runtime| runtime.define_hidden(handle, GEN_BUSY, boolean(busy)));
+    }
+}
+
+/// Settles a request's promise — `{ value, done }` or a rejection — and frees the generator for the
+/// next request (D-423).
+fn async_gen_settle(generator: u64, promise: u64, value: u64, rejects: bool) {
+    with_rooted(&[generator, promise, value], || {
+        settle_promise(promise, value, rejects);
+        set_async_gen_busy(generator, false);
+    });
+}
+
+/// A `return(value)` request. A generator suspended at a `yield` is resumed **as a `return value`
+/// there** (D-394), as the sync `return` is (D-392), so its `finally` blocks run — awaiting,
+/// yielding or throwing as they would; one not started, or finished, has none to run and settles
+/// `{ value, done: true }`.
+fn async_gen_start_return(generator: u64, promise: u64, value: u64) {
+    let done = is_truthy(Value::from_bits(property_of(generator, GEN_DONE)));
+    let started = Value::from_bits(property_of(generator, GEN_STATE))
+        .as_number()
+        .is_some_and(|state| state != 0.0);
+    if started && !done {
+        // The flag is read at the resume point, which the drive reaches synchronously; it is
+        // cleared before anything later can resume the body again.
+        set_generator_returning(generator, value, true);
+        async_gen_drive(generator, promise, value);
+        set_generator_returning(generator, Value::UNDEFINED.to_bits(), false);
+        return;
+    }
+    set_generator_done(generator);
+    // `AsyncGeneratorAwaitReturn` (D-421): the value is awaited — `PromiseResolve(%Promise%,
+    // value)`, whose abrupt completion (a throwing `constructor` getter) rejects — and the
+    // fulfilment answers `{ value, done: true }`. The generator stays busy until then, so a request
+    // made meanwhile waits its turn (D-423).
+    with_rooted(&[generator, promise, value], || {
+        match promise_resolve_with(promise_intrinsic(), value) {
+            Ok(wrapper) => with_rooted(&[wrapper], || {
+                let on_fulfilled = async_gen_resume_function(generator, promise, false);
+                with_rooted(&[on_fulfilled], || mark_await_return(on_fulfilled));
+                let on_rejected = with_rooted(&[on_fulfilled], || {
+                    async_gen_resume_function(generator, promise, true)
+                });
+                with_rooted(&[on_fulfilled, on_rejected], || {
+                    mark_await_return(on_rejected);
+                    promise_then(wrapper, on_fulfilled, on_rejected, false);
+                });
+            }),
+            Err(_) => {
+                let reason = crisol_pending_exception();
+                async_gen_settle(generator, promise, reason, true);
+            }
+        }
+    });
+}
+
+/// Marks an await-resume callback as finishing an `AsyncGeneratorAwaitReturn`: it settles the
+/// request with `{ value, done: true }` (or rejects it) instead of resuming the body (D-423).
+fn mark_await_return(function: u64) {
+    if let Some(handle) = handle_of(function) {
+        with_runtime(|runtime| runtime.define_hidden(handle, ASYNC_GEN_AWAIT_RETURN, Value::TRUE));
+    }
+}
+
+/// A `throw(value)` request: raised at the `yield` the generator is suspended at, so the body's own
+/// `catch` — or a `yield*` forwarding it to its inner iterator — runs, as the sync `throw` does
+/// (D-423); one not started, or finished, finishes and rejects.
+fn async_gen_start_throw(generator: u64, promise: u64, value: u64) {
+    let done = is_truthy(Value::from_bits(property_of(generator, GEN_DONE)));
+    let started = Value::from_bits(property_of(generator, GEN_STATE))
+        .as_number()
+        .is_some_and(|state| state != 0.0);
+    if started && !done {
+        if let Some(handle) = handle_of(generator) {
+            with_runtime(|runtime| runtime.define_hidden(handle, GEN_THROW, boolean(true)));
+        }
+        async_gen_drive(generator, promise, value);
+        return;
+    }
+    set_generator_done(generator);
+    async_gen_settle(generator, promise, value, true);
 }
 
 /// Steps the async generator once, resuming its body with `sent`: settles `promise` with the final
@@ -7773,9 +7872,11 @@ extern "C" fn async_gen_throw(
 /// false }` on a yield, and chains `.then` to resume on an await (D-267).
 fn async_gen_drive(generator: u64, promise: u64, sent: u64) {
     if is_truthy(Value::from_bits(property_of(generator, GEN_DONE))) {
-        let result = iterator_result(Value::UNDEFINED.to_bits(), true);
-        with_rooted(&[promise, result], || {
-            settle_promise(promise, result, false)
+        let result = with_rooted(&[generator, promise], || {
+            iterator_result(Value::UNDEFINED.to_bits(), true)
+        });
+        with_rooted(&[result], || {
+            async_gen_settle(generator, promise, result, false);
         });
         return;
     }
@@ -7787,23 +7888,23 @@ fn async_gen_drive(generator: u64, promise: u64, sent: u64) {
     let stepped = with_rooted(&[generator, promise], || generator_resume(generator));
     if Value::from_bits(stepped).is_exception() {
         let reason = crisol_pending_exception();
-        with_rooted(&[promise, reason], || settle_promise(promise, reason, true));
+        async_gen_settle(generator, promise, reason, true);
         return;
     }
     let done = is_truthy(Value::from_bits(property_of(stepped, "done")));
     let value = property_of(stepped, "value");
     if done {
-        let result = with_rooted(&[value], || iterator_result(value, true));
-        with_rooted(&[promise, result], || {
-            settle_promise(promise, result, false)
+        let result = with_rooted(&[generator, promise, value], || iterator_result(value, true));
+        with_rooted(&[result], || {
+            async_gen_settle(generator, promise, result, false);
         });
         return;
     }
     if !is_truthy(Value::from_bits(property_of(generator, GEN_AWAITING))) {
         // A yield surfaces to the consumer: resolve with `{ value, done: false }`.
-        let result = with_rooted(&[value], || iterator_result(value, false));
-        with_rooted(&[promise, result], || {
-            settle_promise(promise, result, false)
+        let result = with_rooted(&[generator, promise, value], || iterator_result(value, false));
+        with_rooted(&[result], || {
+            async_gen_settle(generator, promise, result, false);
         });
         return;
     }
@@ -7875,10 +7976,23 @@ extern "C" fn async_gen_resume_call(
         // A rejected await is thrown into the body at the await (D-389), as an async function's is
         // (D-293): the resume point raises the sent value, so the body's own `try`/`catch` runs, and
         // an uncaught one finishes the body with the exception, which rejects the result promise.
-        if rejects && let Some(handle) = handle_of(generator) {
-            with_runtime(|runtime| runtime.define_hidden(handle, GEN_THROW, boolean(true)));
+        if is_truthy(Value::from_bits(property_of(closure, ASYNC_GEN_AWAIT_RETURN))) {
+            if rejects {
+                async_gen_settle(generator, promise, settled, true);
+            } else {
+                let result = iterator_result(settled, true);
+                with_rooted(&[result], || {
+                    async_gen_settle(generator, promise, result, false);
+                });
+            }
+        } else {
+            if rejects && let Some(handle) = handle_of(generator) {
+                with_runtime(|runtime| runtime.define_hidden(handle, GEN_THROW, boolean(true)));
+            }
+            async_gen_drive(generator, promise, settled);
         }
-        async_gen_drive(generator, promise, settled);
+        // The request may have settled: start any that queued up meanwhile (D-423).
+        async_gen_resume_next(generator);
     });
     Value::UNDEFINED.to_bits()
 }
@@ -35495,19 +35609,6 @@ extern "C" fn answer_undefined(
     _argv: *const u64,
 ) -> u64 {
     Value::UNDEFINED.to_bits()
-}
-
-/// A promise reaction answering `{ value, done: true }` for the value it is given (D-421).
-extern "C" fn answer_done_result(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let value = unsafe { argument(argc, argv, 0) };
-    iterator_result(value, true)
 }
 
 /// `%AsyncIteratorPrototype%[Symbol.asyncDispose]()` (D-421): `GetMethod(this, "return")`, then a
