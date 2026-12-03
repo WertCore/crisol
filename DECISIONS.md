@@ -10849,8 +10849,26 @@ settles (the resume callback carries `__asyncGenAwaitReturn`; `answer_done_resul
 its rejection — or `PromiseResolve`'s own throw — is raised at the `yield`, where the body's `catch` sees it
 (`__asyncGenReturning`).
 
+*Private references elsewhere.* `o.#x &&= v` / `||=` / `??=` is lowered (`LogicalTarget::Private`): `PrivateGet`,
+the branch, `PrivateSet` — a method or getter-only accessor refused by the set as for `=`. A logical assignment's member
+target (`o.p`, `o[k]`, `o.#x`) now keeps its receiver and key across a suspending right side (`o.#x ??= yield v`),
+spilled to generator locals as compound assignment does (D-289). `#x in (yield)` / `#x in await v` lower the right side
+as a suspension-safe value; nothing is live before it.
+
+*Static elements.* A static element's home object is the constructor, so its `super` is the constructor's
+`[[Prototype]]` — the parent — not the parent's `prototype`. The static initialiser binds its own ` superproto` to
+` super` when a static field or block names `super`; a static method (named, computed or private) that names `super`
+in a derived class is lowered and closed over while the class scope's ` superproto` names a slot holding the parent
+(`enter_static_home`), so the method and anything nested capture that. A `static {}` block is a var scope of its own:
+its `var`s are entered like lexical names and dropped when it ends, so a later block sees the outer binding. `await` in
+a static block (not inside a nested function) is an early `SyntaxError`. `static ['prototype']() {}` — computed, so
+the early error does not see it — throws a `TypeError` where it is defined, the constructor's `prototype` being
+non-configurable from the class's creation (crisol locks it only after the members, so the check is explicit: a
+constant key at compile time, a `=== "prototype"` test for a computed one). `"k" in "str"` is a `TypeError`: a string
+has a heap handle but is not an object.
+
 Remaining, and why: the derived-constructor `this` dead zone (`this`/return before `super()`, a second `super()` —
 `this` is still allocated up front, D-243; `privatefieldset-evaluation-order-1`, `fields-run-once-on-double-super`);
-`super` resolves through a fixed ` superproto`, not `[[HomeObject]]`, so static elements and object-literal methods
-see the wrong base and `super.x = v` is refused (`super-access-from-arrow-func-on-field`); decorators and `accessor`
-(not implemented; `grammar-field-accessor`).
+`super` otherwise resolves through a fixed ` superproto`, not `[[HomeObject]]`, so object-literal methods see the
+wrong base, `class extends null` statics see `null`, and `super.x = v` is refused
+(`super-access-from-arrow-func-on-field`); decorators and `accessor` (not implemented; `grammar-field-accessor`).
