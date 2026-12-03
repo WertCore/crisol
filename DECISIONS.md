@@ -10965,6 +10965,12 @@ for a `broadcast`, calls its `receiveBroadcast` function with a `SharedArrayBuff
 and drains its jobs. `report`/`getReport` pass text through a process-wide queue; `sleep`, `monotonicNow` (one origin
 for every agent) and `leaving` complete the interface. The build links the compiler only when the program reads
 `start` off something it read as `agent` (`starts_agents`, beside the D-382 scan), so no other program grows.
+`start` and `broadcast` reach the thread and hand-off machinery only through a hook table that
+`crisol_enable_dynamic_code` installs (an agent's script needs the compiler anyway), so a program the build did not see
+start an agent dead-strips it; one that reaches `start` by a computed key gets a `TypeError` naming `--dynamic-code`, and
+`broadcast` with no agent possible is a checked no-op. The single-agent costs are emptiness checks: the heap consults its
+shared-store side table only for an object with no inline bytes (and on sweep only when the table is non-empty), and the
+microtask drain looks at the asynchronous-waiter list only when it is non-empty.
 
 - **Shared memory lives outside every heap.** A heap is per-thread, so a `SharedArrayBuffer` that is broadcast, waited
   on or notified has its bytes moved into a reference-counted `crisol_gc::SharedBytes` (allocated at the maximum byte
@@ -10984,6 +10990,12 @@ for every agent) and `leaving` complete the interface. The build links the compi
 - **The microtask runaway bound is lifted once an agent was started** — test262's `setTimeout` stand-in polls another
   agent's report with a reaction chain for as long as that agent takes.
 
-Measured (test262, `CRISOL_TEST262_SCOPE=all`, by directory, WIP start → this entry): `built-ins/Atomics` 280 → 389/389,
-`ArrayBuffer` 221/221, `SharedArrayBuffer` 104/104, `DataView` 561/561 (no change from the WIP state, which already
-carried the immutable-buffer and binary16 work).
+Measured (test262, `CRISOL_TEST262_SCOPE=all`, filtered by directory, verified after the gating above):
+`built-ins/Atomics` 389/389 (from 280 before the agents), `ArrayBuffer` 221/221, `SharedArrayBuffer` 104/104, `DataView`
+561/561, `TypedArrayConstructors` 738/739, `TypedArray` 1438/1446. Not fixed, recorded: the one
+`TypedArrayConstructors` failure is `annexB/…/from/iterator-method-emulates-undefined.js`, which needs `$262.IsHTMLDDA`
+(not implemented anywhere in the runtime). The eight `TypedArray` failures (`*/BigInt/callbackfn-set-value-during-*`
+for `filter`, `reduce`, `reduceRight`, `forEach`, `every`, `some`, `map`, and `fill/BigInt/fill-values-conversion-once`)
+are not typed-array bugs: each steps a BigInt with `++`, which still lowers to `x + 1` (the D-275 gap) and throws
+"Cannot mix BigInt and other types". The fix belongs in the frontend/codegen (`ToNumeric` then a BigInt-aware step, with
+a number fast path so a counter does not get slower), not here.
