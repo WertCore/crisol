@@ -28,7 +28,7 @@ pub(super) fn is_buffer(object: u64) -> bool {
 
 /// `AllocateSharedArrayBuffer`, onto `target` (the receiver `new` allocated, rooted by the caller)
 /// when given: `length` zeroed bytes, growable up to `max` when one is given.
-fn allocate_shared_array_buffer(
+pub(super) fn allocate_shared_array_buffer(
     target: Option<u64>,
     length: usize,
     max: Option<usize>,
@@ -371,8 +371,31 @@ fn operand(kind: ElementKind, value: u64) -> Result<(u64, u64), u64> {
     }
 }
 
+/// The store another agent may share `handle`'s bytes through, if they have been shared (D-422).
+fn shared_store(handle: GcRef) -> Option<std::sync::Arc<crisol_gc::SharedBytes>> {
+    with_runtime(|runtime| runtime.heap.shared_store(handle))
+}
+
+/// Replaces the element at `at` with `change(old)` as one indivisible step, answering `old` — an
+/// atomic read-modify-write on memory another agent shares, a plain read then write otherwise.
+fn modify_raw(handle: GcRef, at: usize, kind: ElementKind, change: impl Fn(u64) -> u64) -> u64 {
+    if let Some(store) = shared_store(handle)
+        && let Some(old) = store.update(at, kind.bytes(), &change)
+    {
+        return old;
+    }
+    let old = read_raw(handle, at, kind);
+    write_raw(handle, at, kind, change(old));
+    old
+}
+
 /// The element at `at` as raw bits, zero-extended.
 fn read_raw(handle: GcRef, at: usize, kind: ElementKind) -> u64 {
+    if let Some(store) = shared_store(handle)
+        && let Some(bits) = store.load(at, kind.bytes())
+    {
+        return bits;
+    }
     let bytes = with_runtime(|runtime| runtime.heap.read_bytes(handle, at, kind.bytes()))
         .unwrap_or_default();
     let mut wide = [0u8; 8];
@@ -382,6 +405,11 @@ fn read_raw(handle: GcRef, at: usize, kind: ElementKind) -> u64 {
 
 /// Writes the low bytes of `raw` as the element at `at`.
 fn write_raw(handle: GcRef, at: usize, kind: ElementKind, raw: u64) {
+    if let Some(store) = shared_store(handle)
+        && store.store(at, kind.bytes(), raw)
+    {
+        return;
+    }
     let bytes = raw.to_le_bytes();
     with_runtime(|runtime| runtime.heap.write_bytes(handle, at, &bytes[..kind.bytes()]));
 }
@@ -426,16 +454,14 @@ unsafe fn read_modify_write(argc: u64, argv: *const u64, op: Modify) -> u64 {
         let (kind, access) = atomic_access(array, index, false)?;
         let (bits, _) = operand(kind, value)?;
         let (handle, at, _) = revalidate(array, access)?;
-        let old = read_raw(handle, at, kind);
-        let new = match op {
+        let old = modify_raw(handle, at, kind, |old| match op {
             Modify::Add => old.wrapping_add(bits),
             Modify::Sub => old.wrapping_sub(bits),
             Modify::And => old & bits,
             Modify::Or => old | bits,
             Modify::Xor => old ^ bits,
             Modify::Exchange => bits,
-        };
-        write_raw(handle, at, kind, new);
+        });
         Ok(raw_value(kind, old))
     }))
 }
@@ -528,15 +554,14 @@ pub(super) extern "C" fn atomics_compare_exchange(
         let (expected_bits, _) = operand(kind, expected)?;
         let (replacement_bits, _) = operand(kind, replacement)?;
         let (handle, at, _) = revalidate(array, access)?;
-        let old = read_raw(handle, at, kind);
-        let mask = if kind.bytes() == 8 {
-            u64::MAX
-        } else {
-            (1u64 << (kind.bytes() * 8)) - 1
-        };
-        if old & mask == expected_bits & mask {
-            write_raw(handle, at, kind, replacement_bits);
-        }
+        let mask = element_mask(kind);
+        let old = modify_raw(handle, at, kind, |old| {
+            if old & mask == expected_bits & mask {
+                replacement_bits
+            } else {
+                old
+            }
+        });
         Ok(raw_value(kind, old))
     }))
 }
@@ -576,107 +601,231 @@ pub(super) extern "C" fn atomics_pause(
     Value::UNDEFINED.to_bits()
 }
 
-/// One `Atomics.waitAsync` waiter: the buffer and byte it waits on, the promise `notify` or the
-/// timeout settles, and when it times out (`None` for never).
-struct Waiter {
-    buffer: u64,
+/// The bits of an element of `kind`, as a mask over the zero-extended raw value.
+fn element_mask(kind: ElementKind) -> u64 {
+    if kind.bytes() == 8 {
+        u64::MAX
+    } else {
+        (1u64 << (kind.bytes() * 8)) - 1
+    }
+}
+
+// ============================== Waiter lists ==============================
+//
+// **One list for the whole process** (D-422). `Atomics.wait` in one agent is woken by
+// `Atomics.notify` in another, and agents are threads, so the waiter list — the specification's
+// `WaiterList` per location, all guarded by one critical section — is a mutex-guarded vector every
+// thread sees, and a condition variable wakes whoever was notified. A location is the shared store
+// and a byte index: every buffer that is waited on or notified moves its bytes into a
+// [`crisol_gc::SharedBytes`] first, so the same memory has the same identity in every agent.
+//
+// A synchronous waiter sleeps on the condition variable until its entry is marked notified or its
+// timeout passes. An asynchronous one (`waitAsync`) is an entry plus a promise in its own agent's
+// [`ASYNC_WAITERS`]; `notify` from another agent marks the entry, and the owner settles the promise
+// from its microtask drain, the only place its heap can be touched.
+
+/// One waiter on one location.
+struct Registered {
+    store: std::sync::Arc<crisol_gc::SharedBytes>,
     at: usize,
+    token: u64,
+    /// The agent that waits — whose drain settles an asynchronous waiter's promise.
+    agent: u64,
+    asynchronous: bool,
+    notified: bool,
+}
+
+/// Every waiter of every agent, in arrival order — `notify` wakes first come, first served.
+static WAITER_LIST: std::sync::Mutex<Vec<Registered>> = std::sync::Mutex::new(Vec::new());
+/// Signalled whenever a waiter is notified, so whoever sleeps on [`WAITER_LIST`] re-checks.
+static WAKE: std::sync::Condvar = std::sync::Condvar::new();
+/// The next waiter's token.
+static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// The waiter list, even if a thread panicked holding it — the list itself is always consistent.
+fn waiter_list() -> std::sync::MutexGuard<'static, Vec<Registered>> {
+    WAITER_LIST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Wakes every agent sleeping on the waiter list to look again — an agent has finished, and one
+/// waiting for a `notify` that only it could have sent may now give up.
+pub(super) fn wake_waiters() {
+    let _list = waiter_list();
+    WAKE.notify_all();
+}
+
+/// One `Atomics.waitAsync` waiter of this agent: its entry's token, the promise `notify` or the
+/// timeout settles, and when it times out (`None` for never).
+struct AsyncWaiter {
+    token: u64,
     promise: u64,
     deadline: Option<std::time::Instant>,
 }
 
 thread_local! {
-    /// The waiter lists of every location, in the order the waiters arrived — `notify` wakes them
-    /// first-come first-served. Rooted by [`waiter_roots`].
-    static WAITERS: RefCell<Vec<Waiter>> = const { RefCell::new(Vec::new()) };
+    /// This agent's asynchronous waiters. Rooted by [`waiter_roots`].
+    static ASYNC_WAITERS: RefCell<Vec<AsyncWaiter>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Every heap value the waiter lists hold, for the collector.
 pub(super) fn waiter_roots(roots: &mut Vec<GcRef>) {
-    WAITERS.with(|waiters| {
+    ASYNC_WAITERS.with(|waiters| {
         if let Ok(waiters) = waiters.try_borrow() {
             for waiter in waiters.iter() {
-                for held in [waiter.buffer, waiter.promise] {
-                    roots.extend(Value::from_bits(held).as_address().map(GcRef::from_address));
-                }
+                roots.extend(
+                    Value::from_bits(waiter.promise)
+                        .as_address()
+                        .map(GcRef::from_address),
+                );
             }
         }
     });
 }
 
-/// Settles every waiter whose timeout has already passed, with `"timed-out"`, without waiting.
-/// Cheap when there are no waiters, which is every program that never calls `waitAsync`.
-pub(super) fn settle_expired_timeouts() {
-    if WAITERS.with(|waiters| waiters.borrow().is_empty()) {
+/// Settles each of `promises` with `outcome` (`"ok"` or `"timed-out"`).
+fn settle_waiters(promises: &[u64], outcome: &str) {
+    if promises.is_empty() {
         return;
     }
-    let now = std::time::Instant::now();
-    let expired: Vec<u64> = WAITERS.with(|waiters| {
-        let mut waiters = waiters.borrow_mut();
-        let mut out = Vec::new();
-        let mut position = 0;
-        while position < waiters.len() {
-            if waiters[position]
-                .deadline
-                .is_some_and(|deadline| deadline <= now)
-            {
-                out.push(waiters.remove(position).promise);
-            } else {
-                position += 1;
-            }
-        }
-        out
-    });
-    if expired.is_empty() {
-        return;
-    }
-    with_rooted(&expired, || {
-        let outcome = new_string("timed-out");
+    with_rooted(promises, || {
+        let outcome = new_string(outcome);
         with_rooted(&[outcome], || {
-            for promise in &expired {
+            for promise in promises {
                 settle_promise(*promise, outcome, false);
             }
         });
     });
 }
 
-/// Settles the waiter whose timeout comes first, after sleeping until it is due, so a
-/// `waitAsync` with a finite timeout resolves `"timed-out"` once the microtask queue has emptied.
-/// `false` when no waiter has a timeout — the drain is then finished, and any waiter left is one
-/// nothing can wake.
-pub(super) fn settle_next_timeout() -> bool {
-    let due = WAITERS.with(|waiters| {
-        let waiters = waiters.borrow();
-        waiters
-            .iter()
-            .enumerate()
-            .filter_map(|(position, waiter)| waiter.deadline.map(|deadline| (deadline, position)))
-            .min()
-    });
-    let Some((deadline, position)) = due else {
-        return false;
-    };
+/// Takes out of this agent's waiters each one that `notify` woke or whose timeout has passed, and
+/// answers their promises: `(woken, timed_out)`. The list is consulted only when this agent has an
+/// asynchronous waiter at all.
+fn take_settled_waiters(list: &mut Vec<Registered>) -> (Vec<u64>, Vec<u64>) {
     let now = std::time::Instant::now();
-    if deadline > now {
-        std::thread::sleep(deadline - now);
-    }
-    let waiter = WAITERS.with(|waiters| waiters.borrow_mut().remove(position));
-    with_rooted(&[waiter.promise], || {
-        let outcome = new_string("timed-out");
-        with_rooted(&[outcome], || {
-            settle_promise(waiter.promise, outcome, false)
+    let mut woken = Vec::new();
+    let mut timed_out = Vec::new();
+    ASYNC_WAITERS.with(|waiters| {
+        waiters.borrow_mut().retain(|waiter| {
+            let Some(position) = list.iter().position(|entry| entry.token == waiter.token) else {
+                // Its entry is gone — taken by a `notify` in this agent, which settles directly.
+                return false;
+            };
+            if list[position].notified {
+                list.remove(position);
+                woken.push(waiter.promise);
+                return false;
+            }
+            if waiter.deadline.is_some_and(|deadline| deadline <= now) {
+                list.remove(position);
+                timed_out.push(waiter.promise);
+                return false;
+            }
+            true
         });
     });
-    true
+    (woken, timed_out)
 }
 
-/// What `Atomics.wait`/`waitAsync` share up to blocking: the validated receiver and location, the
-/// coerced value and timeout, and whether the element currently holds the value.
+/// Settles every waiter of this agent that was notified or whose timeout has passed, without
+/// waiting. Free when this agent has no asynchronous waiter, which is every program that never
+/// calls `waitAsync`.
+pub(super) fn settle_expired_timeouts() {
+    if ASYNC_WAITERS.with(|waiters| waiters.borrow().is_empty()) {
+        return;
+    }
+    let (woken, timed_out) = take_settled_waiters(&mut waiter_list());
+    settle_waiters(&woken, "ok");
+    settle_waiters(&timed_out, "timed-out");
+}
+
+/// With the microtask queue empty, waits for the next of this agent's asynchronous waiters to be
+/// notified or to time out, settles it, and answers `true` so the drain runs what that queued.
+/// `false` when nothing can ever settle one: no waiter, or none with a timeout while no other agent
+/// is left to `notify` it.
+pub(super) fn settle_next_timeout() -> bool {
+    if ASYNC_WAITERS.with(|waiters| waiters.borrow().is_empty()) {
+        return false;
+    }
+    let mut list = waiter_list();
+    loop {
+        let (woken, timed_out) = take_settled_waiters(&mut list);
+        if !woken.is_empty() || !timed_out.is_empty() {
+            drop(list);
+            settle_waiters(&woken, "ok");
+            settle_waiters(&timed_out, "timed-out");
+            return true;
+        }
+        let next = ASYNC_WAITERS.with(|waiters| {
+            waiters
+                .borrow()
+                .iter()
+                .filter_map(|waiter| waiter.deadline)
+                .min()
+        });
+        let others = other_agents_running();
+        let pause = match next {
+            Some(deadline) => deadline.saturating_duration_since(std::time::Instant::now()),
+            // Another agent may still `notify`; look again now and then in case it never does.
+            None if others => std::time::Duration::from_millis(50),
+            None => return false,
+        };
+        list = WAKE
+            .wait_timeout(list, pause)
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .0;
+    }
+}
+
+/// What `Atomics.wait`/`waitAsync` share up to blocking: the shared location, the element's kind,
+/// the coerced value as raw bits, and the timeout in milliseconds.
 struct WaitRequest {
-    buffer: u64,
+    store: std::sync::Arc<crisol_gc::SharedBytes>,
     at: usize,
-    equal: bool,
+    kind: ElementKind,
+    bits: u64,
     timeout: f64,
+}
+
+impl WaitRequest {
+    /// Whether the location holds the value now. Asked inside the critical section, so a `notify`
+    /// cannot slip between the comparison and the waiter joining the list.
+    fn holds_value(&self) -> bool {
+        let mask = element_mask(self.kind);
+        self.store
+            .load(self.at, self.kind.bytes())
+            .is_some_and(|now| now & mask == self.bits & mask)
+    }
+
+    /// A new waiter on this location, for this agent.
+    fn register(&self, asynchronous: bool) -> Registered {
+        Registered {
+            store: std::sync::Arc::clone(&self.store),
+            at: self.at,
+            token: NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            agent: current_agent(),
+            asynchronous,
+            notified: false,
+        }
+    }
+
+    /// When a wait begun now times out, `None` for never.
+    fn deadline(&self) -> Option<std::time::Instant> {
+        self.timeout.is_finite().then(|| {
+            std::time::Instant::now() + std::time::Duration::from_secs_f64(self.timeout / 1000.0)
+        })
+    }
+}
+
+/// The shared store of the `SharedArrayBuffer` `buffer`, its bytes moved into one if they were not
+/// yet — able to grow to the buffer's maximum.
+fn location_store(buffer: u64) -> Result<std::sync::Arc<crisol_gc::SharedBytes>, u64> {
+    let handle =
+        handle_of(buffer).ok_or_else(|| raise("the typed array has no buffer", "TypeError"))?;
+    let capacity = buffer_max_byte_length(buffer).unwrap_or(0);
+    with_runtime(|runtime| runtime.heap.share_bytes(handle, capacity))
+        .ok_or_else(|| raise("the typed array has no buffer", "TypeError"))
 }
 
 /// `DoWait` up to the point the two modes part.
@@ -718,34 +867,26 @@ unsafe fn wait_request(argc: u64, argv: *const u64, sync: bool) -> Result<WaitRe
         if sync && !agent_can_suspend() {
             return Err(raise("this agent cannot suspend", "TypeError"));
         }
-        let at = offset + access * kind.bytes();
-        let handle =
-            handle_of(buffer).ok_or_else(|| raise("the typed array has no buffer", "TypeError"))?;
-        let mask = if kind.bytes() == 8 {
-            u64::MAX
-        } else {
-            (1u64 << (kind.bytes() * 8)) - 1
-        };
-        let equal = read_raw(handle, at, kind) & mask == bits & mask;
         Ok(WaitRequest {
-            buffer,
-            at,
-            equal,
+            store: location_store(buffer)?,
+            at: offset + access * kind.bytes(),
+            kind,
+            bits,
             timeout,
         })
     })
 }
 
-/// `[[CanBlock]]` of the one agent a compiled program runs: a command-line program's main thread
-/// may block, as a shell's does — unless the host says otherwise by setting `CRISOL_CAN_BLOCK=0`
-/// in the environment, as a test262 runner does for a `CanBlockIsFalse` case (D-422).
+/// `[[CanBlock]]` of this agent. A started agent may always block; the main one may too, as a
+/// shell's does — unless the host says otherwise by setting `CRISOL_CAN_BLOCK=0` in the
+/// environment, as a test262 runner does for a `CanBlockIsFalse` case (D-422).
 fn agent_can_suspend() -> bool {
-    std::env::var_os("CRISOL_CAN_BLOCK").is_none_or(|value| value != "0")
+    current_agent() != 0 || std::env::var_os("CRISOL_CAN_BLOCK").is_none_or(|value| value != "0")
 }
 
-/// `Atomics.wait(typedArray, index, value, timeout)`. Nothing can `notify` this agent while it is
-/// suspended — there is no other — so a wait on an equal value sleeps out its timeout and answers
-/// `"timed-out"`; an infinite one never returns, as the specification has it.
+/// `Atomics.wait(typedArray, index, value, timeout)`: sleeps until another agent's `notify` wakes
+/// it (`"ok"`) or the timeout passes (`"timed-out"`), unless the location no longer holds the value
+/// (`"not-equal"`). An infinite wait nothing ever notifies never returns, as the specification has it.
 pub(super) extern "C" fn atomics_wait(
     _closure: u64,
     _this_value: u64,
@@ -758,17 +899,46 @@ pub(super) extern "C" fn atomics_wait(
         Ok(request) => request,
         Err(thrown) => return thrown,
     };
-    if !request.equal {
+    let mut list = waiter_list();
+    if !request.holds_value() {
+        drop(list);
         return new_string("not-equal");
     }
-    if request.timeout.is_finite() {
-        std::thread::sleep(std::time::Duration::from_secs_f64(request.timeout / 1000.0));
-    } else {
-        loop {
-            std::thread::park();
+    let deadline = request.deadline();
+    let waiter = request.register(false);
+    let token = waiter.token;
+    list.push(waiter);
+    let woken = loop {
+        let position = list.iter().position(|entry| entry.token == token);
+        if let Some(position) = position
+            && list[position].notified
+        {
+            list.remove(position);
+            break true;
         }
-    }
-    new_string("timed-out")
+        let now = std::time::Instant::now();
+        match deadline {
+            Some(deadline) if deadline <= now => {
+                if let Some(position) = position {
+                    list.remove(position);
+                }
+                break false;
+            }
+            Some(deadline) => {
+                list = WAKE
+                    .wait_timeout(list, deadline - now)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .0;
+            }
+            None => {
+                list = WAKE
+                    .wait(list)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
+    };
+    drop(list);
+    new_string(if woken { "ok" } else { "timed-out" })
 }
 
 /// `Atomics.waitAsync(typedArray, index, value, timeout)` — `{ async, value }`, with a promise for
@@ -786,48 +956,53 @@ pub(super) extern "C" fn atomics_wait_async(
         Err(thrown) => return thrown,
     };
     let result = crisol_create_object();
-    with_rooted(&[result, request.buffer], || {
+    with_rooted(&[result], || {
         let Some(handle) = handle_of(result) else {
             return result;
         };
-        let immediate = if !request.equal {
-            Some("not-equal")
-        } else if request.timeout == 0.0 {
-            Some("timed-out")
+        // Made before the critical section, so nothing allocates while the list is held; unused
+        // when the wait turns out not to be one.
+        let promise = if request.timeout == 0.0 {
+            Value::UNDEFINED.to_bits()
         } else {
-            None
+            new_promise_object()
         };
-        let (is_async, value) = match immediate {
-            Some(text) => (false, new_string(text)),
-            None => {
-                let promise = new_promise_object();
-                let deadline = request.timeout.is_finite().then(|| {
-                    std::time::Instant::now()
-                        + std::time::Duration::from_secs_f64(request.timeout / 1000.0)
-                });
-                WAITERS.with(|waiters| {
-                    waiters.borrow_mut().push(Waiter {
-                        buffer: request.buffer,
-                        at: request.at,
+        with_rooted(&[promise], || {
+            let mut list = waiter_list();
+            let immediate = if !request.holds_value() {
+                Some("not-equal")
+            } else if request.timeout == 0.0 {
+                Some("timed-out")
+            } else {
+                let waiter = request.register(true);
+                ASYNC_WAITERS.with(|waiters| {
+                    waiters.borrow_mut().push(AsyncWaiter {
+                        token: waiter.token,
                         promise,
-                        deadline,
+                        deadline: request.deadline(),
                     });
                 });
-                (true, promise)
-            }
-        };
-        with_rooted(&[value], || {
-            with_runtime(|runtime| {
-                runtime.define(handle, "async", boolean(is_async));
-                runtime.define(handle, "value", Value::from_bits(value));
+                list.push(waiter);
+                None
+            };
+            drop(list);
+            let (is_async, value) = match immediate {
+                Some(text) => (false, new_string(text)),
+                None => (true, promise),
+            };
+            with_rooted(&[value], || {
+                with_runtime(|runtime| {
+                    runtime.define(handle, "async", boolean(is_async));
+                    runtime.define(handle, "value", Value::from_bits(value));
+                });
             });
-        });
-        result
+            result
+        })
     })
 }
 
-/// `Atomics.notify(typedArray, index, count)` — wakes up to `count` `waitAsync` waiters on the
-/// location, first come first served, and answers how many.
+/// `Atomics.notify(typedArray, index, count)` — wakes up to `count` waiters on the location, of any
+/// agent, first come first served, and answers how many.
 pub(super) extern "C" fn atomics_notify(
     _closure: u64,
     _this_value: u64,
@@ -855,28 +1030,45 @@ pub(super) extern "C" fn atomics_notify(
         if !is_shared_array_buffer(buffer) {
             return Ok(Value::number(0.0).to_bits());
         }
+        let store = location_store(buffer)?;
         let at = offset + access * kind.bytes();
-        let mut woken = Vec::new();
-        WAITERS.with(|waiters| {
-            let mut waiters = waiters.borrow_mut();
+        let me = current_agent();
+        let mut total = 0usize;
+        // This agent's own asynchronous waiters are settled here and now; every other waiter is
+        // marked, and its agent wakes to it.
+        let mut own = Vec::new();
+        {
+            let mut list = waiter_list();
             let mut position = 0;
-            while position < waiters.len() && index_number(woken.len()) < limit {
-                if waiters[position].buffer == buffer && waiters[position].at == at {
-                    woken.push(waiters.remove(position).promise);
+            while position < list.len() && index_number(total) < limit {
+                let entry = &mut list[position];
+                if entry.notified || entry.at != at || !std::sync::Arc::ptr_eq(&entry.store, &store)
+                {
+                    position += 1;
+                    continue;
+                }
+                total += 1;
+                if entry.asynchronous && entry.agent == me {
+                    own.push(list.remove(position).token);
                 } else {
+                    entry.notified = true;
                     position += 1;
                 }
             }
+            if total > own.len() {
+                WAKE.notify_all();
+            }
+        }
+        let promises: Vec<u64> = ASYNC_WAITERS.with(|waiters| {
+            let mut waiters = waiters.borrow_mut();
+            own.iter()
+                .filter_map(|token| {
+                    let position = waiters.iter().position(|waiter| waiter.token == *token)?;
+                    Some(waiters.remove(position).promise)
+                })
+                .collect()
         });
-        let total = woken.len();
-        with_rooted(&woken, || {
-            let outcome = new_string("ok");
-            with_rooted(&[outcome], || {
-                for promise in &woken {
-                    settle_promise(*promise, outcome, false);
-                }
-            });
-        });
+        settle_waiters(&promises, "ok");
         Ok(Value::number(index_number(total)).to_bits())
     }))
 }

@@ -6,6 +6,8 @@ use std::marker::PhantomData;
 use crisol_value::{Attributes, ShapeId, Value};
 
 use crate::handle::GcRef;
+use crate::shared::SharedBytes;
+use std::sync::Arc;
 
 /// What one collection did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -187,6 +189,10 @@ pub struct Heap {
     cells: RefCell<Vec<Entry>>,
     free: RefCell<Vec<u32>>,
     roots: RefCell<Vec<GcRef>>,
+    /// The byte stores that live outside their object, keyed by the object's slot: a
+    /// `SharedArrayBuffer`'s once another agent can see it (D-422). Empty — and never consulted —
+    /// in a program that starts no agent.
+    shared: RefCell<std::collections::HashMap<u32, Arc<SharedBytes>>>,
     stress: Cell<bool>,
     stats: Cell<Stats>,
 }
@@ -586,7 +592,13 @@ impl Heap {
             return None;
         }
         match &cell.state {
-            State::Live { object, .. } => object.bytes.as_deref().map(body),
+            State::Live { object, .. } => match object.bytes.as_deref() {
+                Some(bytes) => Some(body(bytes)),
+                None => {
+                    let shared = self.shared_store(handle)?;
+                    Some(body(&shared.read(0, shared.len())?))
+                }
+            },
             State::Free => None,
         }
     }
@@ -764,6 +776,9 @@ impl Heap {
         match &mut cell.state {
             State::Live { object, .. } => {
                 object.bytes = Some(vec![0u8; length].into_boxed_slice());
+                if !self.shared.borrow().is_empty() {
+                    self.shared.borrow_mut().remove(&handle.slot());
+                }
                 true
             }
             State::Free => false,
@@ -779,7 +794,10 @@ impl Heap {
             return None;
         }
         match &cell.state {
-            State::Live { object, .. } => object.bytes.as_ref().map(|bytes| bytes.len()),
+            State::Live { object, .. } => match object.bytes.as_ref() {
+                Some(bytes) => Some(bytes.len()),
+                None => self.shared_store(handle).map(|shared| shared.len()),
+            },
             State::Free => None,
         }
     }
@@ -794,11 +812,12 @@ impl Heap {
             return None;
         }
         match &cell.state {
-            State::Live { object, .. } => object
-                .bytes
-                .as_ref()?
-                .get(offset..offset.checked_add(count)?)
-                .map(<[u8]>::to_vec),
+            State::Live { object, .. } => match object.bytes.as_ref() {
+                Some(bytes) => bytes
+                    .get(offset..offset.checked_add(count)?)
+                    .map(<[u8]>::to_vec),
+                None => self.shared_store(handle)?.read(offset, count),
+            },
             State::Free => None,
         }
     }
@@ -817,6 +836,11 @@ impl Heap {
                 let Some(end) = offset.checked_add(data.len()) else {
                     return false;
                 };
+                if object.bytes.is_none() {
+                    return self
+                        .shared_store(handle)
+                        .is_some_and(|shared| shared.write(offset, data));
+                }
                 match object
                     .bytes
                     .as_mut()
@@ -852,10 +876,66 @@ impl Heap {
                     object.bytes = Some(grown.into_boxed_slice());
                     true
                 }
-                None => false,
+                None => self
+                    .shared_store(handle)
+                    .is_some_and(|shared| shared.grow(length)),
             },
             State::Free => false,
         }
+    }
+
+    /// The shared store `handle`'s bytes live in, if they have been moved into one (D-422).
+    /// One emptiness check for every heap that never shared a buffer.
+    #[must_use]
+    pub fn shared_store(&self, handle: GcRef) -> Option<Arc<SharedBytes>> {
+        let shared = self.shared.borrow();
+        if shared.is_empty() {
+            return None;
+        }
+        shared.get(&handle.slot()).cloned()
+    }
+
+    /// Moves `handle`'s bytes into a store other threads can share, able to grow to `capacity`,
+    /// and answers it — or answers the one they already live in. `None` for an object with no
+    /// byte store.
+    pub fn share_bytes(&self, handle: GcRef, capacity: usize) -> Option<Arc<SharedBytes>> {
+        if let Some(shared) = self.shared_store(handle) {
+            return Some(shared);
+        }
+        let mut cells = self.cells.borrow_mut();
+        let cell = cells.get_mut(handle.slot() as usize)?;
+        if cell.generation != handle.generation() {
+            return None;
+        }
+        let State::Live { object, .. } = &mut cell.state else {
+            return None;
+        };
+        let bytes = object.bytes.take()?;
+        let store = SharedBytes::new(bytes.len(), capacity);
+        store.write(0, &bytes);
+        let store = Arc::new(store);
+        self.shared
+            .borrow_mut()
+            .insert(handle.slot(), Arc::clone(&store));
+        Some(store)
+    }
+
+    /// Makes `store` the byte store of `handle`, replacing any it had — a `SharedArrayBuffer`
+    /// another agent broadcast, arriving in this one's heap (D-422).
+    pub fn attach_shared_bytes(&self, handle: GcRef, store: Arc<SharedBytes>) -> bool {
+        let mut cells = self.cells.borrow_mut();
+        let Some(cell) = cells.get_mut(handle.slot() as usize) else {
+            return false;
+        };
+        if cell.generation != handle.generation() {
+            return false;
+        }
+        let State::Live { object, .. } = &mut cell.state else {
+            return false;
+        };
+        object.bytes = None;
+        self.shared.borrow_mut().insert(handle.slot(), store);
+        true
     }
 
     /// Reads engine-private state, which no property access can reach.
@@ -1025,6 +1105,7 @@ impl Heap {
     fn sweep(&self) -> (usize, usize) {
         let mut cells = self.cells.borrow_mut();
         let mut free = self.free.borrow_mut();
+        let mut shared = self.shared.borrow_mut();
         let mut swept = 0;
         let mut retired = 0;
 
@@ -1037,6 +1118,9 @@ impl Heap {
                 continue;
             }
             cell.state = State::Free;
+            if !shared.is_empty() {
+                shared.remove(&u32::try_from(index).expect("slots fit in u32"));
+            }
             swept += 1;
             match cell.generation.checked_add(1) {
                 Some(next) => {

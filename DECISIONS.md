@@ -10932,3 +10932,58 @@ namespace evaluates it synchronously instead of finding its dependency mid-cycle
 Not done: `import source` (source phase — no source-phase module records, no `$262.AbstractModuleSource`),
 `type: 'bytes'` (needs immutable `ArrayBuffer`), `import()` inside `eval` code (the run-time compiler has no module
 table), and `super` property assignment in a constructor (refused elsewhere).
+
+## D-422
+
+**Typed arrays and buffers close their gaps, and `$262.agent` runs real agents on threads.**
+
+Status: Accepted
+
+*Immutable `ArrayBuffer`s* (the `immutable-arraybuffer` proposal): `transferToImmutable`, `sliceToImmutable` and the
+`immutable` getter. An immutable buffer carries a hidden mark; every write path — element stores (strict code throws
+on a present element), `[[DefineOwnProperty]]` (only a same-value, non-writable redefinition succeeds), the writing
+`%TypedArray%.prototype` methods, `DataView` setters, `Atomics` writes, `setFromBase64`/`setFromHex`, and a species
+or constructor result that the caller writes — refuses it before reading an argument. The checks sit behind a
+per-agent "an immutable buffer exists" flag, so a program without one pays a single thread-local load.
+
+*Specification order of `new.target.prototype`.* `ArrayBuffer`, `SharedArrayBuffer`, `DataView` and the typed-array
+constructors read the prototype *after* their argument checks (`AllocateArrayBuffer` compares length with the maximum
+first; `AllocateTypedArray` reads it after `ToIndex`). `new` allocates their receiver unlinked and the constructor links
+it at the specified step (`link_receiver_prototype`); a throwing `prototype` getter is observed in the right order.
+
+*A typed array on a prototype chain owns its numeric keys.* An ordinary `[[Set]]` that reaches a typed array before
+any holder of the key defers to it: an index it does not cover is a successful no-op with nothing coerced and no
+setter further up called; a valid one defines on the receiver. The chain-walk check runs only once the agent has made
+a typed array, so array appends in a program without one walk exactly as before.
+
+*`DataView` binary16 and `Math.f16round`.* `getFloat16`/`setFloat16` and `Math.f16round` round a double straight to
+binary16 (ties to even, never through `f32`, which would round twice). `Float16Array` is not built.
+
+*Agents.* test262's `$262.agent` is implemented for real rather than refused: `start(source)` spawns a thread (64 MB
+reserved stack) whose thread-local runtime compiles `source` with the run-time compiler (D-381) and runs it, then waits
+for a `broadcast`, calls its `receiveBroadcast` function with a `SharedArrayBuffer` of its own over the same memory,
+and drains its jobs. `report`/`getReport` pass text through a process-wide queue; `sleep`, `monotonicNow` (one origin
+for every agent) and `leaving` complete the interface. The build links the compiler only when the program reads
+`start` off something it read as `agent` (`starts_agents`, beside the D-382 scan), so no other program grows.
+
+- **Shared memory lives outside every heap.** A heap is per-thread, so a `SharedArrayBuffer` that is broadcast, waited
+  on or notified has its bytes moved into a reference-counted `crisol_gc::SharedBytes` (allocated at the maximum byte
+  length, so growing never moves it) that each agent's heap keeps beside the object in a slot-keyed side table, freed
+  when the object is swept. Plain reads and writes are relaxed byte-wise atomics (a race reads some written byte, as
+  the memory model allows, rather than being Rust UB); `Atomics` operations are sequentially consistent element-wide
+  `fetch_update`s. A buffer never shared keeps its inline byte store, and the side table is consulted only when
+  non-empty.
+- **One waiter list for the process.** `Atomics.wait`/`waitAsync`/`notify` share a mutex-guarded list in arrival order
+  (the specification's critical section), keyed by store identity and byte index, with a condition variable. A
+  synchronous waiter sleeps until marked notified or timed out; an asynchronous one is an entry plus a promise in its
+  agent's thread-local list, settled from that agent's microtask drain (a `notify` in the same agent settles at once,
+  as before). An empty drain with pending asynchronous waiters blocks until one is notified or due, and gives up only
+  when none has a timeout and no other agent is left to notify it.
+- **`[[CanBlock]]`.** Started agents may block; the main one may unless the host sets `CRISOL_CAN_BLOCK=0`, which the
+  test262 runner does for `CanBlockIsFalse` cases.
+- **The microtask runaway bound is lifted once an agent was started** — test262's `setTimeout` stand-in polls another
+  agent's report with a reaction chain for as long as that agent takes.
+
+Measured (test262, `CRISOL_TEST262_SCOPE=all`, by directory, WIP start → this entry): `built-ins/Atomics` 280 → 389/389,
+`ArrayBuffer` 221/221, `SharedArrayBuffer` 104/104, `DataView` 561/561 (no change from the WIP state, which already
+carried the immutable-buffer and binary16 work).

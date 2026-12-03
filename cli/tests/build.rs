@@ -18691,3 +18691,33 @@ fn acceptance_case_names_are_unique() {
         "duplicate acceptance case names: {duplicates:?}"
     );
 }
+
+/// `$262.agent` starts real agents on threads of their own: a broadcast shares the buffer's memory,
+/// `Atomics` operations are atomic across them, `wait` sleeps until another agent's `notify`, and
+/// `waitAsync` in the main agent is settled by a `notify` from another (D-422).
+#[test]
+fn agents_share_memory_and_wake_each_other() {
+    check(
+        "agents-share-memory",
+        "for (var n = 0; n < 2; n++) { \
+           $262.agent.start(`$262.agent.receiveBroadcast(function (sab, id) { \
+             var ta = new Int32Array(sab); \
+             for (var i = 0; i < 1000; i++) Atomics.add(ta, 0, 1); \
+             Atomics.add(ta, 1, 1); \
+             $262.agent.report(Atomics.wait(ta, 2, 0)); \
+             Atomics.store(ta, 3, 7); Atomics.notify(ta, 3); \
+             $262.agent.leaving(); });`); \
+         } \
+         var ta = new Int32Array(new SharedArrayBuffer(16)); \
+         var log = []; \
+         var pending = Atomics.waitAsync(ta, 3, 0); log.push(pending.async); \
+         $262.agent.broadcast(ta.buffer); \
+         while (Atomics.load(ta, 1) !== 2) {} \
+         log.push(Atomics.load(ta, 0)); \
+         var woken = 0; while (woken < 2) { woken += Atomics.notify(ta, 2); $262.agent.sleep(1); } \
+         var r; while ((r = $262.agent.getReport()) === null) $262.agent.sleep(1); log.push(r); \
+         pending.value.then(function (v) { print(log.join() + ',' + v); }); \
+         return 0;",
+        "true,2000,ok,ok\n0",
+    );
+}

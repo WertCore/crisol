@@ -165,7 +165,29 @@ pub fn build_modules(entry: &Path, output: &Path, runtime: &Path) -> Result<(), 
 /// `--dynamic-code` is for.
 #[must_use]
 pub fn needs_dynamic_code(lowered: &crisol_frontend::Lowered) -> bool {
-    reaches_a_function_kind_constructor(lowered) || reads_dynamic_globals(lowered)
+    reaches_a_function_kind_constructor(lowered)
+        || reads_dynamic_globals(lowered)
+        || starts_agents(lowered)
+}
+
+/// Whether the program reads `start` off something it read as `agent` — `$262.agent.start(source)`,
+/// which compiles `source` at run time in a new agent (D-422).
+fn starts_agents(lowered: &crisol_frontend::Lowered) -> bool {
+    use crisol_ir::Op;
+    lowered.functions.iter().any(|function| {
+        let instructions = || function.blocks.iter().flat_map(|block| &block.instructions);
+        let agents: std::collections::HashSet<_> = instructions()
+            .filter(|instruction| {
+                matches!(&instruction.op, Op::PropertyLoad { key, .. } if key.as_str() == "agent")
+            })
+            .filter_map(|instruction| instruction.result)
+            .collect();
+        !agents.is_empty()
+            && instructions().any(|instruction| {
+                matches!(&instruction.op, Op::PropertyLoad { object, key }
+                    if key.as_str() == "start" && agents.contains(object))
+            })
+    })
 }
 
 /// Whether the program reads `constructor` off a function, or off what a call given one answered —

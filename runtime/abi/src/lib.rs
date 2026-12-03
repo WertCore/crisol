@@ -88,10 +88,12 @@ pub mod jit {
     }
 }
 
+mod agents;
 mod atomics;
 mod base64;
 mod disposable;
 mod typed;
+use agents::*;
 use atomics::*;
 use base64::*;
 use disposable::*;
@@ -1255,6 +1257,8 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         roots.extend(pending_root());
         // The `Atomics.waitAsync` waiter lists (D-415).
         waiter_roots(&mut roots);
+        // What `$262.agent.receiveBroadcast` was given (D-422).
+        agent_roots(&mut roots);
         // The microtask queue. It is data rather than closures precisely so this walk is
         // possible — a queue of `Box<dyn FnOnce>` hides its captures from the collector, and
         // a settled value reachable only from one would be freed under it. Everything *else*
@@ -5475,6 +5479,17 @@ extern "C" fn finreg_unregister(
 const ARRAY_BUFFER_BRAND: &str = "__arrayBuffer";
 /// The mark every typed array carries; see [`ARRAY_BUFFER_BRAND`].
 const TYPED_ARRAY_BRAND: &str = "__typedArray";
+
+thread_local! {
+    /// Whether this agent has made a typed array yet. Until it has, no prototype chain can hold
+    /// one, so an ordinary store's chain walk skips asking each step whether it is one (D-422).
+    static TYPED_ARRAY_MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a typed array can be on any prototype chain yet — see [`TYPED_ARRAY_MADE`].
+fn typed_arrays_exist() -> bool {
+    TYPED_ARRAY_MADE.with(std::cell::Cell::get)
+}
 /// A typed array's backing `ArrayBuffer`, as a hidden property.
 const TA_BUFFER: &str = "__taBuffer";
 /// A typed array's first byte within its buffer.
@@ -6301,13 +6316,20 @@ enum Preserve {
 /// detached or resized, and every view over it rejects writes.
 const ARRAY_BUFFER_IMMUTABLE: &str = "__abImmutable";
 
+thread_local! {
+    /// Whether this agent has made an immutable buffer yet — until it has, every write path's
+    /// immutability check is this one load rather than a property lookup.
+    static IMMUTABLE_MADE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// `IsImmutableBuffer(buffer)`.
 fn is_immutable_buffer(buffer: u64) -> bool {
-    own_flag(buffer, ARRAY_BUFFER_IMMUTABLE)
+    IMMUTABLE_MADE.with(std::cell::Cell::get) && own_flag(buffer, ARRAY_BUFFER_IMMUTABLE)
 }
 
 /// Makes the fresh fixed-length `buffer` immutable.
 fn mark_immutable(buffer: u64) {
+    IMMUTABLE_MADE.with(|made| made.set(true));
     if let Some(handle) = handle_of(buffer) {
         with_runtime(|runtime| runtime.define_hidden(handle, ARRAY_BUFFER_IMMUTABLE, Value::TRUE));
     }
@@ -6315,7 +6337,9 @@ fn mark_immutable(buffer: u64) {
 
 /// Whether the typed array `object` views an immutable buffer.
 fn typed_array_is_immutable(object: u64) -> bool {
-    is_typed_array(object) && is_immutable_buffer(property_of(object, TA_BUFFER))
+    IMMUTABLE_MADE.with(std::cell::Cell::get)
+        && is_typed_array(object)
+        && is_immutable_buffer(property_of(object, TA_BUFFER))
 }
 
 /// `ValidateTypedArray(O, order, write)`: [`validate_typed_array`], then the `TypeError` for a view
@@ -6453,65 +6477,6 @@ extern "C" fn host_detach_array_buffer(
     Value::NULL.to_bits()
 }
 
-/// `$262.agent.sleep(ms)` — blocks this agent for `ms` milliseconds (D-422).
-extern "C" fn host_agent_sleep(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    argc: u64,
-    argv: *const u64,
-) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let millis = match coerce_number_strict(unsafe { argument(argc, argv, 0) }) {
-        Ok(millis) => millis,
-        Err(thrown) => return thrown,
-    };
-    if millis.is_finite() && millis > 0.0 {
-        std::thread::sleep(std::time::Duration::from_secs_f64(millis / 1000.0));
-    }
-    Value::UNDEFINED.to_bits()
-}
-
-/// `$262.agent.monotonicNow()` — milliseconds on a clock that never goes back (D-422).
-extern "C" fn host_agent_monotonic_now(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    _argc: u64,
-    _argv: *const u64,
-) -> u64 {
-    thread_local! {
-        static ORIGIN: std::time::Instant = std::time::Instant::now();
-    }
-    let elapsed = ORIGIN.with(std::time::Instant::elapsed);
-    Value::number((elapsed.as_secs_f64() * 1000.0).floor()).to_bits()
-}
-
-/// `$262.agent.getReport()` — `null`, since no other agent ever reports (D-422).
-extern "C" fn host_agent_get_report(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    _argc: u64,
-    _argv: *const u64,
-) -> u64 {
-    Value::NULL.to_bits()
-}
-
-/// `$262.agent.start`/`broadcast` — a compiled program runs one agent and cannot make another.
-extern "C" fn host_agent_unavailable(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    _argc: u64,
-    _argv: *const u64,
-) -> u64 {
-    raise(
-        "this host runs a single agent: $262.agent cannot start or broadcast to others",
-        "TypeError",
-    )
-}
-
 /// `$262.createRealm()` — the test262 host hook that makes a new realm: a fresh set of intrinsics
 /// and a global object of their own, answered as that realm's `$262` with `global` (its global
 /// object) and `evalScript` (its indirect `eval`) on it (D-400).
@@ -6639,6 +6604,7 @@ fn make_typed_array_into(
         if let Some(handle) = handle_of(object) {
             with_runtime(|runtime| {
                 runtime.define_hidden(handle, TYPED_ARRAY_BRAND, Value::TRUE);
+                TYPED_ARRAY_MADE.with(|made| made.set(true));
                 runtime.define_hidden(handle, TA_BUFFER, Value::from_bits(buffer));
                 runtime.define_hidden(handle, TA_OFFSET, Value::number(index_number(offset)));
                 runtime.define_hidden(handle, TA_LENGTH, Value::number(stored));
@@ -9439,6 +9405,9 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("$262.agent", "getReport", 0),
     ("$262.agent", "start", 1),
     ("$262.agent", "broadcast", 1),
+    ("$262.agent", "receiveBroadcast", 1),
+    ("$262.agent", "report", 1),
+    ("$262.agent", "leaving", 0),
     ("ArrayBuffer.prototype", "sliceToImmutable", 2),
     ("global", "BigInt", 1),
     ("global", "Boolean", 1),
@@ -9627,6 +9596,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Math", "acosh", 1),
     ("Math", "atanh", 1),
     ("Math", "fround", 1),
+    ("Math", "f16round", 1),
     ("Math", "clz32", 1),
     ("Math", "imul", 2),
     ("Math", "log", 1),
@@ -12201,7 +12171,14 @@ pub extern "C" fn crisol_entry_settled(result: u64) -> u64 {
 
 /// The drain itself, with whatever the caller needs kept already rooted.
 fn drain_microtasks() {
-    for _ in 0..MICROTASK_LIMIT {
+    // A program that started another agent may poll for it with reactions for as long as that
+    // agent takes, so only a self-contained one is held to the bound (D-422).
+    let limit = if agents_started() {
+        usize::MAX
+    } else {
+        MICROTASK_LIMIT
+    };
+    for _ in 0..limit {
         // A `waitAsync` whose timeout has passed settles even while jobs keep coming — a program
         // polling for it with a chain of reactions would otherwise never see it (D-422).
         settle_expired_timeouts();
@@ -19293,6 +19270,7 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Math", "acosh", math_acosh),
     ("Math", "atanh", math_atanh),
     ("Math", "fround", math_fround),
+    ("Math", "f16round", math_f16round),
     ("Math", "clz32", math_clz32),
     ("Math", "imul", math_imul),
     ("Array", "of", array_of),
@@ -19349,8 +19327,15 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("$262.agent", "sleep", host_agent_sleep),
     ("$262.agent", "monotonicNow", host_agent_monotonic_now),
     ("$262.agent", "getReport", host_agent_get_report),
-    ("$262.agent", "start", host_agent_unavailable),
-    ("$262.agent", "broadcast", host_agent_unavailable),
+    ("$262.agent", "start", host_agent_start),
+    ("$262.agent", "broadcast", host_agent_broadcast),
+    (
+        "$262.agent",
+        "receiveBroadcast",
+        host_agent_receive_broadcast,
+    ),
+    ("$262.agent", "report", host_agent_report),
+    ("$262.agent", "leaving", host_agent_leaving),
 ];
 
 /// Whether `value` is the exception signal, **clearing the pending throw if it is**.
@@ -20082,7 +20067,7 @@ fn index_store_intercepted(object: u64, index: usize) -> bool {
                 return true;
             }
             // A typed array's `[[Set]]` owns its numeric keys (D-422).
-            if is_typed_array(step.to_value().to_bits()) {
+            if typed_arrays_exist() && is_typed_array(step.to_value().to_bits()) {
                 return true;
             }
             let slot = runtime
@@ -20592,7 +20577,7 @@ fn typed_numeric_index(object: u64, name: &str) -> Option<Option<usize>> {
 /// nothing defined, no setter further up called); a valid one is `OrdinarySet`, which defines the
 /// property on the receiver.
 fn typed_array_on_chain(object: u64, name: &str) -> Option<(u64, bool)> {
-    if !is_typed_numeric_key(name) {
+    if !typed_arrays_exist() || !is_typed_numeric_key(name) {
         return None;
     }
     let key = PropertyKey::new(name);
@@ -22408,6 +22393,11 @@ math_unary!(
     math_fround,
     "`Math.fround` — the nearest `f32`, widened back.",
     |value| f64::from(narrow_to_f32(value))
+);
+math_unary!(
+    math_f16round,
+    "`Math.f16round` — the nearest IEEE 754 binary16, widened back (D-422).",
+    |value| f16_bits_to_f64(f64_to_f16_bits(value))
 );
 
 /// `Math.clz32(x)` — leading zero bits of `ToUint32(x)`.
