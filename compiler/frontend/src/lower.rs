@@ -2513,8 +2513,9 @@ impl Lowering {
                 }
                 continue;
             }
+            // The initialiser is evaluated first, so it may suspend: `const { a } = await p` (D-420).
             let value = match &declarator.init {
-                Some(init) => self.expression(init),
+                Some(init) => self.value_expression(init),
                 None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
             };
             self.bind_pattern(&declarator.id, value, hoisted, declarator.span.start);

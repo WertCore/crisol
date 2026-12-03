@@ -17975,7 +17975,7 @@ fn es_modules() {
             "var { a = await Promise.resolve(1), b, ...r } = { b: 2, c: 3 }; \
              let [d = await 4, { e = await 5 } = {}] = []; \
              async function f({ g } = {}) { const { h = await g } = {}; return h; } \
-             print((await Promise.resolve({ v: 8 })).v); \
+             const { v } = await Promise.resolve({ v: (await Promise.resolve({ w: 8 })).w }); print(v); \
              try { throw {}; } catch ({ i = await 6 }) { print([a, b, r.c, d, e, i].join()); } \
              f({ g: 7 }).then(print);",
         )],
