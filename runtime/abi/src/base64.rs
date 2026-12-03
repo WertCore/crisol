@@ -432,6 +432,14 @@ pub(super) extern "C" fn uint8_to_hex(
     })())
 }
 
+/// The `TypeError` for a target over an immutable buffer, before any argument is read (D-422).
+fn refuse_immutable_target(this_value: u64) -> Result<(), u64> {
+    if typed_array_is_immutable(this_value) {
+        return Err(raise("the typed array's buffer is immutable", "TypeError"));
+    }
+    Ok(())
+}
+
 /// `Uint8Array.prototype.setFromBase64(string, options)`.
 pub(super) extern "C" fn uint8_set_from_base64(
     _closure: u64,
@@ -444,11 +452,12 @@ pub(super) extern "C" fn uint8_set_from_base64(
     let (string, options) = unsafe { (argument(argc, argv, 0), argument(argc, argv, 1)) };
     settle(with_rooted(&[this_value, string, options], || {
         validate_uint8(this_value)?;
+        refuse_immutable_target(this_value)?;
         let units = string_argument(string)?;
         let options = options_object(options)?;
         let alphabet = alphabet_option(options)?;
         let last = last_chunk_option(options)?;
-        let (_, _, length, _) = validate_typed_array(this_value)?;
+        let (_, _, length, _) = validate_typed_array_for_write(this_value)?;
         let decoded = from_base64(&units, alphabet, last, length);
         write_into(this_value, &decoded.bytes);
         if decoded.error {
@@ -470,8 +479,9 @@ pub(super) extern "C" fn uint8_set_from_hex(
     let string = unsafe { argument(argc, argv, 0) };
     settle(with_rooted(&[this_value, string], || {
         validate_uint8(this_value)?;
+        refuse_immutable_target(this_value)?;
         let units = string_argument(string)?;
-        let (_, _, length, _) = validate_typed_array(this_value)?;
+        let (_, _, length, _) = validate_typed_array_for_write(this_value)?;
         let decoded = from_hex(&units, length);
         write_into(this_value, &decoded.bytes);
         if decoded.error {

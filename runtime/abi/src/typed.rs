@@ -90,15 +90,24 @@ pub(super) fn typed_create_from_constructor(constructor: u64, args: &[u64]) -> R
     if Value::from_bits(made).is_exception() {
         return Err(made);
     }
-    let (_, _, length, _) = validate_typed_array(made)?;
+    let (buffer, _, length, _) = validate_typed_array(made)?;
     if let [only] = args
         && let Some(wanted) = Value::from_bits(*only).as_number()
-        && index_number(length) < wanted
     {
-        return Err(raise(
-            "the constructed typed array is too short",
-            "TypeError",
-        ));
+        // A length argument means the caller writes the result (`from`, `of`, `map`, `filter`,
+        // `slice`): `ValidateTypedArray(newObj, ~write~)` refuses an immutable buffer (D-422).
+        if is_immutable_buffer(buffer) {
+            return Err(raise(
+                "the constructed typed array's buffer is immutable",
+                "TypeError",
+            ));
+        }
+        if index_number(length) < wanted {
+            return Err(raise(
+                "the constructed typed array is too short",
+                "TypeError",
+            ));
+        }
     }
     Ok(made)
 }
@@ -180,7 +189,8 @@ fn iterator_method(value: u64) -> Result<Option<u64>, u64> {
     Ok(Some(method))
 }
 
-/// `IteratorToList(GetIteratorFromMethod(value, method))` as an array, unrooted.
+/// `IteratorToList(GetIteratorFromMethod(value, method))` as an array, unrooted. `next` is read
+/// once, when the iterator is got, and that function steps it to the end (D-422).
 fn iterate_with(value: u64, method: u64) -> u64 {
     with_rooted(&[value, method], || {
         let iterator = call_value(method, value, &[]);
@@ -190,7 +200,38 @@ fn iterate_with(value: u64, method: u64) -> u64 {
         if Value::from_bits(iterator).kind() != crisol_value::Kind::Object {
             return raise("the iterator is not an object", "TypeError");
         }
-        with_rooted(&[iterator], || drain_iterator(iterator))
+        with_rooted(&[iterator], || {
+            let next = property_of(iterator, "next");
+            if Value::from_bits(next).is_exception() {
+                return next;
+            }
+            let list = array_of_values(&[]);
+            let Some(held) = handle_of(list) else {
+                return list;
+            };
+            with_rooted(&[next, list], || {
+                let mut count = 0usize;
+                loop {
+                    match iterator_step_value(iterator, next) {
+                        Err(thrown) => return thrown,
+                        Ok(None) => return list,
+                        Ok(Some(item)) => {
+                            if count > MAX_BYTE_LENGTH {
+                                return raise("this iterator does not end", "RangeError");
+                            }
+                            with_rooted(&[item], || {
+                                with_runtime(|runtime| {
+                                    runtime
+                                        .heap
+                                        .set_element(held, count, Value::from_bits(item));
+                                });
+                            });
+                            count += 1;
+                        }
+                    }
+                }
+            })
+        })
     })
 }
 
@@ -204,6 +245,7 @@ fn iterate_with(value: u64, method: u64) -> u64 {
 /// `argv` must point to `argc` readable values.
 pub(super) unsafe fn construct_typed_array(
     kind: ElementKind,
+    closure: u64,
     this_value: u64,
     new_target: u64,
     argc: u64,
@@ -219,7 +261,8 @@ pub(super) unsafe fn construct_typed_array(
     // SAFETY: the caller promises `argc` readable values at `argv`.
     let first = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
-    let live = unsafe { live_values(this_value, argc, argv) };
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    live.extend([closure, new_target]);
     with_rooted(&live, || {
         if argc == 0 || Value::from_bits(first).kind() != crisol_value::Kind::Object {
             let length = if argc == 0 {
@@ -230,7 +273,14 @@ pub(super) unsafe fn construct_typed_array(
                     Err(thrown) => return thrown,
                 }
             };
+            // `AllocateTypedArray` reads the prototype after `ToIndex` (D-422).
+            if let Err(thrown) = link_receiver_prototype(closure, target, new_target) {
+                return thrown;
+            }
             return settle(typed_array_over_new_buffer_into(target, kind, length));
+        }
+        if let Err(thrown) = link_receiver_prototype(closure, target, new_target) {
+            return thrown;
         }
         if is_typed_array(first) {
             return settle(typed_array_from_typed_array(target, kind, first));
@@ -428,6 +478,12 @@ pub(super) extern "C" fn typed_array_of(
 /// The receiver validated and its current length — `ValidateTypedArray` then `TypedArrayLength`.
 fn receiver(this_value: u64) -> Result<(usize, ElementKind), u64> {
     validate_typed_array(this_value).map(|(_, _, length, kind)| (length, kind))
+}
+
+/// [`receiver`] for a method that writes it: a view over an immutable buffer is a `TypeError`
+/// before any argument is read (D-422).
+fn write_receiver(this_value: u64) -> Result<(usize, ElementKind), u64> {
+    validate_typed_array_for_write(this_value).map(|(_, _, length, kind)| (length, kind))
 }
 
 /// `IsValidIntegerIndex(O, index)` as it stands now.
@@ -841,7 +897,7 @@ pub(super) extern "C" fn typed_array_reverse(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    if let Err(thrown) = receiver(this_value) {
+    if let Err(thrown) = write_receiver(this_value) {
         return thrown;
     }
     if let Some((handle, offset, mut bytes, kind)) = view_bytes(this_value) {
@@ -866,7 +922,7 @@ pub(super) extern "C" fn typed_array_fill(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let (length, kind) = match receiver(this_value) {
+    let (length, kind) = match write_receiver(this_value) {
         Ok(parts) => parts,
         Err(thrown) => return thrown,
     };
@@ -887,7 +943,7 @@ pub(super) extern "C" fn typed_array_fill(
             }
             big
         } else {
-            Value::number(coerce_number(value)?).to_bits()
+            Value::number(coerce_number_strict(value)?).to_bits()
         };
         with_rooted(&[coerced], || {
             let first = relative_index(start, length, 0)?;
@@ -929,7 +985,7 @@ pub(super) extern "C" fn typed_array_copy_within(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let (length, _) = match receiver(this_value) {
+    let (length, _) = match write_receiver(this_value) {
         Ok(parts) => parts,
         Err(thrown) => return thrown,
     };
@@ -957,7 +1013,11 @@ pub(super) extern "C" fn typed_array_copy_within(
         };
         let mut to_byte = to * size + offset;
         let mut from_byte = from * size + offset;
-        let mut remaining = count * size;
+        // A coercion that shrank the buffer clamps the copy to the bytes both ends still have,
+        // before the direction is chosen.
+        let mut remaining = (count * size)
+            .min(limit.saturating_sub(from_byte))
+            .min(limit.saturating_sub(to_byte));
         let Some(mut bytes) = with_runtime(|runtime| runtime.heap.read_bytes(handle, 0, limit))
         else {
             return Ok(this_value);
@@ -1202,6 +1262,9 @@ pub(super) extern "C" fn typed_array_set(
     if !is_typed_array(this_value) {
         return raise("this is not a typed array", "TypeError");
     }
+    if typed_array_is_immutable(this_value) {
+        return raise("the typed array's buffer is immutable", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let (source, offset_arg) = unsafe { (argument(argc, argv, 0), argument(argc, argv, 1)) };
     settle(with_rooted(&[this_value, source], || {
@@ -1315,7 +1378,7 @@ pub(super) extern "C" fn typed_array_with(
             }
             big
         } else {
-            Value::number(coerce_number(value)?).to_bits()
+            Value::number(coerce_number_strict(value)?).to_bits()
         };
         with_rooted(&[coerced], || {
             let now = typed_array_parts(this_value).map_or(0, |(_, _, now, _)| now);

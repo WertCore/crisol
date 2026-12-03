@@ -140,8 +140,14 @@ const CASE_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// A killed case reports as a *crash*, which is the honest category: it built, it ran, and it
 /// did not come back.
-fn run_with_timeout(binary: &Path) -> std::io::Result<std::process::Output> {
-    let mut child = Command::new(binary)
+fn run_with_timeout(binary: &Path, can_block: bool) -> std::io::Result<std::process::Output> {
+    let mut command = Command::new(binary);
+    // A `CanBlockIsFalse` case runs in an agent whose `[[CanBlock]]` is false — host
+    // configuration, which a compiled program reads from its environment (D-422).
+    if !can_block {
+        command.env("CRISOL_CAN_BLOCK", "0");
+    }
+    let mut child = command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
@@ -174,6 +180,7 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
     // marker that `judge` reads. The protocol is "passed iff `Test262:AsyncTestComplete` was printed".
     let is_async = metadata.flags.iter().any(|flag| flag == "async");
     let is_module = metadata.flags.iter().any(|flag| flag == "module");
+    let can_block = !metadata.flags.iter().any(|flag| flag == "CanBlockIsFalse");
     let source = assemble(root, case, &metadata)?;
 
     // A `negative: { phase: runtime }` case passes by throwing the named error, uncaught.
@@ -196,6 +203,7 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
             work,
             index,
             (load_negative, runtime_negative),
+            can_block,
         ));
     }
 
@@ -233,7 +241,7 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
         Ok(()) if parse_negative => {
             Outcome::Failed("compiled, but the case is a negative parse test".to_owned())
         }
-        Ok(()) => judge(&binary, is_async, runtime_negative),
+        Ok(()) => judge(&binary, is_async, runtime_negative, can_block),
     };
     let _ = std::fs::remove_dir_all(&directory);
     Some(outcome)
@@ -244,9 +252,14 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
 /// not enough: a case that scheduled nothing, or reported `$DONE(error)`, also exits 0); a sync case
 /// passes on a clean exit; exit 1 is the entry reporting an uncaught throw, which is how a failed
 /// assertion signals; anything else — a signal, a panic — is ours.
-fn judge(binary: &Path, is_async: bool, runtime_negative: Option<&str>) -> Outcome {
+fn judge(
+    binary: &Path,
+    is_async: bool,
+    runtime_negative: Option<&str>,
+    can_block: bool,
+) -> Outcome {
     if let Some(kind) = runtime_negative {
-        return match run_with_timeout(binary) {
+        return match run_with_timeout(binary, can_block) {
             Ok(output) if output.status.code() == Some(1) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let thrown = stderr
@@ -268,7 +281,7 @@ fn judge(binary: &Path, is_async: bool, runtime_negative: Option<&str>) -> Outco
             _ => Outcome::Crashed,
         };
     }
-    match run_with_timeout(binary) {
+    match run_with_timeout(binary, can_block) {
         Ok(output) if is_async => {
             let out = String::from_utf8_lossy(&output.stdout);
             if out.contains("Test262:AsyncTestComplete") {
@@ -298,6 +311,7 @@ fn attempt_module(
     work: &Path,
     index: usize,
     (load_negative, runtime_negative): (bool, Option<&str>),
+    can_block: bool,
 ) -> Outcome {
     let (Some(directory), Some(own)) = (case.parent(), case.file_name()) else {
         return Outcome::Crashed;
@@ -322,7 +336,7 @@ fn attempt_module(
                 Ok(()) if load_negative => Outcome::Failed(
                     "compiled, but the case is a negative parse or resolution test".to_owned(),
                 ),
-                Ok(()) => judge(&binary, is_async, runtime_negative),
+                Ok(()) => judge(&binary, is_async, runtime_negative, can_block),
             },
         )
     })()

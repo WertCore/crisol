@@ -3176,6 +3176,13 @@ const TYPED_NATIVES: &[Native] = &[
     uint8_to_hex,
     uint8_set_from_base64,
     uint8_set_from_hex,
+    // Immutable `ArrayBuffer`s (D-422), from `AB_IMMUTABLE` on.
+    array_buffer_immutable,
+    array_buffer_transfer_to_immutable,
+    array_buffer_slice_to_immutable,
+    // `DataView.prototype.getFloat16`/`setFloat16` (D-422).
+    dv_get_float16,
+    dv_set_float16,
 ];
 
 /// Indices into [`TYPED_NATIVES`].
@@ -3261,6 +3268,13 @@ const U8_TO_BASE64: usize = U8_FROM_BASE64 + 2;
 const U8_TO_HEX: usize = U8_FROM_BASE64 + 3;
 const U8_SET_FROM_BASE64: usize = U8_FROM_BASE64 + 4;
 const U8_SET_FROM_HEX: usize = U8_FROM_BASE64 + 5;
+/// The immutable-`ArrayBuffer` members of `ArrayBuffer.prototype` (D-422).
+const AB_IMMUTABLE: usize = U8_SET_FROM_HEX + 1;
+const AB_TRANSFER_TO_IMMUTABLE: usize = AB_IMMUTABLE + 1;
+const AB_SLICE_TO_IMMUTABLE: usize = AB_IMMUTABLE + 2;
+/// `DataView.prototype.getFloat16`/`setFloat16` (D-422).
+const DV_GET_FLOAT16: usize = AB_IMMUTABLE + 3;
+const DV_SET_FLOAT16: usize = AB_IMMUTABLE + 4;
 
 /// The eight kinds a `DataView` reads and writes, in the order [`DV_GET_BASE`]/[`DV_SET_BASE`]
 /// lay them out — `Uint8Clamped` is absent, so this is not [`ELEMENT_KINDS`].
@@ -4619,6 +4633,79 @@ fn constructed_receiver(this_value: u64, new_target: u64, brand: &str) -> Option
     .then_some(this_value)
 }
 
+/// Whether `constructor` is a built-in whose `OrdinaryCreateFromConstructor` comes after some of
+/// its argument processing — `ArrayBuffer`, `SharedArrayBuffer`, `DataView` and the typed-array
+/// constructors (D-422). `new` allocates their receiver unlinked, without reading
+/// `new.target.prototype`, and the constructor calls [`link_receiver_prototype`] at the step the
+/// specification reads it, so a throwing `prototype` getter and a failed argument check are
+/// observed in the specification's order.
+fn defers_receiver_prototype(constructor: u64) -> bool {
+    if Value::from_bits(constructor).kind() != crisol_value::Kind::Object
+        || proxy_parts(constructor).is_some()
+    {
+        return false;
+    }
+    let code = closure_code(constructor);
+    let deferring: [Native; 14] = [
+        make_array_buffer,
+        make_shared_array_buffer,
+        make_data_view,
+        make_int8_array,
+        make_uint8_array,
+        make_uint8_clamped_array,
+        make_int16_array,
+        make_uint16_array,
+        make_int32_array,
+        make_uint32_array,
+        make_float32_array,
+        make_float64_array,
+        make_bigint64_array,
+        make_biguint64_array,
+    ];
+    deferring
+        .iter()
+        .any(|native| std::ptr::eq(code, *native as *const u8))
+}
+
+/// The deferred half of `OrdinaryCreateFromConstructor` for a [`defers_receiver_prototype`]
+/// constructor: `GetPrototypeFromConstructor(new_target)` — a `[[Get]]`, which runs a getter or a
+/// proxy trap — linked onto `receiver`. A non-object leaves the receiver unlinked for the
+/// constructor's own default (or links `new.target`'s realm's default when there are two realms).
+/// Does nothing for a receiver that is not a fresh unlinked object, such as one a `super()` call
+/// already linked.
+fn link_receiver_prototype(
+    constructor: u64,
+    receiver: Option<u64>,
+    new_target: u64,
+) -> Result<(), u64> {
+    let Some(receiver) = receiver else {
+        return Ok(());
+    };
+    let Some(handle) = handle_of(receiver) else {
+        return Ok(());
+    };
+    if Value::from_bits(new_target).kind() != crisol_value::Kind::Object
+        || with_runtime(|runtime| runtime.heap.prototype_of(handle)).is_some()
+    {
+        return Ok(());
+    }
+    let prototype = with_rooted(&[receiver, new_target, constructor], || {
+        property_of(new_target, "prototype")
+    });
+    if Value::from_bits(prototype).is_exception() {
+        return Err(prototype);
+    }
+    let parent = if Value::from_bits(prototype).kind() == crisol_value::Kind::Object {
+        handle_of(prototype)
+    } else {
+        default_prototype(constructor, new_target)?
+    };
+    if let Some(parent) = parent {
+        with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(parent)));
+    }
+    Ok(())
+}
+
 /// Builds a `Map` or a `Set`: an object with a backing array and a size.
 fn new_collection(prototype: Option<GcRef>, is_set: bool) -> u64 {
     new_collection_into(None, prototype, is_set)
@@ -5780,7 +5867,7 @@ fn to_index(value: u64) -> Result<usize, u64> {
             "TypeError",
         ));
     }
-    let number = coerce_number(value)?;
+    let number = coerce_number_strict(value)?;
     let integer = if number.is_nan() { 0.0 } else { number.trunc() };
     if integer < 0.0 || integer > crisol_builtins::MAX_SAFE_INTEGER {
         return Err(raise("invalid length or index", "RangeError"));
@@ -5985,7 +6072,7 @@ fn max_byte_length_option(options: u64) -> Result<Option<usize>, u64> {
 
 /// `new ArrayBuffer(length, options)` — resizable when `options.maxByteLength` is given.
 extern "C" fn make_array_buffer(
-    _closure: u64,
+    closure: u64,
     this_value: u64,
     new_target: u64,
     argc: u64,
@@ -5998,7 +6085,7 @@ extern "C" fn make_array_buffer(
     let options = unsafe { argument(argc, argv, 1) };
     // `options` arrived in `argv`, which the collector does not scan, and the length's
     // coercion can run a `valueOf` that allocates.
-    with_rooted(&[options, this_value], || {
+    with_rooted(&[options, this_value, new_target, closure], || {
         // SAFETY: as above.
         let length = match to_index(unsafe { argument(argc, argv, 0) }) {
             Ok(length) => length,
@@ -6008,7 +6095,15 @@ extern "C" fn make_array_buffer(
             Ok(max) => max,
             Err(thrown) => return thrown,
         };
+        // `AllocateArrayBuffer` compares the length with the maximum before it reads
+        // `new.target.prototype`.
+        if max.is_some_and(|max| length > max) {
+            return raise("the length exceeds the maximum byte length", "RangeError");
+        }
         let target = constructed_receiver(this_value, new_target, ARRAY_BUFFER_BRAND);
+        if let Err(thrown) = link_receiver_prototype(closure, target, new_target) {
+            return thrown;
+        }
         match allocate_array_buffer_into(target, length, max) {
             Ok(buffer) => buffer,
             Err(thrown) => thrown,
@@ -6116,7 +6211,7 @@ unsafe fn array_buffer_copy_and_detach(
     this_value: u64,
     argc: u64,
     argv: *const u64,
-    preserve_resizability: bool,
+    mode: Preserve,
 ) -> u64 {
     if let Err(thrown) = this_array_buffer(this_value) {
         return thrown;
@@ -6135,7 +6230,10 @@ unsafe fn array_buffer_copy_and_detach(
         if is_detached(this_value) {
             return raise("the ArrayBuffer is detached", "TypeError");
         }
-        let max = if preserve_resizability {
+        if is_immutable_buffer(this_value) {
+            return raise("an immutable ArrayBuffer cannot be detached", "TypeError");
+        }
+        let max = if mode == Preserve::Resizability {
             buffer_max_byte_length(this_value)
         } else {
             None
@@ -6144,6 +6242,9 @@ unsafe fn array_buffer_copy_and_detach(
             Ok(fresh) => fresh,
             Err(thrown) => return thrown,
         };
+        if mode == Preserve::Immutable {
+            mark_immutable(fresh);
+        }
         let Some(from) = handle_of(this_value) else {
             return fresh;
         };
@@ -6172,7 +6273,7 @@ extern "C" fn array_buffer_transfer(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    unsafe { array_buffer_copy_and_detach(this_value, argc, argv, true) }
+    unsafe { array_buffer_copy_and_detach(this_value, argc, argv, Preserve::Resizability) }
 }
 
 /// `ArrayBuffer.prototype.transferToFixedLength(newLength)`.
@@ -6184,7 +6285,133 @@ extern "C" fn array_buffer_transfer_to_fixed_length(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    unsafe { array_buffer_copy_and_detach(this_value, argc, argv, false) }
+    unsafe { array_buffer_copy_and_detach(this_value, argc, argv, Preserve::FixedLength) }
+}
+
+/// What `ArrayBufferCopyAndDetach` makes of the new buffer: `transfer` keeps the resizability,
+/// `transferToFixedLength` drops it, and `transferToImmutable` makes it immutable (D-422).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preserve {
+    Resizability,
+    FixedLength,
+    Immutable,
+}
+
+/// The mark an immutable `ArrayBuffer` carries (D-422): its bytes never change, it cannot be
+/// detached or resized, and every view over it rejects writes.
+const ARRAY_BUFFER_IMMUTABLE: &str = "__abImmutable";
+
+/// `IsImmutableBuffer(buffer)`.
+fn is_immutable_buffer(buffer: u64) -> bool {
+    own_flag(buffer, ARRAY_BUFFER_IMMUTABLE)
+}
+
+/// Makes the fresh fixed-length `buffer` immutable.
+fn mark_immutable(buffer: u64) {
+    if let Some(handle) = handle_of(buffer) {
+        with_runtime(|runtime| runtime.define_hidden(handle, ARRAY_BUFFER_IMMUTABLE, Value::TRUE));
+    }
+}
+
+/// Whether the typed array `object` views an immutable buffer.
+fn typed_array_is_immutable(object: u64) -> bool {
+    is_typed_array(object) && is_immutable_buffer(property_of(object, TA_BUFFER))
+}
+
+/// `ValidateTypedArray(O, order, write)`: [`validate_typed_array`], then the `TypeError` for a view
+/// over an immutable buffer — what every method that writes its receiver checks before it reads
+/// an argument.
+fn validate_typed_array_for_write(object: u64) -> Result<(u64, usize, usize, ElementKind), u64> {
+    let parts = validate_typed_array(object)?;
+    if is_immutable_buffer(parts.0) {
+        return Err(raise("the typed array's buffer is immutable", "TypeError"));
+    }
+    Ok(parts)
+}
+
+/// `ArrayBuffer.prototype.transferToImmutable(newLength)`.
+extern "C" fn array_buffer_transfer_to_immutable(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    unsafe { array_buffer_copy_and_detach(this_value, argc, argv, Preserve::Immutable) }
+}
+
+/// `get ArrayBuffer.prototype.immutable`.
+extern "C" fn array_buffer_immutable(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if let Err(thrown) = this_array_buffer(this_value) {
+        return thrown;
+    }
+    boolean(is_immutable_buffer(this_value)).to_bits()
+}
+
+/// `ArrayBuffer.prototype.sliceToImmutable(start, end)`: an immutable copy of the bytes between
+/// the bounds resolved against the length at the call, re-checked against the buffer as the
+/// coercions left it.
+extern "C" fn array_buffer_slice_to_immutable(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    let handle = match this_array_buffer(this_value) {
+        Ok(handle) => handle,
+        Err(thrown) => return thrown,
+    };
+    if is_detached(this_value) {
+        return raise("the ArrayBuffer is detached", "TypeError");
+    }
+    let total = buffer_byte_length(this_value);
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let (start_arg, end_arg) = unsafe { (argument(argc, argv, 0), argument(argc, argv, 1)) };
+    let bounds = with_rooted(&[this_value, start_arg, end_arg], || {
+        let start = if Value::from_bits(start_arg).is_undefined() {
+            0
+        } else {
+            relative_index(start_arg, total, 0)?
+        };
+        let end = if Value::from_bits(end_arg).is_undefined() {
+            total
+        } else {
+            relative_index(end_arg, total, total)?
+        };
+        Ok::<_, u64>((start, end))
+    });
+    let (start, end) = match bounds {
+        Ok(bounds) => bounds,
+        Err(thrown) => return thrown,
+    };
+    if is_detached(this_value) {
+        return raise("the ArrayBuffer is detached", "TypeError");
+    }
+    let count = end.saturating_sub(start);
+    if buffer_byte_length(this_value) < end {
+        return raise("the ArrayBuffer shrank below the slice", "RangeError");
+    }
+    let fresh = match with_rooted(&[this_value], || allocate_array_buffer(count, None)) {
+        Ok(fresh) => fresh,
+        Err(thrown) => return thrown,
+    };
+    let bytes =
+        with_runtime(|runtime| runtime.heap.read_bytes(handle, start, count)).unwrap_or_default();
+    with_rooted(&[fresh], || {
+        if let Some(into) = handle_of(fresh) {
+            with_runtime(|runtime| runtime.heap.write_bytes(into, 0, &bytes));
+        }
+        mark_immutable(fresh);
+    });
+    fresh
 }
 
 /// `ArrayBuffer.isView(value)` — whether `value` is a typed array or a `DataView`.
@@ -6212,6 +6439,9 @@ extern "C" fn host_detach_array_buffer(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let buffer = unsafe { argument(argc, argv, 0) };
+    if is_immutable_buffer(buffer) {
+        return raise("an immutable ArrayBuffer cannot be detached", "TypeError");
+    }
     if is_array_buffer(buffer)
         && let Some(handle) = handle_of(buffer)
     {
@@ -6221,6 +6451,65 @@ extern "C" fn host_detach_array_buffer(
         });
     }
     Value::NULL.to_bits()
+}
+
+/// `$262.agent.sleep(ms)` — blocks this agent for `ms` milliseconds (D-422).
+extern "C" fn host_agent_sleep(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let millis = match coerce_number_strict(unsafe { argument(argc, argv, 0) }) {
+        Ok(millis) => millis,
+        Err(thrown) => return thrown,
+    };
+    if millis.is_finite() && millis > 0.0 {
+        std::thread::sleep(std::time::Duration::from_secs_f64(millis / 1000.0));
+    }
+    Value::UNDEFINED.to_bits()
+}
+
+/// `$262.agent.monotonicNow()` — milliseconds on a clock that never goes back (D-422).
+extern "C" fn host_agent_monotonic_now(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    thread_local! {
+        static ORIGIN: std::time::Instant = std::time::Instant::now();
+    }
+    let elapsed = ORIGIN.with(std::time::Instant::elapsed);
+    Value::number((elapsed.as_secs_f64() * 1000.0).floor()).to_bits()
+}
+
+/// `$262.agent.getReport()` — `null`, since no other agent ever reports (D-422).
+extern "C" fn host_agent_get_report(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    Value::NULL.to_bits()
+}
+
+/// `$262.agent.start`/`broadcast` — a compiled program runs one agent and cannot make another.
+extern "C" fn host_agent_unavailable(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    raise(
+        "this host runs a single agent: $262.agent cannot start or broadcast to others",
+        "TypeError",
+    )
 }
 
 /// `$262.createRealm()` — the test262 host hook that makes a new realm: a fresh set of intrinsics
@@ -6661,7 +6950,7 @@ extern "C" fn typed_array_sort(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let (_, _, length, kind) = match validate_typed_array(this_value) {
+    let (_, _, length, kind) = match validate_typed_array_for_write(this_value) {
         Ok(parts) => parts,
         Err(thrown) => return thrown,
     };
@@ -6752,14 +7041,14 @@ extern "C" fn typed_array_to_reversed(
 macro_rules! typed_array_constructor {
     ($name:ident, $kind:expr) => {
         extern "C" fn $name(
-            _closure: u64,
+            closure: u64,
             this_value: u64,
             new_target: u64,
             argc: u64,
             argv: *const u64,
         ) -> u64 {
             // SAFETY: the convention guarantees `argc` readable values at `argv`.
-            unsafe { construct_typed_array($kind, this_value, new_target, argc, argv) }
+            unsafe { construct_typed_array($kind, closure, this_value, new_target, argc, argv) }
         }
     };
 }
@@ -6838,7 +7127,7 @@ fn data_view_parts(object: u64) -> Result<(u64, usize, usize), u64> {
 
 /// `new DataView(buffer, byteOffset, byteLength)`.
 extern "C" fn make_data_view(
-    _closure: u64,
+    closure: u64,
     this_value: u64,
     new_target: u64,
     argc: u64,
@@ -6856,7 +7145,7 @@ extern "C" fn make_data_view(
         );
     }
     let target = constructed_receiver(this_value, new_target, DATA_VIEW_BRAND);
-    with_rooted(&[buffer, this_value], || {
+    with_rooted(&[buffer, this_value, new_target, closure], || {
         // SAFETY: as above.
         let byte_offset = match to_index(unsafe { argument(argc, argv, 1) }) {
             Ok(offset) => offset,
@@ -6889,7 +7178,11 @@ extern "C" fn make_data_view(
             }
             index_number(requested)
         };
-        // The length's coercion can detach or shrink the buffer, too.
+        // `OrdinaryCreateFromConstructor` comes here, after the argument checks (D-422).
+        if let Err(thrown) = link_receiver_prototype(closure, target, new_target) {
+            return thrown;
+        }
+        // The length's coercion and the prototype's getter can detach or shrink the buffer, too.
         if is_detached(buffer) {
             return raise("the ArrayBuffer is detached", "TypeError");
         }
@@ -6971,7 +7264,7 @@ extern "C" fn data_view_byte_offset(
 /// # Safety
 ///
 /// `argv` must point to `argc` readable values.
-unsafe fn data_view_get(this_value: u64, kind: ElementKind, argc: u64, argv: *const u64) -> u64 {
+unsafe fn data_view_get(this_value: u64, codec: DvCodec, argc: u64, argv: *const u64) -> u64 {
     if !is_data_view(this_value) {
         return raise("this is not a DataView", "TypeError");
     }
@@ -6986,7 +7279,7 @@ unsafe fn data_view_get(this_value: u64, kind: ElementKind, argc: u64, argv: *co
         Ok(parts) => parts,
         Err(thrown) => return thrown,
     };
-    if byte_offset + kind.bytes() > byte_length {
+    if byte_offset + codec.bytes() > byte_length {
         return raise("offset is outside the DataView", "RangeError");
     }
     let Some(handle) = handle_of(buffer) else {
@@ -6995,9 +7288,9 @@ unsafe fn data_view_get(this_value: u64, kind: ElementKind, argc: u64, argv: *co
     match with_runtime(|runtime| {
         runtime
             .heap
-            .read_bytes(handle, view_offset + byte_offset, kind.bytes())
+            .read_bytes(handle, view_offset + byte_offset, codec.bytes())
     }) {
-        Some(bytes) => Value::number(kind.read_ordered(&bytes, little_endian)).to_bits(),
+        Some(bytes) => Value::number(codec.read_ordered(&bytes, little_endian)).to_bits(),
         None => raise("offset is outside the DataView", "RangeError"),
     }
 }
@@ -7007,9 +7300,12 @@ unsafe fn data_view_get(this_value: u64, kind: ElementKind, argc: u64, argv: *co
 /// # Safety
 ///
 /// `argv` must point to `argc` readable values.
-unsafe fn data_view_set(this_value: u64, kind: ElementKind, argc: u64, argv: *const u64) -> u64 {
+unsafe fn data_view_set(this_value: u64, codec: DvCodec, argc: u64, argv: *const u64) -> u64 {
     if !is_data_view(this_value) {
         return raise("this is not a DataView", "TypeError");
+    }
+    if is_immutable_buffer(property_of(this_value, DV_BUFFER)) {
+        return raise("the DataView's buffer is immutable", "TypeError");
     }
     // SAFETY: the caller promises `argc` readable values at `argv`.
     let byte_offset = match to_index(unsafe { argument(argc, argv, 0) }) {
@@ -7018,7 +7314,7 @@ unsafe fn data_view_set(this_value: u64, kind: ElementKind, argc: u64, argv: *co
     };
     // **The value is coerced before the range is checked**, because its `valueOf` is observable
     // and the specification runs it first. SAFETY: as above.
-    let value = match coerce_number(unsafe { argument(argc, argv, 1) }) {
+    let value = match coerce_number_strict(unsafe { argument(argc, argv, 1) }) {
         Ok(value) => value,
         Err(thrown) => return thrown,
     };
@@ -7028,19 +7324,121 @@ unsafe fn data_view_set(this_value: u64, kind: ElementKind, argc: u64, argv: *co
         Ok(parts) => parts,
         Err(thrown) => return thrown,
     };
-    if byte_offset + kind.bytes() > byte_length {
+    if byte_offset + codec.bytes() > byte_length {
         return raise("offset is outside the DataView", "RangeError");
     }
     let Some(handle) = handle_of(buffer) else {
         return raise("the DataView's buffer is gone", "TypeError");
     };
-    let bytes = kind.to_bytes_ordered(value, little_endian);
+    let bytes = codec.to_bytes_ordered(value, little_endian);
     with_runtime(|runtime| {
         runtime
             .heap
-            .write_bytes(handle, view_offset + byte_offset, &bytes[..kind.bytes()])
+            .write_bytes(handle, view_offset + byte_offset, &bytes[..codec.bytes()])
     });
     Value::UNDEFINED.to_bits()
+}
+
+/// How a `DataView` Number accessor encodes its value: one of the element kinds, or IEEE 754
+/// binary16, which no typed array in crisol stores (`Float16Array` is not built) but `getFloat16`
+/// and `setFloat16` read and write (D-422).
+#[derive(Clone, Copy)]
+enum DvCodec {
+    Kind(ElementKind),
+    Float16,
+}
+
+impl DvCodec {
+    fn bytes(self) -> usize {
+        match self {
+            Self::Kind(kind) => kind.bytes(),
+            Self::Float16 => 2,
+        }
+    }
+
+    fn read_ordered(self, bytes: &[u8], little_endian: bool) -> f64 {
+        match self {
+            Self::Kind(kind) => kind.read_ordered(bytes, little_endian),
+            Self::Float16 => {
+                let pair = [bytes[0], bytes[1]];
+                let bits = if little_endian {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                };
+                f16_bits_to_f64(bits)
+            }
+        }
+    }
+
+    fn to_bytes_ordered(self, value: f64, little_endian: bool) -> [u8; 8] {
+        match self {
+            Self::Kind(kind) => kind.to_bytes_ordered(value, little_endian),
+            Self::Float16 => {
+                let bits = f64_to_f16_bits(value);
+                let pair = if little_endian {
+                    bits.to_le_bytes()
+                } else {
+                    bits.to_be_bytes()
+                };
+                let mut out = [0u8; 8];
+                out[..2].copy_from_slice(&pair);
+                out
+            }
+        }
+    }
+}
+
+/// An IEEE 754 binary16 value, widened exactly.
+fn f16_bits_to_f64(bits: u16) -> f64 {
+    let negative = bits & 0x8000 != 0;
+    let exponent = i32::from((bits >> 10) & 0x1F);
+    let fraction = f64::from(bits & 0x3FF);
+    let magnitude = match exponent {
+        0 => fraction * 2f64.powi(-24),
+        31 if fraction == 0.0 => f64::INFINITY,
+        31 => f64::NAN,
+        _ => (1.0 + fraction / 1024.0) * 2f64.powi(exponent - 15),
+    };
+    if negative { -magnitude } else { magnitude }
+}
+
+/// `value` rounded to the nearest binary16, ties to even, straight from the double (not through
+/// `f32`, whose own rounding would round twice).
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "each cast is of a value already rounded into the field's range"
+)]
+fn f64_to_f16_bits(value: f64) -> u16 {
+    if value.is_nan() {
+        return 0x7E00;
+    }
+    let sign: u16 = if value.is_sign_negative() { 0x8000 } else { 0 };
+    let magnitude = value.abs();
+    // 65520 is half-way between the largest finite binary16 (65504) and 2**16, so it and anything
+    // above it round to infinity.
+    if magnitude >= 65520.0 {
+        return sign | 0x7C00;
+    }
+    if magnitude < 2f64.powi(-14) {
+        // Subnormal (or zero): a multiple of 2**-24, which a carry may lift into the smallest normal.
+        let units = (magnitude * 2f64.powi(24)).round_ties_even();
+        return sign | units as u16;
+    }
+    let raw = magnitude.to_bits();
+    let exponent = ((raw >> 52) & 0x7FF) as i32 - 1023;
+    let mantissa = f64::from_bits((raw & 0x000F_FFFF_FFFF_FFFF) | (1023u64 << 52));
+    let mut fraction = ((mantissa - 1.0) * 1024.0).round_ties_even() as u16;
+    let mut biased = (exponent + 15) as u16;
+    if fraction == 1024 {
+        fraction = 0;
+        biased += 1;
+    }
+    if biased >= 31 {
+        return sign | 0x7C00;
+    }
+    sign | (biased << 10) | fraction
 }
 
 /// The sixteen `DataView.prototype.get`/`set` bodies, each naming its kind and sharing
@@ -7060,22 +7458,56 @@ macro_rules! data_view_accessor {
     };
 }
 
-data_view_accessor!(dv_get_int8, ElementKind::I8, data_view_get);
-data_view_accessor!(dv_get_uint8, ElementKind::U8, data_view_get);
-data_view_accessor!(dv_get_int16, ElementKind::I16, data_view_get);
-data_view_accessor!(dv_get_uint16, ElementKind::U16, data_view_get);
-data_view_accessor!(dv_get_int32, ElementKind::I32, data_view_get);
-data_view_accessor!(dv_get_uint32, ElementKind::U32, data_view_get);
-data_view_accessor!(dv_get_float32, ElementKind::F32, data_view_get);
-data_view_accessor!(dv_get_float64, ElementKind::F64, data_view_get);
-data_view_accessor!(dv_set_int8, ElementKind::I8, data_view_set);
-data_view_accessor!(dv_set_uint8, ElementKind::U8, data_view_set);
-data_view_accessor!(dv_set_int16, ElementKind::I16, data_view_set);
-data_view_accessor!(dv_set_uint16, ElementKind::U16, data_view_set);
-data_view_accessor!(dv_set_int32, ElementKind::I32, data_view_set);
-data_view_accessor!(dv_set_uint32, ElementKind::U32, data_view_set);
-data_view_accessor!(dv_set_float32, ElementKind::F32, data_view_set);
-data_view_accessor!(dv_set_float64, ElementKind::F64, data_view_set);
+data_view_accessor!(dv_get_int8, DvCodec::Kind(ElementKind::I8), data_view_get);
+data_view_accessor!(dv_get_uint8, DvCodec::Kind(ElementKind::U8), data_view_get);
+data_view_accessor!(dv_get_int16, DvCodec::Kind(ElementKind::I16), data_view_get);
+data_view_accessor!(
+    dv_get_uint16,
+    DvCodec::Kind(ElementKind::U16),
+    data_view_get
+);
+data_view_accessor!(dv_get_int32, DvCodec::Kind(ElementKind::I32), data_view_get);
+data_view_accessor!(
+    dv_get_uint32,
+    DvCodec::Kind(ElementKind::U32),
+    data_view_get
+);
+data_view_accessor!(
+    dv_get_float32,
+    DvCodec::Kind(ElementKind::F32),
+    data_view_get
+);
+data_view_accessor!(
+    dv_get_float64,
+    DvCodec::Kind(ElementKind::F64),
+    data_view_get
+);
+data_view_accessor!(dv_set_int8, DvCodec::Kind(ElementKind::I8), data_view_set);
+data_view_accessor!(dv_set_uint8, DvCodec::Kind(ElementKind::U8), data_view_set);
+data_view_accessor!(dv_set_int16, DvCodec::Kind(ElementKind::I16), data_view_set);
+data_view_accessor!(
+    dv_set_uint16,
+    DvCodec::Kind(ElementKind::U16),
+    data_view_set
+);
+data_view_accessor!(dv_set_int32, DvCodec::Kind(ElementKind::I32), data_view_set);
+data_view_accessor!(
+    dv_set_uint32,
+    DvCodec::Kind(ElementKind::U32),
+    data_view_set
+);
+data_view_accessor!(
+    dv_set_float32,
+    DvCodec::Kind(ElementKind::F32),
+    data_view_set
+);
+data_view_accessor!(
+    dv_set_float64,
+    DvCodec::Kind(ElementKind::F64),
+    data_view_set
+);
+data_view_accessor!(dv_get_float16, DvCodec::Float16, data_view_get);
+data_view_accessor!(dv_set_float16, DvCodec::Float16, data_view_set);
 
 /// The shared body behind `DataView.prototype.getBigInt64`/`getBigUint64`. The eight bytes are read
 /// little-endian by [`ElementKind::read_bigint`], so a big-endian read reverses them first; `kind`
@@ -7140,6 +7572,9 @@ unsafe fn data_view_set_bigint(
 ) -> u64 {
     if !is_data_view(this_value) {
         return raise("this is not a DataView", "TypeError");
+    }
+    if is_immutable_buffer(property_of(this_value, DV_BUFFER)) {
+        return raise("the DataView's buffer is immutable", "TypeError");
     }
     // SAFETY: the caller promises `argc` readable values at `argv`.
     let byte_offset = match to_index(unsafe { argument(argc, argv, 0) }) {
@@ -8682,11 +9117,11 @@ fn to_bigint(value: u64) -> u64 {
         crisol_value::Kind::Object => {
             // `ToPrimitive` with a number hint, then `ToBigInt` on the result. The primitive is
             // rooted across the recursion because `valueOf` allocated it and nothing else holds it.
-            let primitive = to_primitive(value);
             // A throwing `valueOf`/`@@toPrimitive` is the answer, not a value to convert.
-            if Value::from_bits(primitive).is_exception() {
-                return primitive;
-            }
+            let primitive = match coerce_primitive(value, false) {
+                Ok(primitive) => primitive,
+                Err(thrown) => return thrown,
+            };
             if Value::from_bits(primitive).kind() == crisol_value::Kind::Object {
                 return raise("Cannot convert this object to a BigInt", "TypeError");
             }
@@ -8973,6 +9408,8 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("DataView.prototype", "setFloat64", 2),
     ("DataView.prototype", "setBigInt64", 2),
     ("DataView.prototype", "setBigUint64", 2),
+    ("DataView.prototype", "getFloat16", 1),
+    ("DataView.prototype", "setFloat16", 2),
     ("Uint8Array", "fromBase64", 1),
     ("Uint8Array", "fromHex", 1),
     ("Uint8Array.prototype", "toBase64", 0),
@@ -8996,6 +9433,13 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("ArrayBuffer.prototype", "slice", 2),
     ("ArrayBuffer.prototype", "transfer", 0),
     ("ArrayBuffer.prototype", "transferToFixedLength", 0),
+    ("ArrayBuffer.prototype", "transferToImmutable", 0),
+    ("$262.agent", "sleep", 1),
+    ("$262.agent", "monotonicNow", 0),
+    ("$262.agent", "getReport", 0),
+    ("$262.agent", "start", 1),
+    ("$262.agent", "broadcast", 1),
+    ("ArrayBuffer.prototype", "sliceToImmutable", 2),
     ("global", "BigInt", 1),
     ("global", "Boolean", 1),
     ("global", "Date", 7),
@@ -11758,6 +12202,9 @@ pub extern "C" fn crisol_entry_settled(result: u64) -> u64 {
 /// The drain itself, with whatever the caller needs kept already rooted.
 fn drain_microtasks() {
     for _ in 0..MICROTASK_LIMIT {
+        // A `waitAsync` whose timeout has passed settles even while jobs keep coming — a program
+        // polling for it with a chain of reactions would otherwise never see it (D-422).
+        settle_expired_timeouts();
         let Some(job) = PROMISE_JOBS.with(|jobs| jobs.borrow_mut().pop_front()) else {
             // An empty queue with an `Atomics.waitAsync` timeout pending waits it out and runs what
             // its settlement queued (D-415); with none, the drain is done.
@@ -18897,6 +19344,13 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Atomics", "notify", atomics_notify),
     ("Atomics", "xor", atomics_xor),
     ("Atomics", "pause", atomics_pause),
+    // The one-agent `$262.agent` (D-422): a compiled program is a single agent, so it can sleep and
+    // read the clock but has no other agent to start, broadcast to or hear from.
+    ("$262.agent", "sleep", host_agent_sleep),
+    ("$262.agent", "monotonicNow", host_agent_monotonic_now),
+    ("$262.agent", "getReport", host_agent_get_report),
+    ("$262.agent", "start", host_agent_unavailable),
+    ("$262.agent", "broadcast", host_agent_unavailable),
 ];
 
 /// Whether `value` is the exception signal, **clearing the pending throw if it is**.
@@ -19627,6 +20081,10 @@ fn index_store_intercepted(object: u64, index: usize) -> bool {
             if runtime.heap.internal(step, 0) == Some(PROXY_MARKER) {
                 return true;
             }
+            // A typed array's `[[Set]]` owns its numeric keys (D-422).
+            if is_typed_array(step.to_value().to_bits()) {
+                return true;
+            }
             let slot = runtime
                 .heap
                 .shape_of(step)
@@ -20127,6 +20585,46 @@ fn typed_numeric_index(object: u64, name: &str) -> Option<Option<usize>> {
     Some(canonical_index(name).filter(|index| *index < length))
 }
 
+/// The typed array an ordinary `[[Set]]` of the numeric key `name` on `object` would reach up the
+/// prototype chain (D-422) — a parent of `object` that is a typed array, with no proxy and no
+/// object holding `name` itself in between — and whether `name` is a valid index of it. Its
+/// `[[Set]]` then decides the write: an invalid index is a successful no-op (nothing coerced,
+/// nothing defined, no setter further up called); a valid one is `OrdinarySet`, which defines the
+/// property on the receiver.
+fn typed_array_on_chain(object: u64, name: &str) -> Option<(u64, bool)> {
+    if !is_typed_numeric_key(name) {
+        return None;
+    }
+    let key = PropertyKey::new(name);
+    let index = canonical_index(name);
+    let mut current = handle_of(object)
+        .and_then(|handle| with_runtime(|runtime| runtime.heap.prototype_of(handle)));
+    for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+        let step = current?;
+        let value = step.to_value().to_bits();
+        if is_typed_array(value) {
+            let valid = typed_numeric_index(value, name).flatten().is_some();
+            return Some((value, valid));
+        }
+        let stops = with_runtime(|runtime| {
+            runtime.heap.internal(step, 0) == Some(PROXY_MARKER)
+                || runtime
+                    .heap
+                    .shape_of(step)
+                    .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key))
+                    .is_some_and(|slot| !runtime.heap.is_deleted(step, slot.index()))
+        }) || index.is_some_and(|index| {
+            with_runtime(|runtime| runtime.heap.element_count(step))
+                .is_some_and(|count| index < count && element_present(step, index))
+        });
+        if stops {
+            return None;
+        }
+        current = with_runtime(|runtime| runtime.heap.prototype_of(step));
+    }
+    None
+}
+
 /// A typed array's `[[DefineOwnProperty]]` for a numeric key (§10.4.5.3): only a data property
 /// that is writable, enumerable and configurable can be defined, only at an index the view
 /// currently covers, and its value goes through the element store. The validity check runs
@@ -20141,6 +20639,23 @@ fn typed_array_define_own_property(
     };
     if typed_array_parts(object).is_none_or(|(_, _, length, _)| index >= length) {
         return Ok(false);
+    }
+    if typed_array_is_immutable(object) {
+        // A frozen element (D-422): only a compatible redefinition, with the very value, succeeds.
+        if descriptor.configurable == Some(true)
+            || descriptor.enumerable == Some(false)
+            || descriptor.get.is_some()
+            || descriptor.set.is_some()
+            || descriptor.writable == Some(true)
+        {
+            return Ok(false);
+        }
+        return Ok(descriptor.value.is_none_or(|value| {
+            same_value_exact(
+                value,
+                Value::from_bits(typed_array_element_load(object, index)),
+            )
+        }));
     }
     if descriptor.configurable == Some(false)
         || descriptor.enumerable == Some(false)
@@ -24078,7 +24593,14 @@ impl Runtime {
         // they answer to is the same `make_error`-shaped thing: called or `new`ed, it returns
         // an object.
         for (index, (namespace, method, _)) in NAMESPACE_NATIVES.iter().enumerate() {
-            let owner = self.ensure_global_object(globals.handle(), namespace);
+            // A dotted namespace (`$262.agent`) is an object on its parent namespace.
+            let owner = match namespace.split_once('.') {
+                Some((parent, child)) => {
+                    let parent = self.ensure_global_object(globals.handle(), parent);
+                    self.ensure_global_object(parent, child)
+                }
+                None => self.ensure_global_object(globals.handle(), namespace),
+            };
             let function = self.native_function(NATIVES.len() + GLOBAL_NATIVES.len() + index);
             self.define_method(owner, namespace, method, function.to_value());
         }
@@ -25509,6 +26031,7 @@ impl Runtime {
                 ("maxByteLength", AB_MAX_BYTE_LENGTH),
                 ("resizable", AB_RESIZABLE),
                 ("detached", AB_DETACHED),
+                ("immutable", AB_IMMUTABLE),
             ] {
                 let getter = self.native_function(base + offset);
                 self.install_named_getter(prototype.handle(), name, getter);
@@ -25518,6 +26041,8 @@ impl Runtime {
                 ("resize", AB_RESIZE),
                 ("transfer", AB_TRANSFER),
                 ("transferToFixedLength", AB_TRANSFER_TO_FIXED_LENGTH),
+                ("transferToImmutable", AB_TRANSFER_TO_IMMUTABLE),
+                ("sliceToImmutable", AB_SLICE_TO_IMMUTABLE),
             ] {
                 let method = self.native_function(base + offset);
                 self.define_method(
@@ -25663,6 +26188,8 @@ impl Runtime {
                 ("getBigUint64", DV_GET_BIGUINT64),
                 ("setBigInt64", DV_SET_BIGINT64),
                 ("setBigUint64", DV_SET_BIGUINT64),
+                ("getFloat16", DV_GET_FLOAT16),
+                ("setFloat16", DV_SET_FLOAT16),
             ] {
                 let method = self.native_function(base + offset);
                 self.define_method(
@@ -25975,6 +26502,17 @@ unsafe fn property_store<const STRICT: bool>(
         // A numeric key that names no element still coerces the value (`ToNumber` or `ToBigInt`
         // by kind) and then writes nothing.
         let index = canonical_index(&name).unwrap_or(usize::MAX);
+        if typed_array_is_immutable(object) {
+            // Nothing is written or coerced; strict code hears of a write to a present element.
+            let present = typed_array_parts(object).is_some_and(|(_, _, length, _)| index < length);
+            if STRICT && present {
+                return raise(
+                    "cannot write an element of an immutable typed array",
+                    "TypeError",
+                );
+            }
+            return Value::UNDEFINED.to_bits();
+        }
         return typed_array_element_store(object, index, value)
             .unwrap_or(Value::UNDEFINED.to_bits());
     }
@@ -26070,6 +26608,13 @@ unsafe fn property_store<const STRICT: bool>(
     // fetched and the call made outside any runtime borrow, for the same reason a getter is
     // (see `crisol_property_load`). Looked for up the chain, because a setter inherited from a
     // prototype still receives a write to the instance.
+    // A typed array up the chain owns a numeric key (D-422): an index it does not cover is a
+    // successful no-op, and one it does is an ordinary store on this object, which no setter
+    // further up sees.
+    let typed_parent = typed_array_on_chain(object, &name);
+    if typed_parent.is_some_and(|(_, valid)| !valid) {
+        return Value::UNDEFINED.to_bits();
+    }
     /// What the chain walk decided a write should do.
     enum Write {
         /// Call this accessor pair's setter.
@@ -26089,6 +26634,10 @@ unsafe fn property_store<const STRICT: bool>(
             let Some(object) = current else { break };
             if object != handle && runtime.heap.internal(object, 0) == Some(PROXY_MARKER) {
                 return Write::Proxy(object);
+            }
+            // Nothing on the way to the typed array held the key (`typed_array_on_chain`).
+            if typed_parent.is_some_and(|(found, _)| found == object.to_value().to_bits()) {
+                return Write::Store;
             }
             let Some(shape) = runtime.heap.shape_of(object) else {
                 break;
@@ -26662,6 +27211,13 @@ fn own_prototype_slot(callee: u64) -> Option<(Option<Value>, bool)> {
 /// ([`default_prototype`], D-400). With one realm the receiver is left unlinked, as it always
 /// was, and the constructor's body supplies its own default.
 fn allocate_receiver_reading(constructor: u64, callee: u64, run_getter: bool) -> u64 {
+    if defers_receiver_prototype(constructor) {
+        // Linked by the constructor itself, at its own step (D-422).
+        return with_runtime(|runtime| {
+            let shape = runtime.shapes.borrow().root();
+            runtime.heap.scope().alloc(shape, 0).to_value().to_bits()
+        });
+    }
     // The ordinary case, a data property, needs no `[[Get]]`.
     let own = own_prototype_slot(callee);
     let accessor = own.is_some_and(|(_, accessor)| accessor);
@@ -31848,11 +32404,13 @@ impl crisol_builtins::Target for HeapTarget {
             // A typed array's numeric keys are its elements, and nothing else (D-415).
             if let Some(found) = typed_numeric_index(self.0, name) {
                 let index = found?;
+                // Over an immutable buffer an element can never change (D-422).
+                let mutable = !typed_array_is_immutable(self.0);
                 return Some(crisol_builtins::Property::Data {
                     value: Value::from_bits(typed_array_element_load(self.0, index)),
-                    writable: true,
+                    writable: mutable,
                     enumerable: true,
-                    configurable: true,
+                    configurable: mutable,
                 });
             }
             match own_property(self.0, name) {
@@ -32057,6 +32615,24 @@ fn set_with_receiver(
                     && let Some((target, handler)) = proxy_parts(current)
                 {
                     return proxy_set_status(receiver, target, handler, key, value);
+                }
+                // A typed array's `[[Set]]` of a numeric key (§10.4.5.5, D-422).
+                if !key.is_symbol()
+                    && let Some(found) = typed_numeric_index(current, key.as_str())
+                {
+                    if current == receiver {
+                        if typed_array_is_immutable(current) {
+                            return Ok(found.is_none());
+                        }
+                        let index = canonical_index(key.as_str()).unwrap_or(usize::MAX);
+                        return match typed_array_element_store(current, index, value) {
+                            Some(thrown) => Err(thrown),
+                            None => Ok(true),
+                        };
+                    }
+                    if found.is_none() {
+                        return Ok(true);
+                    }
                 }
                 if let Some(property) = get_own_property(current, key, holder)? {
                     found = Some(property);
@@ -37880,7 +38456,7 @@ const NOT_CONSTRUCTORS: &[&str] = &[
 ///
 /// Every other name [`NAMESPACE_NATIVES`] hangs a method on is either already a global function
 /// — `String`, `Number`, `Date` — or one of the two that is both a namespace and a constructor.
-const NAMESPACES_ONLY: &[&str] = &["Math", "JSON", "Reflect", "$262", "Atomics"];
+const NAMESPACES_ONLY: &[&str] = &["Math", "JSON", "Reflect", "$262", "Atomics", "agent"];
 
 /// Whether `new value` is allowed — the specification's [[Construct]].
 ///

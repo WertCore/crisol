@@ -71,7 +71,7 @@ fn allocate_shared_array_buffer(
 
 /// `new SharedArrayBuffer(length, options)`.
 pub(super) extern "C" fn make_shared_array_buffer(
-    _closure: u64,
+    closure: u64,
     this_value: u64,
     new_target: u64,
     argc: u64,
@@ -87,7 +87,16 @@ pub(super) extern "C" fn make_shared_array_buffer(
         let length = to_index(unsafe { argument(argc, argv, 0) })?;
         // SAFETY: as above.
         let max = max_byte_length_option(unsafe { argument(argc, argv, 1) })?;
+        if max.is_some_and(|max| length > max) {
+            return Err(raise(
+                "the length exceeds the maximum byte length",
+                "RangeError",
+            ));
+        }
         let target = constructed_receiver(this_value, new_target, SHARED_ARRAY_BUFFER_BRAND);
+        with_rooted(&[closure, new_target], || {
+            link_receiver_prototype(closure, target, new_target)
+        })?;
         allocate_shared_array_buffer(target, length, max)
     }))
 }
@@ -267,6 +276,9 @@ pub(super) fn buffer_species_create(original: u64, shared: bool, count: usize) -
     if !shared && is_detached(made) {
         return Err(raise("the species built a detached buffer", "TypeError"));
     }
+    if !shared && is_immutable_buffer(made) {
+        return Err(raise("the species built an immutable buffer", "TypeError"));
+    }
     if made == original {
         return Err(raise("the species answered the same buffer", "TypeError"));
     }
@@ -300,6 +312,15 @@ fn integer_typed_array(array: u64, waitable: bool) -> Result<(ElementKind, usize
         ));
     }
     Ok((kind, length))
+}
+
+/// The `TypeError` `ValidateIntegerTypedArray(typedArray, waitable, ~write~)` raises for a view
+/// over an immutable buffer, before any argument is coerced (D-422).
+fn refuse_immutable(array: u64) -> Result<(), u64> {
+    if typed_array_is_immutable(array) {
+        return Err(raise("the typed array's buffer is immutable", "TypeError"));
+    }
+    Ok(())
 }
 
 /// `ValidateAtomicAccess`: the element index, or the `RangeError` for one out of range.
@@ -401,6 +422,7 @@ unsafe fn read_modify_write(argc: u64, argv: *const u64, op: Modify) -> u64 {
         )
     };
     settle(with_rooted(&[array, index, value], || {
+        refuse_immutable(array)?;
         let (kind, access) = atomic_access(array, index, false)?;
         let (bits, _) = operand(kind, value)?;
         let (handle, at, _) = revalidate(array, access)?;
@@ -474,6 +496,7 @@ pub(super) extern "C" fn atomics_store(
         )
     };
     settle(with_rooted(&[array, index, value], || {
+        refuse_immutable(array)?;
         let (kind, access) = atomic_access(array, index, false)?;
         let (bits, coerced) = operand(kind, value)?;
         with_rooted(&[coerced], || {
@@ -500,6 +523,7 @@ pub(super) extern "C" fn atomics_compare_exchange(
             .unwrap_or(Value::UNDEFINED.to_bits())
     });
     settle(with_rooted(&live, || {
+        refuse_immutable(array)?;
         let (kind, access) = atomic_access(array, index, false)?;
         let (expected_bits, _) = operand(kind, expected)?;
         let (replacement_bits, _) = operand(kind, replacement)?;
@@ -580,6 +604,42 @@ pub(super) fn waiter_roots(roots: &mut Vec<GcRef>) {
     });
 }
 
+/// Settles every waiter whose timeout has already passed, with `"timed-out"`, without waiting.
+/// Cheap when there are no waiters, which is every program that never calls `waitAsync`.
+pub(super) fn settle_expired_timeouts() {
+    if WAITERS.with(|waiters| waiters.borrow().is_empty()) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let expired: Vec<u64> = WAITERS.with(|waiters| {
+        let mut waiters = waiters.borrow_mut();
+        let mut out = Vec::new();
+        let mut position = 0;
+        while position < waiters.len() {
+            if waiters[position]
+                .deadline
+                .is_some_and(|deadline| deadline <= now)
+            {
+                out.push(waiters.remove(position).promise);
+            } else {
+                position += 1;
+            }
+        }
+        out
+    });
+    if expired.is_empty() {
+        return;
+    }
+    with_rooted(&expired, || {
+        let outcome = new_string("timed-out");
+        with_rooted(&[outcome], || {
+            for promise in &expired {
+                settle_promise(*promise, outcome, false);
+            }
+        });
+    });
+}
+
 /// Settles the waiter whose timeout comes first, after sleeping until it is due, so a
 /// `waitAsync` with a finite timeout resolves `"timed-out"` once the microtask queue has emptied.
 /// `false` when no waiter has a timeout — the drain is then finished, and any waiter left is one
@@ -646,16 +706,16 @@ unsafe fn wait_request(argc: u64, argv: *const u64, sync: bool) -> Result<WaitRe
             operand(kind, value)?
         } else {
             // `ToInt32`, not `ToIntegerOrInfinity`: the value is compared as the element's type.
-            let number = coerce_number(value)?;
+            let number = coerce_number_strict(value)?;
             (u64::from_le_bytes(kind.to_bytes(number)), 0)
         };
-        let number = coerce_number(timeout)?;
+        let number = coerce_number_strict(timeout)?;
         let timeout = if number.is_nan() {
             f64::INFINITY
         } else {
             number.trunc().max(0.0) + 0.0
         };
-        if sync && !AGENT_CAN_SUSPEND {
+        if sync && !agent_can_suspend() {
             return Err(raise("this agent cannot suspend", "TypeError"));
         }
         let at = offset + access * kind.bytes();
@@ -677,8 +737,11 @@ unsafe fn wait_request(argc: u64, argv: *const u64, sync: bool) -> Result<WaitRe
 }
 
 /// `[[CanBlock]]` of the one agent a compiled program runs: a command-line program's main thread
-/// may block, as a shell's does.
-const AGENT_CAN_SUSPEND: bool = true;
+/// may block, as a shell's does — unless the host says otherwise by setting `CRISOL_CAN_BLOCK=0`
+/// in the environment, as a test262 runner does for a `CanBlockIsFalse` case (D-422).
+fn agent_can_suspend() -> bool {
+    std::env::var_os("CRISOL_CAN_BLOCK").is_none_or(|value| value != "0")
+}
 
 /// `Atomics.wait(typedArray, index, value, timeout)`. Nothing can `notify` this agent while it is
 /// suspended — there is no other — so a wait on an equal value sleeps out its timeout and answers

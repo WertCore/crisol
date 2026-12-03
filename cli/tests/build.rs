@@ -18613,6 +18613,58 @@ fn await_using_awaits_each_disposal() {
     );
 }
 
+/// **Immutable buffers refuse every write, `new.target.prototype` is read where the specification
+/// reads it, a typed array decides numeric keys on a prototype chain, and `DataView` speaks
+/// binary16** (D-422).
+#[test]
+fn typed_arrays_respect_immutability_and_receiver_order() {
+    check(
+        "ta-immutable-buffer",
+        "var ab = new ArrayBuffer(4); new Uint8Array(ab).set([1, 2, 3, 4]); \
+         var im = ab.transferToImmutable(); var t = new Uint8Array(im); var out = []; \
+         out.push(ab.detached, im.immutable, im.byteLength, t[1]); \
+         try { t.fill(0); out.push(\"no\"); } catch (e) { out.push(e.constructor.name); } \
+         try { new DataView(im).setInt8(0, 1); } catch (e) { out.push(e.constructor.name); } \
+         t[0] = 9; out.push(t[0], Reflect.set(t, 0, 9), \
+           Object.getOwnPropertyDescriptor(t, 0).writable, im.sliceToImmutable(1, 3).byteLength); \
+         return out.join(\",\");",
+        "true,true,4,2,TypeError,TypeError,1,false,false,2",
+    );
+    check(
+        "ta-prototype-read-after-arguments",
+        "var reads = 0; \
+         var nt = Object.defineProperty(function () {}.bind(), \"prototype\", \
+           { get: function () { reads++; return Array.prototype; } }); \
+         var out = []; \
+         try { Reflect.construct(ArrayBuffer, [8, { maxByteLength: 1 }], nt); } \
+         catch (e) { out.push(e.constructor.name, reads); } \
+         var a = Reflect.construct(Int16Array, [2], nt); \
+         out.push(reads, Object.getPrototypeOf(a) === Array.prototype, \
+           Object.getPrototypeOf(new Int16Array(1)) === Int16Array.prototype); \
+         return out.join(\",\");",
+        "RangeError,0,1,true,true",
+    );
+    check(
+        "ta-set-on-prototype-chain",
+        "var calls = 0; \
+         Object.defineProperty(Object.prototype, \"7\", { set: function () { calls++; }, \
+           configurable: true }); \
+         var ta = new Int8Array(2); var o = Object.create(ta); o[7] = 1; o[1] = 5; \
+         var r = Reflect.set(o, 9, { valueOf: function () { calls += 10; return 1; } }, ta); \
+         return [calls, o.hasOwnProperty(7), o.hasOwnProperty(1), ta[1], r].join(\",\");",
+        "10,false,true,0,true",
+    );
+    check(
+        "ta-dataview-float16",
+        "var d = new DataView(new ArrayBuffer(2)); var out = []; \
+         [1.5, 65504, 65520, 5.960464477539063e-8, 2.9802322387695312e-8, -0, 0.1] \
+           .forEach(function (v) { d.setFloat16(0, v); out.push(d.getUint16(0).toString(16)); }); \
+         d.setFloat16(0, 1, true); out.push(d.getUint8(0), d.getFloat16(0, true)); \
+         return out.join(\",\");",
+        "3e00,7bff,7c00,1,0,8000,2e66,0,1",
+    );
+}
+
 /// **Every acceptance case has its own name.** The name is the scratch directory under the temp
 /// dir, and the cases run in parallel: two sharing one deleted each other's half-linked binary, which
 /// surfaced as an intermittent `ld: cannot open output file` on CI.
