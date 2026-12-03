@@ -7427,9 +7427,10 @@ impl Lowering {
             // `import(specifier [, options])` and `import.meta` (D-411).
             Expression::ImportExpression(import) => self.dynamic_import(import),
             Expression::ImportMeta(meta) => self.import_meta(meta.span.start),
-            // `#x in obj` — the ergonomic brand check (D-417).
+            // `#x in obj` — the ergonomic brand check (D-417). Nothing is live before the right
+            // side, so it may suspend: `#x in (yield)`, `#x in await v` (D-423).
             Expression::PrivateInExpression(expression) => {
-                let object = self.expression(&expression.right);
+                let object = self.value_expression(&expression.right);
                 self.private_in(&expression.left, object)
             }
             other => {
@@ -9917,6 +9918,7 @@ impl Lowering {
             E::LogicalExpression(logical) => {
                 yields(self, &logical.left) || yields(self, &logical.right)
             }
+            E::PrivateInExpression(private_in) => yields(self, &private_in.right),
             E::ConditionalExpression(conditional) => {
                 yields(self, &conditional.test)
                     || yields(self, &conditional.consequent)
@@ -10614,9 +10616,11 @@ impl Lowering {
                     ),
                 };
                 self.next_js_name = Some(label);
+                let home = self.enter_static_home(method, parent.is_some());
                 let (id, captures) =
                     self.lower_method(&format!("{name}.#{}", field.name), &method.value);
                 let closure = self.close_over(id, &captures);
+                self.leave_static_home(home);
                 if let Some(cell) = cell {
                     let slot = self.slot(&cell);
                     self.write(slot, closure);
@@ -10641,9 +10645,11 @@ impl Lowering {
                     self.note("computed method name", method.span.start);
                     continue;
                 };
+                let home = self.enter_static_home(method, parent.is_some());
                 let (id, captures) =
                     self.lower_method(&format!("{name}.<computed>"), &method.value);
                 let closure = self.close_over(id, &captures);
+                self.leave_static_home(home);
                 // A computed *method* is named from its key at run time (D-324) — a computed accessor
                 // is named by the runtime define-accessor op instead (D-323), so this is only the
                 // plain-method case. Named here, before a `static` one is parked, so the stamp travels
@@ -10695,8 +10701,10 @@ impl Lowering {
                 constructor_method = Some(method);
                 continue;
             }
+            let home = self.enter_static_home(method, parent.is_some());
             let (id, captures) = self.lower_method(&format!("{name}.{method_name}"), &method.value);
             let closure = self.close_over(id, &captures);
+            self.leave_static_home(home);
             // A static method goes on the constructor, which is not built yet — collected and
             // installed below (D-261).
             if method.r#static {
@@ -10833,6 +10841,37 @@ impl Lowering {
         // method through the computed store (D-270).
         for (key, kind, closure) in static_computed {
             let key = self.fetch(key);
+            // `static ['prototype']() {}`: the constructor's `prototype` is non-configurable from
+            // the moment the class exists, so defining over it is a `TypeError` (D-423). Crisol
+            // locks it only once the members are in place, so the refusal is checked here.
+            let prototype = self.emit(
+                Type::String,
+                Op::Const(Constant::String("prototype".to_owned())),
+            );
+            let is_prototype = self.emit(
+                Type::Bool,
+                Op::Compare {
+                    op: CompareOp::StrictEqual,
+                    left: key,
+                    right: prototype,
+                },
+            );
+            let fail = self.new_block();
+            let ok = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: is_prototype,
+                then_block: fail,
+                then_args: Vec::new(),
+                else_block: ok,
+                else_args: Vec::new(),
+            });
+            self.switch_to(fail);
+            self.throw_type_error("Classes may not have a static property named 'prototype'");
+            self.terminate(Terminator::Jump {
+                target: ok,
+                args: Vec::new(),
+            });
+            self.switch_to(ok);
             let closure = self.fetch(closure);
             let absent = self.placeholder();
             match kind {
@@ -10884,8 +10923,12 @@ impl Lowering {
         // initialiser called with the constructor as `this` — what a static initialiser's `this`
         // and an arrow inside one see (D-417).
         if static_brand.is_some() || !static_fields.is_empty() {
-            let (id, captures) =
-                self.static_initializer(name, static_brand.as_ref(), &static_fields);
+            let (id, captures) = self.static_initializer(
+                name,
+                static_brand.as_ref(),
+                &static_fields,
+                parent.is_some(),
+            );
             let initialiser = self.close_over(id, &captures);
             let ran = self.emit(
                 Type::Unknown,
@@ -10925,6 +10968,48 @@ impl Lowering {
     }
 
     /// The value [`Self::hold`] kept, read back where it is used.
+    /// A static method's home object is the constructor, so its `super` is the constructor's
+    /// `[[Prototype]]` — the parent itself, not the parent's `prototype` an instance method sees
+    /// (D-423). While a static method of a derived class that names `super` is lowered and closed
+    /// over, ` superproto` here means a slot holding the parent; [`Self::leave_static_home`] puts
+    /// the class's own binding back.
+    fn enter_static_home(
+        &mut self,
+        method: &oxc_ast::ast::MethodDefinition<'_>,
+        derived: bool,
+    ) -> Option<Option<u32>> {
+        if !(method.r#static && derived && function_uses_super(&method.value)) {
+            return None;
+        }
+        let parent_slot = self.slot(" super");
+        let parent = self.read(parent_slot);
+        let slot = self.declare(" superstatic");
+        if self.shared.contains(" superproto") {
+            self.make_cell(slot);
+        }
+        self.write(slot, parent);
+        Some(
+            self.scope_mut()
+                .slots
+                .insert(" superproto".to_owned(), slot),
+        )
+    }
+
+    /// Undoes [`Self::enter_static_home`].
+    fn leave_static_home(&mut self, saved: Option<Option<u32>>) {
+        match saved {
+            Some(Some(previous)) => {
+                self.scope_mut()
+                    .slots
+                    .insert(" superproto".to_owned(), previous);
+            }
+            Some(None) => {
+                self.scope_mut().slots.remove(" superproto");
+            }
+            None => {}
+        }
+    }
+
     fn fetch(&mut self, held: Held) -> ValueId {
         match held {
             Held::Value(value) => value,
@@ -11274,6 +11359,7 @@ impl Lowering {
         name: &str,
         brand: Option<&PrivateKey>,
         elements: &[StaticElement<'_, '_>],
+        derived: bool,
     ) -> (FunctionId, Vec<String>) {
         let index = self.functions.len();
         let mut function = Function::new(&format!("{name}.<static>"));
@@ -11300,6 +11386,15 @@ impl Lowering {
         });
         let this_slot = self.declare("this");
         self.functions[index].this_slot = Some(this_slot);
+        // A static element's home object is the constructor, so its `super` is the constructor's
+        // `[[Prototype]]` — the parent itself, not the parent's `prototype` the instance side sees
+        // (D-423). Bound only when an element names `super`.
+        if derived && static_elements_use_super(elements) {
+            let parent_slot = self.slot(" super");
+            let parent = self.read(parent_slot);
+            let proto_slot = self.declare(" superproto");
+            self.bind(" superproto", proto_slot, parent);
+        }
         let permits = std::mem::take(&mut self.eval_permits);
         if let Some(brand) = brand {
             let this = self.read(this_slot);
@@ -11311,7 +11406,12 @@ impl Lowering {
                     self.emit_field_init(this_slot, key, *initialiser);
                 }
                 StaticElement::Block(block) => {
-                    let saved = self.enter_lexical(lexical_names(&block.body));
+                    // A `static {}` block is a var scope of its own (`ClassStaticBlockBody`'s
+                    // `VarScopedDeclarations`): its `var`s are gone when it ends, so the next block
+                    // sees the outer binding again (D-423).
+                    let mut names = lexical_names(&block.body);
+                    collect_var_names(&block.body, &mut names);
+                    let saved = self.enter_lexical(names);
                     self.scoped_statements(&block.body);
                     self.leave_lexical(saved);
                 }
@@ -12187,6 +12287,47 @@ fn catch_parameter_names(catch: &oxc_ast::ast::CatchClause<'_>) -> Vec<String> {
 }
 
 /// The `let`/`const`/`class` names a statement list declares directly — its lexical declarations.
+/// Whether a function names `super` anywhere in its parameters or body (D-423) — nested functions
+/// included, which over-approximates harmlessly.
+fn function_uses_super(function: &oxc_ast::ast::Function<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+
+    struct UsesSuper(bool);
+
+    impl<'a> Visit<'a> for UsesSuper {
+        fn visit_super(&mut self, _super: &oxc_ast::ast::Super) {
+            self.0 = true;
+        }
+    }
+
+    let mut visitor = UsesSuper(false);
+    visitor.visit_function(function, oxc_syntax::scope::ScopeFlags::empty());
+    visitor.0
+}
+
+/// Whether a static field initialiser or `static {}` block names `super` (D-423).
+fn static_elements_use_super(elements: &[StaticElement<'_, '_>]) -> bool {
+    use oxc_ast_visit::Visit;
+
+    struct UsesSuper(bool);
+
+    impl<'a> Visit<'a> for UsesSuper {
+        fn visit_super(&mut self, _super: &oxc_ast::ast::Super) {
+            self.0 = true;
+        }
+    }
+
+    let mut visitor = UsesSuper(false);
+    for element in elements {
+        match element {
+            StaticElement::Field(_, Some(initialiser)) => visitor.visit_expression(initialiser),
+            StaticElement::Field(_, None) => {}
+            StaticElement::Block(block) => visitor.visit_static_block(block),
+        }
+    }
+    visitor.0
+}
+
 fn lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
     let mut names = Vec::new();
     for statement in statements {

@@ -105,6 +105,7 @@ pub fn early_errors_in_classes(
             loops: 0,
             breakables: 0,
             in_parameters: false,
+            in_static_block: false,
         },
         private_names,
         pending_method: None,
@@ -216,6 +217,9 @@ struct Context {
     /// Inside a parameter list — where a `yield` or `await` expression is an error, since the
     /// parameters are evaluated before the generator or async body can suspend (D-423).
     in_parameters: bool,
+    /// Directly inside a `static {}` block — no function between — where an `await` expression is
+    /// an error even inside an async function (D-423).
+    in_static_block: bool,
 }
 
 /// What kind of method the next function visited is the body of.
@@ -453,6 +457,7 @@ impl Checker {
         self.context.labels.clear();
         self.context.loops = 0;
         self.context.breakables = 0;
+        self.context.in_static_block = false;
 
         let mut scope = LexScope::new(ScopeKind::Function);
         let mut names = Vec::new();
@@ -672,6 +677,7 @@ impl Checker {
                 }
                 ClassElement::StaticBlock(block) => {
                     self.field_initialiser(|checker| {
+                        checker.context.in_static_block = true;
                         checker.with_scope(LexScope::new(ScopeKind::Function), |checker| {
                             checker.declare_top_level(&block.body, true);
                             for statement in &block.body {
@@ -698,6 +704,7 @@ impl Checker {
         self.context.super_property = true;
         self.context.super_call = false;
         self.context.in_field = true;
+        self.context.in_static_block = false;
         self.context.labels.clear();
         self.context.loops = 0;
         self.context.breakables = 0;
@@ -1079,6 +1086,9 @@ impl<'a> Visit<'a> for Checker {
     fn visit_await_expression(&mut self, expression: &oxc_ast::ast::AwaitExpression<'a>) {
         if self.context.in_parameters {
             self.error("Await expression not allowed in formal parameter".to_owned());
+        }
+        if self.context.in_static_block {
+            self.error("Await expression not allowed in a class static block".to_owned());
         }
         walk::walk_await_expression(self, expression);
     }
