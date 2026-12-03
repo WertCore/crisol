@@ -26452,16 +26452,20 @@ fn allocate_receiver_reading(constructor: u64, callee: u64, run_getter: bool) ->
         if Value::from_bits(prototype).is_exception() {
             return prototype;
         }
-        let fallback =
-            if multi_realm() && Value::from_bits(prototype).kind() != crisol_value::Kind::Object {
-                // Allocates nothing (it only reads), so nothing held here needs rooting across it.
-                match default_prototype(constructor, callee) {
-                    Ok(fallback) => fallback,
-                    Err(thrown) => return thrown,
-                }
-            } else {
-                None
-            };
+        let fallback = if Value::from_bits(prototype).kind() == crisol_value::Kind::Object {
+            None
+        } else if multi_realm() {
+            // Allocates nothing (it only reads), so nothing held here needs rooting across it.
+            match default_prototype(constructor, callee) {
+                Ok(fallback) => fallback,
+                Err(thrown) => return thrown,
+            }
+        } else {
+            // One realm: a built-in's default is its own `prototype` (the object made below
+            // already inherits `%Object.prototype%`, a compiled function's default) — a proxy
+            // `new.target` gives the body no unlinked receiver to recognise and fill in itself.
+            native_own_prototype(constructor)
+        };
         return with_rooted(&[callee, prototype], || {
             let object = crisol_create_object();
             if let (Some(handle), Some(parent)) = (handle_of(object), handle_of(prototype))
@@ -26504,6 +26508,26 @@ fn allocate_receiver_reading(constructor: u64, callee: u64, run_getter: bool) ->
         }
         object.to_value().to_bits()
     })
+}
+
+/// A built-in constructor's own `prototype`, when it has an object one; `None` for a compiled
+/// function, whose default prototype is `%Object.prototype%`.
+fn native_own_prototype(constructor: u64) -> Option<GcRef> {
+    let handle = handle_of(constructor)?;
+    let native = with_runtime(|runtime| {
+        runtime
+            .heap
+            .internal(handle, 0)
+            .and_then(|value| value.as_number())
+            .is_some_and(|index| index < 0.0)
+    });
+    if !native {
+        return None;
+    }
+    own_property(constructor, "prototype")
+        .filter(|(_, value)| value.kind() == crisol_value::Kind::Object)
+        .and_then(|(_, value)| value.as_address())
+        .map(GcRef::from_address)
 }
 
 /// Which value `new` evaluates to.

@@ -84,7 +84,9 @@ fn push_resource(stack: u64, value: u64, method: u64, flags: u32) -> u64 {
         if let Some(handle) = handle_of(stack) {
             with_runtime(|runtime| {
                 let at = runtime.heap.element_count(handle).unwrap_or(0);
-                runtime.heap.set_element(handle, at, Value::from_bits(value));
+                runtime
+                    .heap
+                    .set_element(handle, at, Value::from_bits(value));
                 runtime
                     .heap
                     .set_element(handle, at + 1, Value::from_bits(method));
@@ -396,9 +398,7 @@ fn await_in_loop(state: u64, value: u64) -> bool {
             state_set(state, STATE_PROMISE, made);
         }
         let fulfilled = dispose_reaction(DISPOSE_FULFILLED, state);
-        let rejected = with_rooted(&[fulfilled], || {
-            dispose_reaction(DISPOSE_REJECTED, state)
-        });
+        let rejected = with_rooted(&[fulfilled], || dispose_reaction(DISPOSE_REJECTED, state));
         with_rooted(&[fulfilled, rejected], || {
             promise_then(promise, fulfilled, rejected, false);
         });
@@ -763,7 +763,9 @@ fn stack_move(closure: u64, this_value: u64, is_async: bool) -> u64 {
                 with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(prototype)));
             }
             let resources = take_for_disposal(this_value);
-            with_rooted(&[resources], || initialize_stack(moved, is_async, resources));
+            with_rooted(&[resources], || {
+                initialize_stack(moved, is_async, resources)
+            });
         });
         moved
     })

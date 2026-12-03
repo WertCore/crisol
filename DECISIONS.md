@@ -10759,3 +10759,13 @@ after the last disposal settles; ordering between disposals is exact.
 `%DisposableStack.prototype%` whatever the global says, so each realm's `move` function carries its prototype in an
 internal slot. The natives are a table appended after `COLLECTION_GETTER_NATIVES`; the hidden slots are listed in
 `INTERNAL_PROPERTIES`. A module whose top level declares an `await using` is lowered as a top-level-await module.
+
+*`for-of` heads.* Two gaps the `using` heads exposed, fixed for every declaration kind: a head declaration with an
+initializer (`for (let x = 1 of …)`) is an early `SyntaxError`, and the iterated expression is evaluated with the
+head's lexical names in their dead zone (`TDZnames`), so `for (let x of [x])` is a `ReferenceError`. The dead zone
+is entered only when the expression names one of them, so every other loop lowers exactly as before.
+
+*A proxy `new.target`'s fallback prototype.* When `new.target` is a proxy whose `prototype` is not an object,
+`GetPrototypeFromConstructor` falls back to the constructor's intrinsic default. With one realm the receiver used to
+inherit `%Object.prototype%` there (the constructor body only repairs an unlinked receiver); a built-in now takes its
+own `prototype`, as `Reflect.construct(SuppressedError, [], proxy)` requires.

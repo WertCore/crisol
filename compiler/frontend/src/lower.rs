@@ -822,6 +822,25 @@ fn mentions_arguments(
     pass.found
 }
 
+/// Whether `expression` refers to `name` anywhere, nested functions included (over-approximate).
+fn expression_mentions(expression: &Expression<'_>, name: &str) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Mentions<'n> {
+        name: &'n str,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Mentions<'_> {
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            if it.name == self.name {
+                self.found = true;
+            }
+        }
+    }
+    let mut pass = Mentions { name, found: false };
+    pass.visit_expression(expression);
+    pass.found
+}
+
 /// Whether `function`'s parameters or body refer to `name` — so a named function expression needs its
 /// own-name binding (D-408). Over-approximate (a nested function's own `name` counts too), which only
 /// costs a cell.
@@ -3172,7 +3191,7 @@ impl Lowering {
             self.lower_for_await_of(statement);
             return;
         }
-        let subject = self.expression(&statement.right);
+        let subject = self.loop_head_subject(statement);
         // `GetIterator` — raises on a non-iterable, so the signal is honoured before the loop.
         let record = self.emit(Type::Unknown, Op::IterateOpen { object: subject });
         let record = self.propagate(record);
@@ -3186,6 +3205,29 @@ impl Lowering {
             },
         );
         self.leave_lexical(saved);
+    }
+
+    /// A `for-of` (or `for await`) loop's iterated expression. It is evaluated with the head's
+    /// lexical names in their dead zone (§14.7.5.6 `TDZnames`), so `for (let x of [x])` is a
+    /// `ReferenceError`; a subject that names none of them lowers as a plain expression.
+    fn loop_head_subject(&mut self, statement: &oxc_ast::ast::ForOfStatement<'_>) -> ValueId {
+        let names: Vec<String> = loop_head_names(&statement.left)
+            .into_iter()
+            .filter(|name| expression_mentions(&statement.right, name))
+            .collect();
+        if names.is_empty() {
+            return self.expression(&statement.right);
+        }
+        let saved = self.enter_lexical(names.clone());
+        for name in &names {
+            if !self.scope().slots.contains_key(name) {
+                self.declare(name);
+            }
+            self.enter_tdz(name);
+        }
+        let subject = self.expression(&statement.right);
+        self.leave_lexical(saved);
+        subject
     }
 
     /// One turn of a `for-of` or `for await` body: binds the visited value and runs the body. A
@@ -3435,7 +3477,7 @@ impl Lowering {
         // result have to survive the `await` in the loop header, so inside the generator they live on
         // the generator object. With raw slots the iterator was lost at the first `await` and the loop
         // ran zero turns (D-292).
-        let iterable = self.expression(&statement.right);
+        let iterable = self.loop_head_subject(statement);
         let iterable_slot = self.temporary();
         self.write(iterable_slot, iterable);
         // `iterator = (iterable[Symbol.asyncIterator] ?? iterable[Symbol.iterator]).call(iterable)`.

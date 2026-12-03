@@ -101,9 +101,9 @@ pub fn early_errors_in_classes(
             matches!(statement, Statement::VariableDeclaration(declaration)
                 if declaration.kind.is_using())
         }) {
-            checker
-                .errors
-                .push("a `using` declaration is not allowed at the top level of a script".to_owned());
+            checker.errors.push(
+                "a `using` declaration is not allowed at the top level of a script".to_owned(),
+            );
         }
     }
     for directive in &program.directives {
@@ -826,6 +826,17 @@ impl<'a> Visit<'a> for Checker {
             Statement::ForOfStatement(statement) => {
                 let scope = match &statement.left {
                     ForStatementLeft::VariableDeclaration(declaration) => {
+                        // No form of `for-of` head declares with an initializer (§14.7.5.1).
+                        if declaration
+                            .declarations
+                            .iter()
+                            .any(|declarator| declarator.init.is_some())
+                        {
+                            self.error(
+                                "a `for-of` loop's declaration may not have an initializer"
+                                    .to_owned(),
+                            );
+                        }
                         self.declare_loop_head(declaration)
                     }
                     _ => LexScope::new(ScopeKind::Block),
