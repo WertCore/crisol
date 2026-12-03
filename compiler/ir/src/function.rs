@@ -336,9 +336,10 @@ pub enum UnaryOp {
     /// A read or write of a `let`, `const` or `class` binding before its declaration ran — its
     /// temporal dead zone (D-409): a `ReferenceError`. The operand is the binding's name.
     ThrowUninitialized,
-    /// A fresh private name (D-417) — one per private identifier per class evaluation, the key its
-    /// elements live under. The operand (the `#name` text) is unused but for diagnostics.
-    PrivateName,
+    /// A table of fresh private names (D-417, D-423) — one per private field, plus the brands, per
+    /// class evaluation, the keys their elements live under. The operand is how many; the result
+    /// is an engine array indexed by [`Op::ComputedLoad`], never reachable by the program.
+    PrivateNames,
     /// A private element used against its kind (D-417) — assigning to a private method or a
     /// getter-only accessor, reading a setter-only one: a `TypeError`. The operand is the message.
     ThrowTypeError,
@@ -362,7 +363,7 @@ impl UnaryOp {
             Self::ToObject => "to-object",
             Self::ThrowConstAssign => "throw-const-assign",
             Self::ThrowUninitialized => "throw-uninitialized",
-            Self::PrivateName => "private-name",
+            Self::PrivateNames => "private-names",
             Self::ThrowTypeError => "throw-type-error",
         }
     }
@@ -737,7 +738,7 @@ pub enum Op {
     PrivateStore {
         /// The object holding the element.
         object: ValueId,
-        /// The private name (made by [`UnaryOp::PrivateName`]).
+        /// The private name (an entry of a [`UnaryOp::PrivateNames`] table).
         name: ValueId,
         /// What to write.
         value: ValueId,
@@ -907,7 +908,7 @@ impl Op {
                         | UnaryOp::ToObject
                         | UnaryOp::ThrowConstAssign
                         | UnaryOp::ThrowUninitialized
-                        | UnaryOp::PrivateName
+                        | UnaryOp::PrivateNames
                         | UnaryOp::ThrowTypeError,
                     ..
                 }

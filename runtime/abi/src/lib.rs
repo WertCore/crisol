@@ -112,7 +112,7 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_private_in",
     "crisol_private_set",
     "crisol_private_add",
-    "crisol_private_name",
+    "crisol_private_names",
     "crisol_throw_type_error",
     "crisol_subtract",
     "crisol_multiply",
@@ -38897,21 +38897,32 @@ pub extern "C" fn crisol_throw_type_error(message: u64) -> u64 {
 // two classes that both say `#x`) never share one — and these entry points are the only way to
 // reach them: no proxy trap runs, no prototype is walked, and every reflection path skips the key.
 
-/// `UnaryOp::PrivateName` — a fresh private name. The operand (the `#name` text) is unused: nothing
-/// reads a private name's description, so none is stored.
+/// `UnaryOp::PrivateNames` — a table of `count` fresh private names, one class evaluation's
+/// (D-423): an engine array the class's code indexes and never hands out. A private name has no
+/// description — nothing reads one — so none is stored.
 #[unsafe(no_mangle)]
 #[must_use]
-pub extern "C" fn crisol_private_name(_description: u64) -> u64 {
-    let cell = with_runtime(|runtime| {
-        let shape = runtime.shapes.borrow().root();
-        runtime.heap.scope().alloc(shape, 0).handle()
-    });
-    // Tagged as a symbol, as `new_symbol` does, so no path that takes an object for an object can
-    // mistake it for one; and no program value ever holds it.
-    cell.to_value().as_address().map_or_else(
-        || Value::UNDEFINED.to_bits(),
-        |at| Value::symbol(at).to_bits(),
-    )
+pub extern "C" fn crisol_private_names(count: u64) -> u64 {
+    let count = Value::from_bits(count)
+        .as_number()
+        .filter(|count| *count >= 0.0 && *count <= f64::from(u32::MAX))
+        .map_or(0, |count| count as usize);
+    with_new_array(count, |table| {
+        for index in 0..count {
+            let name = with_runtime(|runtime| {
+                let shape = runtime.shapes.borrow().root();
+                runtime.heap.scope().alloc(shape, 0).handle()
+            });
+            // Tagged as a symbol, as `new_symbol` does, so no path that takes an object for an
+            // object can mistake it for one; and no program value ever holds it.
+            let name = name
+                .to_value()
+                .as_address()
+                .map_or(Value::UNDEFINED, Value::symbol);
+            with_runtime(|runtime| runtime.heap.set_element(table, index, name));
+        }
+        table.to_value().to_bits()
+    })
 }
 
 /// The key a private name's elements live under, when `name` is one.

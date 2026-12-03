@@ -271,7 +271,7 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
         crisol_ir::UnaryOp::ThrowUninitialized,
         "crisol_throw_uninitialized",
     ),
-    (crisol_ir::UnaryOp::PrivateName, "crisol_private_name"),
+    (crisol_ir::UnaryOp::PrivateNames, "crisol_private_names"),
     (
         crisol_ir::UnaryOp::ThrowTypeError,
         "crisol_throw_type_error",

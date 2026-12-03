@@ -1017,13 +1017,22 @@ enum LogicalTarget {
 enum FieldKey {
     Named(String),
     Computed(String),
-    /// `#x = 1`: the hidden slot holding the private name, and the `#x` text a field's anonymous
-    /// function is named by (D-417).
-    Private(String, String),
+    /// `#x = 1`: where the private name is, and the `#x` text a field's anonymous function is
+    /// named by (D-417).
+    Private(PrivateKey, String),
     /// The class's brand — added before any field when the class has private methods or
     /// accessors, which are then reached through it rather than copied onto the object (D-417).
-    /// The hidden slot holding the brand's private name.
-    Brand(String),
+    Brand(PrivateKey),
+}
+
+/// Where one of a class evaluation's private names is (D-423): entry `index` of the table in the
+/// hidden slot `table`. A class evaluation makes all its private names — one per field, and its
+/// brands — in one run-time call, so the cost per name is a table entry, not a binding, a capture
+/// and a call of its own (a class with thousands of private fields used to take minutes to compile).
+#[derive(Clone)]
+struct PrivateKey {
+    table: String,
+    index: u32,
 }
 
 /// A static field or a `static {}` block — what a class's static initialiser runs, in source order,
@@ -1038,9 +1047,9 @@ enum StaticElement<'s, 'a> {
 /// nested class never shadows an outer one's.
 #[derive(Clone)]
 struct PrivateBinding {
-    /// The slot of the private name an object is checked against: the field's own name, or — for a
-    /// method or accessor — the class's (static or instance) brand.
-    key: String,
+    /// The private name an object is checked against: the field's own name, or — for a method or
+    /// accessor — the class's (static or instance) brand.
+    key: PrivateKey,
     /// A field, rather than a method or accessor.
     field: bool,
     /// A private method's closure slot — a cell, since sibling methods capture it before it is made.
@@ -10395,11 +10404,10 @@ impl Lowering {
                 oxc_ast::ast::ClassElement::PropertyDefinition(property) => {
                     // `#x = v`: added under the class's private name for `#x` (D-417).
                     if let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &property.key {
-                        let slot_name = self
-                            .private_binding(field.name.as_str())
-                            .map(|binding| binding.key)
-                            .unwrap_or_default();
-                        let key = FieldKey::Private(slot_name, private_key(field));
+                        let Some(binding) = self.private_binding(field.name.as_str()) else {
+                            continue;
+                        };
+                        let key = FieldKey::Private(binding.key, private_key(field));
                         if property.r#static {
                             static_fields.push(StaticElement::Field(key, property.value.as_ref()));
                         } else {
@@ -10748,7 +10756,7 @@ impl Lowering {
         // and an arrow inside one see (D-417).
         if static_brand.is_some() || !static_fields.is_empty() {
             let (id, captures) =
-                self.static_initializer(name, static_brand.as_deref(), &static_fields);
+                self.static_initializer(name, static_brand.as_ref(), &static_fields);
             let initialiser = self.close_over(id, &captures);
             let ran = self.emit(
                 Type::Unknown,
@@ -10878,26 +10886,34 @@ impl Lowering {
         class: &oxc_ast::ast::Class<'_>,
     ) -> (
         HashMap<String, PrivateBinding>,
-        Option<String>,
-        Option<String>,
+        Option<PrivateKey>,
+        Option<PrivateKey>,
     ) {
         let id = self.private_counter;
         self.private_counter += 1;
+        let table = format!(" #names@{id}");
+        let mut count = 0u32;
+        let mut fresh = || {
+            let key = PrivateKey {
+                table: table.clone(),
+                index: count,
+            };
+            count += 1;
+            key
+        };
         let mut names: HashMap<String, PrivateBinding> = HashMap::new();
-        let mut instance_brand = None;
-        let mut static_brand = None;
+        let mut instance_brand: Option<PrivateKey> = None;
+        let mut static_brand: Option<PrivateKey> = None;
         for element in &class.body.body {
             match element {
                 oxc_ast::ast::ClassElement::PropertyDefinition(property) => {
                     let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &property.key else {
                         continue;
                     };
-                    let slot_name = format!(" #{}@{id}", field.name);
-                    self.new_private_name(&slot_name, &private_key(field));
                     names.insert(
                         field.name.to_string(),
                         PrivateBinding {
-                            key: slot_name,
+                            key: fresh(),
                             field: true,
                             method: None,
                             getter: None,
@@ -10914,16 +10930,7 @@ impl Lowering {
                     } else {
                         &mut instance_brand
                     };
-                    let brand = match brand {
-                        Some(existing) => String::clone(existing),
-                        None => {
-                            let placement = if method.r#static { "static" } else { "" };
-                            let slot_name = format!(" {placement}brand@{id}");
-                            self.new_private_name(&slot_name, "brand");
-                            *brand = Some(slot_name.clone());
-                            slot_name
-                        }
-                    };
+                    let brand = brand.get_or_insert_with(&mut fresh).clone();
                     let suffix = match method.kind {
                         oxc_ast::ast::MethodDefinitionKind::Get => " get",
                         oxc_ast::ast::MethodDefinitionKind::Set => " set",
@@ -10952,27 +10959,42 @@ impl Lowering {
                 _ => {}
             }
         }
+        if count > 0 {
+            // All of this evaluation's private names, made in one call (D-423).
+            let count = self.emit(Type::Number, Op::Const(Constant::Number(f64::from(count))));
+            let table_value = self.emit(
+                Type::Unknown,
+                Op::Unary {
+                    op: UnaryOp::PrivateNames,
+                    operand: count,
+                },
+            );
+            let slot = self.declare(&table);
+            self.write(slot, table_value);
+        }
         (names, instance_brand, static_brand)
     }
 
-    /// A fresh private name in the hidden slot `slot_name`.
-    fn new_private_name(&mut self, slot_name: &str, text: &str) {
-        let text = self.emit(Type::String, Op::Const(Constant::String(text.to_owned())));
-        let name = self.emit(
-            Type::Unknown,
-            Op::Unary {
-                op: UnaryOp::PrivateName,
-                operand: text,
-            },
+    /// The private name `key` locates: its table read (captured as any outer name is) and indexed.
+    fn private_name(&mut self, key: &PrivateKey) -> ValueId {
+        let table = self.read_hidden(&key.table);
+        let index = self.emit(
+            Type::Number,
+            Op::Const(Constant::Number(f64::from(key.index))),
         );
-        let slot = self.declare(slot_name);
-        self.write(slot, name);
+        self.emit(
+            Type::Unknown,
+            Op::ComputedLoad {
+                object: table,
+                key: index,
+            },
+        )
     }
 
-    /// `PrivateFieldAdd(object, name, value)` for the private name in the hidden slot `slot_name` —
-    /// a field's initial value, or (with `None`) the brand, whose value is never read.
-    fn private_add(&mut self, object: ValueId, slot_name: &str, value: Option<ValueId>) {
-        let name = self.read_hidden(slot_name);
+    /// `PrivateFieldAdd(object, name, value)` for the private name `key` — a field's initial value,
+    /// or (with `None`) the brand, whose value is never read.
+    fn private_add(&mut self, object: ValueId, key: &PrivateKey, value: Option<ValueId>) {
+        let name = self.private_name(key);
         let added = self.emit(
             Type::Unknown,
             Op::PrivateStore {
@@ -11023,7 +11045,7 @@ impl Lowering {
         let Some(binding) = self.private_binding(name) else {
             return Err(self.throw_type_error(&format!("#{name} is not declared by a class")));
         };
-        let key = self.read_hidden(&binding.key);
+        let key = self.private_name(&binding.key);
         Ok((binding, key))
     }
 
@@ -11158,7 +11180,7 @@ impl Lowering {
     fn static_initializer(
         &mut self,
         name: &str,
-        brand: Option<&str>,
+        brand: Option<&PrivateKey>,
         elements: &[StaticElement<'_, '_>],
     ) -> (FunctionId, Vec<String>) {
         let index = self.functions.len();
