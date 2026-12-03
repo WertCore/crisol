@@ -116,6 +116,40 @@ pub(super) extern "C" fn host_agent_start(
         Ok(source) => source,
         Err(thrown) => return thrown,
     };
+    match AGENT_HOOKS.get() {
+        Some(hooks) => (hooks.start)(source),
+        None => raise(
+            "$262.agent.start needs the run-time compiler (build with --dynamic-code)",
+            "TypeError",
+        ),
+    }
+}
+
+/// The agent machinery that threads and broadcasts need, installed by [`install_agents`].
+///
+/// **Reached only through this table**, as the run-time compiler is (D-382): starting a thread,
+/// running an agent's script, and handing shared memory to it are referenced from nowhere else, so
+/// a program the build did not see start an agent leaves them to dead stripping.
+struct AgentHooks {
+    /// [`start_agent`].
+    start: fn(String) -> u64,
+    /// [`broadcast_to_agents`].
+    broadcast: fn(u64, f64) -> u64,
+}
+
+static AGENT_HOOKS: std::sync::OnceLock<AgentHooks> = std::sync::OnceLock::new();
+
+/// Installs the agent machinery. Called with the run-time compiler, which an agent's script
+/// needs — so only a program that can start an agent carries it (D-422).
+pub(super) fn install_agents() {
+    let _ = AGENT_HOOKS.set(AgentHooks {
+        start: start_agent,
+        broadcast: broadcast_to_agents,
+    });
+}
+
+/// `$262.agent.start`'s work once its argument is text: a new agent on a thread of its own.
+fn start_agent(source: String) -> u64 {
     let id = LAST_AGENT.fetch_add(1, Ordering::SeqCst) + 1;
     agents().mailboxes.push(Mailbox {
         id,
@@ -239,6 +273,15 @@ pub(super) extern "C" fn host_agent_broadcast(
         Ok(number) => number,
         Err(thrown) => return thrown,
     };
+    match AGENT_HOOKS.get() {
+        Some(hooks) => (hooks.broadcast)(buffer, number),
+        // No agent can have been started, so there is no one to hand it to.
+        None => Value::UNDEFINED.to_bits(),
+    }
+}
+
+/// `$262.agent.broadcast`'s work once its arguments are checked.
+fn broadcast_to_agents(buffer: u64, number: f64) -> u64 {
     let max = buffer_max_byte_length(buffer);
     let Some(store) = handle_of(buffer).and_then(|handle| {
         with_runtime(|runtime| runtime.heap.share_bytes(handle, max.unwrap_or(0)))

@@ -262,10 +262,15 @@ static DYNAMIC_CODE: std::sync::OnceLock<DynamicCode> = std::sync::OnceLock::new
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_enable_dynamic_code() {
     #[cfg(feature = "jit")]
-    let _ = DYNAMIC_CODE.set(DynamicCode {
-        eval: jit::eval,
-        function: jit::dynamic_function,
-    });
+    {
+        let _ = DYNAMIC_CODE.set(DynamicCode {
+            eval: jit::eval,
+            function: jit::dynamic_function,
+        });
+        // An agent runs its script through the run-time compiler, so the agent machinery comes
+        // with it and with nothing else (D-422).
+        install_agents();
+    }
 }
 
 /// `Function(…)`, `new Function(…)` or `eval(…)` whose source was compiled at build time (D-383).
