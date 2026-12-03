@@ -728,6 +728,7 @@ pub(in crate::intl) struct PluralRulesRecord {
     pub ordinal: bool,
     pub digits: DigitOptions,
     pub notation: Notation,
+    pub compact_display: Option<String>,
 }
 
 /// Builds `Intl.NumberFormat` and `Intl.PluralRules`.
@@ -1520,6 +1521,12 @@ pub(super) extern "C" fn construct_plural_rules(
                         "compact" => Notation::Compact,
                         _ => Notation::Standard,
                     };
+                    let compact_display = string_option(
+                        options,
+                        "compactDisplay",
+                        &["short", "long"],
+                        Some("short"),
+                    )?;
                     let digits = digit_options(options, 0, 3, notation == Notation::Compact)?;
                     let resolved = resolve_locale(&requested, &[], &|_, _, _| false, &|_, _| None);
                     set_slots(
@@ -1529,6 +1536,9 @@ pub(super) extern "C" fn construct_plural_rules(
                             ordinal: kind == "ordinal",
                             digits,
                             notation,
+                            compact_display: (notation == Notation::Compact)
+                                .then_some(compact_display)
+                                .flatten(),
                         })),
                     );
                     Ok(object)
@@ -1644,6 +1654,9 @@ pub(super) extern "C" fn plural_rules_resolved(
             Notation::Compact => "compact",
         };
         put_string(object, "notation", notation);
+        if let Some(display) = &record.compact_display {
+            put_string(object, "compactDisplay", display);
+        }
         put_digit_options(object, &record.digits, true);
         let categories = icu::plural_categories(&record.locale, record.ordinal);
         let array = string_array(&categories);

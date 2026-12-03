@@ -417,6 +417,9 @@ fn unit_affixes(locale: &str, unit: &str, display: &str, one: bool) -> (String, 
             "narrow" if numerator == "percent" => names.1.to_owned(),
             "narrow" => names.1.to_owned(),
             _ if numerator == "percent" => names.0.to_owned(),
+            _ if !one && matches!(numerator, "day" | "week" | "month" | "year") => {
+                format!(" {}s", names.0)
+            }
             _ => format!(" {}", names.0),
         }
     } else {

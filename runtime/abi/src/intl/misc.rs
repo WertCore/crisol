@@ -470,23 +470,7 @@ pub(in crate::intl) extern "C" fn relative_time_format_to_parts(
     let record = this_slots!(this_value, RelativeTimeFormat, "RelativeTimeFormat");
     let args = arguments(argc, argv, 2);
     with_rooted(&[args[0], args[1]], || {
-        done(relative_parts(&record, args[0], args[1]).map(|parts| {
-            let array = new_array();
-            with_rooted(&[array], || {
-                for (index, ((kind, text), unit)) in parts.iter().enumerate() {
-                    let object = new_object();
-                    with_rooted(&[object], || {
-                        put_string(object, "type", kind);
-                        put_string(object, "value", text);
-                        if let Some(unit) = unit {
-                            put_string(object, "unit", unit);
-                        }
-                        set_index(array, index, object);
-                    });
-                }
-                array
-            })
-        }))
+        done(relative_parts(&record, args[0], args[1]).map(|parts| unit_parts_array(&parts)))
     })
 }
 
@@ -1081,14 +1065,19 @@ fn duration_record(input: u64) -> Result<[f64; 10], u64> {
     if fields[..3].iter().any(|f| f.abs() >= 4_294_967_296.0) {
         return Err(range_error("a duration's calendar fields are out of range"));
     }
-    let seconds = fields[3] * 86_400.0
-        + fields[4] * 3600.0
-        + fields[5] * 60.0
-        + fields[6]
-        + fields[7] / 1e3
-        + fields[8] / 1e6
-        + fields[9] / 1e9;
-    if seconds.abs() >= 9_007_199_254_740_992.0 {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "each field is an integer below 2^64"
+    )]
+    let exact = |field: f64| field as i128;
+    let nanoseconds = exact(fields[3]) * 86_400_000_000_000
+        + exact(fields[4]) * 3_600_000_000_000
+        + exact(fields[5]) * 60_000_000_000
+        + exact(fields[6]) * 1_000_000_000
+        + exact(fields[7]) * 1_000_000
+        + exact(fields[8]) * 1_000
+        + exact(fields[9]);
+    if nanoseconds.abs() / 1_000_000_000 >= 9_007_199_254_740_992 {
         return Err(range_error("a duration's time fields are out of range"));
     }
     Ok(fields)
@@ -1143,11 +1132,14 @@ fn add_decimals(left: &Decimal, right: &Decimal) -> Decimal {
 }
 
 /// `PartitionDurationFormatPattern(durationFormat, duration)`, as list elements of parts.
-fn duration_parts(record: &DurationFormatRecord, fields: &[f64; 10]) -> Vec<Part> {
-    let mut elements: Vec<Vec<Part>> = Vec::new();
+fn duration_parts(
+    record: &DurationFormatRecord,
+    fields: &[f64; 10],
+) -> Vec<(Part, Option<&'static str>)> {
+    let mut elements: Vec<Vec<(Part, Option<&'static str>)>> = Vec::new();
     let mut sign_shown = false;
     let duration_negative = fields.iter().any(|f| *f < 0.0);
-    let mut numeric: Vec<Part> = Vec::new();
+    let mut numeric: Vec<(Part, Option<&'static str>)> = Vec::new();
     let mut index = 0;
     while index < 10 {
         let (style, display) = &record.units[index];
@@ -1170,15 +1162,19 @@ fn duration_parts(record: &DurationFormatRecord, fields: &[f64; 10]) -> Vec<Part
             let zero = value.is_zero();
             if !(zero && display == "auto" && index == 4 && numeric.is_empty()) {
                 if !numeric.is_empty() {
-                    numeric.push(("literal", ":".to_owned()));
+                    numeric.push((("literal", ":".to_owned()), None));
                 }
                 number.digits.minimum_integer = if style == "2-digit" { 2 } else { 1 };
                 number.use_grouping = None;
                 if !sign_shown && negative {
-                    numeric.push(("minusSign", "-".to_owned()));
+                    numeric.push((("minusSign", "-".to_owned()), Some(SINGULAR[index])));
                     sign_shown = true;
                 }
-                numeric.extend(partition_number(&number, &Numeric::Finite(false, value)));
+                numeric.extend(
+                    partition_number(&number, &Numeric::Finite(false, value))
+                        .into_iter()
+                        .map(|part| (part, Some(SINGULAR[index]))),
+                );
             }
             if fold {
                 break;
@@ -1200,7 +1196,12 @@ fn duration_parts(record: &DurationFormatRecord, fields: &[f64; 10]) -> Vec<Part
                 sign_shown = true;
             }
             number.sign_display = if shown_negative { "auto" } else { "never" }.to_owned();
-            elements.push(partition_number(&number, &Numeric::Finite(negative, value)));
+            elements.push(
+                partition_number(&number, &Numeric::Finite(negative, value))
+                    .into_iter()
+                    .map(|part| (part, Some(SINGULAR[index])))
+                    .collect(),
+            );
         }
         if fold {
             break;
@@ -1215,7 +1216,10 @@ fn duration_parts(record: &DurationFormatRecord, fields: &[f64; 10]) -> Vec<Part
     } else {
         record.style.as_str()
     };
-    let texts: Vec<String> = elements.iter().map(|parts| join_parts(parts)).collect();
+    let texts: Vec<String> = elements
+        .iter()
+        .map(|parts| parts.iter().map(|((_, text), _)| text.as_str()).collect())
+        .collect();
     let list = icu::list_parts(&record.data_locale, "unit", style, &texts);
     // Re-expand each list element into its number parts.
     let mut out = Vec::new();
@@ -1225,11 +1229,11 @@ fn duration_parts(record: &DurationFormatRecord, fields: &[f64; 10]) -> Vec<Part
             if let Some(parts) = elements.get(next) {
                 out.extend(parts.iter().cloned());
             } else {
-                out.push(("literal", text));
+                out.push((("literal", text), None));
             }
             next += 1;
         } else {
-            out.push(("literal", text));
+            out.push((("literal", text), None));
         }
     }
     out
@@ -1246,10 +1250,15 @@ pub(in crate::intl) extern "C" fn duration_format(
     let record = this_slots!(this_value, DurationFormat, "DurationFormat");
     let input = arguments(argc, argv, 1)[0];
     with_rooted(&[input], || {
-        done(
-            duration_record(input)
-                .map(|fields| string(&join_parts(&duration_parts(&record, &fields)))),
-        )
+        done(duration_record(input).map(|fields| {
+            let parts = duration_parts(&record, &fields);
+            string(
+                &parts
+                    .iter()
+                    .map(|((_, text), _)| text.as_str())
+                    .collect::<String>(),
+            )
+        }))
     })
 }
 
@@ -1266,7 +1275,7 @@ pub(in crate::intl) extern "C" fn duration_format_to_parts(
     with_rooted(&[input], || {
         done(
             duration_record(input)
-                .map(|fields| parts_array(&duration_parts(&record, &fields), None)),
+                .map(|fields| unit_parts_array(&duration_parts(&record, &fields))),
         )
     })
 }
@@ -1413,4 +1422,23 @@ pub(in crate::intl) extern "C" fn string_to_locale_lower(
     argv: *const u64,
 ) -> u64 {
     transform_case(this_value, arguments(argc, argv, 1)[0], false)
+}
+
+/// An array of `{ type, value, unit }` objects, `unit` only where a part has one.
+fn unit_parts_array(parts: &[(Part, Option<&'static str>)]) -> u64 {
+    let array = new_array();
+    with_rooted(&[array], || {
+        for (index, ((kind, text), unit)) in parts.iter().enumerate() {
+            let object = new_object();
+            with_rooted(&[object], || {
+                put_string(object, "type", kind);
+                put_string(object, "value", text);
+                if let Some(unit) = unit {
+                    put_string(object, "unit", unit);
+                }
+                set_index(array, index, object);
+            });
+        }
+        array
+    })
 }
