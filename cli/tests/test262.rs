@@ -202,8 +202,7 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
             is_async,
             work,
             index,
-            (load_negative, runtime_negative),
-            can_block,
+            (load_negative, runtime_negative, can_block),
         ));
     }
 
@@ -310,8 +309,7 @@ fn attempt_module(
     is_async: bool,
     work: &Path,
     index: usize,
-    (load_negative, runtime_negative): (bool, Option<&str>),
-    can_block: bool,
+    (load_negative, runtime_negative, can_block): (bool, Option<&str>, bool),
 ) -> Outcome {
     let (Some(directory), Some(own)) = (case.parent(), case.file_name()) else {
         return Outcome::Crashed;
