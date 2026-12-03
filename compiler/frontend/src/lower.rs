@@ -1063,6 +1063,9 @@ enum LogicalTarget {
         object: ValueId,
         key: ValueId,
     },
+    /// `o.#x &&= v` — the private name is resolved from the assignment's own target at each use
+    /// (D-423).
+    Private(ValueId),
 }
 
 /// The name of a class field as the constructor needs to see it.
@@ -7948,7 +7951,7 @@ impl Lowering {
 
     /// `x &&= y`, `x ||= y`, `x ??= y` — the right side is evaluated and stored only when the
     /// current value permits it (truthy, falsy, nullish), and the expression answers the final
-    /// value (D-254). Only an identifier target is lowered; a member target is refused.
+    /// value (D-254). An identifier, member or private-field (D-423) target.
     fn logical_assignment(
         &mut self,
         assignment: &oxc_ast::ast::AssignmentExpression<'_>,
@@ -7982,6 +7985,9 @@ impl Lowering {
                 let key = self.expression(&member.expression);
                 LogicalTarget::Computed { object, key }
             }
+            oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) => {
+                LogicalTarget::Private(self.expression(&member.object))
+            }
             _ => {
                 self.note("logical assignment target", assignment.span.start);
                 return self.value_expression(&assignment.right);
@@ -8012,6 +8018,12 @@ impl Lowering {
                 );
                 self.propagate(read)
             }
+            LogicalTarget::Private(object) => match &assignment.left {
+                oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) => {
+                    self.private_get(*object, &member.field)
+                }
+                _ => unreachable!("a private logical target comes from a private field"),
+            },
         };
         // The result travels through a slot, so the short-circuit and the assignment both write one
         // place — a member target has no slot of its own to re-read.
@@ -8049,12 +8061,43 @@ impl Lowering {
             }
         }
         self.switch_to(assign);
+        // `o.#x ??= yield v`: a member target's receiver and key survive the suspension (D-289,
+        // D-423).
+        let spills = (self.scope().generator.is_some()
+            && self.expression_may_yield(&assignment.right))
+        .then(|| match &target {
+            LogicalTarget::Static { object, .. } | LogicalTarget::Private(object) => {
+                (Some(self.spill(*object)), None)
+            }
+            LogicalTarget::Computed { object, key } => {
+                (Some(self.spill(*object)), Some(self.spill(*key)))
+            }
+            _ => (None, None),
+        });
         // `x ||= function () {}` names the function `x` (NamedEvaluation, D-407).
         let rhs = match &assignment.left {
             oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
                 self.named_value(&assignment.right, identifier.name.as_str())
             }
             _ => self.value_expression(&assignment.right),
+        };
+        let target = match (spills, target) {
+            (Some((Some(object), _)), LogicalTarget::Static { name, .. }) => {
+                LogicalTarget::Static {
+                    object: self.reload(object),
+                    name,
+                }
+            }
+            (Some((Some(object), _)), LogicalTarget::Private(_)) => {
+                LogicalTarget::Private(self.reload(object))
+            }
+            (Some((Some(object), Some(key))), LogicalTarget::Computed { .. }) => {
+                LogicalTarget::Computed {
+                    object: self.reload(object),
+                    key: self.reload(key),
+                }
+            }
+            (_, target) => target,
         };
         self.write(result, rhs);
         match &target {
@@ -8092,6 +8135,13 @@ impl Lowering {
                     },
                 );
                 self.propagate(stored);
+            }
+            LogicalTarget::Private(object) => {
+                if let oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) =
+                    &assignment.left
+                {
+                    self.private_set(*object, &member.field, rhs);
+                }
             }
         }
         self.terminate(Terminator::Jump {
