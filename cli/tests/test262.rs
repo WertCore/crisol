@@ -138,7 +138,11 @@ fn run_with_timeout(binary: &Path) -> std::io::Result<std::process::Output> {
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
-    let deadline = Instant::now() + CASE_TIMEOUT;
+    let deadline = Instant::now()
+        + std::env::var("CRISOL_TEST262_TIMEOUT")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .map_or(CASE_TIMEOUT, Duration::from_secs);
     loop {
         if child.try_wait()?.is_some() {
             return child.wait_with_output();

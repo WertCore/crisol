@@ -3384,7 +3384,16 @@ const ASYNC_ITERATOR_INTERNAL_NATIVES: &[Native] = &[
     from_async_sync_fulfilled,
     from_async_sync_rejected,
     from_async_reject_slot,
+    async_iterator_dispose,
+    answer_undefined,
+    answer_done_result,
 ];
+/// Index of [`async_iterator_dispose`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`] (D-421).
+const ASYNC_ITERATOR_DISPOSE: usize = 21;
+/// Index of [`answer_undefined`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`] (D-421).
+const ANSWER_UNDEFINED: usize = 22;
+/// Index of [`answer_done_result`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`] (D-421).
+const ANSWER_DONE_RESULT: usize = 23;
 /// Index of [`async_drain_step`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
 const ASYNC_DRAIN_STEP: usize = 0;
 /// Index of [`async_drain_reject`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
@@ -7637,7 +7646,7 @@ extern "C" fn async_gen_next(
     argv: *const u64,
 ) -> u64 {
     if !own_flag(this_value, ASYNC_GENERATOR_BRAND) {
-        return raise("this is not an async generator", "TypeError");
+        return rejected_promise("this is not an async generator", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let sent = unsafe { argument(argc, argv, 0) };
@@ -7662,7 +7671,7 @@ extern "C" fn async_gen_return(
     argv: *const u64,
 ) -> u64 {
     if !own_flag(this_value, ASYNC_GENERATOR_BRAND) {
-        return raise("this is not an async generator", "TypeError");
+        return rejected_promise("this is not an async generator", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
@@ -7686,11 +7695,23 @@ extern "C" fn async_gen_return(
     set_generator_done(this_value);
     with_rooted(&[this_value, value], || {
         let promise = new_promise_object();
+        // `AsyncGeneratorAwaitReturn` (D-421): the value is awaited — `PromiseResolve(%Promise%,
+        // value)`, whose abrupt completion (a throwing `constructor` getter) rejects — and the
+        // fulfilment answers `{ value, done: true }`.
         with_rooted(&[promise, value], || {
-            let result = iterator_result(value, true);
-            with_rooted(&[promise, result], || {
-                settle_promise(promise, result, false)
-            });
+            match promise_resolve_with(promise_intrinsic(), value) {
+                Ok(wrapper) => with_rooted(&[wrapper], || {
+                    let on_fulfilled = internal_async_native(ANSWER_DONE_RESULT);
+                    perform_promise_then(
+                        wrapper,
+                        on_fulfilled,
+                        Value::UNDEFINED.to_bits(),
+                        false,
+                        promise,
+                    );
+                }),
+                Err(_) => reject_with_pending(promise),
+            }
         });
         promise
     })
@@ -7706,7 +7727,7 @@ extern "C" fn async_gen_throw(
     argv: *const u64,
 ) -> u64 {
     if !own_flag(this_value, ASYNC_GENERATOR_BRAND) {
-        return raise("this is not an async generator", "TypeError");
+        return rejected_promise("this is not an async generator", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
@@ -9139,6 +9160,9 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Async Iterator Helper", "return", 0),
     ("Map Iterator", "next", 0),
     ("Set Iterator", "next", 0),
+    ("AsyncGenerator", "next", 1),
+    ("AsyncGenerator", "return", 1),
+    ("AsyncGenerator", "throw", 1),
 ];
 
 /// The arity the specification gives `owner.name`, if it gives one.
@@ -23172,6 +23196,33 @@ impl Runtime {
                     NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len() + ITERATOR_SELF;
                 let self_fn = self.native_function(self_index);
                 self.define_keyed(async_proto.handle(), &async_key, self_fn.to_value());
+                self.define_named(self_fn, "length", Value::number(0.0));
+                let text = self.string("[Symbol.asyncIterator]");
+                self.define_named(self_fn, "name", text);
+            }
+            // `[Symbol.asyncDispose]` awaits `this.return()` (D-421).
+            let async_dispose = {
+                let named = PropertyKey::new("asyncDispose");
+                self.heap
+                    .shape_of(symbol)
+                    .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
+                    .and_then(|slot| self.heap.get(symbol, slot.index()))
+                    .and_then(|value| value.as_address())
+            };
+            if let Some(async_dispose) = async_dispose {
+                KEY_SYMBOLS.with(|symbols| {
+                    if let Ok(mut entries) = symbols.try_borrow_mut() {
+                        entries.insert(Value::symbol(async_dispose).to_bits());
+                    }
+                });
+                let key = PropertyKey::symbol(async_dispose, "Symbol.asyncDispose");
+                let function = self.native_function(
+                    async_iterator_internal_natives_base() + ASYNC_ITERATOR_DISPOSE,
+                );
+                self.define_keyed(async_proto.handle(), &key, function.to_value());
+                self.define_named(function, "length", Value::number(0.0));
+                let text = self.string("[Symbol.asyncDispose]");
+                self.define_named(function, "name", text);
             }
             let tag = {
                 let named = PropertyKey::new("toStringTag");
@@ -27502,7 +27553,14 @@ fn symbol_property_load(object: u64, key: &PropertyKey) -> u64 {
         return proxy_load(object, target, handler, key);
     }
 
-    let Some(handle) = handle_of(object) else {
+    // A number or boolean has no cell of its own: its lookup starts at its prototype, so
+    // `(5)[Symbol.iterator]` sees `Number.prototype[Symbol.iterator]` (D-421).
+    let primitive_prototype = match Value::from_bits(object).kind() {
+        crisol_value::Kind::Number => NUMBER_PROTOTYPE.with(std::cell::Cell::get),
+        crisol_value::Kind::Boolean => BOOLEAN_PROTOTYPE.with(std::cell::Cell::get),
+        _ => None,
+    };
+    let Some(handle) = handle_of(object).or(primitive_prototype) else {
         return Value::UNDEFINED.to_bits();
     };
     let found = with_runtime(|runtime| {
@@ -29660,6 +29718,10 @@ pub extern "C" fn crisol_computed_load(object: u64, key: u64) -> u64 {
         let Some(name) = key_of(Value::from_bits(key)) else {
             return nullish_access(object);
         };
+        // A symbol key on a number or boolean reads its prototype's symbol-keyed property.
+        if name.is_symbol() && !Value::from_bits(object).is_nullish() {
+            return symbol_property_load(object, &name);
+        }
         let text = name.as_str().to_owned();
         // SAFETY: `text` is a live Rust string, so its pointer and length describe UTF-8.
         return unsafe { crisol_property_load(object, text.as_ptr(), text.len() as u64) };
@@ -35045,8 +35107,18 @@ extern "C" fn make_iterator(
             && let (Some(object), Some(parent)) = (handle_of(made), handle_of(prototype))
         {
             with_runtime(|runtime| runtime.heap.set_prototype(object, Some(parent)));
-        } else if let Err(thrown) = relink_to_realm_of(made, new_target, &ITERATOR_PROTOTYPE) {
-            return thrown;
+        } else if multi_realm() {
+            // `GetPrototypeFromConstructor`'s fallback: `%Iterator.prototype%` of `new.target`'s
+            // realm, found through that realm's `Iterator` as every other constructor does (D-421).
+            match default_prototype(closure, new_target) {
+                Ok(Some(parent)) => {
+                    if let Some(object) = handle_of(made) {
+                        with_runtime(|runtime| runtime.heap.set_prototype(object, Some(parent)));
+                    }
+                }
+                Ok(None) => {}
+                Err(thrown) => return thrown,
+            }
         }
         made
     })
@@ -35262,6 +35334,97 @@ fn rejected_promise(message: &str, kind: &str) -> u64 {
     let promise = new_promise_object();
     let reason = with_rooted(&[promise], || raise_value(message, kind));
     with_rooted(&[promise, reason], || settle_promise(promise, reason, true));
+    promise
+}
+
+/// Rejects `promise` with the exception just raised, clearing it.
+fn reject_with_pending(promise: u64) {
+    let reason = crisol_pending_exception();
+    with_rooted(&[promise, reason], || settle_promise(promise, reason, true));
+}
+
+/// A fresh function for the native at `index` in [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
+fn internal_async_native(index: usize) -> u64 {
+    with_runtime(|runtime| {
+        runtime
+            .native_function(async_iterator_internal_natives_base() + index)
+            .to_value()
+            .to_bits()
+    })
+}
+
+/// A promise reaction answering `undefined` whatever it is given (D-421).
+extern "C" fn answer_undefined(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    Value::UNDEFINED.to_bits()
+}
+
+/// A promise reaction answering `{ value, done: true }` for the value it is given (D-421).
+extern "C" fn answer_done_result(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let value = unsafe { argument(argc, argv, 0) };
+    iterator_result(value, true)
+}
+
+/// `%AsyncIteratorPrototype%[Symbol.asyncDispose]()` (D-421): `GetMethod(this, "return")`, then a
+/// promise for `undefined` once `return`'s answer settles. Every abrupt step — the lookup, a
+/// non-callable `return`, its call, `PromiseResolve` of its answer, or that promise rejecting —
+/// rejects instead; no `return` at all resolves at once.
+extern "C" fn async_iterator_dispose(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    let promise = with_rooted(&[this_value], new_promise_object);
+    with_rooted(&[promise, this_value], || {
+        let method = if Value::from_bits(this_value).is_nullish() {
+            raise("cannot read `return` of null or undefined", "TypeError")
+        } else {
+            property_of(this_value, "return")
+        };
+        if Value::from_bits(method).is_exception() {
+            return reject_with_pending(promise);
+        }
+        if Value::from_bits(method).is_nullish() {
+            return settle_promise(promise, Value::UNDEFINED.to_bits(), false);
+        }
+        if !is_callable(method) {
+            let _ = raise("an iterator's `return` is not a function", "TypeError");
+            return reject_with_pending(promise);
+        }
+        let result = with_rooted(&[method], || call_value(method, this_value, &[]));
+        if Value::from_bits(result).is_exception() {
+            return reject_with_pending(promise);
+        }
+        match with_rooted(&[result], || {
+            promise_resolve_with(promise_intrinsic(), result)
+        }) {
+            Ok(wrapper) => with_rooted(&[wrapper], || {
+                let on_fulfilled = internal_async_native(ANSWER_UNDEFINED);
+                perform_promise_then(
+                    wrapper,
+                    on_fulfilled,
+                    Value::UNDEFINED.to_bits(),
+                    false,
+                    promise,
+                );
+            }),
+            Err(_) => reject_with_pending(promise),
+        }
+    });
     promise
 }
 

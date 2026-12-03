@@ -10691,3 +10691,32 @@ is trimmed to what the bindings need.
 **Future scope:** replace both with crisol's own implementations — no external dependency, data shaped for size —
 once conformance is otherwise complete; the bindings are written against narrow internal interfaces so the swap does
 not touch the JavaScript-facing layer.
+## D-421
+
+**D-412 verified; symbol keys on number/boolean primitives, `[Symbol.asyncDispose]`, and async-generator receiver/return fixes.**
+
+Status: Accepted
+
+Measured first: with D-412 in place `built-ins/Iterator` is 649/654 (no hangs; the earlier `get-next-method-only-once`,
+`this-plain-iterator` and generator-running cases pass). Of the five left, two (`from/iterable-primitives`,
+`flatMap/iterable-primitives-are-not-flattened`) were `(5)[Symbol.iterator]` answering `undefined`: a number or
+boolean has no cell, so `symbol_property_load` gave up and the primitive branch of `crisol_computed_load` sent the
+symbol down the *text* path under its description. Both now start the walk at `%Number.prototype%` /
+`%Boolean.prototype%` with the primitive as the getter's receiver. `proto-from-ctor-realm` fell back through
+`relink_to_realm_of`, which did not land on the other realm's `Iterator.prototype`; the `Iterator` constructor now uses
+`default_prototype` (the other realm's `Iterator`'s `prototype`), as the collection constructors do.
+
+`%AsyncIteratorPrototype%[Symbol.asyncDispose]` exists: `GetMethod(this, "return")`, call it, `PromiseResolve` the
+answer and resolve `undefined` when it fulfils; every abrupt step rejects. `[Symbol.asyncIterator]` there carries
+its `name`/`length`. `%AsyncGeneratorPrototype%.next`/`return`/`throw` have `length` 1 and answer a rejected promise
+(not a throw) for a bad receiver; `return` on a not-started or finished generator follows
+`AsyncGeneratorAwaitReturn` — `PromiseResolve(%Promise%, value)` (a throwing `constructor` getter rejects) and the
+fulfilment answers `{ value, done: true }`. New natives are appended to `ASYNC_ITERATOR_INTERNAL_NATIVES`.
+
+Not fixed, recorded: the two `zip`/`zipKeyed` `get-iterator-flattenable-abrupt-completion` cases fail on a frontend
+scoping bug, not on `zip`: a top-level `var` whose name is also a closure-captured local of another function reads
+`undefined` from a closure (`function mk(){var log=[];var o={f(){log}};return{log}} var {log}=mk();
+(function(){typeof log})()` → `"undefined"`). `AsyncFromSyncIteratorPrototype` and the remaining
+`AsyncGeneratorPrototype` failures need `yield*` delegation that forwards `next`/`throw`/`return` (and
+`CreateAsyncFromSyncIterator` around a sync source) plus a real async-generator request queue — `yield*` is lowered as
+a `for-of` loop (D-262/D-393), a frontend change.

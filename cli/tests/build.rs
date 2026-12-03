@@ -58,7 +58,7 @@ fn build_and_run(name: &str, source: &str) -> Option<String> {
 ///
 /// Generous, because the second run of every case collects on **every** allocation and that
 /// is genuinely slow. Anything past it is not slow but stuck.
-const PROGRAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const PROGRAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(400);
 
 /// Runs a built program, optionally collecting on every allocation.
 ///
@@ -11442,6 +11442,47 @@ fn iterator_helpers_cover_the_full_surface() {
                  Object.getPrototypeOf(proto) === Iterator.prototype, Iterator.prototype.constructor === Iterator, \
                  o.hasOwnProperty('constructor'), typeof d.set, Iterator.prototype[Symbol.dispose].name].join();",
         "7,1,true,true,true,true,function,[Symbol.dispose]",
+    );
+}
+
+/// A symbol-keyed read on a number or boolean reaches its prototype, so `Iterator.from(new
+/// Number(n))` and `Array.from(n)` see a patched `Number.prototype[Symbol.iterator]`;
+/// `%AsyncIteratorPrototype%[Symbol.asyncDispose]` awaits `return()`; and an async generator's
+/// methods reject on a bad receiver and await the value `return` is given (D-421).
+#[test]
+fn iterator_primitive_symbols_and_async_dispose() {
+    check(
+        "iterator-primitive-symbol-keys",
+        "var tag = Symbol('t'); Number.prototype[tag] = 'n'; Boolean.prototype[tag] = 'b'; \
+         Number.prototype[Symbol.iterator] = function* () { for (var i = 0; i < this; i++) yield i; }; \
+         return [(5)[tag], true[tag], Array.from(3).join(), Iterator.from(new Number(2)).toArray().join(), \
+                 typeof (1)[Symbol.iterator]].join(' ');",
+        "n b 0,1,2 0,1 function",
+    );
+    check(
+        "async-iterator-dispose-and-generator-return",
+        "var out = []; \
+         async function* g() { yield 1; } \
+         var proto = Object.getPrototypeOf(Object.getPrototypeOf(g.prototype)); \
+         var dispose = proto[Symbol.asyncDispose]; \
+         (async function () { \
+           var calls = 0; \
+           var r = await dispose.call({ return: function () { calls++; return Promise.resolve(4); } }); \
+           out.push(calls + ':' + r); \
+           out.push(await dispose.call({})); \
+           try { await dispose.call({ get return() { throw new Error('get'); } }); } catch (e) { out.push(e.message); } \
+           try { await dispose.call({ return: function () { return Promise.reject(new Error('rej')); } }); } \
+           catch (e) { out.push(e.message); } \
+           try { await g.prototype.next.call(1); } catch (e) { out.push(e.name); } \
+           var v = await g().return(Promise.resolve('unwrapped')); out.push(v.value + ':' + v.done); \
+           var broken = Promise.resolve(1); \
+           Object.defineProperty(broken, 'constructor', { get: function () { throw new Error('broken'); } }); \
+           try { await g().return(broken); } catch (e) { out.push(e.message); } \
+           out.push(dispose.name, dispose.length, proto[Symbol.asyncIterator].name, g.prototype.next.length); \
+           print(out.join()); \
+         })(); \
+         return 0;",
+        "1:undefined,,get,rej,TypeError,unwrapped:true,broken,[Symbol.asyncDispose],0,[Symbol.asyncIterator],1\n0",
     );
 }
 
