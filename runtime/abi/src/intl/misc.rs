@@ -1312,15 +1312,21 @@ pub(in crate::intl) extern "C" fn duration_format_resolved(
 
 // ---- toLocaleString of lists ----------------------------------------------------------------------
 
-/// `Array.prototype.toLocaleString(locales, options)` over any array-like.
-fn list_to_locale_string(this_value: u64, locales: u64, options: u64) -> u64 {
+/// `Array.prototype.toLocaleString(locales, options)` over any array-like; `fixed` is a typed
+/// array's validated length, which its `length` property does not override.
+fn list_to_locale_string(this_value: u64, locales: u64, options: u64, fixed: Option<usize>) -> u64 {
     with_rooted(&[this_value, locales, options], || {
         done((|| {
             let object =
                 to_object(this_value).ok_or_else(|| type_error("this is null or undefined"))?;
             with_rooted(&[object], || {
-                let length = get(object, "length")?;
-                let length = with_rooted(&[length], || to_length_bits(length))?;
+                let length = match fixed {
+                    Some(length) => length,
+                    None => {
+                        let length = get(object, "length")?;
+                        with_rooted(&[length], || to_length_bits(length))?
+                    }
+                };
                 let mut out = String::new();
                 for index in 0..length {
                     if index > 0 {
@@ -1360,7 +1366,7 @@ pub(in crate::intl) extern "C" fn array_to_locale_string(
     argv: *const u64,
 ) -> u64 {
     let args = arguments(argc, argv, 2);
-    list_to_locale_string(this_value, args[0], args[1])
+    list_to_locale_string(this_value, args[0], args[1], None)
 }
 
 /// `%TypedArray%.prototype.toLocaleString(locales, options)`.
@@ -1371,11 +1377,12 @@ pub(in crate::intl) extern "C" fn typed_array_to_locale_string(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if own_property(this_value, TYPED_ARRAY_BRAND).is_none() {
-        return type_error("this is not a typed array");
-    }
+    let length = match receiver(this_value) {
+        Ok((length, _)) => length,
+        Err(thrown) => return thrown,
+    };
     let args = arguments(argc, argv, 2);
-    list_to_locale_string(this_value, args[0], args[1])
+    list_to_locale_string(this_value, args[0], args[1], Some(length))
 }
 
 // ---- case mapping ---------------------------------------------------------------------------------

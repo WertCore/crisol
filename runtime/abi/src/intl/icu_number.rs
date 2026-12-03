@@ -744,6 +744,20 @@ pub(in crate::intl) fn display_name(locale: &str, kind: &str, code: &str) -> Opt
     if language_of(locale) != "en" {
         return None;
     }
+    // Every supported currency and calendar has a name; the code stands in where none is known.
+    if (kind == "currency" && super::locale::CURRENCIES.contains(&code))
+        || (kind == "calendar" && super::locale::CALENDARS.contains(&code))
+    {
+        if let Some(name) = known_display_name(kind, code) {
+            return Some(name.to_owned());
+        }
+        return Some(code.to_owned());
+    }
+    known_display_name(kind, code).map(ToOwned::to_owned)
+}
+
+/// The English display names known here.
+fn known_display_name(kind: &str, code: &str) -> Option<&'static str> {
     let name = match (kind, code) {
         ("language", "en") => "English",
         ("language", "en-US") => "American English",
@@ -782,5 +796,5 @@ pub(in crate::intl) fn display_name(locale: &str, kind: &str, code: &str) -> Opt
         ("dateTimeField", "timeZoneName") => "time zone",
         _ => return None,
     };
-    Some(name.to_owned())
+    Some(name)
 }

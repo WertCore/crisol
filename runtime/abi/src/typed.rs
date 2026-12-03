@@ -476,7 +476,7 @@ pub(super) extern "C" fn typed_array_of(
 // ------------------------------ prototype methods ------------------------------
 
 /// The receiver validated and its current length — `ValidateTypedArray` then `TypedArrayLength`.
-fn receiver(this_value: u64) -> Result<(usize, ElementKind), u64> {
+pub(super) fn receiver(this_value: u64) -> Result<(usize, ElementKind), u64> {
     validate_typed_array(this_value).map(|(_, _, length, kind)| (length, kind))
 }
 

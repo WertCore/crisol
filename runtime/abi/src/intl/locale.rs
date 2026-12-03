@@ -605,14 +605,15 @@ fn preference_region(record: &LocaleRecord) -> Option<String> {
     {
         return Some(rg[..2].to_ascii_uppercase());
     }
+    if let Some(region) = icu::subtags(&record.tag).2 {
+        return Some(region);
+    }
     if let Some(sd) = keyword(record, "sd")
         && sd.len() >= 3
     {
         return Some(sd[..2].to_ascii_uppercase());
     }
-    icu::subtags(&record.tag)
-        .2
-        .or_else(|| icu::likely_region(&record.tag))
+    icu::likely_region(&record.tag)
 }
 
 /// `Intl.Locale.prototype.getCalendars()`.

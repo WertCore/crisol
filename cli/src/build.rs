@@ -350,7 +350,7 @@ const INTL_NAMES: &[&str] = &[
 ];
 
 /// Whether a lowered program can reach `Intl` or a locale-sensitive method: it reads the global
-/// `Intl`, or a property of one of [`INTL_NAMES`]. Only then does the entry point install `Intl`
+/// `Intl`, or a property of one of the locale-sensitive names. Only then does the entry point install `Intl`
 /// (D-426), so every other program leaves ICU4X and its data to dead stripping. A program that can
 /// compile source at run time gets it too, since that source may name it where this cannot see.
 #[must_use]

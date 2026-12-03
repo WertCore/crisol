@@ -595,7 +595,7 @@ fn partition(record: &DateTimeFormatRecord, time: f64) -> Vec<Part> {
         let hour = match cycle {
             "h11" => f.hour % 12,
             "h12" => {
-                if f.hour % 12 == 0 {
+                if f.hour.is_multiple_of(12) {
                     12
                 } else {
                     f.hour % 12
@@ -709,7 +709,8 @@ fn date_time_format_of(value: u64) -> Option<Rc<DateTimeFormatRecord>> {
 
 /// The slots of `this`, or the `TypeError`.
 fn this_date_time_format(value: u64) -> Result<Rc<DateTimeFormatRecord>, u64> {
-    date_time_format_of(value).ok_or_else(|| type_error("this is not an Intl.DateTimeFormat"))
+    date_time_format_of(legacy_unwrap(value, "DateTimeFormat"))
+        .ok_or_else(|| type_error("this is not an Intl.DateTimeFormat"))
 }
 
 /// `new Intl.DateTimeFormat(locales, options)` / `Intl.DateTimeFormat(…)`.
@@ -727,7 +728,7 @@ pub(super) extern "C" fn construct(
             done(
                 create_date_time_format(args[0], args[1], Which::Any, Which::Date).map(|record| {
                     set_slots(object, Slots::DateTimeFormat(Rc::new(record)));
-                    object
+                    legacy_chain(this_value, new_target, "DateTimeFormat", object)
                 }),
             )
         })
@@ -755,7 +756,11 @@ pub(super) extern "C" fn format_getter(
     _argv: *const u64,
 ) -> u64 {
     match this_date_time_format(this_value) {
-        Ok(_) => bound_function(this_value, N::DateTimeFormat_bound, 1),
+        Ok(_) => bound_function(
+            legacy_unwrap(this_value, "DateTimeFormat"),
+            N::DateTimeFormat_bound,
+            1,
+        ),
         Err(thrown) => thrown,
     }
 }

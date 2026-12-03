@@ -978,7 +978,8 @@ fn number_format_of(value: u64) -> Option<Rc<NumberFormatRecord>> {
 /// `UnwrapNumberFormat(nf)`, with the legacy `Intl.NumberFormat.call(Object.create(…))`
 /// fallback through `[[FallbackSymbol]]` not supported.
 fn this_number_format(value: u64) -> Result<Rc<NumberFormatRecord>, u64> {
-    number_format_of(value).ok_or_else(|| type_error("this is not an Intl.NumberFormat"))
+    number_format_of(legacy_unwrap(value, "NumberFormat"))
+        .ok_or_else(|| type_error("this is not an Intl.NumberFormat"))
 }
 
 /// `new Intl.NumberFormat(locales, options)` / `Intl.NumberFormat(…)`.
@@ -995,7 +996,7 @@ pub(super) extern "C" fn construct_number_format(
         with_rooted(&[object], || {
             done(initialize_number_format(args[0], args[1]).map(|record| {
                 set_slots(object, Slots::NumberFormat(Rc::new(record)));
-                object
+                legacy_chain(this_value, new_target, "NumberFormat", object)
             }))
         })
     })
@@ -1022,7 +1023,11 @@ pub(super) extern "C" fn format_getter(
     _argv: *const u64,
 ) -> u64 {
     match this_number_format(this_value) {
-        Ok(_) => bound_function(this_value, N::NumberFormat_bound, 1),
+        Ok(_) => bound_function(
+            legacy_unwrap(this_value, "NumberFormat"),
+            N::NumberFormat_bound,
+            1,
+        ),
         Err(thrown) => thrown,
     }
 }

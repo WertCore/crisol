@@ -241,6 +241,7 @@ fn install(runtime: &Runtime) {
     runtime.inherit_from_object(intl);
     runtime.define_linking(globals, "Intl", intl.to_value());
     let builder = Builder { runtime };
+    make_fallback_symbol(runtime);
     builder.tag(intl, "Intl");
     builder.method(intl, "getCanonicalLocales", N::Intl_getCanonicalLocales, 1);
     builder.method(intl, "supportedValuesOf", N::Intl_supportedValuesOf, 1);
@@ -821,13 +822,13 @@ pub(super) fn resolve_locale(
                 from_extension = Some(candidate);
             }
         }
-        if let Some(option) = option {
-            if supported(&data_locale, key, option) {
-                if value.as_deref() != Some(option.as_str()) {
-                    from_extension = None;
-                }
-                value = Some(option.clone());
+        if let Some(option) = option
+            && supported(&data_locale, key, option)
+        {
+            if value.as_deref() != Some(option.as_str()) {
+                from_extension = None;
             }
+            value = Some(option.clone());
         }
         if let Some(keyword) = from_extension {
             supported_keywords.push(((*key).to_owned(), keyword));
@@ -990,4 +991,83 @@ pub(super) fn bound_function(object: u64, native: N, length: u32) -> u64 {
 /// The `Intl` object a bound function closes over.
 pub(super) fn bound_target(closure: u64) -> u64 {
     own_property(closure, INTL_TARGET).map_or(undefined(), |(_, value)| value.to_bits())
+}
+
+// ---- the legacy constructed symbol ---------------------------------------------------------------
+
+thread_local! {
+    /// `%Intl%.[[FallbackSymbol]]`: where `Intl.NumberFormat.call(obj)` and
+    /// `Intl.DateTimeFormat.call(obj)` leave the formatter they make for an `obj` that inherits
+    /// their prototype (ECMA-402 Annex B-style legacy behaviour, normative optional).
+    static FALLBACK_SYMBOL: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Makes this realm's `[[FallbackSymbol]]`, rooted for the life of the program as a key symbol.
+fn make_fallback_symbol(runtime: &Runtime) {
+    let symbol = runtime.symbol(Some("IntlLegacyConstructedSymbol"));
+    let bits = symbol.to_bits();
+    KEY_SYMBOLS.with(|symbols| {
+        if let Ok(mut entries) = symbols.try_borrow_mut() {
+            entries.insert(bits);
+        }
+    });
+    FALLBACK_SYMBOL.with(|cell| cell.set(bits));
+}
+
+/// Whether `value` has `kind`'s prototype on its chain (`OrdinaryHasInstance`).
+fn inherits(value: u64, kind: &str) -> bool {
+    let (Some(mut current), Some(target)) = (handle_of(value), prototype_of_kind(kind)) else {
+        return false;
+    };
+    if !is_object(value) {
+        return false;
+    }
+    for _ in 0..10_000 {
+        match with_runtime(|runtime| runtime.heap.prototype_of(current)) {
+            Some(parent) if parent == target => return true,
+            Some(parent) => current = parent,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// `ChainNumberFormat`/`ChainDateTimeFormat`: called without `new` on an object inheriting the
+/// prototype, the formatter is hung off it under the fallback symbol and it is answered instead.
+pub(super) fn legacy_chain(this_value: u64, new_target: u64, kind: &str, made: u64) -> u64 {
+    if !is_undefined(new_target) || !inherits(this_value, kind) {
+        return made;
+    }
+    let symbol = FALLBACK_SYMBOL.with(std::cell::Cell::get);
+    with_rooted(&[this_value, made], || {
+        let key = match to_property_key(symbol) {
+            Ok(Some(key)) => key,
+            _ => return made,
+        };
+        let descriptor = crisol_builtins::PartialDescriptor {
+            value: Some(Value::from_bits(made)),
+            writable: Some(false),
+            enumerable: Some(false),
+            configurable: Some(false),
+            ..crisol_builtins::PartialDescriptor::default()
+        };
+        match define_property_or_throw(this_value, &key, &descriptor, this_value) {
+            Ok(()) => this_value,
+            Err(thrown) => thrown,
+        }
+    })
+}
+
+/// `UnwrapNumberFormat`/`UnwrapDateTimeFormat`: an object without the slots that inherits the
+/// prototype answers what its fallback symbol holds.
+pub(super) fn legacy_unwrap(value: u64, kind: &str) -> u64 {
+    if has_slots(value) || !inherits(value, kind) {
+        return value;
+    }
+    let symbol = FALLBACK_SYMBOL.with(std::cell::Cell::get);
+    let found = with_rooted(&[value], || crisol_computed_load(value, symbol));
+    if Value::from_bits(found).is_exception() {
+        return value;
+    }
+    found
 }

@@ -338,7 +338,9 @@ pub(super) fn time_zones() -> Vec<String> {
         .map(|zone| zone.canonical.to_owned())
         .filter(|name| name.contains('/') || name == "UTC")
         .filter(|name| {
-            !name.starts_with("Etc/") || name == "Etc/UTC" || name.starts_with("Etc/GMT")
+            !name.starts_with("Etc/")
+                || name == "Etc/UTC"
+                || (name.starts_with("Etc/GMT") && name.len() > "Etc/GMT".len())
         })
         .map(|name| {
             if name == "Etc/UTC" {
