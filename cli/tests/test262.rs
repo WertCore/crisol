@@ -334,7 +334,13 @@ fn attempt_module(
 /// Copies into `into` every file of `directory` that `source` names as a quoted `./name` — and,
 /// transitively, every file those name — except `own`, the case itself, which the caller writes. A
 /// sibling *test* is written assembled with its harness (`root`'s), a fixture as it is.
-fn copy_referenced(root: &Path, directory: &Path, source: &str, into: &Path, own: &std::ffi::OsStr) {
+fn copy_referenced(
+    root: &Path,
+    directory: &Path,
+    source: &str,
+    into: &Path,
+    own: &std::ffi::OsStr,
+) {
     let mut pending = vec![source.to_owned()];
     let mut seen: Vec<String> = Vec::new();
     while let Some(text) = pending.pop() {

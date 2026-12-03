@@ -2552,7 +2552,10 @@ impl Lowering {
                     .left
                     .get_binding_identifier()
                     .map(|id| id.name.as_str());
-                let resolved = self.default_if_undefined_named(value, &assignment.right, name);
+                // A binding default may `await`/`yield` (`var { x = await y } = o`): nothing of the
+                // pattern's is live across it but what the enclosing arms parked in slots.
+                let resolved =
+                    self.default_if_undefined_suspending(value, &assignment.right, name, true);
                 self.bind_pattern(&assignment.left, resolved, hoisted, span);
             }
             oxc_ast::ast::BindingPattern::ObjectPattern(object) => {
@@ -2561,10 +2564,20 @@ impl Lowering {
                 if object.properties.is_empty() {
                     self.require_coercible(value);
                 }
+                // **A default that suspends** loses every compiler temporary across the suspension,
+                // the source object among them — so it is parked in a slot and read back for each
+                // property (and the rest copy) after.
+                let parked = (self.scope().generator.is_some()
+                    && self.pattern_may_suspend(pattern))
+                .then(|| self.spill(value));
+                let source = |me: &mut Self| parked.map_or(value, |slot| me.reload(slot));
                 for property in &object.properties {
-                    let read = self.read_binding_key(value, &property.key, property.computed, span);
+                    let object_value = source(self);
+                    let read =
+                        self.read_binding_key(object_value, &property.key, property.computed, span);
                     self.bind_pattern(&property.value, read, hoisted, span);
                 }
+                let value = source(self);
                 if let Some(rest) = &object.rest {
                     // A rest element binds a fresh object holding every own enumerable property not
                     // already named — a copy of the source (`{ ...value }`) with the named keys
@@ -3164,6 +3177,52 @@ impl Lowering {
         default: &Expression<'_>,
         name: Option<&str>,
     ) -> ValueId {
+        self.default_if_undefined_suspending(value, default, name, false)
+    }
+
+    /// Whether a binding pattern has a default that may `await` or `yield` here — the case
+    /// [`Self::bind_pattern`] parks its source object for (D-420).
+    fn pattern_may_suspend(&self, pattern: &oxc_ast::ast::BindingPattern<'_>) -> bool {
+        use oxc_ast::ast::BindingPattern as P;
+        match pattern {
+            P::BindingIdentifier(_) => false,
+            P::AssignmentPattern(assignment) => {
+                self.expression_may_yield(&assignment.right)
+                    || self.pattern_may_suspend(&assignment.left)
+            }
+            P::ObjectPattern(object) => {
+                object
+                    .properties
+                    .iter()
+                    .any(|property| self.pattern_may_suspend(&property.value))
+                    || object
+                        .rest
+                        .as_ref()
+                        .is_some_and(|rest| self.pattern_may_suspend(&rest.argument))
+            }
+            P::ArrayPattern(array) => {
+                array
+                    .elements
+                    .iter()
+                    .flatten()
+                    .any(|element| self.pattern_may_suspend(element))
+                    || array
+                        .rest
+                        .as_ref()
+                        .is_some_and(|rest| self.pattern_may_suspend(&rest.argument))
+            }
+        }
+    }
+
+    /// [`Self::default_if_undefined_named`], with `suspend` letting the default be an `await` or
+    /// `yield` — for a caller that keeps nothing it needs after in a compiler temporary.
+    fn default_if_undefined_suspending(
+        &mut self,
+        value: ValueId,
+        default: &Expression<'_>,
+        name: Option<&str>,
+        suspend: bool,
+    ) -> ValueId {
         let slot = self.temporary();
         let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
         let missing = self.emit(
@@ -3188,6 +3247,7 @@ impl Lowering {
         self.switch_to(then_block);
         let fallback = match name {
             Some(name) if is_anonymous_definition(default) => self.named_value(default, name),
+            _ if suspend => self.value_expression(default),
             _ => self.expression(default),
         };
         self.emit_effect(Op::Store {

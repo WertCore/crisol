@@ -17966,6 +17966,20 @@ fn es_modules() {
         "main.js",
         "42",
     );
+    // An `await` in a destructuring default suspends with the source object parked (D-420).
+    check_modules(
+        "await-in-binding-default",
+        &[(
+            "main.js",
+            "var { a = await Promise.resolve(1), b, ...r } = { b: 2, c: 3 }; \
+             let [d = await 4, { e = await 5 } = {}] = []; \
+             async function f({ g } = {}) { const { h = await g } = {}; return h; } \
+             try { throw {}; } catch ({ i = await 6 }) { print([a, b, r.c, d, e, i].join()); } \
+             f({ g: 7 }).then(print);",
+        )],
+        "main.js",
+        "1,2,3,4,5,6\n7",
+    );
 }
 
 /// `ToPropertyDescriptor` rejects a descriptor that mixes an accessor field with a data field — and a
