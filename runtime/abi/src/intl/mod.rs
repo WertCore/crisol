@@ -1065,8 +1065,14 @@ fn inherits(value: u64, kind: &str) -> Result<bool, u64> {
     }
     let mut current = value;
     for _ in 0..10_000 {
-        let parent = if let Some((behind, handler)) = proxy_parts(current) {
-            let reported = with_rooted(&[current], || proxy_prototype(behind, handler));
+        // Through `Object.getPrototypeOf`'s native, which asks a proxy's trap: calling the trap
+        // helper directly would give it a second call site and change how the always-linked
+        // runtime inlines it.
+        let parent = if proxy_parts(current).is_some() {
+            let arguments = [current];
+            let reported = with_rooted(&arguments, || {
+                object_get_prototype(0, 0, 0, 1, arguments.as_ptr())
+            });
             if Value::from_bits(reported).is_exception() {
                 return Err(reported);
             }

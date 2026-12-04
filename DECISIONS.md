@@ -11221,8 +11221,13 @@ case-specific branches.
   day period or the zone. Both ends are converted (`ToDateTimeFormattable`) before their kinds are compared.
 
 *What it costs.* Nothing outside `Intl`: the new code is reached through the hook tables only, and the release
-hello world is the same size (measured below). A program using `Intl` grows by the ICU4X date-name, zone-name and
-relative-time data and `temporal_rs`'s zone database.
+hello world is the same size: 2,820,424 → 2,820,424 bytes (release, macOS arm64, against 196afef). A first cut
+called the proxy-trap helper from `Intl` directly; the second call site stopped it being inlined in the always-linked
+runtime and cost 320 bytes, so `Intl` goes through `Object.getPrototypeOf`'s native instead. A program using `Intl`
+grows by the ICU4X date-name, zone-name and relative-time data and `temporal_rs`'s zone database.
+
+Measured (test262 `intl402` outside `Temporal`, local, current checkout): 1,325/1,333. The 84 cases CI failed on at
+196afef (including `intl402/Temporal`): 78 now pass.
 
 *Not done.* Locale-specific date layouts — German `Sa., 24. Dezember`, Chinese `2019己亥年` — need CLDR's
 per-locale skeleton matching with field widths adjusted, which ICU4X 2.4's semantic field sets do not do (its field
