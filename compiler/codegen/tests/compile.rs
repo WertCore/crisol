@@ -525,7 +525,11 @@ fn every_declared_runtime_symbol_is_listed() {
     let source = include_str!("../src/lib.rs");
     let listed = crisol_codegen::runtime_symbols();
     // Tables the program object defines itself, not functions anything is handed an address for.
-    let data = ["crisol_functions", "crisol_stack_maps"];
+    let data = [
+        "crisol_functions",
+        "crisol_stack_maps",
+        "crisol_function_sources",
+    ];
     let mut missing: Vec<&str> = Vec::new();
     for (at, _) in source.match_indices("\"crisol_") {
         let name = &source[at + 1..];

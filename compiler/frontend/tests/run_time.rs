@@ -36,11 +36,13 @@ fn a_sloppy_eval_publishes_its_vars_and_a_strict_one_does_not() {
             .iter()
             .flat_map(|block| &block.instructions)
             .filter(|instruction| {
-                matches!(&instruction.op, Op::PropertyStore { key, .. } if key.as_str() == "x")
+                // A sloppy eval's `var` is a deletable global binding, made on entry (D-431).
+                matches!(&instruction.op, Op::BindGlobal { name, eval: true, .. } if name.as_str() == "x")
             })
             .count()
     };
-    assert_eq!(stores("var x = 1;"), 1);
+    // One check, one binding.
+    assert_eq!(stores("var x = 1;"), 2);
     assert_eq!(stores("'use strict'; var x = 1;"), 0);
 }
 
