@@ -1280,6 +1280,18 @@ impl Op {
             Self::ComputedStore {
                 object, key, value, ..
             } => vec![object, key, value],
+            Self::SuperLoad {
+                base,
+                key,
+                receiver,
+            } => vec![base, key, receiver],
+            Self::SuperStore {
+                base,
+                key,
+                value,
+                receiver,
+                ..
+            } => vec![base, key, value, receiver],
             Self::CreateArray { elements } => elements.iter_mut().collect(),
             Self::Construct { callee, args } => {
                 let mut all = vec![callee];

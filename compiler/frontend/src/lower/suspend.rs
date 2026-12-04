@@ -181,18 +181,6 @@ pub(super) fn spill_across_suspensions(function: &mut Function, this_slot: u32) 
     if spilled.is_empty() {
         return;
     }
-    let types: HashMap<ValueId, Type> = function
-        .blocks
-        .iter()
-        .flat_map(|block| {
-            block.params.iter().copied().chain(
-                block
-                    .instructions
-                    .iter()
-                    .filter_map(|instruction| instruction.result.map(|r| (r, instruction.ty))),
-            )
-        })
-        .collect();
 
     // Where each spilled value is stored: right after its definition — except a value that is
     // tested for an exception straight after (a call's result, checked by `propagate`), which is
@@ -274,7 +262,10 @@ pub(super) fn spill_across_suspensions(function: &mut Function, this_slot: u32) 
             let loaded = function.value();
             rebuilt.push(instruction(
                 Some(loaded),
-                types.get(&value).copied().unwrap_or(Type::Unknown),
+                // Untyped, whatever the spilled value's type was: the slot lives on the generator
+                // object, which script holds and can write, freeze or proxy-observe, so the
+                // reload must not let codegen take a typed fast path on what it reads (D-432).
+                Type::Unknown,
                 Op::PropertyLoad {
                     object: this,
                     key: spill_key(value),
