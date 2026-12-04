@@ -168,6 +168,32 @@ pub fn needs_dynamic_code(lowered: &crisol_frontend::Lowered) -> bool {
     reaches_a_function_kind_constructor(lowered)
         || reads_dynamic_globals(lowered)
         || starts_agents(lowered)
+        || needs_shadow_realm(lowered)
+}
+
+/// Whether a lowered program can reach `ShadowRealm` (D-433): it reads the global, or a property of
+/// that name. Only then does the entry point install it — with the realm machinery and the run-time
+/// compiler its `evaluate` runs on — so every other program dead-strips all three.
+#[must_use]
+pub fn needs_shadow_realm(lowered: &crisol_frontend::Lowered) -> bool {
+    use crisol_ir::Op;
+    lowered.functions.iter().any(|function| {
+        function.blocks.iter().any(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|instruction| match &instruction.op {
+                    Op::GlobalLoad { name } | Op::GlobalLoadOptional { name } => {
+                        name.as_str() == "ShadowRealm"
+                    }
+                    Op::PropertyLoad { key, .. } => key.as_str() == "ShadowRealm",
+                    // The name as a string — `Reflect.get(globalThis, "ShadowRealm")`, a property
+                    // descriptor read by name — reaches it too.
+                    Op::Const(crisol_ir::Constant::String(text)) => text.as_str() == "ShadowRealm",
+                    _ => false,
+                })
+        })
+    })
 }
 
 /// Whether the program reads `start` off something it read as `agent` — `$262.agent.start(source)`,
@@ -447,12 +473,14 @@ fn compile_and_link(
     let realms = dynamic_code || needs_realms(lowered);
     let intl = dynamic_code || needs_intl(lowered);
     let temporal = dynamic_code || needs_temporal(lowered);
+    let shadow_realm = dynamic_code;
     let entry = Entry {
         print_result,
         dynamic_code,
         realms,
         intl,
         temporal,
+        shadow_realm,
         async_entry: lowered.async_entry,
     };
     link(&object, output, runtime, &entry)
@@ -470,6 +498,8 @@ struct Entry {
     intl: bool,
     /// Install `Temporal` (D-425).
     temporal: bool,
+    /// Install `ShadowRealm` (D-433).
+    shadow_realm: bool,
     /// The result may be the promise of an entry module that awaits at top level (D-411): once the
     /// microtask queue is drained, a rejection of it is an uncaught error.
     async_entry: bool,
@@ -496,6 +526,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
         realms,
         intl,
         temporal,
+        shadow_realm,
         async_entry,
     } = *entry;
     let directory = output.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -549,10 +580,12 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
              {realms_decl}\
              {intl_decl}\
              {temporal_decl}\
+             {shadow_decl}\
              int main(void) {{\n\
                  unsigned long long argv[{slots}] = {{ {undefined}ULL }};\n\
                  {intl_call}\
                  {temporal_call}\
+                 {shadow_call}\
                  crisol_register_stack_maps(&crisol_stack_maps[1], crisol_stack_maps[0]);\n\
                  crisol_register_functions(&crisol_functions[1], crisol_functions[0]);\n\
                  {dynamic_call}\
@@ -615,6 +648,18 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
             },
             temporal_call = if temporal {
                 "crisol_enable_temporal();\n                 "
+            } else {
+                ""
+            },
+            // **`ShadowRealm` likewise** (D-433): before the runtime is built, so every realm's
+            // global object is made with it.
+            shadow_decl = if shadow_realm {
+                "extern void crisol_enable_shadow_realm(void);\n"
+            } else {
+                ""
+            },
+            shadow_call = if shadow_realm {
+                "crisol_enable_shadow_realm();\n                 "
             } else {
                 ""
             },

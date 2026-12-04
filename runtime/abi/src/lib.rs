@@ -94,6 +94,7 @@ mod base64;
 mod disposable;
 #[cfg(feature = "intl")]
 mod intl;
+mod shadow_realm;
 #[cfg(feature = "temporal")]
 mod temporal;
 mod typed;
@@ -1701,6 +1702,37 @@ pub extern "C" fn crisol_enable_temporal() {
 /// adding a built-in anywhere else never moves them.
 const fn temporal_natives_base() -> usize {
     1 << 21
+}
+
+/// What `crisol_enable_shadow_realm` installs (D-433): the `ShadowRealm` natives, which of them
+/// constructs, and the builder that hangs `ShadowRealm` off a realm's global object.
+///
+/// **Reached only through this table**, as `Intl` and `Temporal` are: nothing else names the
+/// `shadow_realm` module, so a program that never names `ShadowRealm` dead-strips it.
+struct ShadowRealmHooks {
+    /// The natives, addressed from [`SHADOW_REALM_NATIVES_BASE`].
+    natives: &'static [Native],
+    /// Whether the native at a table index is a constructor.
+    is_constructor: fn(usize) -> bool,
+    /// Builds `ShadowRealm` into the realm being built.
+    install: fn(&Runtime),
+}
+
+static SHADOW_REALM_HOOKS: std::sync::OnceLock<ShadowRealmHooks> = std::sync::OnceLock::new();
+
+/// Where the `ShadowRealm` natives begin in the built-in index space: past `Temporal`'s range.
+const SHADOW_REALM_NATIVES_BASE: usize = 1 << 22;
+
+/// Installs `ShadowRealm` (D-433). Called from the entry point of a program that can reach it — one
+/// that also has the realm machinery and the run-time compiler — before anything builds the
+/// runtime, so every realm's global object is made with it; idempotent.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_enable_shadow_realm() {
+    let _ = SHADOW_REALM_HOOKS.set(ShadowRealmHooks {
+        natives: shadow_realm::NATIVES,
+        is_constructor: shadow_realm::is_constructor,
+        install: shadow_realm::install,
+    });
 }
 
 /// Whether any realm beyond a program's own has been made (D-400).
@@ -6861,6 +6893,22 @@ extern "C" fn host_is_htmldda(
     _argv: *const u64,
 ) -> u64 {
     Value::NULL.to_bits()
+}
+
+/// `$262.gc()` — the test262 host hook that forces a collection (`host-gc-required`, D-433). A call
+/// into the runtime is a safepoint, as an allocation is, so collecting here is what any allocating
+/// built-in may already do.
+extern "C" fn host_gc(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    with_runtime(|runtime| {
+        let _ = runtime.heap.collect();
+    });
+    Value::UNDEFINED.to_bits()
 }
 
 /// `$262.createRealm()` — the test262 host hook that makes a new realm: a fresh set of intrinsics
@@ -19872,6 +19920,7 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Error", "isError", error_is_error),
     ("$262", "detachArrayBuffer", host_detach_array_buffer),
     ("$262", "createRealm", host_create_realm),
+    ("$262", "gc", host_gc),
     // `$262.IsHTMLDDA` — the `document.all`-like object (Annex B [[IsHTMLDDA]], D-428).
     ("$262", "IsHTMLDDA", host_is_htmldda),
     // `Atomics` (D-415).
@@ -22192,6 +22241,9 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     WEAKREF_BRAND,
     FINREG_BRAND,
     FINREG_CALLBACK,
+    shadow_realm::SHADOW_REALM_SLOT,
+    shadow_realm::WRAPPED_TARGET,
+    GEN_EXECUTING,
     BOUND_TARGET,
     BOUND_THIS,
     BOUND_ARGS,
@@ -24299,6 +24351,10 @@ impl Runtime {
         if let Some(hooks) = TEMPORAL_HOOKS.get() {
             (hooks.install)(self);
         }
+        // `ShadowRealm` (D-433), likewise — in every realm, a shadow realm's own included.
+        if let Some(hooks) = SHADOW_REALM_HOOKS.get() {
+            (hooks.install)(self);
+        }
     }
 
     /// `$262.createRealm()`: builds a fresh realm — every intrinsic and a global object of its own
@@ -24310,6 +24366,23 @@ impl Runtime {
     /// and every other through its record, so a collection on any allocation of the build — every
     /// allocation, under `CRISOL_GC_STRESS` — loses nothing.
     fn build_realm(&self) -> Option<GcRef> {
+        self.build_realm_with(|runtime| {
+            GLOBALS.with(std::cell::Cell::get).and_then(|globals| {
+                let host = runtime.global_object(globals, "$262")?;
+                runtime.define_linking(host, "global", globals.to_value());
+                if let Some(eval) = runtime.global_object(globals, "eval") {
+                    runtime.define_linking(host, "evalScript", eval.to_value());
+                }
+                Some(host)
+            })
+        })
+        .and_then(|(_, host)| host)
+    }
+
+    /// Builds a fresh realm as [`Runtime::build_realm`] describes, runs `inside` while it is
+    /// current, and answers its number with what `inside` answered — the caller's realm current
+    /// again. Shared by `$262.createRealm()` and `new ShadowRealm()` (D-433).
+    fn build_realm_with<R>(&self, inside: impl FnOnce(&Self) -> R) -> Option<(u32, R)> {
         let previous = CURRENT_REALM.with(std::cell::Cell::get);
         let realm = REALMS.with(|realms| {
             let mut realms = realms.borrow_mut();
@@ -24326,16 +24399,9 @@ impl Runtime {
         RealmRecord::EMPTY.install();
         CURRENT_REALM.with(|current| current.set(realm));
         self.build_intrinsics();
-        let host = GLOBALS.with(std::cell::Cell::get).and_then(|globals| {
-            let host = self.global_object(globals, "$262")?;
-            self.define_linking(host, "global", globals.to_value());
-            if let Some(eval) = self.global_object(globals, "eval") {
-                self.define_linking(host, "evalScript", eval.to_value());
-            }
-            Some(host)
-        });
+        let answer = inside(self);
         enter_realm(previous);
-        host
+        Some((realm, answer))
     }
 
     /// Hangs the well-known-symbol methods on the prototypes that answer to them.
@@ -27765,6 +27831,16 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
     };
     let key = PropertyKey::new(&name);
 
+    // **A symbol has no realm** (D-433): its cell links the `Symbol.prototype` of the realm that
+    // made it, but a property read on the primitive goes through `ToObject` in the *current* realm.
+    // Only once a second realm exists does the difference show.
+    if multi_realm()
+        && Value::from_bits(object).kind() == crisol_value::Kind::Symbol
+        && let Some(prototype) = SYMBOL_PROTOTYPE.with(std::cell::Cell::get)
+    {
+        return get_with_receiver(prototype.to_value().to_bits(), &key, object);
+    }
+
     // **A typed array's integer index reads its buffer, not a slot.** Only a digit-leading key
     // can name an element — `length`, `buffer` and the methods are found by the ordinary walk on
     // the prototype — so the brand check stays off every named load and every ordinary object.
@@ -30989,6 +31065,13 @@ fn closure_code(closure: u64) -> *const u8 {
             reason = "checked negative, and the count of built-ins is tiny"
         )]
         let native = (-index - 1.0) as usize;
+        // `ShadowRealm`'s natives (D-433), present only once a program enabled them.
+        if native >= SHADOW_REALM_NATIVES_BASE {
+            return SHADOW_REALM_HOOKS
+                .get()
+                .and_then(|hooks| hooks.natives.get(native - SHADOW_REALM_NATIVES_BASE))
+                .map_or(fallback, |function| *function as *const u8);
+        }
         // `Temporal`'s natives (D-425), present only once a program enabled them.
         if native >= temporal_natives_base() {
             return TEMPORAL_HOOKS
@@ -39595,6 +39678,12 @@ fn is_constructor(value: u64) -> bool {
         reason = "checked negative, and the count of built-ins is tiny"
     )]
     let native = (-index - 1.0) as usize;
+    // `ShadowRealm` (D-433).
+    if native >= SHADOW_REALM_NATIVES_BASE {
+        return SHADOW_REALM_HOOKS
+            .get()
+            .is_some_and(|hooks| (hooks.is_constructor)(native - SHADOW_REALM_NATIVES_BASE));
+    }
     // A `Temporal` constructor (D-425).
     if native >= temporal_natives_base() {
         return TEMPORAL_HOOKS
