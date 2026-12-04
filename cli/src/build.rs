@@ -171,11 +171,54 @@ pub fn needs_dynamic_code(lowered: &crisol_frontend::Lowered) -> bool {
         || needs_shadow_realm(lowered)
 }
 
-/// Whether a lowered program can reach `ShadowRealm` (D-433): it reads the global, or a property of
-/// that name. Only then does the entry point install it — with the realm machinery and the run-time
-/// compiler its `evaluate` runs on — so every other program dead-strips all three.
-#[must_use]
-pub fn needs_shadow_realm(lowered: &crisol_frontend::Lowered) -> bool {
+/// The built-ins linked only into a program that names them (D-433): each one's enable function in
+/// the runtime, and the names whose use — a global read, a property read, or the name as a string
+/// (`Reflect.get(globalThis, "ShadowRealm")`, a descriptor read by name) — links it. A program that
+/// can compile code at run time gets all of them, since that code may name anything.
+const EXTENSIONS: &[(&str, &[&str])] = &[
+    ("crisol_enable_shadow_realm", &["ShadowRealm"]),
+    (
+        "crisol_enable_legacy_regexp",
+        &[
+            // `"$" + i` reaches `RegExp.$1`–`$9` by computed name.
+            "$",
+            "$1",
+            "$2",
+            "$3",
+            "$4",
+            "$5",
+            "$6",
+            "$7",
+            "$8",
+            "$9",
+            "input",
+            "$_",
+            "lastMatch",
+            "$&",
+            "lastParen",
+            "$+",
+            "leftContext",
+            "$`",
+            "rightContext",
+            "$'",
+            "compile",
+        ],
+    ),
+    ("crisol_enable_sum_precise", &["sumPrecise"]),
+    (
+        "crisol_enable_weak_collections",
+        &["WeakMap", "WeakSet", "WeakRef", "FinalizationRegistry"],
+    ),
+    (
+        "crisol_enable_abstract_module_source",
+        &["AbstractModuleSource"],
+    ),
+    ("crisol_enable_host_gc", &["gc"]),
+];
+
+/// Whether a lowered program names any of `names`: reads a global or a property of that name, or
+/// holds the name as a string.
+fn names_any(lowered: &crisol_frontend::Lowered, names: &[&str]) -> bool {
     use crisol_ir::Op;
     lowered.functions.iter().any(|function| {
         function.blocks.iter().any(|block| {
@@ -184,16 +227,35 @@ pub fn needs_shadow_realm(lowered: &crisol_frontend::Lowered) -> bool {
                 .iter()
                 .any(|instruction| match &instruction.op {
                     Op::GlobalLoad { name } | Op::GlobalLoadOptional { name } => {
-                        name.as_str() == "ShadowRealm"
+                        names.contains(&name.as_str())
                     }
-                    Op::PropertyLoad { key, .. } => key.as_str() == "ShadowRealm",
-                    // The name as a string — `Reflect.get(globalThis, "ShadowRealm")`, a property
-                    // descriptor read by name — reaches it too.
-                    Op::Const(crisol_ir::Constant::String(text)) => text.as_str() == "ShadowRealm",
+                    Op::PropertyLoad { key, .. } => names.contains(&key.as_str()),
+                    Op::Const(crisol_ir::Constant::String(text)) => names.contains(&text.as_str()),
                     _ => false,
                 })
         })
     })
+}
+
+/// The enable functions of the link-on-use built-ins a lowered program needs (D-433).
+#[must_use]
+pub fn needed_extensions(
+    lowered: &crisol_frontend::Lowered,
+    dynamic_code: bool,
+) -> Vec<&'static str> {
+    EXTENSIONS
+        .iter()
+        .filter(|(_, names)| dynamic_code || names_any(lowered, names))
+        .map(|(enable, _)| *enable)
+        .collect()
+}
+
+/// Whether a lowered program can reach `ShadowRealm` (D-433). Only then does the entry point install
+/// it — with the realm machinery and the run-time compiler its `evaluate` runs on — so every other
+/// program dead-strips all three.
+#[must_use]
+pub fn needs_shadow_realm(lowered: &crisol_frontend::Lowered) -> bool {
+    names_any(lowered, &["ShadowRealm"])
 }
 
 /// Whether the program reads `start` off something it read as `agent` — `$262.agent.start(source)`,
@@ -473,14 +535,14 @@ fn compile_and_link(
     let realms = dynamic_code || needs_realms(lowered);
     let intl = dynamic_code || needs_intl(lowered);
     let temporal = dynamic_code || needs_temporal(lowered);
-    let shadow_realm = dynamic_code;
+    let extensions = needed_extensions(lowered, dynamic_code);
     let entry = Entry {
         print_result,
         dynamic_code,
         realms,
         intl,
         temporal,
-        shadow_realm,
+        extensions,
         async_entry: lowered.async_entry,
     };
     link(&object, output, runtime, &entry)
@@ -498,8 +560,8 @@ struct Entry {
     intl: bool,
     /// Install `Temporal` (D-425).
     temporal: bool,
-    /// Install `ShadowRealm` (D-433).
-    shadow_realm: bool,
+    /// The enable functions of the link-on-use built-ins to call (D-433).
+    extensions: Vec<&'static str>,
     /// The result may be the promise of an entry module that awaits at top level (D-411): once the
     /// microtask queue is drained, a rejection of it is an uncaught error.
     async_entry: bool,
@@ -526,7 +588,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
         realms,
         intl,
         temporal,
-        shadow_realm,
+        ref extensions,
         async_entry,
     } = *entry;
     let directory = output.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -651,18 +713,16 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
             } else {
                 ""
             },
-            // **`ShadowRealm` likewise** (D-433): before the runtime is built, so every realm's
-            // global object is made with it.
-            shadow_decl = if shadow_realm {
-                "extern void crisol_enable_shadow_realm(void);\n"
-            } else {
-                ""
-            },
-            shadow_call = if shadow_realm {
-                "crisol_enable_shadow_realm();\n                 "
-            } else {
-                ""
-            },
+            // **The link-on-use built-ins likewise** (D-433): before the runtime is built, so every
+            // realm is made with them.
+            shadow_decl = extensions
+                .iter()
+                .map(|enable| format!("extern void {enable}(void);\n"))
+                .collect::<String>(),
+            shadow_call = extensions
+                .iter()
+                .map(|enable| format!("{enable}();\n                 "))
+                .collect::<String>(),
             // **An entry module that awaited reports its rejection** (D-411): referenced only by a
             // program whose startup graph awaits at top level.
             settle_decl = if async_entry {

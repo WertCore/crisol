@@ -14,18 +14,13 @@
 
 use super::*;
 
-/// The natives, addressed from [`SHADOW_REALM_NATIVES_BASE`].
+/// The natives, addressed from the extension base.
 pub(super) static NATIVES: &[Native] = &[construct, evaluate, import_value, wrapped_call];
 
 const CONSTRUCT: usize = 0;
 const EVALUATE: usize = 1;
 const IMPORT_VALUE: usize = 2;
 const WRAPPED_CALL: usize = 3;
-
-/// Whether the native at a table index is a constructor — only `ShadowRealm` itself.
-pub(super) fn is_constructor(native: usize) -> bool {
-    native == CONSTRUCT
-}
 
 /// A `ShadowRealm`'s `[[ShadowRealm]]`: the number of the realm it evaluates in.
 pub(super) const SHADOW_REALM_SLOT: &str = "__shadowRealm";
@@ -89,7 +84,7 @@ pub(super) fn install(runtime: &Runtime) {
 
 /// A fresh built-in function for the native at `native` in [`NATIVES`].
 fn function(runtime: &Runtime, native: usize) -> GcRef {
-    runtime.native_function(SHADOW_REALM_NATIVES_BASE + native)
+    runtime.native_function(extensions::extension_base(extensions::SHADOW_REALM) + native)
 }
 
 /// A function's `length` then `name`, in the order the specification lists them.
@@ -228,7 +223,9 @@ fn wrapped_function_create(caller: u32, target: u64) -> Result<u64, u64> {
     with_rooted(&[target], || {
         let previous = enter_realm(caller);
         let wrapper = with_runtime(|runtime| {
-            let wrapper = runtime.native_function(SHADOW_REALM_NATIVES_BASE + WRAPPED_CALL);
+            let wrapper = runtime.native_function(
+                extensions::extension_base(extensions::SHADOW_REALM) + WRAPPED_CALL,
+            );
             runtime.define_hidden(wrapper, WRAPPED_TARGET, Value::from_bits(target));
             wrapper.to_value().to_bits()
         });

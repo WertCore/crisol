@@ -92,6 +92,7 @@ mod agents;
 mod atomics;
 mod base64;
 mod disposable;
+mod extensions;
 #[cfg(feature = "intl")]
 mod intl;
 mod legacy_regexp;
@@ -103,6 +104,10 @@ use agents::*;
 use atomics::*;
 use base64::*;
 use disposable::*;
+pub use extensions::{
+    crisol_enable_abstract_module_source, crisol_enable_host_gc, crisol_enable_legacy_regexp,
+    crisol_enable_sum_precise, crisol_enable_weak_collections,
+};
 use typed::*;
 
 /// Every symbol this crate provides to generated code.
@@ -1705,33 +1710,14 @@ const fn temporal_natives_base() -> usize {
     1 << 21
 }
 
-/// What `crisol_enable_shadow_realm` installs (D-433): the `ShadowRealm` natives, which of them
-/// constructs, and the builder that hangs `ShadowRealm` off a realm's global object.
-///
-/// **Reached only through this table**, as `Intl` and `Temporal` are: nothing else names the
-/// `shadow_realm` module, so a program that never names `ShadowRealm` dead-strips it.
-struct ShadowRealmHooks {
-    /// The natives, addressed from [`SHADOW_REALM_NATIVES_BASE`].
-    natives: &'static [Native],
-    /// Whether the native at a table index is a constructor.
-    is_constructor: fn(usize) -> bool,
-    /// Builds `ShadowRealm` into the realm being built.
-    install: fn(&Runtime),
-}
-
-static SHADOW_REALM_HOOKS: std::sync::OnceLock<ShadowRealmHooks> = std::sync::OnceLock::new();
-
-/// Where the `ShadowRealm` natives begin in the built-in index space: past `Temporal`'s range.
-const SHADOW_REALM_NATIVES_BASE: usize = 1 << 22;
-
 /// Installs `ShadowRealm` (D-433). Called from the entry point of a program that can reach it — one
 /// that also has the realm machinery and the run-time compiler — before anything builds the
 /// runtime, so every realm's global object is made with it; idempotent.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_enable_shadow_realm() {
-    let _ = SHADOW_REALM_HOOKS.set(ShadowRealmHooks {
+    let _ = extensions::EXTENSIONS[extensions::SHADOW_REALM].set(extensions::ExtensionHooks {
         natives: shadow_realm::NATIVES,
-        is_constructor: shadow_realm::is_constructor,
+        constructors: &[0],
         install: shadow_realm::install,
     });
 }
@@ -3507,25 +3493,6 @@ const BIGINT_NATIVES: &[(&str, Native)] = &[
     ("valueOf", bigint_value_of),
 ];
 
-/// The methods across all four weak built-ins' prototypes (D-255), in one table because they are
-/// installed by hand rather than through the one-table-per-prototype build loop. Addressed by the
-/// `WEAKMAP_*`/`WEAKSET_*`/`WEAKREF_*`/`FINREG_*` constants; chained last in
-/// [`crisol_closure_code`], after [`BIGINT_NATIVES`]. The two `("has"/"delete", …)` pairs are
-/// separate entries because a WeakMap's and a WeakSet's differ in stride.
-const WEAK_NATIVES: &[(&str, Native)] = &[
-    ("get", weakmap_get),
-    ("set", weakmap_set),
-    ("has", weakmap_has),
-    ("delete", weakmap_delete),
-    ("add", weakset_add),
-    ("has", weakset_has),
-    ("delete", weakset_delete),
-    ("deref", weakref_deref),
-    ("register", finreg_register),
-    ("unregister", finreg_unregister),
-    ("getOrInsert", weakmap_get_or_insert),
-    ("getOrInsertComputed", weakmap_get_or_insert_computed),
-];
 /// `%Iterator.prototype%`'s helper methods (D-305) — the lazy ones first, then the eager ones.
 const ITERATOR_PROTOTYPE_NATIVES: &[(&str, Native)] = &[
     ("map", iterator_map),
@@ -3666,29 +3633,11 @@ const FROM_ASYNC_STEP: usize = 17;
 const FROM_ASYNC_SYNC_FULFILLED: usize = 18;
 /// Index of [`from_async_sync_rejected`] within [`ASYNC_ITERATOR_INTERNAL_NATIVES`].
 const FROM_ASYNC_SYNC_REJECTED: usize = 19;
-const WEAKMAP_GET: usize = 0;
-const WEAKMAP_SET: usize = 1;
-const WEAKMAP_HAS: usize = 2;
-const WEAKMAP_DELETE: usize = 3;
-const WEAKSET_ADD: usize = 4;
-const WEAKSET_HAS: usize = 5;
-const WEAKSET_DELETE: usize = 6;
-const WEAKREF_DEREF: usize = 7;
-const FINREG_REGISTER: usize = 8;
-const FINREG_UNREGISTER: usize = 9;
-const WEAKMAP_GET_OR_INSERT: usize = 10;
-const WEAKMAP_GET_OR_INSERT_COMPUTED: usize = 11;
-
-/// The global index at which [`WEAK_NATIVES`] begins — every table before it, in
-/// [`crisol_closure_code`] order. Shared by the build and the dispatch so they cannot drift.
-fn weak_natives_base() -> usize {
-    typed_natives_base() + TYPED_NATIVES.len() + GENERATOR_NATIVES.len() + BIGINT_NATIVES.len()
-}
-
 /// The global index at which [`ITERATOR_PROTOTYPE_NATIVES`] begins — appended after every other
 /// table, so earlier indices never move (D-305). Shared by the build and [`crisol_closure_code`].
+/// (The weak collections' methods that sat before it are a link-on-use extension now, D-433.)
 fn iterator_prototype_natives_base() -> usize {
-    weak_natives_base() + WEAK_NATIVES.len()
+    typed_natives_base() + TYPED_NATIVES.len() + GENERATOR_NATIVES.len() + BIGINT_NATIVES.len()
 }
 
 /// The global index at which [`ITERATOR_HELPER_NATIVES`] begins — right after
@@ -9225,10 +9174,11 @@ fn make_regexp_inner(
     // `Reflect.construct` made for another `new.target`, does not update the statics (D-433).
     let legacy = Value::from_bits(new_target).is_undefined()
         || same_value(Value::from_bits(new_target), Value::from_bits(closure));
-    if !legacy && let Some(handle) = handle_of(regexp) {
-        with_runtime(|runtime| {
-            runtime.define_internal(handle, legacy_regexp::LEGACY_DISABLED, Value::TRUE);
-        });
+    if !legacy
+        && let Some(hooks) = extensions::LEGACY_REGEXP_HOOKS.get()
+        && let Some(handle) = handle_of(regexp)
+    {
+        (hooks.mark)(handle, false);
     }
     regexp
 }
@@ -9406,7 +9356,7 @@ extern "C" fn make_aggregate_error(
             };
             // The iterable is drained to an array; a non-iterable (including `undefined`, which
             // `errors` defaults to) is the `TypeError` `crisol_iterate` answers.
-            let taken = if elements_of(errors).is_some() && default_array_iteration(errors) {
+            let taken = if elements_of(errors).is_some() {
                 errors
             } else {
                 settle(iterable_to_array(errors))
@@ -9686,13 +9636,14 @@ extern "C" fn bigint_as_int_n(
         if bits == 0 {
             return new_bigint(&BigInt::from(0));
         }
-        // A value already inside the signed range is its own answer — no 2^bits to build, which
-        // for a `bits` near 2^53 would not fit in memory.
-        if (x.bits() as usize) < bits {
-            return new_bigint(&x);
-        }
+        // Past the widest BigInt there is, 2^bits cannot be built: a value inside the signed
+        // range is its own answer, and anything else a `RangeError`.
         if bits > BIGINT_BITS_LIMIT {
-            return raise("Maximum BigInt size exceeded", "RangeError");
+            return if (x.bits() as usize) < bits {
+                new_bigint(&x)
+            } else {
+                raise("Maximum BigInt size exceeded", "RangeError")
+            };
         }
         let modulus = BigInt::from(1) << bits;
         let reduced = x % &modulus;
@@ -9737,12 +9688,13 @@ extern "C" fn bigint_as_uint_n(
         if bits == 0 {
             return new_bigint(&BigInt::from(0));
         }
-        // A non-negative value that fits is its own answer (see `bigint_as_int_n`).
-        if !x.is_negative() && x.bits() as usize <= bits {
-            return new_bigint(&x);
-        }
+        // As in `bigint_as_int_n`: past the widest BigInt, a non-negative value is its own answer.
         if bits > BIGINT_BITS_LIMIT {
-            return raise("Maximum BigInt size exceeded", "RangeError");
+            return if x.is_negative() {
+                raise("Maximum BigInt size exceeded", "RangeError")
+            } else {
+                new_bigint(&x)
+            };
         }
         let modulus = BigInt::from(1) << bits;
         let reduced = x % &modulus;
@@ -10460,8 +10412,6 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     global_binding_get,
     global_binding_set,
     typed_array_abstract,
-    abstract_module_source,
-    abstract_module_source_tag,
 ];
 
 /// The indices within [`ANONYMOUS_NATIVES`] of `%MapIteratorPrototype%.next` and
@@ -10483,10 +10433,6 @@ const GLOBAL_BINDING_GET: usize = 35;
 const GLOBAL_BINDING_SET: usize = 36;
 /// The index within [`ANONYMOUS_NATIVES`] of `%TypedArray%` itself (D-413).
 const TYPED_ARRAY_ABSTRACT: usize = 37;
-/// The indices within [`ANONYMOUS_NATIVES`] of `%AbstractModuleSource%` and its
-/// `@@toStringTag` getter (D-433).
-const ABSTRACT_MODULE_SOURCE: usize = 38;
-const ABSTRACT_MODULE_SOURCE_TAG: usize = 39;
 
 /// The index within [`ANONYMOUS_NATIVES`] of `get Symbol.prototype.description`.
 const SYMBOL_DESCRIPTION_GET: usize = 24;
@@ -14878,20 +14824,15 @@ extern "C" fn global_parse_int(
     if digits.is_empty() {
         return from_number(f64::NAN);
     }
-    // Rounded once from the exact integer: decimal through the float parser, a short run of other
-    // digits through `u64`, a long one through a big integer.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "the one rounding of the exact value"
-    )]
+    // Decimal through the float parser, so it is rounded once; any other radix digit by digit,
+    // which is exact while the value fits in 53 bits.
     let value = if radix == 10 {
         digits.parse().unwrap_or(f64::NAN)
-    } else if length <= 12 {
-        u64::from_str_radix(digits, radix).unwrap_or(0) as f64
     } else {
-        BigInt::parse_bytes(digits.as_bytes(), radix)
-            .and_then(|value| value.to_f64())
-            .unwrap_or(f64::NAN)
+        digits.bytes().fold(0.0_f64, |value, byte| {
+            let digit = char::from(byte).to_digit(radix).unwrap_or(0);
+            value.mul_add(f64::from(radix), f64::from(digit))
+        })
     };
     from_number(if negative { -value } else { value })
 }
@@ -15480,7 +15421,6 @@ const REGEXP_NATIVES: &[(&str, Native)] = &[
     ("exec", regexp_exec),
     ("toString", regexp_to_string),
     // Annex B (D-433).
-    ("compile", legacy_regexp::compile),
 ];
 
 /// The accessor getters `RegExp.prototype` exposes (D-345). These are *accessor* properties, not the
@@ -15875,22 +15815,18 @@ extern "C" fn regexp_test(
         let builtin: Native = regexp_exec;
         if is_callable(exec) && !std::ptr::eq(closure_code(exec), builtin as *const u8) {
             let subject = with_rooted(&[this_value, exec], || text.into_value());
-            let result = with_rooted(&[this_value, exec, subject], || {
-                call_value(exec, this_value, &[subject])
-            });
+            let result = call_user_exec(this_value, exec, subject);
             if Value::from_bits(result).is_exception() {
                 return result;
             }
-            return match Value::from_bits(result).kind() {
-                crisol_value::Kind::Null => Value::FALSE.to_bits(),
-                crisol_value::Kind::Object => Value::TRUE.to_bits(),
-                _ => raise("exec must answer an object or null", "TypeError"),
-            };
+            return boolean(is_object(result)).to_bits();
         }
     }
     match with_pattern(this_value, |pattern| run_pattern(pattern, &text)) {
         Some(Ok(Some((found, units)))) => {
-            legacy_regexp::record_match(this_value, text, units, found);
+            if let Some(hooks) = extensions::LEGACY_REGEXP_HOOKS.get() {
+                (hooks.record)(this_value, text, units, found);
+            }
             Value::TRUE.to_bits()
         }
         Some(Ok(None)) => Value::FALSE.to_bits(),
@@ -15990,7 +15926,9 @@ extern "C" fn regexp_exec(
                 match_result(subject, &found, has_indices)
             });
             if !Value::from_bits(result).is_exception() {
-                legacy_regexp::record_match(this_value, text, units, found);
+                if let Some(hooks) = extensions::LEGACY_REGEXP_HOOKS.get() {
+                    (hooks.record)(this_value, text, units, found);
+                }
             }
             result
         }
@@ -16022,16 +15960,14 @@ extern "C" fn regexp_to_string(
     // prototype accessors, which allocate, so `this_value` is rooted across them.
     // `ToString(? Get(R, "source"))` then the same for `flags`, each read and coerced in turn and
     // able to throw — `undefined` spells itself (`/undefined/undefined` for a plain object).
+    let part = |name: &str| {
+        let value = property_of(this_value, name);
+        with_rooted(&[value], || string_argument(value))
+    };
     settle(with_rooted(&[this_value], || {
-        let mut parts = Vec::with_capacity(2);
-        for name in ["source", "flags"] {
-            let value = property_of(this_value, name);
-            if Value::from_bits(value).is_exception() {
-                return Err(value);
-            }
-            parts.push(with_rooted(&[value], || string_argument(value))?);
-        }
-        Ok(new_string(&format!("/{}/{}", parts[0], parts[1])))
+        let source = part("source")?;
+        let flags = part("flags")?;
+        Ok(new_string(&format!("/{source}/{flags}")))
     }))
 }
 
@@ -16801,20 +16737,25 @@ fn regexp_exec_value(rx: u64, subject: u64) -> u64 {
         return exec;
     }
     if is_callable(exec) {
-        let result = with_rooted(&[rx, exec, subject], || call_value(exec, rx, &[subject]));
-        if Value::from_bits(result).is_exception() {
-            return result;
-        }
-        let kind = Value::from_bits(result).kind();
-        if kind != crisol_value::Kind::Object && kind != crisol_value::Kind::Null {
-            return raise("exec must answer an object or null", "TypeError");
-        }
-        return result;
+        return call_user_exec(rx, exec, subject);
     }
     let arguments = [subject];
     with_rooted(&[rx, subject], || {
         regexp_exec(0, rx, 0, 1, arguments.as_ptr())
     })
+}
+
+/// `RegExpExec`'s call of a callable `exec`: its answer, which must be an object or `null`.
+fn call_user_exec(rx: u64, exec: u64, subject: u64) -> u64 {
+    let result = with_rooted(&[rx, exec, subject], || call_value(exec, rx, &[subject]));
+    if Value::from_bits(result).is_exception() {
+        return result;
+    }
+    let kind = Value::from_bits(result).kind();
+    if kind != crisol_value::Kind::Object && kind != crisol_value::Kind::Null {
+        return raise("exec must answer an object or null", "TypeError");
+    }
+    result
 }
 
 /// `RegExp.prototype[Symbol.match]`.
@@ -17938,19 +17879,17 @@ extern "C" fn regexp_string_iterator_next(
             if matched.is_empty() {
                 // `ToLength(? Get(R, "lastIndex"))`, then a throwing `Set` — a `lastIndex` whose
                 // coercion throws, or one made non-writable, is the answer.
-                let held = with_rooted(&[result, matcher], || property_of(matcher, "lastIndex"));
-                if Value::from_bits(held).is_exception() {
-                    return held;
-                }
-                let at = match with_rooted(&[result, matcher], || to_length_bits(held)) {
-                    Ok(at) => at,
-                    Err(thrown) => return thrown,
-                };
-                #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
-                let next = Value::number(at as f64 + 1.0).to_bits();
-                if let Some(thrown) = with_rooted(&[result, matcher], || {
-                    set_honoring(matcher, "lastIndex", next)
-                }) {
+                let stepped = with_rooted(&[result, matcher], || {
+                    let held = property_of(matcher, "lastIndex");
+                    if Value::from_bits(held).is_exception() {
+                        return Err(held);
+                    }
+                    let at = to_length_bits(held)?;
+                    #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
+                    let next = Value::number(at as f64 + 1.0).to_bits();
+                    set_honoring(matcher, "lastIndex", next).map_or(Ok(()), Err)
+                });
+                if let Err(thrown) = stepped {
                     return thrown;
                 }
             }
@@ -20010,7 +19949,6 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Math", "f16round", math_f16round),
     ("Math", "clz32", math_clz32),
     ("Math", "imul", math_imul),
-    ("Math", "sumPrecise", math_sum_precise),
     ("Array", "of", array_of),
     ("Proxy", "revocable", proxy_revocable),
     ("Promise", "all", promise_all),
@@ -20045,7 +19983,6 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Error", "isError", error_is_error),
     ("$262", "detachArrayBuffer", host_detach_array_buffer),
     ("$262", "createRealm", host_create_realm),
-    ("$262", "gc", host_gc),
     // `$262.IsHTMLDDA` — the `document.all`-like object (Annex B [[IsHTMLDDA]], D-428).
     ("$262", "IsHTMLDDA", host_is_htmldda),
     // `Atomics` (D-415).
@@ -23095,53 +23032,25 @@ extern "C" fn object_assign(
 
 /// The first argument as a number, which is what every one-argument `Math` function takes.
 fn math_argument(argc: u64, argv: *const u64) -> Result<f64, u64> {
-    math_operands::<1>(argc, argv).map(|[number]| number)
+    math_operand(argc, argv, 0)
 }
 
-/// `ToNumber` of the first `N` arguments, in order, each able to throw (an object's
-/// `valueOf`, a symbol). A number needs no rooting, so the common call allocates nothing; the
-/// first argument that needs coercion roots them all, since its `valueOf` may collect.
-fn math_operands<const N: usize>(argc: u64, argv: *const u64) -> Result<[f64; N], u64> {
-    let mut numbers = [0.0; N];
-    let mut live: Option<Vec<u64>> = None;
-    for (position, number) in numbers.iter_mut().enumerate() {
-        // SAFETY: the convention guarantees `argc` readable values at `argv`; past them is
-        // `undefined`.
-        let value = unsafe { argument(argc, argv, position) };
-        *number = match Value::from_bits(value).as_number() {
-            Some(number) => number,
-            None => {
-                // SAFETY: as above.
-                let roots = live.get_or_insert_with(|| unsafe {
-                    live_values(Value::UNDEFINED.to_bits(), argc, argv)
-                });
-                with_rooted(roots, || coerce_number_strict(value))?
-            }
-        };
+/// `ToNumber` of argument `position`, able to throw (an object's `valueOf`, a symbol). A number
+/// takes the fast path; anything else is coerced with every argument rooted — read in place from
+/// `argv`, so nothing is allocated — since its `valueOf` may collect the ones still to come.
+fn math_operand(argc: u64, argv: *const u64, position: usize) -> Result<f64, u64> {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`; past them is `undefined`.
+    let value = unsafe { argument(argc, argv, position) };
+    if let Some(number) = Value::from_bits(value).as_number() {
+        return Ok(number);
     }
-    Ok(numbers)
-}
-
-/// `ToNumber` of every argument, for the variadic `Math.hypot`/`max`/`min`, which coerce them
-/// all before looking at any.
-fn math_all_operands(argc: u64, argv: *const u64) -> Result<Vec<f64>, u64> {
-    let mut numbers = Vec::with_capacity(argc as usize);
-    let mut live: Option<Vec<u64>> = None;
-    for position in 0..argc as usize {
-        // SAFETY: the convention guarantees `argc` readable values at `argv`.
-        let value = unsafe { argument(argc, argv, position) };
-        numbers.push(match Value::from_bits(value).as_number() {
-            Some(number) => number,
-            None => {
-                // SAFETY: as above.
-                let roots = live.get_or_insert_with(|| unsafe {
-                    live_values(Value::UNDEFINED.to_bits(), argc, argv)
-                });
-                with_rooted(roots, || coerce_number_strict(value))?
-            }
-        });
-    }
-    Ok(numbers)
+    let roots = if argc == 0 || argv.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: as above.
+        unsafe { std::slice::from_raw_parts(argv, argc as usize) }
+    };
+    with_rooted(roots, || coerce_number_strict(value))
 }
 
 /// `Number::exponentiate` — `powf` but for the two cases IEEE 754 and ECMAScript disagree on: a
@@ -23238,8 +23147,8 @@ extern "C" fn math_imul(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    match math_operands::<2>(argc, argv) {
-        Ok([a, b]) => from_number(f64::from(to_int32(a).wrapping_mul(to_int32(b)))),
+    match math_operand(argc, argv, 0).and_then(|a| Ok((a, math_operand(argc, argv, 1)?))) {
+        Ok((a, b)) => from_number(f64::from(to_int32(a).wrapping_mul(to_int32(b)))),
         Err(thrown) => thrown,
     }
 }
@@ -23423,8 +23332,8 @@ extern "C" fn math_atan2(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    match math_operands::<2>(argc, argv) {
-        Ok([y, x]) => from_number(y.atan2(x)),
+    match math_operand(argc, argv, 0).and_then(|y| Ok((y, math_operand(argc, argv, 1)?))) {
+        Ok((y, x)) => from_number(y.atan2(x)),
         Err(thrown) => thrown,
     }
 }
@@ -23437,8 +23346,8 @@ extern "C" fn math_pow(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    match math_operands::<2>(argc, argv) {
-        Ok([base, exponent]) => from_number(number_exponentiate(base, exponent)),
+    match math_operand(argc, argv, 0).and_then(|base| Ok((base, math_operand(argc, argv, 1)?))) {
+        Ok((base, exponent)) => from_number(number_exponentiate(base, exponent)),
         Err(thrown) => thrown,
     }
 }
@@ -23452,31 +23361,34 @@ extern "C" fn math_hypot(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let numbers = match math_all_operands(argc, argv) {
-        Ok(numbers) => numbers,
-        Err(thrown) => return thrown,
-    };
-    if numbers.iter().any(|number| number.is_infinite()) {
-        return from_number(f64::INFINITY);
+    // One pass: the plain sum of squares, and alongside it the scaled one (`scale²·ssq`, the
+    // running largest magnitude factored out) that neither overflows nor underflows.
+    let (mut infinite, mut nan, mut plain, mut scale, mut ssq) = (false, false, 0.0_f64, 0.0, 1.0);
+    for position in 0..argc as usize {
+        let number = match math_operand(argc, argv, position) {
+            Ok(number) => number,
+            Err(thrown) => return thrown,
+        };
+        infinite |= number.is_infinite();
+        nan |= number.is_nan();
+        plain += number * number;
+        let magnitude = number.abs();
+        if magnitude > scale {
+            ssq = 1.0 + ssq * (scale / magnitude) * (scale / magnitude);
+            scale = magnitude;
+        } else if magnitude > 0.0 {
+            ssq += (magnitude / scale) * (magnitude / scale);
+        }
     }
-    if numbers.iter().any(|number| number.is_nan()) {
-        return from_number(f64::NAN);
-    }
-    let plain: f64 = numbers.iter().map(|number| number * number).sum();
-    if plain.is_finite() && plain >= f64::MIN_POSITIVE {
-        return from_number(plain.sqrt());
-    }
-    let largest = numbers
-        .iter()
-        .fold(0.0_f64, |most, number| most.max(number.abs()));
-    if largest == 0.0 {
-        return from_number(0.0);
-    }
-    let total: f64 = numbers
-        .iter()
-        .map(|number| (number / largest) * (number / largest))
-        .sum();
-    from_number(total.sqrt() * largest)
+    from_number(if infinite {
+        f64::INFINITY
+    } else if nan {
+        f64::NAN
+    } else if plain.is_finite() && (plain >= f64::MIN_POSITIVE || plain == 0.0) {
+        plain.sqrt()
+    } else {
+        scale * ssq.sqrt()
+    })
 }
 
 /// `min` and `max`, which differ only in which way they lean.
@@ -23490,13 +23402,16 @@ fn extremum(argc: u64, argv: *const u64, want_max: bool) -> u64 {
     } else {
         f64::INFINITY
     };
-    let numbers = match math_all_operands(argc, argv) {
-        Ok(numbers) => numbers,
-        Err(thrown) => return thrown,
-    };
-    for value in numbers {
+    // Every argument is coerced, in order, before a `NaN` decides the answer.
+    let mut nan = false;
+    for position in 0..argc as usize {
+        let value = match math_operand(argc, argv, position) {
+            Ok(value) => value,
+            Err(thrown) => return thrown,
+        };
         if value.is_nan() {
-            return from_number(f64::NAN);
+            nan = true;
+            continue;
         }
         // `>` and `<` rather than `f64::max`, so `-0` and `0` keep the specification's order:
         // `Math.max(-0, 0)` is `0` and `Math.min(0, -0)` is `-0`.
@@ -23509,7 +23424,7 @@ fn extremum(argc: u64, argv: *const u64, want_max: bool) -> u64 {
             best = value;
         }
     }
-    from_number(best)
+    from_number(if nan { f64::NAN } else { best })
 }
 
 /// `Math.min`.
@@ -24475,10 +24390,8 @@ impl Runtime {
         if let Some(hooks) = TEMPORAL_HOOKS.get() {
             (hooks.install)(self);
         }
-        // `ShadowRealm` (D-433), likewise — in every realm, a shadow realm's own included.
-        if let Some(hooks) = SHADOW_REALM_HOOKS.get() {
-            (hooks.install)(self);
-        }
+        // The link-on-use built-ins (D-433), likewise — in every realm, a shadow realm's included.
+        extensions::install_all(self);
     }
 
     /// `$262.createRealm()`: builds a fresh realm — every intrinsic and a global object of its own
@@ -25297,57 +25210,8 @@ impl Runtime {
         }
     }
 
-    /// `$262.AbstractModuleSource` (D-433): `%AbstractModuleSource%`, its prototype and the
-    /// prototype's `@@toStringTag` getter.
-    fn install_abstract_module_source(&self, globals: GcRef) {
-        let Some(host) = self.global_object(globals, "$262") else {
-            return;
-        };
-        let base = NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len();
-        let constructor = self.native_function(base + ABSTRACT_MODULE_SOURCE);
-        // Stored first: `native_function` answers an unrooted handle.
-        self.define_linking(host, "AbstractModuleSource", constructor.to_value());
-        if let Some(functions) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) {
-            self.heap.set_prototype(constructor, Some(functions));
-        }
-        self.define_named(constructor, "length", Value::number(0.0));
-        let name = self.string("AbstractModuleSource");
-        self.define_named(constructor, "name", name);
-        let shape = self.shapes.borrow().root();
-        let scope = self.heap.scope();
-        let prototype = scope.alloc(shape, 0).handle();
-        self.inherit_from_object(prototype);
-        self.define_frozen(constructor, "prototype", prototype.to_value());
-        self.define_linking(prototype, "constructor", constructor.to_value());
-        let tag = self.global_object(globals, "Symbol").and_then(|symbol| {
-            let named = PropertyKey::new("toStringTag");
-            let shape = self.heap.shape_of(symbol)?;
-            let slot = self.shapes.borrow().lookup(shape, &named)?;
-            self.heap
-                .get(symbol, slot.index())
-                .filter(|value| value.kind() == crisol_value::Kind::Symbol)
-                .and_then(|value| value.as_address())
-        });
-        if let Some(address) = tag {
-            let key = PropertyKey::symbol(address, "Symbol.toStringTag");
-            let getter = self.native_function(base + ABSTRACT_MODULE_SOURCE_TAG);
-            self.install_accessor_keyed(prototype, &key, getter);
-            self.define_named(getter, "length", Value::number(0.0));
-            let name = self.string("get [Symbol.toStringTag]");
-            self.define_named(getter, "name", name);
-        }
-    }
-
     /// Installs `get Symbol.prototype.description` and the `Error.prototype.stack` accessor pair.
     fn install_late_accessors(&self, globals: GcRef) {
-        self.install_abstract_module_source(globals);
-        // The legacy `RegExp` statics (Annex B, D-433), on `%RegExp%` itself.
-        if let (Some(constructor), Some(prototype)) = (
-            self.global_object(globals, "RegExp"),
-            REGEXP_PROTOTYPE.with(std::cell::Cell::get),
-        ) {
-            legacy_regexp::install(self, constructor, prototype);
-        }
         let base = NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len();
         // `%ThrowTypeError%` (§10.2.4.1): rooted through its cell before anything else allocates.
         let thrower = self.native_function(base + THROW_TYPE_ERROR_CALL);
@@ -27298,58 +27162,20 @@ impl Runtime {
             }
         }
 
-        // The four weak built-ins (D-255). One `WEAK_NATIVES` table, addressed by the `WEAKMAP_*`
-        // constants, feeds four prototypes with disjoint method subsets — so the shared build loop
-        // above (one table per prototype) does not fit, and each is installed by hand from a base
-        // continuing after the BigInt natives.
-        {
-            let weak_base = weak_natives_base();
-            for (cell, owner, methods) in [
-                (
-                    &WEAKMAP_PROTOTYPE,
-                    "WeakMap.prototype",
-                    &[
-                        ("get", WEAKMAP_GET),
-                        ("set", WEAKMAP_SET),
-                        ("has", WEAKMAP_HAS),
-                        ("delete", WEAKMAP_DELETE),
-                        ("getOrInsert", WEAKMAP_GET_OR_INSERT),
-                        ("getOrInsertComputed", WEAKMAP_GET_OR_INSERT_COMPUTED),
-                    ][..],
-                ),
-                (
-                    &WEAKSET_PROTOTYPE,
-                    "WeakSet.prototype",
-                    &[
-                        ("add", WEAKSET_ADD),
-                        ("has", WEAKSET_HAS),
-                        ("delete", WEAKSET_DELETE),
-                    ][..],
-                ),
-                (
-                    &WEAKREF_PROTOTYPE,
-                    "WeakRef.prototype",
-                    &[("deref", WEAKREF_DEREF)][..],
-                ),
-                (
-                    &FINALIZATION_REGISTRY_PROTOTYPE,
-                    "FinalizationRegistry.prototype",
-                    &[
-                        ("register", FINREG_REGISTER),
-                        ("unregister", FINREG_UNREGISTER),
-                    ][..],
-                ),
-            ] {
-                let shape = self.shapes.borrow().root();
-                let scope = self.heap.scope();
-                let prototype = scope.alloc(shape, 0);
-                cell.with(|slot| slot.set(Some(prototype.handle())));
-                self.inherit_from_object(prototype.handle());
-                for &(name, offset) in methods {
-                    let method = self.native_function(weak_base + offset);
-                    self.define_method(prototype.handle(), owner, name, method.to_value());
-                }
-            }
+        // The four weak built-ins' prototypes (D-255), empty: their methods are a link-on-use
+        // extension (`extensions::install_weak_methods`, D-433), installed only into a program that
+        // names a weak collection.
+        for cell in [
+            &WEAKMAP_PROTOTYPE,
+            &WEAKSET_PROTOTYPE,
+            &WEAKREF_PROTOTYPE,
+            &FINALIZATION_REGISTRY_PROTOTYPE,
+        ] {
+            let shape = self.shapes.borrow().root();
+            let scope = self.heap.scope();
+            let prototype = scope.alloc(shape, 0);
+            cell.with(|slot| slot.set(Some(prototype.handle())));
+            self.inherit_from_object(prototype.handle());
         }
     }
 }
@@ -31065,6 +30891,27 @@ extern "C" fn array_fill(
         let start = relative_index(unsafe { argument(argc, argv, 1) }, length, 0)?;
         // SAFETY: as above.
         let end = relative_index(unsafe { argument(argc, argv, 2) }, length, length)?;
+        // **An ordinary array is filled raw, holes included** (D-433): with no proxy, no
+        // per-element rules, room for new elements and no index-named property anywhere up its
+        // chain, every `Set(O, k, value, true)` in range is a plain element write — where the
+        // named path cost microseconds a hole (`[].length = 1e4; a.fill(7)`).
+        if start < end
+            && end <= DENSE_ELEMENT_LIMIT
+            && let Some((array, _)) = elements_of(object)
+            && proxy_parts(object).is_none()
+            && own_property(object, ELEMENT_RULES).is_none()
+            && is_extensible(object)
+            && chain_free_of_indices(object)
+        {
+            with_runtime(|runtime| {
+                for index in start..end {
+                    runtime
+                        .heap
+                        .set_element(array, index, Value::from_bits(value));
+                }
+            });
+            return Ok(object);
+        }
         for index in start..end {
             set_index_or_throw(object, index, value)?;
         }
@@ -31238,12 +31085,10 @@ fn closure_code(closure: u64) -> *const u8 {
             reason = "checked negative, and the count of built-ins is tiny"
         )]
         let native = (-index - 1.0) as usize;
-        // `ShadowRealm`'s natives (D-433), present only once a program enabled them.
-        if native >= SHADOW_REALM_NATIVES_BASE {
-            return SHADOW_REALM_HOOKS
-                .get()
-                .and_then(|hooks| hooks.natives.get(native - SHADOW_REALM_NATIVES_BASE))
-                .map_or(fallback, |function| *function as *const u8);
+        // The link-on-use built-ins (D-433), present only once a program enabled them.
+        if native >= extensions::EXTENSIONS_BASE {
+            return extensions::extension_native(native)
+                .map_or(fallback, |function| function as *const u8);
         }
         // `Temporal`'s natives (D-425), present only once a program enabled them.
         if native >= temporal_natives_base() {
@@ -31335,10 +31180,6 @@ fn closure_code(closure: u64) -> *const u8 {
             return *function as *const u8;
         }
         let offset = offset + BIGINT_NATIVES.len();
-        if let Some((_, function)) = WEAK_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + WEAK_NATIVES.len();
         if let Some((_, function)) = ITERATOR_PROTOTYPE_NATIVES.get(native.wrapping_sub(offset)) {
             return *function as *const u8;
         }
@@ -31367,11 +31208,7 @@ fn closure_code(closure: u64) -> *const u8 {
             return *function as *const u8;
         }
         let offset = offset + COLLECTION_GETTER_NATIVES.len();
-        if let Some(function) = DISPOSABLE_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + DISPOSABLE_NATIVES.len();
-        return legacy_regexp::NATIVES
+        return DISPOSABLE_NATIVES
             .get(native.wrapping_sub(offset))
             .map_or(fallback, |function| *function as *const u8);
     }
@@ -37183,34 +37020,6 @@ fn setter_ignoring_prototype(this_value: u64, key: &PropertyKey, value: u64) -> 
     })
 }
 
-/// `%AbstractModuleSource%` (source-phase imports, D-433): an abstract constructor, so calling or
-/// constructing it is always a `TypeError`. Reached as `$262.AbstractModuleSource`.
-extern "C" fn abstract_module_source(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    _argc: u64,
-    _argv: *const u64,
-) -> u64 {
-    raise(
-        "Abstract class AbstractModuleSource not directly constructable",
-        "TypeError",
-    )
-}
-
-/// `get %AbstractModuleSource%.prototype[@@toStringTag]` — a module source's
-/// `[[ModuleSourceClassName]]`. No object here has that slot (this engine has no module source
-/// kind a program can import), so the answer is always `undefined`.
-extern "C" fn abstract_module_source_tag(
-    _closure: u64,
-    _this_value: u64,
-    _new_target: u64,
-    _argc: u64,
-    _argv: *const u64,
-) -> u64 {
-    Value::UNDEFINED.to_bits()
-}
-
 /// `%TypedArray%` called or constructed directly (§23.2.1.1, D-413): it is abstract, so always a
 /// `TypeError`; a concrete constructor reaches the shared machinery through its own body.
 extern "C" fn typed_array_abstract(
@@ -39760,15 +39569,6 @@ fn initialize_regexp(
             if define_last_index {
                 runtime.define_hidden(handle, "lastIndex", Value::number(0.0));
             }
-            // The realm it belongs to, outside the first (D-433).
-            let realm = current_realm();
-            if realm != 0 {
-                runtime.define_internal(
-                    handle,
-                    legacy_regexp::REGEXP_REALM,
-                    Value::number(f64::from(realm)),
-                );
-            }
             // A receiver keeps the prototype `new.target` gave it; only a fresh object, or a
             // receiver whose `new.target.prototype` was not an object (allocated with none), falls
             // back to `%RegExp.prototype%` (`GetPrototypeFromConstructor`).
@@ -39779,6 +39579,12 @@ fn initialize_regexp(
             }
         });
     });
+    // Its realm, for the legacy features (D-433), when they are linked.
+    if let Some(hooks) = extensions::LEGACY_REGEXP_HOOKS.get()
+        && let Some(handle) = handle_of(object)
+    {
+        (hooks.mark)(handle, true);
+    }
     object
 }
 
@@ -39905,11 +39711,9 @@ fn is_constructor(value: u64) -> bool {
         reason = "checked negative, and the count of built-ins is tiny"
     )]
     let native = (-index - 1.0) as usize;
-    // `ShadowRealm` (D-433).
-    if native >= SHADOW_REALM_NATIVES_BASE {
-        return SHADOW_REALM_HOOKS
-            .get()
-            .is_some_and(|hooks| (hooks.is_constructor)(native - SHADOW_REALM_NATIVES_BASE));
+    // The link-on-use built-ins (D-433).
+    if native >= extensions::EXTENSIONS_BASE {
+        return extensions::extension_constructs(native);
     }
     // A `Temporal` constructor (D-425).
     if native >= temporal_natives_base() {
@@ -39937,7 +39741,6 @@ fn is_constructor(value: u64) -> bool {
         || anonymous == CONSTRUCT_ARRAY
         // `%TypedArray%` is a constructor whose `[[Construct]]` throws (D-415).
         || anonymous == TYPED_ARRAY_ABSTRACT
-        || anonymous == ABSTRACT_MODULE_SOURCE
         || (GENERATOR_FUNCTION_CALL..=ASYNC_GENERATOR_FUNCTION_CALL).contains(&anonymous)
     {
         return true;

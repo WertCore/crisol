@@ -11411,3 +11411,18 @@ linked only with the run-time compiler, and anything else in the IR goes to the 
 `%ArrayIteratorPrototype%.next` and `%RegExpStringIteratorPrototype%.next` require their own slots, and the latter's
 empty-match step uses a throwing `ToLength`/`Set`; `BigInt(x)` and `BigInt.prototype.toString(radix)` propagate
 coercion throws.
+
+*Link-on-use extensions (follow-up).* A built-in in the static native tables is referenced from
+`crisol_closure_code`, so it is in every binary; the first cut of this entry grew a release hello world by 38 KB.
+Everything new that a hello world does not use is now an *extension* (`runtime/abi/src/extensions.rs`): a slot in
+`EXTENSIONS` (natives, constructors, installer) filled by an enable function the entry point calls only when the
+build sees the program name it — `ShadowRealm`; the legacy RegExp names (`$1`–`$9`, `"$"`, `input`, `$_`,
+`lastMatch`, …, `compile`); `sumPrecise`; `WeakMap`/`WeakSet`/`WeakRef`/`FinalizationRegistry` (the weak
+collections' *methods*, the hash table behind them and `getOrInsert*` — the constructors and empty prototypes stay);
+`AbstractModuleSource`; `gc` — as a global, a property or a string, or when it can compile code at run time.
+Extension `slot`'s natives sit at `(1 << 22) + slot·4096`, one range check in `crisol_closure_code`. The legacy
+statics reach ordinary RegExp code through `LEGACY_REGEXP_HOOKS` (record a match, mark a new RegExp), so without them
+`exec`/`test` pay one empty `OnceLock` load. Shared-path fixes were rewritten small (one allocation-free
+`math_operand` instead of per-arity copies; `parseInt` digit folding as before). Measured with the runtime archive at
+the same path (the debug map records it): release hello world 2,819,800 bytes at 196afef, 2,819,496 now; every
+segment's page count is unchanged.

@@ -56,6 +56,20 @@ pub(super) const REGEXP_REALM: &str = "[[RegExpRealm]]";
 /// `%RegExp%` itself, kept on `%RegExp.prototype%` where a program cannot replace it.
 pub(super) const REGEXP_CONSTRUCTOR: &str = "[[RegExpConstructor]]";
 
+/// Marks a new RegExp: not made by `%RegExp%` itself (`legacy` false), and its realm outside the
+/// first. Reached from the RegExp constructor and `RegExpInitialize` through the extension hook.
+pub(super) fn mark(regexp: GcRef, legacy: bool) {
+    let realm = current_realm();
+    with_runtime(|runtime| {
+        if !legacy {
+            runtime.define_internal(regexp, LEGACY_DISABLED, Value::TRUE);
+        }
+        if realm != 0 {
+            runtime.define_internal(regexp, REGEXP_REALM, Value::number(f64::from(realm)));
+        }
+    });
+}
+
 /// The realm `regexp` was made in.
 fn realm_of(regexp: u64) -> u32 {
     #[expect(
@@ -238,8 +252,8 @@ getters! {
     get_paren_9 => Slot::Paren(9),
 }
 
-/// The natives, addressed from [`legacy_regexp_natives_base`]: the setter, then one getter per
-/// accessor in [`ACCESSORS`] order.
+/// The natives, addressed from the extension's base: the setter, then one getter per accessor in
+/// [`ACCESSORS`] order, then `compile`.
 pub(super) static NATIVES: &[Native] = &[
     set_input,
     get_input,
@@ -256,7 +270,11 @@ pub(super) static NATIVES: &[Native] = &[
     get_paren_7,
     get_paren_8,
     get_paren_9,
+    compile,
 ];
+
+/// The index of `compile` in [`NATIVES`].
+const COMPILE: usize = 15;
 
 /// The accessors on `%RegExp%`: each name, its alias, and its getter's index in [`NATIVES`].
 const ACCESSORS: &[(&str, Option<&str>, usize)] = &[
@@ -276,17 +294,21 @@ const ACCESSORS: &[(&str, Option<&str>, usize)] = &[
     ("$9", None, 14),
 ];
 
-/// Where [`NATIVES`] begins in the built-in index space — after [`DISPOSABLE_NATIVES`], the last
-/// static table, so no earlier index moves.
-pub(super) fn legacy_regexp_natives_base() -> usize {
-    disposable_natives_base() + DISPOSABLE_NATIVES.len()
-}
-
-/// Installs the accessors on `constructor` (the realm's `%RegExp%` being built) and records it on
-/// `prototype` for the `SameValue` checks.
-pub(super) fn install(runtime: &Runtime, constructor: GcRef, prototype: GcRef) {
+/// Builds the legacy features into the realm being built: the accessors on `%RegExp%`, recorded on
+/// `%RegExp.prototype%` for the `SameValue` checks, and `RegExp.prototype.compile`.
+pub(super) fn install_into(runtime: &Runtime) {
+    let (Some(constructor), Some(prototype)) = (
+        GLOBALS
+            .with(std::cell::Cell::get)
+            .and_then(|globals| runtime.global_object(globals, "RegExp")),
+        REGEXP_PROTOTYPE.with(std::cell::Cell::get),
+    ) else {
+        return;
+    };
     runtime.define_internal(prototype, REGEXP_CONSTRUCTOR, constructor.to_value());
-    let base = legacy_regexp_natives_base();
+    let base = extensions::extension_base(extensions::LEGACY_REGEXP);
+    let method = runtime.native_function(base + COMPILE);
+    runtime.define_method(prototype, "RegExp.prototype", "compile", method.to_value());
     STATICS.with(|all| {
         let mut all = all.borrow_mut();
         let realm = current_realm() as usize;
