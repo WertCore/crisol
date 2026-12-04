@@ -11109,15 +11109,30 @@ data for the sixteen calendars. `Temporal.Now` reads `SystemTime` and takes the 
 `UTC`. `Duration` fields stay float64-representable
 (`temporal_rs`'s `float64_representable_durations`), as the specification's `CreateTemporalDuration` makes them.
 
-Measured (release, macOS arm64, hello world against the base commit's runtime archive): 2,774,696 → 2,774,664 bytes
-— no growth; the code that differs is 164 bytes across `closure_code`, `is_constructor` and `build_intrinsics` (the
-three hook reads), absorbed by layout, and no `temporal_rs` symbol is linked. A program using `Temporal` is 3,795,920
-bytes: the whole of `Temporal` with its calendar and time-zone data costs about 1.0 MB, only in programs that use it
-(debug: about 2.4 MB). An earlier layout with eight realm cells and a `Date` hook grew debug hello world by 4.9 KB.
+Measured (release, macOS arm64, hello world built against the runtime archive of the commit this lands on, with
+`Intl` already merged): 2,820,136 → 2,820,136 bytes — no growth. The code that differs is about 200 bytes across
+`closure_code`, `is_constructor` and `build_intrinsics` (the three hook reads), absorbed by layout; no `temporal_rs`
+symbol is linked. A program using `Temporal` is 3,858,912 bytes: the whole of `Temporal` with its calendar and
+time-zone data costs about 1.0 MB, only in programs that use it (debug: about 2.4 MB). An earlier layout with eight
+realm cells and a `Date` hook grew debug hello world by 4.9 KB. The two subsystems share one ICU4X 2.4 build; the
+`Temporal` natives sit at a fixed index base (2^21) past `Intl`'s (2^20), so neither moves when built-ins are added.
 
-test262 `built-ins/Temporal` (local, per type directory): Duration 540/540, Instant 467/467, Now 66/66, PlainDate
-652/652, PlainDateTime 773/773, PlainMonthDay 199/199, PlainTime 493/493, PlainYearMonth 509/509, ZonedDateTime 901/901,
-toStringTag and the namespace's own cases 5/5.
+*With `Intl` (D-426).* `Intl.DateTimeFormat`'s `format`, `formatToParts`, `formatRange` and `formatRangeToParts`
+take `Temporal` values through one more hook field (`formattable`: a kind, a time value — a plain type's wall-clock
+read as UTC — its calendar, and a `ZonedDateTime`'s zone and offset). The value's type keeps the format's components
+that apply to it, or takes its own defaults when the format named none (or named only `era`/`timeZoneName`); a style
+drops what the type lacks (a `PlainYearMonth`'s day); a format naming only components the type lacks, a
+`ZonedDateTime` passed to `format`, or a mismatched calendar throw as ECMA-402 says. Each type's `toLocaleString` makes a
+format from its arguments and applies it (a `ZonedDateTime` in its own zone, refusing a `timeZone` option), through
+an `IntlHooks` field, and falls back to `toString()` in a program without `Intl`. The bare `islamic` calendar is a
+`RangeError` in `Temporal` (it is a `DateTimeFormat` fallback only).
 
-*Out of scope:* `intl402/Temporal` (locale-aware formatting, non-ISO calendar edge cases) waits for Intl;
-`toLocaleString` answers `toString()`.
+test262 (local, per directory). `built-ins/Temporal`: Duration 540/540, Instant 467/467, Now 66/66, PlainDate
+652/652, PlainDateTime 773/773, PlainMonthDay 199/199, PlainTime 493/493, PlainYearMonth 509/509, ZonedDateTime
+901/901, toStringTag and the namespace's own cases 5/5. `intl402/Temporal`: Duration 20/21, Instant 16/17, Now 3/3,
+PlainDate 492/493 (after the `islamic` fix; 491 before), PlainDateTime 482/483, PlainMonthDay 89/90, PlainTime 12/12,
+PlainYearMonth 326/327, ZonedDateTime 581/583. What remains is `Intl`'s: the Hijri calendars' month names
+(`dateStyle: long` → "Ramadan"), long time-zone names, and `Duration.prototype.toLocaleString` through
+`Intl.DurationFormat`. `intl402/DateTimeFormat/prototype/{format,formatToParts,formatRange,formatRangeToParts}`:
+40/43, 28/38, 28/32, 29/36; the `Temporal` cases left there need named-zone offsets, range collapsing and non-Gregorian
+calendars in `DateTimeFormat` itself.
