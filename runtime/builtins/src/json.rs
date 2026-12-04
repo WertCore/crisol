@@ -103,6 +103,40 @@ pub fn parse(text: &str) -> Result<Json, ParseError> {
     Ok(value)
 }
 
+/// Where each primitive of a JSON document came from: its source text, shaped like the value
+/// (`JSON.parse` source text access — the `{ source }` a reviver is handed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A string, number, boolean or `null`, and its exact text (`"1.0"` stays `1.0`).
+    Primitive(String),
+    /// An array's elements, in order.
+    Array(Vec<Source>),
+    /// An object's entries; a repeated key keeps the last value at the first position, as [`parse`]
+    /// does.
+    Object(Vec<(String, Source)>),
+}
+
+/// The [`Source`] tree of `text`, which a reviving `JSON.parse` builds beside the value — and only
+/// then, so a plain parse pays nothing for it.
+///
+/// # Errors
+///
+/// [`ParseError`] exactly where [`parse`] would report it.
+pub fn sources(text: &str) -> Result<Source, ParseError> {
+    let mut parser = Parser {
+        bytes: text.as_bytes(),
+        text,
+        at: 0,
+    };
+    parser.skip_whitespace();
+    let source = parser.source()?;
+    parser.skip_whitespace();
+    if parser.at < parser.bytes.len() {
+        return Err(parser.error("unexpected trailing characters"));
+    }
+    Ok(source)
+}
+
 struct Parser<'a> {
     bytes: &'a [u8],
     text: &'a str,
@@ -165,6 +199,73 @@ impl Parser<'_> {
             Some(b'-' | b'0'..=b'9') => self.number(),
             Some(_) => Err(self.error("unexpected character")),
             None => Err(self.error("unexpected end of input")),
+        }
+    }
+
+    /// One value's [`Source`]: the primitives through [`Self::value`], whose consumed text is the
+    /// source; arrays and objects by the same grammar as [`Self::array`]/[`Self::object`].
+    fn source(&mut self) -> Result<Source, ParseError> {
+        match self.peek() {
+            Some(b'[') => {
+                self.at += 1;
+                let mut items = Vec::new();
+                self.skip_whitespace();
+                if self.peek() == Some(b']') {
+                    self.at += 1;
+                    return Ok(Source::Array(items));
+                }
+                loop {
+                    self.skip_whitespace();
+                    items.push(self.source()?);
+                    self.skip_whitespace();
+                    match self.peek() {
+                        Some(b',') => self.at += 1,
+                        Some(b']') => {
+                            self.at += 1;
+                            return Ok(Source::Array(items));
+                        }
+                        _ => return Err(self.error("expected ',' or ']'")),
+                    }
+                }
+            }
+            Some(b'{') => {
+                self.at += 1;
+                let mut entries: Vec<(String, Source)> = Vec::new();
+                self.skip_whitespace();
+                if self.peek() == Some(b'}') {
+                    self.at += 1;
+                    return Ok(Source::Object(entries));
+                }
+                loop {
+                    self.skip_whitespace();
+                    if self.peek() != Some(b'"') {
+                        return Err(self.error("object keys must be quoted"));
+                    }
+                    let key = self.string()?;
+                    self.skip_whitespace();
+                    self.expect(b':')?;
+                    self.skip_whitespace();
+                    let value = self.source()?;
+                    match entries.iter_mut().find(|(name, _)| *name == key) {
+                        Some(slot) => slot.1 = value,
+                        None => entries.push((key, value)),
+                    }
+                    self.skip_whitespace();
+                    match self.peek() {
+                        Some(b',') => self.at += 1,
+                        Some(b'}') => {
+                            self.at += 1;
+                            return Ok(Source::Object(entries));
+                        }
+                        _ => return Err(self.error("expected ',' or '}'")),
+                    }
+                }
+            }
+            _ => {
+                let start = self.at;
+                self.value()?;
+                Ok(Source::Primitive(self.text[start..self.at].to_owned()))
+            }
         }
     }
 
@@ -435,6 +536,42 @@ fn format_number(number: f64) -> String {
     }
     let mut out = String::new();
     let _ = write!(out, "{number}");
+    out
+}
+
+/// `QuoteJSONString` — `text` as a JSON string literal, quotes included.
+#[must_use]
+pub fn quote_json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    write_string(&mut out, text);
+    out
+}
+
+/// `QuoteJSONString` over WTF-8 (D-395): as [`quote_json_string`], and a lone surrogate — which
+/// well-formed JSON cannot carry raw — written as its `\uXXXX` escape in lowercase hex, which is
+/// what `JSON.stringify("\uD834")` must produce. The output is ASCII-safe there, so plain text.
+#[must_use]
+pub fn quote_json_wtf8(bytes: &[u8]) -> String {
+    if let Some(text) = crate::wtf8::as_utf8(bytes) {
+        return quote_json_string(text);
+    }
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('"');
+    let mut run = String::new();
+    for point in crate::wtf8::code_points(bytes) {
+        match char::from_u32(point) {
+            Some(character) => run.push(character),
+            None => {
+                let quoted = quote_json_string(&run);
+                out.push_str(&quoted[1..quoted.len() - 1]);
+                run.clear();
+                let _ = write!(out, "\\u{point:04x}");
+            }
+        }
+    }
+    let quoted = quote_json_string(&run);
+    out.push_str(&quoted[1..quoted.len() - 1]);
+    out.push('"');
     out
 }
 

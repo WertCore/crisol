@@ -4,10 +4,15 @@
 
 #![doc(html_root_url = "https://docs.rs/crisol-frontend/0.0.0")]
 
+mod early;
+mod escape;
 mod graph;
 mod loader;
 mod lower;
 
 pub use graph::{ModuleGraph, ModuleId};
 pub use loader::{Loader, Request, Unresolved};
-pub use lower::{Lowered, ParseFailed, Unsupported, lower};
+pub use lower::{
+    DynamicFunctionKind, Lowered, ModuleError, ParseFailed, Unsupported, lower,
+    lower_dynamic_function, lower_eval, lower_modules, lower_script_graph, uses_dynamic_import,
+};

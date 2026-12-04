@@ -28,16 +28,21 @@ use std::collections::HashMap;
 
 use crisol_ir::{
     BinaryOp, Block, BlockId, CompareOp, Constant, Function, FunctionId, Instruction, Op,
-    Safepoint, Terminator, Type, UnaryOp, ValueId,
+    RestParameter, Safepoint, Terminator, Type, UnaryOp, ValueId,
 };
 use crisol_value::PropertyKey;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    BinaryExpression, BinaryOperator, Expression, LogicalExpression, LogicalOperator,
-    ObjectPropertyKind, Program, PropertyKey as Key, Statement, UnaryExpression, UnaryOperator,
+    ArrayExpressionElement, BinaryExpression, BinaryOperator, Expression, LogicalExpression,
+    LogicalOperator, ObjectPropertyKind, Program, PropertyKey as Key, Statement, UnaryExpression,
+    UnaryOperator,
 };
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
+
+mod dynamic;
+
+pub use dynamic::{lower_script_graph, uses_dynamic_import};
 
 /// Something the lowering did not understand.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +62,9 @@ pub struct Lowered {
     pub functions: Vec<Function>,
     /// Everything the lowering did not understand, in source order.
     pub unsupported: Vec<Unsupported>,
+    /// Whether the program's result can be the promise of an entry module that awaits at top level
+    /// (D-411): the entry point then reports that promise's rejection as an uncaught error.
+    pub async_entry: bool,
 }
 
 impl Lowered {
@@ -109,9 +117,833 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
             errors: parsed.diagnostics.iter().map(ToString::to_string).collect(),
         });
     }
+    let regex_errors = regex_diagnostics(&parsed.program);
+    if !regex_errors.is_empty() {
+        return Err(ParseFailed {
+            errors: regex_errors,
+        });
+    }
+    // The static-semantics early errors the parser leaves to a later pass (D-410).
+    let early = crate::early::early_errors(&parsed.program, crate::early::Unit::Script);
+    if !early.is_empty() {
+        return Err(ParseFailed { errors: early });
+    }
     let mut lowering = Lowering::new(name);
+    // A script is sloppy unless its directive prologue says otherwise.
+    lowering.strict = has_use_strict(&parsed.program.directives);
+    // Answered before lowering, because whether a variable is a cell changes every read and
+    // write of it — and the lowering only discovers a capture once it has already emitted the
+    // enclosing function's code.
+    lowering.shared = crate::escape::shared_variables(&parsed.program);
+    lowering.script_globals = crate::escape::observes_global_object(&parsed.program);
     lowering.program(&parsed.program);
-    Ok(lowering.finish())
+    lowering.finish_checked()
+}
+
+/// Parses `source` as a **Script** — no top-level `return` — reporting every early error.
+fn parse_script<'a>(
+    allocator: &'a Allocator,
+    source: &'a str,
+) -> Result<oxc_parser::ParserReturn<'a>, ParseFailed> {
+    let parsed = Parser::new(allocator, source, SourceType::script()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(ParseFailed {
+            errors: parsed.diagnostics.iter().map(ToString::to_string).collect(),
+        });
+    }
+    let regex_errors = regex_diagnostics(&parsed.program);
+    if !regex_errors.is_empty() {
+        return Err(ParseFailed {
+            errors: regex_errors,
+        });
+    }
+    Ok(parsed)
+}
+
+/// [`parse_script`] for a direct `eval` whose caller has a `new.target` (D-423): the parser refuses
+/// `new.target` outside a function in a script, so the text is parsed as CommonJS — a script that
+/// may name `new.target` at its top level — and the one other thing CommonJS allows, a `return`
+/// outside any function, is refused here as the `SyntaxError` it is in `eval` code.
+fn parse_eval_with_new_target<'a>(
+    allocator: &'a Allocator,
+    source: &'a str,
+) -> Result<oxc_parser::ParserReturn<'a>, ParseFailed> {
+    use oxc_ast_visit::Visit;
+
+    struct TopLevelReturn(bool);
+
+    impl<'a> Visit<'a> for TopLevelReturn {
+        fn visit_return_statement(&mut self, _statement: &oxc_ast::ast::ReturnStatement<'a>) {
+            self.0 = true;
+        }
+        fn visit_function(
+            &mut self,
+            _function: &oxc_ast::ast::Function<'a>,
+            _flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+        }
+        fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {}
+    }
+
+    let parsed = Parser::new(allocator, source, SourceType::cjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Err(ParseFailed {
+            errors: parsed.diagnostics.iter().map(ToString::to_string).collect(),
+        });
+    }
+    let mut check = TopLevelReturn(false);
+    check.visit_program(&parsed.program);
+    if check.0 {
+        return Err(ParseFailed {
+            errors: vec!["A 'return' statement can only be used within a function body".to_owned()],
+        });
+    }
+    let regex_errors = regex_diagnostics(&parsed.program);
+    if !regex_errors.is_empty() {
+        return Err(ParseFailed {
+            errors: regex_errors,
+        });
+    }
+    Ok(parsed)
+}
+
+/// Lowers source text handed to an **indirect `eval`** at run time (D-381).
+///
+/// Function 0 runs the code with `this` the global object and returns its **completion value** —
+/// the value of the last expression statement the program function ran, `undefined` if none. A
+/// sloppy program's top-level `var` and function declarations become properties of the global
+/// object; a strict one keeps them to itself. It is parsed as a Script, so a top-level `return` is
+/// the `SyntaxError` it is in `eval`.
+///
+/// # Errors
+///
+/// [`ParseFailed`] when the source does not parse — which the caller throws as a `SyntaxError`.
+pub fn lower_eval(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
+    // Global code: no `super`, `new.target` or private name is in scope (D-423).
+    lower_eval_unit(name, source, crate::early::Unit::Global, Vec::new())
+}
+
+/// [`lower_eval`] for a direct eval inside classes declaring `private_names` (outermost first), whose
+/// source may name them (D-417). A private reference in the unit lowered here throws — only the
+/// inline lowering, inside the class, resolves it.
+fn lower_eval_unit(
+    name: &str,
+    source: &str,
+    unit: crate::early::Unit,
+    private_names: Vec<std::collections::HashSet<String>>,
+) -> Result<Lowered, ParseFailed> {
+    let allocator = Allocator::default();
+    let parsed = match unit {
+        crate::early::Unit::DirectEval {
+            new_target: true, ..
+        } => parse_eval_with_new_target(&allocator, source)?,
+        _ => parse_script(&allocator, source)?,
+    };
+    // A direct eval is checked with its caller's permissions for `new.target`/`super` (D-410,
+    // D-423); an indirect one as global code.
+    let early = crate::early::early_errors_in_classes(&parsed.program, unit, private_names);
+    if !early.is_empty() {
+        return Err(ParseFailed { errors: early });
+    }
+    let mut lowering = Lowering::new(name);
+    lowering.strict = has_use_strict(&parsed.program.directives);
+    lowering.shared = crate::escape::shared_variables(&parsed.program);
+    lowering.completion = Some(0);
+    lowering.publish_vars = !lowering.strict;
+    lowering.program(&parsed.program);
+    lowering.finish_checked()
+}
+
+/// Which `CreateDynamicFunction` constructor is building the function (§20.2.1.1.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicFunctionKind {
+    /// `Function(...)`.
+    Normal,
+    /// `GeneratorFunction(...)`.
+    Generator,
+    /// `AsyncFunction(...)`.
+    Async,
+    /// `AsyncGeneratorFunction(...)`.
+    AsyncGenerator,
+}
+
+/// Lowers the function `new Function(p1, …, pn, body)` builds at run time (D-381).
+///
+/// The source is assembled exactly as `CreateDynamicFunction` assembles it —
+/// `(function anonymous(<parameters>\n) {\n<body>\n})` — and parsed as a Script. **It must be one
+/// function expression and nothing else**: a body such as `}); evil(); (function () {` parses as
+/// several statements, which is how a parameter or body that closes the function early is refused
+/// rather than run. Function 0 evaluates the expression in the global scope (it captures nothing) and
+/// returns the closure.
+///
+/// # Errors
+///
+/// [`ParseFailed`] when the parameters or the body do not parse as a function's, which the caller
+/// throws as a `SyntaxError`.
+pub fn lower_dynamic_function(
+    kind: DynamicFunctionKind,
+    parameters: &str,
+    body: &str,
+) -> Result<Lowered, ParseFailed> {
+    let prefix = match kind {
+        DynamicFunctionKind::Normal => "function",
+        DynamicFunctionKind::Generator => "function*",
+        DynamicFunctionKind::Async => "async function",
+        DynamicFunctionKind::AsyncGenerator => "async function*",
+    };
+    let source = format!("({prefix} anonymous({parameters}\n) {{\n{body}\n}})");
+    let allocator = Allocator::default();
+    let parsed = parse_script(&allocator, &source)?;
+    let program = &parsed.program;
+    let single_function = program.directives.is_empty()
+        && program.hashbang.is_none()
+        && matches!(program.body.as_slice(), [Statement::ExpressionStatement(statement)]
+            if matches!(statement.expression.without_parentheses(), Expression::FunctionExpression(_))
+                && statement.span.start == 0
+                && statement.span.end as usize == source.len());
+    if !single_function {
+        return Err(ParseFailed {
+            errors: vec![
+                "the parameters or body do not form a single function definition".to_owned(),
+            ],
+        });
+    }
+    let early = crate::early::early_errors(program, crate::early::Unit::Global);
+    if !early.is_empty() {
+        return Err(ParseFailed { errors: early });
+    }
+    let mut lowering = Lowering::new("anonymous");
+    lowering.shared = crate::escape::shared_variables(program);
+    lowering.completion = Some(0);
+    // The one function in the source is the first lowered, so it is the one this names.
+    lowering.next_js_name = Some("anonymous".to_owned());
+    lowering.dynamic_function = true;
+    lowering.program(program);
+    lowering.finish_checked()
+}
+
+/// A unit that throws the `SyntaxError` a build-time parse found (D-383): the error belongs to the
+/// moment the `Function`/`eval` call runs, not to the build, so the precompiled call throws it then —
+/// with no run-time compiler needed to rediscover it.
+fn throws_syntax_error(failed: &ParseFailed) -> Result<Lowered, ParseFailed> {
+    lower_eval("eval", &syntax_error_source(failed))
+}
+
+/// Source text that throws `failed`'s first parse error as a `SyntaxError` when it runs.
+fn syntax_error_source(failed: &ParseFailed) -> String {
+    let message = failed
+        .errors
+        .first()
+        .map_or_else(|| "invalid source text".to_owned(), Clone::clone);
+    let quoted: String = message
+        .chars()
+        .flat_map(|ch| match ch {
+            '"' | '\\' => vec!['\\', ch],
+            '\n' => vec!['\\', 'n'],
+            '\r' => vec!['\\', 'r'],
+            ch => vec![ch],
+        })
+        .collect();
+    format!("throw new SyntaxError(\"{quoted}\");")
+}
+
+/// Every regular-expression literal whose pattern the engine cannot compile.
+///
+/// **Reported at parse, where the specification puts it** (D-367): a literal with an invalid pattern
+/// — an unsupported `\p{…}` property, a malformed class, a bad quantifier — is a `SyntaxError` at the
+/// point the source is compiled, not a surprise the first time the literal is evaluated. The check
+/// uses the same `regress` engine the runtime does, so what it rejects and what `new RegExp(...)`
+/// rejects agree.
+fn regex_diagnostics(program: &Program<'_>) -> Vec<String> {
+    use oxc_ast_visit::Visit;
+
+    struct Check {
+        errors: Vec<String>,
+    }
+
+    impl<'a> Visit<'a> for Check {
+        fn visit_reg_exp_literal(&mut self, literal: &oxc_ast::ast::RegExpLiteral<'a>) {
+            let flags = literal.regex.flags.to_string();
+            let regress_flags = regress::Flags {
+                icase: flags.contains('i'),
+                multiline: flags.contains('m'),
+                dot_all: flags.contains('s'),
+                unicode: flags.contains('u'),
+                unicode_sets: flags.contains('v'),
+                ..regress::Flags::default()
+            };
+            let pattern = literal.regex.pattern.text.as_str();
+            if let Err(error) = regress::Regex::with_flags(pattern, regress_flags) {
+                self.errors.push(format!(
+                    "invalid regular expression /{pattern}/{flags}: {error}"
+                ));
+            }
+        }
+    }
+
+    let mut check = Check { errors: Vec::new() };
+    check.visit_program(program);
+    check.errors
+}
+
+/// What went wrong resolving or parsing a module graph (D-294).
+#[derive(Debug)]
+pub enum ModuleError {
+    /// A file could not be read or canonicalised.
+    Io(String, String),
+    /// A module did not parse.
+    Parse {
+        /// The file.
+        path: String,
+        /// What the parser said.
+        errors: Vec<String>,
+    },
+    /// An `import`/`export … from` specifier did not resolve to a file.
+    Unresolved {
+        /// The file that asked.
+        importer: String,
+        /// What it asked for.
+        specifier: String,
+        /// Why it did not resolve.
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for ModuleError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(path, message) => write!(f, "{path}: {message}"),
+            Self::Parse { path, errors } => {
+                write!(f, "{path} did not parse:\n  {}", errors.join("\n  "))
+            }
+            Self::Unresolved {
+                importer,
+                specifier,
+                reason,
+            } => write!(
+                f,
+                "{importer} imports {specifier:?}, which did not resolve: {reason}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ModuleError {}
+
+/// Lowers an ES module and everything it statically imports into one program (D-294).
+///
+/// Every module in the graph becomes an *init* function; the synthetic entry (`crisol_program`,
+/// function 0) builds a registry — one namespace per module — and the run-time half that evaluates
+/// the entry, each init evaluating its own dependencies (D-411, D-420). Imports read live bindings
+/// through the namespaces. Every module lowers into one pass, so their `FunctionId`s are already
+/// sequential and nothing renumbers closures.
+///
+/// # Errors
+///
+/// When the entry or a reachable module cannot be read, parsed, or when a specifier does not resolve.
+pub fn lower_modules(entry: &std::path::Path) -> Result<Lowered, ModuleError> {
+    // Discover the graph breadth-first, giving each module a stable index (D-294); `import()` targets
+    // join it as lazily evaluated modules (D-411).
+    let mut graph = dynamic::module_graph(entry)?;
+
+    // Lower every module into one lowering (function 0 reserved for the driver), then build the driver.
+    let mut lowering = Lowering::new("crisol_program");
+    // Module code is always strict.
+    lowering.strict = true;
+    let init_ids = lowering.lower_graph_modules(&mut graph)?;
+    lowering.build_dynamic_driver(&graph, &init_ids, None);
+    lowering
+        .finish_checked()
+        .map_err(|failed| ModuleError::Parse {
+            path: graph
+                .paths
+                .first()
+                .map(|path| path.display().to_string())
+                .unwrap_or_default(),
+            errors: failed.errors,
+        })
+}
+
+/// A local binding a module exports, under its export name (D-294) — `export const x`, `export { x }`,
+/// `export { x as y }`. Re-exports need no entry: the namespace tables name the module that owns
+/// each binding (D-420).
+struct LocalExport {
+    exported: String,
+    local: String,
+}
+
+/// Collects every local binding a module body exports, ahead of lowering, so each gets its getter.
+fn collect_exports(statements: &[Statement<'_>]) -> Vec<LocalExport> {
+    let mut exports = Vec::new();
+    for statement in statements {
+        match statement {
+            // `export const x = …` / `export function f …` / `export class C …`.
+            Statement::ExportDeclaration(declaration) => {
+                for name in declaration_names(&declaration.declaration) {
+                    exports.push(LocalExport {
+                        exported: name.clone(),
+                        local: name,
+                    });
+                }
+            }
+            // `export { a, b as c }` — local bindings under their export names.
+            Statement::ExportNamedDeclaration(declaration) => {
+                for specifier in &declaration.specifiers {
+                    exports.push(LocalExport {
+                        exported: module_export_name(&specifier.exported),
+                        local: module_export_name(&specifier.local),
+                    });
+                }
+            }
+            // `export default function f` / `export default class C` — the binding `f` / `C`, live,
+            // under `default` (D-420): `f = 2` in the module changes what importers of `default` see.
+            Statement::ExportDefaultDeclaration(declaration) => {
+                use oxc_ast::ast::ExportDefaultDeclarationKind as K;
+                let id = match &declaration.declaration {
+                    K::FunctionDeclaration(function) => function.id.as_ref(),
+                    K::ClassDeclaration(class) => class.id.as_ref(),
+                    _ => None,
+                };
+                if let Some(id) = id {
+                    exports.push(LocalExport {
+                        exported: "default".to_owned(),
+                        local: id.name.to_string(),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    exports
+}
+
+/// The names a declaration binds — every declarator of a `var`/`let`/`const`, or a function/class name.
+pub(crate) fn declaration_names(declaration: &oxc_ast::ast::Declaration<'_>) -> Vec<String> {
+    use oxc_ast::ast::Declaration as D;
+    let mut names = Vec::new();
+    match declaration {
+        D::VariableDeclaration(variable) => {
+            for declarator in &variable.declarations {
+                pattern_names(&declarator.id, &mut names);
+            }
+        }
+        D::FunctionDeclaration(function) => {
+            if let Some(id) = &function.id {
+                names.push(id.name.to_string());
+            }
+        }
+        D::ClassDeclaration(class) => {
+            if let Some(id) = &class.id {
+                names.push(id.name.to_string());
+            }
+        }
+        _ => {}
+    }
+    names
+}
+
+/// Every name a binding pattern introduces — an identifier, or each binding of a destructuring one.
+fn pattern_names(pattern: &oxc_ast::ast::BindingPattern<'_>, into: &mut Vec<String>) {
+    use oxc_ast::ast::BindingPattern as P;
+    match pattern {
+        P::BindingIdentifier(identifier) => into.push(identifier.name.to_string()),
+        P::AssignmentPattern(assignment) => pattern_names(&assignment.left, into),
+        P::ObjectPattern(object) => {
+            for property in &object.properties {
+                pattern_names(&property.value, into);
+            }
+            if let Some(rest) = &object.rest {
+                pattern_names(&rest.argument, into);
+            }
+        }
+        P::ArrayPattern(array) => {
+            for element in array.elements.iter().flatten() {
+                pattern_names(element, into);
+            }
+            if let Some(rest) = &array.rest {
+                pattern_names(&rest.argument, into);
+            }
+        }
+    }
+}
+
+/// A function's ECMAScript `.length` from its parameter list: the count of parameters before the first
+/// one with a default value, with a rest parameter not counted (ExpectedArgumentCount) (D-298).
+fn arity_of(params: &oxc_ast::ast::FormalParameters<'_>) -> u32 {
+    let count = params
+        .items
+        .iter()
+        .take_while(|param| param.initializer.is_none())
+        .count();
+    u32::try_from(count).unwrap_or(0)
+}
+
+/// Whether a sloppy plain function with these parameters and this body gets a **mapped** `arguments`
+/// object (D-399) — the caller has already checked it is sloppy and not an arrow, generator, async
+/// function or class member.
+///
+/// Conservative on purpose. The parameter list must be simple (identifiers only, no defaults, no
+/// rest), non-empty and free of duplicates, and must not name `arguments`; the body must name
+/// `arguments`, must not declare it, and must hold **no nested function, arrow or class** and no
+/// direct `eval` call — so no closure can capture a parameter's slot, which a mapped function no
+/// longer keeps its parameters in. A function failing any of these keeps the unmapped object and its
+/// parameters in slots, exactly as before.
+fn maps_arguments(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    body: &oxc_ast::ast::FunctionBody<'_>,
+) -> bool {
+    use oxc_ast_visit::Visit;
+
+    #[derive(Default)]
+    struct Scan {
+        mentions: bool,
+        refuses: bool,
+    }
+    impl<'a> Visit<'a> for Scan {
+        fn visit_identifier_reference(
+            &mut self,
+            identifier: &oxc_ast::ast::IdentifierReference<'a>,
+        ) {
+            if identifier.name == "arguments" {
+                self.mentions = true;
+            }
+        }
+        fn visit_binding_identifier(&mut self, identifier: &oxc_ast::ast::BindingIdentifier<'a>) {
+            if identifier.name == "arguments" {
+                self.refuses = true;
+            }
+        }
+        fn visit_function(
+            &mut self,
+            _function: &oxc_ast::ast::Function<'a>,
+            _flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+            self.refuses = true;
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            self.refuses = true;
+        }
+        fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {
+            self.refuses = true;
+        }
+        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+            if matches!(&call.callee, Expression::Identifier(callee) if callee.name == "eval") {
+                self.refuses = true;
+            }
+            oxc_ast_visit::walk::walk_call_expression(self, call);
+        }
+    }
+
+    if params.rest.is_some() || params.items.is_empty() {
+        return false;
+    }
+    let mut names: Vec<&str> = Vec::with_capacity(params.items.len());
+    for param in &params.items {
+        let (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) =
+            (&param.pattern, &param.initializer)
+        else {
+            return false;
+        };
+        let name = identifier.name.as_str();
+        if name == "arguments" || names.contains(&name) {
+            return false;
+        }
+        names.push(name);
+    }
+    let mut scan = Scan::default();
+    scan.visit_function_body(body);
+    scan.mentions && !scan.refuses
+}
+
+/// Annex B.3.3 (D-418): the sloppy block-level function declarations nested in `statements` (a
+/// function body, script or eval body) whose name could also be a `var` there — plain functions
+/// (not generators or async), not a name in `excluded`, and not lexically declared (`let`, `const`,
+/// `class`, a catch parameter) by any enclosing block, whose `var` would be an early error. Each
+/// with its declaration's source offset.
+fn annexb_functions(
+    statements: &[Statement<'_>],
+    excluded: &std::collections::HashSet<String>,
+) -> Vec<(String, u32)> {
+    fn lexical_of(statements: &[Statement<'_>], into: &mut std::collections::HashSet<String>) {
+        for statement in statements {
+            match statement {
+                Statement::VariableDeclaration(declaration) if !declaration.kind.is_var() => {
+                    let mut names = Vec::new();
+                    for declarator in &declaration.declarations {
+                        collect_binding_names(&declarator.id, &mut names);
+                    }
+                    into.extend(names);
+                }
+                Statement::ClassDeclaration(class) => {
+                    if let Some(id) = &class.id {
+                        into.insert(id.name.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    fn list(
+        statements: &[Statement<'_>],
+        above: &std::collections::HashSet<String>,
+        excluded: &std::collections::HashSet<String>,
+        out: &mut Vec<(String, u32)>,
+    ) {
+        let mut here = above.clone();
+        lexical_of(statements, &mut here);
+        for statement in statements {
+            if let Statement::FunctionDeclaration(function) = statement
+                && let Some(id) = &function.id
+                && !function.generator
+                && !function.r#async
+                && !here.contains(id.name.as_str())
+                && !excluded.contains(id.name.as_str())
+            {
+                out.push((id.name.to_string(), function.span.start));
+            }
+            one(statement, &here, excluded, out);
+        }
+    }
+    fn one(
+        statement: &Statement<'_>,
+        above: &std::collections::HashSet<String>,
+        excluded: &std::collections::HashSet<String>,
+        out: &mut Vec<(String, u32)>,
+    ) {
+        match statement {
+            Statement::BlockStatement(block) => list(&block.body, above, excluded, out),
+            Statement::IfStatement(statement) => {
+                list(
+                    std::slice::from_ref(&statement.consequent),
+                    above,
+                    excluded,
+                    out,
+                );
+                if let Some(alternate) = &statement.alternate {
+                    list(std::slice::from_ref(alternate), above, excluded, out);
+                }
+            }
+            Statement::LabeledStatement(labeled) => one(&labeled.body, above, excluded, out),
+            Statement::WhileStatement(statement) => one(&statement.body, above, excluded, out),
+            Statement::DoWhileStatement(statement) => one(&statement.body, above, excluded, out),
+            Statement::WithStatement(statement) => one(&statement.body, above, excluded, out),
+            Statement::ForStatement(statement) => {
+                let mut here = above.clone();
+                if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration)) =
+                    &statement.init
+                    && !declaration.kind.is_var()
+                {
+                    for declarator in &declaration.declarations {
+                        let mut names = Vec::new();
+                        collect_binding_names(&declarator.id, &mut names);
+                        here.extend(names);
+                    }
+                }
+                one(&statement.body, &here, excluded, out);
+            }
+            Statement::ForInStatement(statement) => {
+                let mut here = above.clone();
+                here.extend(loop_head_names(&statement.left));
+                one(&statement.body, &here, excluded, out);
+            }
+            Statement::ForOfStatement(statement) => {
+                let mut here = above.clone();
+                here.extend(loop_head_names(&statement.left));
+                one(&statement.body, &here, excluded, out);
+            }
+            Statement::SwitchStatement(switch) => {
+                let all: Vec<&Statement<'_>> = switch
+                    .cases
+                    .iter()
+                    .flat_map(|case| case.consequent.iter())
+                    .collect();
+                let mut here = above.clone();
+                for case in &switch.cases {
+                    lexical_of(&case.consequent, &mut here);
+                }
+                for statement in all {
+                    if let Statement::FunctionDeclaration(function) = statement
+                        && let Some(id) = &function.id
+                        && !function.generator
+                        && !function.r#async
+                        && !here.contains(id.name.as_str())
+                        && !excluded.contains(id.name.as_str())
+                    {
+                        out.push((id.name.to_string(), function.span.start));
+                    }
+                    one(statement, &here, excluded, out);
+                }
+            }
+            Statement::TryStatement(statement) => {
+                list(&statement.block.body, above, excluded, out);
+                if let Some(handler) = &statement.handler {
+                    let mut here = above.clone();
+                    if let Some(param) = &handler.param {
+                        let mut names = Vec::new();
+                        collect_binding_names(&param.pattern, &mut names);
+                        here.extend(names);
+                    }
+                    list(&handler.body.body, &here, excluded, out);
+                }
+                if let Some(finalizer) = &statement.finalizer {
+                    list(&finalizer.body, above, excluded, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut top = std::collections::HashSet::new();
+    lexical_of(statements, &mut top);
+    let mut out = Vec::new();
+    for statement in statements {
+        one(statement, &top, excluded, &mut out);
+    }
+    out
+}
+
+/// Whether a function's parameters or body name `arguments` (D-414). Over-approximate — a nested
+/// function's own `arguments` counts too — which only costs building an object nobody reads.
+fn mentions_arguments(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Mentions {
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Mentions {
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            if it.name == "arguments" {
+                self.found = true;
+            }
+        }
+    }
+    let mut pass = Mentions { found: false };
+    pass.visit_formal_parameters(params);
+    if let Some(body) = body {
+        pass.visit_function_body(body);
+    }
+    pass.found
+}
+
+/// Whether `expression` refers to `name` anywhere, nested functions included (over-approximate).
+fn expression_mentions(expression: &Expression<'_>, name: &str) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Mentions<'n> {
+        name: &'n str,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Mentions<'_> {
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            if it.name == self.name {
+                self.found = true;
+            }
+        }
+    }
+    let mut pass = Mentions { name, found: false };
+    pass.visit_expression(expression);
+    pass.found
+}
+
+/// Whether `function`'s parameters or body refer to `name` — so a named function expression needs its
+/// own-name binding (D-408). Over-approximate (a nested function's own `name` counts too), which only
+/// costs a cell.
+fn function_mentions(function: &oxc_ast::ast::Function<'_>, name: &str) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Mentions<'n> {
+        name: &'n str,
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Mentions<'_> {
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            if it.name == self.name {
+                self.found = true;
+            }
+        }
+    }
+    let mut pass = Mentions { name, found: false };
+    pass.visit_formal_parameters(&function.params);
+    if let Some(body) = &function.body {
+        pass.visit_function_body(body);
+    }
+    pass.found
+}
+
+/// `IsAnonymousFunctionDefinition` (D-407): a function, generator, async function or arrow with no
+/// name of its own, or an anonymous class — parenthesized or not.
+fn is_anonymous_definition(expression: &Expression<'_>) -> bool {
+    match expression.without_parentheses() {
+        Expression::FunctionExpression(function) => function.id.is_none(),
+        Expression::ClassExpression(class) => class.id.is_none(),
+        Expression::ArrowFunctionExpression(_) => true,
+        _ => false,
+    }
+}
+
+/// If `expression` is an anonymous function or an arrow — the values ECMAScript NamedEvaluation names
+/// from the binding or property they are assigned to — its `.length`, so the inferred name can be
+/// stamped onto it (D-298). A *named* function expression keeps its own name, so it is not one.
+fn anonymous_function_arity(expression: &Expression<'_>) -> Option<u32> {
+    match expression {
+        Expression::FunctionExpression(function) if function.id.is_none() => {
+            Some(arity_of(&function.params))
+        }
+        Expression::ArrowFunctionExpression(arrow) => Some(arity_of(&arrow.params)),
+        _ => None,
+    }
+}
+
+/// A function's JavaScript-visible `.name` from the debug label the lowering gave it (D-298): empty for
+/// an arrow or anonymous function, the class name for a constructor (`"C.constructor"` → `"C"`), empty
+/// for a computed member (its name is set at runtime), and the bare method name otherwise (`"C.m"` →
+/// `"m"`). A plain declared function's label already is its name.
+fn js_name_of(debug: &str) -> String {
+    match debug {
+        "arrow" | "anonymous" => String::new(),
+        other => match other.rsplit_once('.') {
+            Some((prefix, "constructor")) => prefix.to_owned(),
+            Some((_, "<computed>")) => String::new(),
+            Some((_, method)) => method.to_owned(),
+            None => other.to_owned(),
+        },
+    }
+}
+
+/// The constant for a string literal's value, which the parser escapes when it holds a lone
+/// surrogate (D-395): such a literal is carried escaped and decoded by the runtime, every other
+/// literal as the plain text it is.
+/// Whether a string-literal key must take the computed path, where the runtime spells it as a
+/// property name (D-395): one with a lone surrogate has no `String` spelling, and one beginning with
+/// U+FDD0 — the runtime's ill-formed-key marker — is escaped there so the marked spelling stays
+/// injective. Every other literal key is a static name, as before.
+fn needs_computed_key(literal: &oxc_ast::ast::StringLiteral<'_>) -> bool {
+    literal.lone_surrogates || literal.value.starts_with('\u{FDD0}')
+}
+
+fn string_constant(value: &str, lone_surrogates: bool) -> Constant {
+    if lone_surrogates {
+        Constant::EscapedString(value.to_owned())
+    } else {
+        Constant::String(value.to_owned())
+    }
+}
+
+/// A `ModuleExportName` as a string — an identifier or a string-literal export name.
+pub(crate) fn module_export_name(name: &oxc_ast::ast::ModuleExportName<'_>) -> String {
+    use oxc_ast::ast::ModuleExportName as N;
+    match name {
+        N::IdentifierName(identifier) => identifier.name.to_string(),
+        N::IdentifierReference(identifier) => identifier.name.to_string(),
+        N::StringLiteral(literal) => literal.value.to_string(),
+    }
 }
 
 /// One function being lowered.
@@ -128,21 +960,451 @@ struct Scope {
     /// Discovered during lowering rather than by a pre-pass: a name is a capture exactly when
     /// resolving it walks out of this scope, so the resolution *is* the analysis.
     captures: Vec<(String, u32)>,
+    /// Slots holding a cell rather than the value itself.
+    ///
+    /// Per scope, because slot numbers restart in every function — slot zero is a different
+    /// variable in each one, so a single set would confuse them.
+    cells: std::collections::HashSet<u32>,
+    /// Where an unlabelled `break` goes, innermost last.
+    breaks: Vec<BlockId>,
+    /// Where a raised exception goes, innermost last. Empty means out of the function.
+    handlers: Vec<BlockId>,
+    /// Where `continue` goes, innermost last. Separate from `breaks` because a `switch` is a
+    /// `break` target and not a `continue` one.
+    continues: Vec<BlockId>,
+    /// Set while lowering a generator body: the resume points `yield` has produced. `None` for an
+    /// ordinary function, so a `yield` outside a generator is refused rather than miscompiled.
+    generator: Option<GenState>,
+    /// The type of each SSA value this function has produced, indexed by [`ValueId::index`].
+    ///
+    /// Kept so a lowering step can ask an operand's type — arithmetic needs it to decide whether
+    /// a result is a Number (both operands provably numbers, so it cannot be a BigInt and needs
+    /// no rooting) or `Unknown` (a BigInt is possible, so the collector must be able to see it).
+    /// Per scope because a `ValueId` is numbered within one function (D-248).
+    value_types: Vec<Type>,
+    /// The active `try … finally`s, innermost last (D-253). A `return`/`break`/`continue`/`throw`
+    /// that leaves a protected region routes through these so each finally runs.
+    finalizers: Vec<Finalizer>,
+    /// Named labels in scope (D-262), innermost last: the label, its `break` target, and its
+    /// `continue` target — `None` for a label on a non-loop (`break` leaves it; `continue` to it
+    /// is a syntax error a program does not reach here).
+    labels: Vec<(String, BlockId, Option<BlockId>)>,
+    /// `let`/`const` slots [`Lowering::hoist`] declared (and, when shared, gave a cell) ahead of the
+    /// function declarations that capture them. Their own statement must write into that cell
+    /// rather than make a new one — a fresh cell there left every hoisted function holding the
+    /// empty first one. Consumed on that first binding, so a later re-binding (a loop body's
+    /// per-iteration `let`) still gets its fresh cell.
+    predeclared: std::collections::HashSet<u32>,
+    /// A derived class's constructor: running off the end or a bare `return;` answers `this` (the
+    /// binding `super(...)` set), so a parent that returned an object of its own is what `new`
+    /// produces (D-375).
+    returns_this: bool,
 }
+
+/// The resolved target of a logical assignment (`&&=`/`||=`/`??=`), evaluated once (D-264).
+enum LogicalTarget {
+    Slot(u32),
+    /// A strict assignment to a name that resolves to no binding (D-385).
+    Global(String),
+    /// A name inside a `with` body, with the temporary [`Lowering::with_reference`] resolved it
+    /// into (D-405).
+    With {
+        name: String,
+        target: u32,
+    },
+    Static {
+        object: ValueId,
+        name: String,
+    },
+    Computed {
+        object: ValueId,
+        key: ValueId,
+    },
+    /// `o.#x &&= v` — the private name is resolved from the assignment's own target at each use
+    /// (D-423).
+    Private(ValueId),
+}
+
+/// The name of a class field as the constructor needs to see it.
+///
+/// A plain `x = 1` carries its name. A computed `[k] = 1` has its key evaluated once at class
+/// definition — in source order with the other members, which is the one observable thing about
+/// *when* — and parked in a synthetic class-scope slot; the constructor captures that slot and
+/// reads the already-computed key from it, so the key is not re-evaluated per instance (D-270).
+enum FieldKey {
+    Named(String),
+    Computed(String),
+    /// `#x = 1`: where the private name is, and the `#x` text a field's anonymous function is
+    /// named by (D-417).
+    Private(PrivateKey, String),
+    /// The class's brand — added before any field when the class has private methods or
+    /// accessors, which are then reached through it rather than copied onto the object (D-417).
+    Brand(PrivateKey),
+}
+
+/// Where one of a class evaluation's private names is (D-423): entry `index` of the table in the
+/// hidden slot `table`. A class evaluation makes all its private names — one per field, and its
+/// brands — in one run-time call, so the cost per name is a table entry, not a binding, a capture
+/// and a call of its own (a class with thousands of private fields used to take minutes to compile).
+#[derive(Clone)]
+struct PrivateKey {
+    table: String,
+    index: u32,
+}
+
+/// A static field or a `static {}` block — what a class's static initialiser runs, in source order,
+/// with the constructor as `this` (D-417).
+enum StaticElement<'s, 'a> {
+    Field(FieldKey, Option<&'s Expression<'a>>),
+    Block(&'s oxc_ast::ast::StaticBlock<'a>),
+}
+
+/// What a private identifier names inside its class (D-417). Every slot here is a hidden binding of
+/// the scope enclosing the class, named so no identifier can spell it and numbered per class so a
+/// nested class never shadows an outer one's.
+#[derive(Clone)]
+struct PrivateBinding {
+    /// The private name an object is checked against: the field's own name, or — for a method or
+    /// accessor — the class's (static or instance) brand.
+    key: PrivateKey,
+    /// A field, rather than a method or accessor.
+    field: bool,
+    /// A private method's closure slot — a cell, since sibling methods capture it before it is made.
+    method: Option<String>,
+    /// A private accessor's getter slot (a cell).
+    getter: Option<String>,
+    /// A private accessor's setter slot (a cell).
+    setter: Option<String>,
+}
+
+/// How an immutable binding refuses an assignment (D-408).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Immutable {
+    /// A `const`, or a class expression's own name: a `TypeError` always.
+    Const,
+    /// A named function expression's own name: a `TypeError` in strict code, ignored otherwise.
+    FunctionName,
+}
+
+/// What a generator body accumulates as it lowers: one resume point per `yield`, and which slots
+/// are the body's own locals (kept on the generator object so they survive a suspension).
+struct GenState {
+    /// The next resume-state number to hand out; `0` is the body's start.
+    next_state: u32,
+    /// `(state, block)` for each `yield`'s resume point, for the entry dispatch.
+    resumes: Vec<(u32, BlockId)>,
+    /// Slots that are the body's own locals or parameters, with the hidden key they live under on
+    /// the generator object. A `Variable` would be lost on suspension; a property on the object is
+    /// not — which is what lets a loop counter survive a `yield`. Captures are **not** in here:
+    /// they are re-loaded from the closure at every resume, so they persist on their own.
+    locals: HashMap<u32, String>,
+    /// Whether this is an async function's body rather than a generator's (D-249). An async body
+    /// suspends on `await` — lowered through the same `yield` machinery — and the outer drives it
+    /// with a promise instead of returning it. `yield` is refused here and `await` in a plain
+    /// generator.
+    is_async: bool,
+    /// Whether this is an async *generator*'s body (D-267) — one with both `yield` and `await`. Its
+    /// suspensions record `GEN_AWAITING` so the driver can tell a yield (surface to the consumer)
+    /// from an await (chain and resume). A plain async function or sync generator leaves it unset.
+    is_async_generator: bool,
+}
+
+/// What the code around a direct `eval` lets it contain (D-423).
+#[derive(Clone, Copy, Default)]
+struct EvalPermits {
+    /// Inside a derived class constructor's own body, where `super()` is allowed.
+    super_call: bool,
+    /// Inside a class field initialiser, where `arguments` is an error.
+    in_field: bool,
+}
+
+/// A value a class definition keeps live across its members (D-423): the value itself, or the
+/// generator local it was spilled to when a member may suspend in between.
+#[derive(Clone, Copy)]
+enum Held {
+    Value(ValueId),
+    Slot(u32),
+}
+
+/// One active `try … finally` (D-253). Every way out of the protected region — falling off the end,
+/// `return`, `throw`, `break`, `continue` — routes to `entry`, which runs the finally block once and
+/// then replays the completion recorded in `completion`/`value`. Nested finallys chain: an outer
+/// `Finalizer` is still on the stack while an inner one's dispatch is built, so a `return` inside two
+/// of them runs both.
+struct Finalizer {
+    /// The block that runs the finally body and then dispatches on `completion`.
+    entry: BlockId,
+    /// Slot holding the completion code: `0` normal, `1` return, `2` throw, `3+` a break/continue
+    /// registered in `pending`.
+    completion: u32,
+    /// Slot holding the value a `return` carries or a `throw` is unwinding.
+    value: u32,
+    /// `breaks.len()` when this finalizer was pushed — a plain `break` crosses exactly the finallys
+    /// pushed at this same loop depth, so this tells which ones its jump has to run first.
+    breaks_len: usize,
+    /// `continues.len()` when pushed, for `continue` by the same reasoning.
+    continues_len: usize,
+    /// The break/continue jumps that route through this finally, each with the code that names it and
+    /// what to do after the finally runs.
+    pending: Vec<Pending>,
+    /// The next break/continue code to hand out.
+    next_code: f64,
+}
+
+/// A break/continue routed through a [`Finalizer`]: after the finally runs and `completion` equals
+/// `code`, do `action`.
+struct Pending {
+    code: f64,
+    action: PendingAction,
+}
+
+/// What a [`Pending`] does once its finally has run: jump straight to the loop target (this finally
+/// was the last one crossed), or route on to the next-outer finally (more remain before the target).
+enum PendingAction {
+    Jump(BlockId),
+    Route {
+        entry: BlockId,
+        completion: u32,
+        code: f64,
+    },
+}
+
+// **The three jump-target stacks live here and not on `Lowering`, because a `BlockId` names a
+// block *within one function* and nothing about the type says which.** Held module-wide, a
+// function defined inside a `try` inherited the enclosing function's catch block — and since
+// block numbering restarts per function, that id also existed in the nested one, so the
+// verifier's `NoSuchBlock` check saw nothing wrong and the jump silently went to a block of
+// the nested function's own. For `[1, 2].slice({valueOf: function () { throw … }})` the id
+// landed on the very block doing the jumping, which Cranelift emitted as `b .`: the program
+// did not throw, it spun for ever (D-206). Per-scope, the stacks start empty for every nested
+// function and an arrow, which is also what the language says — a `throw` inside a function
+// leaves that function, and an enclosing `try` catches it at the *call*, not at the throw.
 
 struct Lowering {
     functions: Vec<Function>,
     /// Innermost last. A nested function pushes; finishing it pops.
     scopes: Vec<Scope>,
     unsupported: Vec<Unsupported>,
+    /// Names a closure must share rather than copy, from [`crate::escape`].
+    shared: std::collections::HashSet<String>,
+    /// The functions that are generators (1), async (2) or async generators (3), by id — stamped
+    /// with their `[[Prototype]]` when their closure is made (D-401).
+    function_kinds: HashMap<u32, u8>,
+    /// Functions without `[[Construct]]`: arrows, methods, accessors, generators and async
+    /// functions (D-428). Their closures are made without a `prototype` object (a generator's is
+    /// made by its kind stamp) and `new`/`extends` refuse them.
+    non_constructors: std::collections::HashSet<u32>,
+    /// Source offsets of the function expressions that are an object literal's methods or
+    /// accessors — not constructors (D-428).
+    method_functions: std::collections::HashSet<u32>,
+    /// Whether the code being lowered is strict — a module, a class body, or under a `"use strict"`
+    /// directive. Lexical: a nested function inherits it. A non-strict function that binds its own
+    /// `this` is marked `sloppy_this`, so its incoming `this` is coerced on entry.
+    strict: bool,
+    /// Set just before a derived class's explicit constructor is lowered, and taken by it.
+    derived_constructor_pending: bool,
+    /// What a direct `eval` here may contain (D-423): `super()` only in a derived constructor's own
+    /// body, and neither `super()` nor `arguments` in a class field initialiser. Arrows inherit both;
+    /// every other function resets them.
+    eval_permits: EvalPermits,
+    /// The slot holding the script's **completion value**, when the program's result is that value
+    /// rather than what a top-level `return` hands back — run-time code (`eval`, `new Function`,
+    /// D-381). Every expression statement lowered directly in the program function writes here.
+    completion: Option<u32>,
+    /// How many scopes deep the code whose completion value [`Lowering::completion`] records is:
+    /// 1 for a program, deeper for a direct `eval` lowered inline in a function (D-387). Expression
+    /// statements write the completion only at exactly this depth, never in a nested function.
+    completion_depth: usize,
+    /// Whether the program's top-level `var`s are published to the global object when it completes —
+    /// an indirect `eval` of sloppy code, whose var declarations are global bindings (D-381).
+    publish_vars: bool,
+    /// Whether this is the main script and it can reach its global object (D-406): its top-level
+    /// `var` and function bindings are then cells, published on the global object as accessors
+    /// over those cells.
+    script_globals: bool,
+    /// The JS-visible `.name` the next function lowered takes, whatever its source name says — the
+    /// `anonymous` a `new Function` is called, which is otherwise this lowering's own word for "no
+    /// name" and would come out as `""` (D-381).
+    next_js_name: Option<String>,
+    /// Functions that would bind `arguments` if something asked for it, innermost last.
+    ///
+    /// An arrow is absent from this, which is what makes it inherit the enclosing function's —
+    /// the same rule `this` follows, and it falls out of the lookup rather than being a case.
+    binds_arguments: Vec<usize>,
+    /// Functions that would bind `new.target` if the body read it, innermost last — every non-arrow
+    /// function (an arrow inherits the enclosing one, the same rule `this` and `arguments` follow).
+    /// A generator or async body is absent: it can never be constructed, so its `new.target` is
+    /// always `undefined` and is answered as a constant rather than a slot (D-279).
+    binds_new_target: Vec<usize>,
+    /// Labels waiting to be attached to the loop or switch about to be lowered (D-262) — a stack, so
+    /// `a: b: for (…)` attaches both. A `LabeledStatement` whose body is one of those pushes here;
+    /// the loop's `enter_loop` (or the switch) drains them, registering each with the construct's
+    /// `break`/`continue` targets.
+    pending_labels: Vec<String>,
+    /// The resource-stack slot of each enclosing scope that holds a `using` declaration, innermost
+    /// last (D-419). A `using` always sits directly in such a scope, so the innermost is its own —
+    /// in its own function, since every function body that holds one opens its own.
+    using_stacks: Vec<u32>,
+    /// Hands out distinct names for the generator-local slots a `yield` in expression position
+    /// spills its live operands into (D-276). Module-wide, so two generators never collide.
+    spill_counter: u32,
+    /// The private names of the classes being lowered, innermost last (D-417): a private identifier
+    /// resolves lexically, to the nearest enclosing class that declares it.
+    private_scopes: Vec<HashMap<String, PrivateBinding>>,
+    /// Numbers each class's hidden private slots apart.
+    private_counter: u32,
+    /// Set while lowering an ES module's body (D-294): this module's index into the registry, used to
+    /// store its exports. `None` for a script, where `export` is a syntax error the parser already
+    /// rejected.
+    module_index: Option<u32>,
+    /// The bindings this module imports, by local name. Each read of the name becomes a load from the
+    /// exporting module's slot in the registry rather than a variable or global (D-294). Lowering-wide
+    /// (not per-scope) so a nested function in the module sees the same imports; cleared between
+    /// modules.
+    module_imports: HashMap<String, ModuleImport>,
+    /// The functions whose `arguments` object is **mapped** (D-399), by index into `functions`:
+    /// their parameters are read and written through it ([`Op::ParamGet`]/[`Op::ParamSet`]) rather
+    /// than through their slots. Absent for every other function, which is almost all of them.
+    mapped: HashMap<usize, MappedParameters>,
+    /// The `with` statements whose bodies are being lowered, innermost last (D-405). Lowering-wide
+    /// rather than per-scope, so a function nested in the body sees them too. Empty — and every
+    /// identifier lowered exactly as without `with` — everywhere else.
+    with_scopes: Vec<WithScope>,
+    /// Early errors found while lowering — `SyntaxError`s the parser does not report.
+    early_errors: Vec<String>,
+    /// Immutable bindings (D-408), by (function, slot): `Const` for a `const` or a class
+    /// expression's own name, which every assignment refuses with a `TypeError`; `FunctionName`
+    /// for a named function expression's own name, which strict code refuses and sloppy code
+    /// silently does not change.
+    immutable: HashMap<(usize, u32), Immutable>,
+    /// Lexical bindings with a temporal dead zone (D-409), by (function, slot): `false` until the
+    /// lowering has passed the declaration that initialises the binding. A use lowered while it is
+    /// `false` checks for the hole marker at run time; one lowered after needs no check.
+    tdz: HashMap<(usize, u32), bool>,
+    /// Annex B.3.3 (D-418): the source offsets of the sloppy block-level function declarations
+    /// that also assign a function-level `var` of the same name when evaluated, and that `var`'s
+    /// slot, by (function, name).
+    annexb_spans: std::collections::HashSet<u32>,
+    annexb_slots: HashMap<(usize, String), u32>,
+    /// Lowering a `Function`-constructor unit: its `anonymous` function has no binding of its own
+    /// name (§20.2.1.1.1 CreateDynamicFunction), unlike a written named function expression.
+    dynamic_function: bool,
+    /// Where each binding's hole-marker store is (function, block, instruction), so the store can
+    /// be dropped at the end when no dead-zone check ever reads it (D-409) — the common case, which
+    /// then costs nothing.
+    hole_stores: HashMap<(usize, u32), (usize, BlockId, usize, usize)>,
+    /// Bindings some dead-zone check reads, whose hole store must stay.
+    needs_hole: std::collections::HashSet<(usize, u32)>,
+    /// Hands out the distinct hidden slot names the `with` objects live under.
+    with_counter: u32,
+    /// The entry script's index in the `import()` tables, when a script calls `import()` (D-411).
+    script_importer: Option<u32>,
+    /// Whether the driver answers the entry module's evaluation promise (D-411).
+    async_entry: bool,
 }
+
+/// An enclosing `with` statement (D-405).
+struct WithScope {
+    /// The hidden name of the slot holding the statement's object — `" with0"`, `" with1"`, … — in
+    /// the function that owns the statement. A function nested in the body reaches it by the
+    /// ordinary capture machinery, like any other name it reads from outside.
+    slot_name: String,
+    /// The owning function's index in [`Lowering::scopes`].
+    depth: usize,
+    /// The owning function's bindings when the statement began. A name bound there *now* to a
+    /// different slot, or newly, was declared inside the body — a block `let`/`const`/`class` or
+    /// a block function — and is an inner binding the object does not shadow. A `var` is hoisted
+    /// to the function, so it is in here and still goes through the object.
+    outer: HashMap<String, u32>,
+}
+
+/// Where a mapped-`arguments` function's parameters live (D-399).
+struct MappedParameters {
+    /// A private slot holding the function's own `arguments` object — a copy, so a sloppy
+    /// `arguments = …` cannot redirect the parameters, which stay bound to the original object.
+    arguments: u32,
+    /// The parameter slots, by position. A read or write of one of these becomes a
+    /// [`Op::ParamGet`]/[`Op::ParamSet`] at that position.
+    slots: Vec<u32>,
+}
+
+/// What a local name bound by an `import` refers to in another module (D-294).
+#[derive(Clone)]
+enum ModuleImport {
+    /// `import { x } from 'm'` / `import { y as x } from 'm'` — the module's index and the exported name.
+    Named(u32, String),
+    /// `import x from 'm'` — the module's `default` export.
+    Default(u32),
+    /// `import * as x from 'm'` — the module's whole exports object.
+    Namespace(u32),
+    /// `import defer * as x from 'm'` — the module's deferred namespace, which evaluates it on first
+    /// use (D-420).
+    DeferredNamespace(u32),
+}
+
+/// The grammar-illegal name the module registry is bound under, so a module body and any nested
+/// function in it reach it by ordinary capture. A module init takes it as its one parameter; the
+/// driver passes the same object to every module (D-294).
+const MODULE_REGISTRY: &str = " registry";
+
+/// The property a cell keeps its value in.
+///
+/// A cell is an ordinary one-property object, so it needs no new IR operation and no new
+/// runtime call — it allocates, stores and loads exactly like an object literal. That is
+/// slower than a dedicated representation and is the right first version: correctness now,
+/// and a measurement before inventing machinery to make it faster.
+const CELL_KEY: &str = "value";
+
+/// The hidden keys the generator lowering and the runtime's `crisol_make_generator` share: the
+/// resume state, the value passed to `next`, the value `yield` produced, and the return value.
+const GEN_STATE_KEY: &str = "__genState";
+const GEN_SENT_KEY: &str = "__genSent";
+/// Set on a resume that is a *throw* rather than a value: a rejected `await` (D-249/D-292) or
+/// `generator.throw()`. The resume point raises the sent value instead of returning it, so an inner
+/// `try`/`catch` catches it (D-293). Must match `GEN_THROW` in the runtime.
+const GEN_THROW_KEY: &str = "__genThrow";
+/// Set by a generator's `return(v)` around the resume it makes: the suspended `yield` becomes a
+/// `return v`, so the body's `finally` blocks run (D-392). Must match `GEN_RETURNING` in the runtime.
+const GEN_RETURNING_KEY: &str = "__genReturning";
+const GEN_YIELDED_KEY: &str = "__genYielded";
+const GEN_RETURN_KEY: &str = "__genReturn";
+/// The caller's `this`, kept on the generator object because the body's own `this` is the object.
+const GEN_THIS_KEY: &str = "__genThis";
+/// Set on each suspension of an async generator: `true` for an `await`, `false` for a `yield`, so the
+/// async-generator driver can tell them apart (D-267).
+const GEN_AWAITING_KEY: &str = "__genAwaiting";
+/// The body's return value tells the runtime what it did: `0` yielded, `1` finished.
+const GEN_YIELD_SIGNAL: f64 = 0.0;
+const GEN_DONE_SIGNAL: f64 = 1.0;
 
 impl Lowering {
     fn new(name: &str) -> Self {
-        let function = Function::new(name);
+        // Function zero is the program itself. Stamped rather than left to the default, so
+        // every producer of a `Function` reads the same way.
+        let mut function = Function::new(name);
+        function.id = FunctionId(0);
         let entry = function.entry;
         let mut lowering = Self {
             functions: vec![function],
+            shared: std::collections::HashSet::new(),
+            function_kinds: HashMap::new(),
+            non_constructors: std::collections::HashSet::new(),
+            method_functions: std::collections::HashSet::new(),
+            strict: false,
+            derived_constructor_pending: false,
+            eval_permits: EvalPermits::default(),
+            completion: None,
+            completion_depth: 1,
+            publish_vars: false,
+            script_globals: false,
+            next_js_name: None,
+            binds_arguments: Vec::new(),
+            binds_new_target: Vec::new(),
+            pending_labels: Vec::new(),
+            using_stacks: Vec::new(),
+            spill_counter: 0,
+            private_scopes: Vec::new(),
+            private_counter: 0,
             scopes: vec![Scope {
                 function: 0,
                 current: entry,
@@ -150,28 +1412,696 @@ impl Lowering {
                 slots: HashMap::new(),
                 next_slot: 0,
                 captures: Vec::new(),
+                cells: std::collections::HashSet::new(),
+                breaks: Vec::new(),
+                handlers: Vec::new(),
+                continues: Vec::new(),
+                generator: None,
+                value_types: Vec::new(),
+                finalizers: Vec::new(),
+                labels: Vec::new(),
+                predeclared: std::collections::HashSet::new(),
+                returns_this: false,
             }],
             unsupported: Vec::new(),
+            module_index: None,
+            module_imports: HashMap::new(),
+            mapped: HashMap::new(),
+            with_scopes: Vec::new(),
+            early_errors: Vec::new(),
+            immutable: HashMap::new(),
+            tdz: HashMap::new(),
+            annexb_spans: std::collections::HashSet::new(),
+            annexb_slots: HashMap::new(),
+            dynamic_function: false,
+            hole_stores: HashMap::new(),
+            needs_hole: std::collections::HashSet::new(),
+            with_counter: 0,
+            script_importer: None,
+            async_entry: false,
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
         // global object in a script. Binding it here means a top-level arrow captures it
         // rather than inventing one.
-        lowering.declare("this");
+        let this_slot = lowering.declare("this");
+        lowering.functions[0].this_slot = Some(this_slot);
         lowering
+    }
+
+    /// [`Lowering::finish`], unless lowering found an **early error** the parser leaves to semantic
+    /// analysis (`with` in strict code) — which is a `SyntaxError` for the whole unit, exactly as a
+    /// parse error is.
+    fn finish_checked(self) -> Result<Lowered, ParseFailed> {
+        if self.early_errors.is_empty() {
+            Ok(self.finish())
+        } else {
+            Err(ParseFailed {
+                errors: self.early_errors,
+            })
+        }
     }
 
     fn finish(mut self) -> Lowered {
         if !self.scope().terminated {
             self.terminate(Terminator::Return(None));
         }
+        // Drop the hole stores no dead-zone check reads (D-409), with the constant each stored:
+        // highest index first, so the indices still to remove stay valid. A binding nothing checks
+        // then lowers exactly as it did before the dead zone existed.
+        let mut unread: Vec<(usize, BlockId, usize)> = Vec::new();
+        for (binding, (function, block, constant, store)) in &self.hole_stores {
+            if !self.needs_hole.contains(binding) {
+                unread.push((*function, *block, *store));
+                unread.push((*function, *block, *constant));
+            }
+        }
+        unread.sort_by_key(|location| std::cmp::Reverse(location.2));
+        for (function, block, index) in unread {
+            if let Some(block) = self.functions[function].get_mut(block)
+                && index < block.instructions.len()
+            {
+                block.instructions.remove(index);
+            }
+        }
         Lowered {
             functions: self.functions,
             unsupported: self.unsupported,
+            async_entry: self.async_entry,
+        }
+    }
+
+    // ============================== ES modules (D-294) ==============================
+    //
+    // A module graph compiles to one program: each module's body becomes an *init* function, and the
+    // synthetic entry (`crisol_program`, function 0) builds a shared registry object — one slot per
+    // module, holding that module's exports — then calls each init in dependency order, passing the
+    // registry. An init reads its imports from the registry and writes its exports into its own slot.
+    // Lowering every module into one `Lowering` means their `FunctionId`s are already sequential, so
+    // nothing has to renumber closures across modules.
+
+    /// `registry[index]` — module `index`'s exports object. The registry is the init's one parameter,
+    /// read by name so a nested function in the module captures it rather than needing it threaded.
+    fn module_slot(&mut self, index: u32) -> ValueId {
+        let registry_slot = self.slot(MODULE_REGISTRY);
+        let registry = self.read(registry_slot);
+        let key = self.emit(Type::Number, Op::Const(Constant::Number(f64::from(index))));
+        self.emit(
+            Type::Object(None),
+            Op::ComputedLoad {
+                object: registry,
+                key,
+            },
+        )
+    }
+
+    /// If `name` is a binding this module imported, the value it reads now — a live load from the
+    /// exporting module's exports object (D-294).
+    fn module_import_read(&mut self, name: &str) -> Option<ValueId> {
+        // A parameter or local of the same name shadows the import.
+        if self.resolves(name) {
+            return None;
+        }
+        let import = self.module_imports.get(name).cloned()?;
+        let loads = !matches!(import, ModuleImport::Namespace(_));
+        let value = match import {
+            ModuleImport::Namespace(index) => self.module_slot(index),
+            ModuleImport::DeferredNamespace(index) => self.deferred_namespace(index),
+            ModuleImport::Default(index) => {
+                let exports = self.module_slot(index);
+                self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object: exports,
+                        key: PropertyKey::new("default"),
+                    },
+                )
+            }
+            ModuleImport::Named(index, export) => {
+                let exports = self.module_slot(index);
+                self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object: exports,
+                        key: PropertyKey::new(&export),
+                    },
+                )
+            }
+        };
+        // A live namespace reads through a getter, which throws for a binding still in its dead
+        // zone (D-420).
+        if loads {
+            return Some(self.propagate(value));
+        }
+        Some(value)
+    }
+
+    /// Records one export by value in the module's hidden raw exports object (D-294, D-420) — what
+    /// `export default` with no binding of its own writes.
+    fn store_export(&mut self, name: &str, value: ValueId) {
+        let index = self.module_index.expect("only while lowering a module");
+        let exports = self.export_target(index);
+        self.emit_effect(Op::PropertyStore {
+            object: exports,
+            key: PropertyKey::new(name),
+            value,
+            strict: false,
+        });
+    }
+
+    /// Lowers one module's body into its init function and returns that function's id (D-294).
+    /// `index` is its registry slot; `specifiers` maps each module specifier it names to that module's
+    /// index. The init takes the registry as its one parameter and binds `this` to `undefined`.
+    fn lower_module(
+        &mut self,
+        name: &str,
+        program: &Program<'_>,
+        index: u32,
+        specifiers: &HashMap<String, u32>,
+        // The body awaits at top level: it lowers as an async body the init starts and whose promise
+        // the init answers (D-411).
+        tla: bool,
+        // The body reads `import.meta`: the init makes its object first.
+        meta: bool,
+    ) -> FunctionId {
+        let fidx = self.functions.len();
+        let mut function = Function::new(name);
+        function.id = FunctionId(u32::try_from(fidx).unwrap_or(u32::MAX));
+        let entry = function.entry;
+        self.functions.push(function);
+        self.scopes.push(Scope {
+            function: fidx,
+            current: entry,
+            terminated: false,
+            slots: HashMap::new(),
+            next_slot: 0,
+            captures: Vec::new(),
+            cells: std::collections::HashSet::new(),
+            breaks: Vec::new(),
+            handlers: Vec::new(),
+            continues: Vec::new(),
+            generator: None,
+            value_types: Vec::new(),
+            finalizers: Vec::new(),
+            labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
+            returns_this: false,
+        });
+        // `this` is slot 0 and `undefined` in a module — the driver calls the init with no `this`.
+        let this_slot = self.declare("this");
+        self.functions[fidx].this_slot = Some(this_slot);
+        self.binds_new_target.push(fidx);
+        // The registry is the single parameter; the driver passes the same object to every init.
+        let registry_slot = self.declare(MODULE_REGISTRY);
+        self.functions[fidx].parameters = vec![registry_slot];
+
+        let previous_index = self.module_index.replace(index);
+        let previous_imports = std::mem::take(&mut self.module_imports);
+        // Register every import first: a statement above an `import`'s own line may still read the name.
+        for statement in &program.body {
+            if let Statement::ImportDeclaration(declaration) = statement {
+                self.register_imports(declaration, specifiers);
+            }
+        }
+        let exports = collect_exports(&program.body);
+        // An export is read through a getter closed over the binding (D-420), so the binding is a
+        // cell the getter and the module share.
+        for entry in &exports {
+            if !self.module_imports.contains_key(&entry.local) {
+                self.shared.insert(entry.local.clone());
+            }
+        }
+        if meta {
+            self.make_import_meta();
+        }
+        if tla {
+            // The body is an async function's (D-411), closed over this init's registry, called with
+            // no `this`; its promise is the init's answer.
+            let (body, captures) = self.lower_async_module_body(name, program, index, &exports);
+            let closure = self.close_over(body, &captures);
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            let promise = self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: closure,
+                    this_value: undefined,
+                    args: Vec::new(),
+                },
+            );
+            let promise = self.propagate(promise);
+            self.terminate(Terminator::Return(Some(promise)));
+        } else {
+            self.instantiate_module(program, index, &exports, false);
+            self.module_statements(&program.body);
+        }
+        if !self.scope().terminated {
+            self.terminate(Terminator::Return(None));
+        }
+        self.binds_new_target.pop();
+        self.module_index = previous_index;
+        self.module_imports = previous_imports;
+        let scope = self.scopes.pop().expect("just pushed");
+        let slots: Vec<u32> = scope.captures.iter().map(|(_, slot)| *slot).collect();
+        self.functions[fidx].captures = slots;
+        FunctionId(u32::try_from(fidx).unwrap_or(u32::MAX))
+    }
+
+    /// A module body's statements — a disposal scope when the body declares a `using` (D-419), so
+    /// its resources are disposed once the body has run.
+    fn module_statements(&mut self, statements: &[Statement<'_>]) {
+        let mut lower = |this: &mut Self| {
+            for statement in statements {
+                this.module_statement(statement);
+            }
+        };
+        match using_declarations(statements) {
+            Some(is_async) => self.disposal_scope(is_async, &mut lower),
+            None => lower(self),
+        }
+    }
+
+    /// What a module does before its statements (D-420): hoist its declarations and make its
+    /// functions, register the getters its namespace reads its exports through, then evaluate its
+    /// dependencies — from here, so one that imports this module back already sees its functions and
+    /// finds its other bindings in their dead zone, as the specification's instantiation of the
+    /// whole graph before evaluation has it. An async body awaits a dependency still pending.
+    fn instantiate_module(
+        &mut self,
+        program: &Program<'_>,
+        index: u32,
+        exports: &[LocalExport],
+        awaits: bool,
+    ) {
+        self.hoist_module(&program.body);
+        self.register_live_getters(exports, index);
+        self.evaluate_dependencies(index, awaits);
+    }
+
+    /// A module body that evaluates asynchronously (D-411, D-420) — it awaits at top level, or a
+    /// dependency does — as an async function with no parameters: the generator-shaped body
+    /// instantiates the module and runs its statements, and the outer stub starts it and answers its
+    /// promise.
+    fn lower_async_module_body(
+        &mut self,
+        name: &str,
+        program: &Program<'_>,
+        index: u32,
+        exports: &[LocalExport],
+    ) -> (FunctionId, Vec<String>) {
+        let (body_id, body_captures) = self.lower_generator_body_with(
+            &format!("{name}~async"),
+            None,
+            true,
+            false,
+            false,
+            |lowering| {
+                lowering.instantiate_module(program, index, exports, true);
+                lowering.module_statements(&program.body);
+                if !lowering.scope().terminated {
+                    lowering.mark_module_done(index);
+                }
+            },
+        );
+        let fidx = self.functions.len();
+        let mut outer = Function::new(&format!("{name}~async"));
+        outer.id = FunctionId(u32::try_from(fidx).unwrap_or(u32::MAX));
+        let entry = outer.entry;
+        self.functions.push(outer);
+        self.scopes.push(Scope {
+            function: fidx,
+            current: entry,
+            terminated: false,
+            slots: HashMap::new(),
+            next_slot: 0,
+            captures: Vec::new(),
+            cells: std::collections::HashSet::new(),
+            breaks: Vec::new(),
+            handlers: Vec::new(),
+            continues: Vec::new(),
+            generator: None,
+            value_types: Vec::new(),
+            finalizers: Vec::new(),
+            labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
+            returns_this: false,
+        });
+        let this_slot = self.declare("this");
+        self.functions[fidx].this_slot = Some(this_slot);
+        let body_closure = self.close_over(body_id, &body_captures);
+        let this_value = self.read(this_slot);
+        let generator = self.emit(
+            Type::Object(None),
+            Op::MakeGenerator {
+                body: body_closure,
+                this_value,
+            },
+        );
+        let promise = self.emit(
+            Type::Object(None),
+            Op::Unary {
+                op: UnaryOp::AsyncStart,
+                operand: generator,
+            },
+        );
+        self.terminate(Terminator::Return(Some(promise)));
+        let scope = self.scopes.pop().expect("just pushed");
+        let names: Vec<String> = scope
+            .captures
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        self.functions[fidx].captures = scope.captures.iter().map(|(_, slot)| *slot).collect();
+        (FunctionId(u32::try_from(fidx).unwrap_or(u32::MAX)), names)
+    }
+
+    /// One statement of a module body: `import` is a no-op (registered already), an `export` lowers its
+    /// payload (its names are snapshot at the module's end), and everything else lowers normally.
+    fn module_statement(&mut self, statement: &Statement<'_>) {
+        match statement {
+            // Bind nothing to run now — their names are snapshot, or their namespaces copied, once the
+            // body has (D-294).
+            Statement::ImportDeclaration(_)
+            | Statement::ExportNamedDeclaration(_)
+            | Statement::ExportFromDeclaration(_)
+            | Statement::ExportAllDeclaration(_) => {}
+            Statement::ExportDeclaration(declaration) => {
+                self.module_declaration(&declaration.declaration);
+            }
+            Statement::ExportDefaultDeclaration(declaration) => {
+                self.lower_export_default(declaration);
+            }
+            other => self.statement(other),
+        }
+    }
+
+    /// Lowers the declaration an `export` wraps — `export const x = …`, `export class C …` — exactly
+    /// as the bare declaration would. `export function f` has nothing left to do here: `hoist_module`
+    /// made it with the module's other functions, before any statement (D-420).
+    fn module_declaration(&mut self, declaration: &oxc_ast::ast::Declaration<'_>) {
+        use oxc_ast::ast::Declaration as D;
+        match declaration {
+            D::VariableDeclaration(variable) => self.variable_declaration(variable),
+            D::FunctionDeclaration(_) => {}
+            D::ClassDeclaration(class) => {
+                let name = class
+                    .id
+                    .as_ref()
+                    .map_or_else(|| "anonymous".to_owned(), |id| id.name.to_string());
+                let reuse = class
+                    .id
+                    .as_ref()
+                    .and_then(|_| self.scope().slots.get(&name).copied());
+                let _ = self.class(class, &name, reuse, false);
+                self.leave_tdz(&name);
+            }
+            _ => self.note("exported declaration", 0),
+        }
+    }
+
+    /// A function declaration's closure: lowered, then closed over what it captures.
+    fn function_declaration_value(
+        &mut self,
+        name: &str,
+        function: &oxc_ast::ast::Function<'_>,
+    ) -> ValueId {
+        let (id, captures) = if function.generator || function.r#async {
+            self.lower_generator(
+                name,
+                &function.params,
+                function.body.as_deref(),
+                None,
+                function.r#async,
+                function.r#async && function.generator,
+                true,
+            )
+        } else {
+            self.lower_function(
+                name,
+                &function.params,
+                function.body.as_deref(),
+                None,
+                true,
+                &[],
+            )
+        };
+        self.close_over(id, &captures)
+    }
+
+    /// `hoist` for a module body (D-420): the bindings an `export`ed declaration makes are hoisted like
+    /// the bare declaration's — `var` to `undefined`, `let`/`const`/`class` into their dead zone — and
+    /// every exported function, `export default function` included, is made before any statement
+    /// runs, as the specification's module environment instantiates them. A forward reference in the
+    /// module, or a module importing this one in a cycle, sees them.
+    fn hoist_module(&mut self, body: &[Statement<'_>]) {
+        use oxc_ast::ast::Declaration as D;
+        use oxc_ast::ast::ExportDefaultDeclarationKind as K;
+        let mut functions: Vec<(String, &oxc_ast::ast::Function<'_>, bool)> = Vec::new();
+        for statement in body {
+            match statement {
+                Statement::ExportDeclaration(export) => match &export.declaration {
+                    D::VariableDeclaration(variable) => {
+                        let mut names = Vec::new();
+                        for declarator in &variable.declarations {
+                            pattern_names(&declarator.id, &mut names);
+                        }
+                        for name in names {
+                            self.hoist_exported_binding(&name, variable.kind);
+                        }
+                    }
+                    D::ClassDeclaration(class) => {
+                        if let Some(id) = &class.id {
+                            let name = id.name.to_string();
+                            let slot = self.declare(&name);
+                            if self.shared.contains(&name) {
+                                self.make_cell(slot);
+                            }
+                            self.enter_tdz(&name);
+                        }
+                    }
+                    D::FunctionDeclaration(function) => {
+                        if let Some(id) = &function.id {
+                            functions.push((id.name.to_string(), function, false));
+                        }
+                    }
+                    _ => {}
+                },
+                Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                    K::FunctionDeclaration(function) => {
+                        let name = function
+                            .id
+                            .as_ref()
+                            .map_or_else(|| "default".to_owned(), |id| id.name.to_string());
+                        functions.push((name, function, true));
+                    }
+                    K::ClassDeclaration(class) => {
+                        if let Some(id) = &class.id {
+                            let name = id.name.to_string();
+                            let slot = self.declare(&name);
+                            if self.shared.contains(&name) {
+                                self.make_cell(slot);
+                            }
+                            self.enter_tdz(&name);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        // Every name first, then every body, as `hoist` does.
+        for (name, function, _) in &functions {
+            if function.id.is_some() {
+                let slot = self.declare(name);
+                if self.shared.contains(name) {
+                    self.make_cell(slot);
+                }
+            }
+        }
+        self.hoist(body);
+        for (name, function, default) in functions {
+            let closure = self.function_declaration_value(&name, function);
+            if function.id.is_some() {
+                let slot = self.declare(&name);
+                self.write(slot, closure);
+            }
+            // A named one is read through its binding's getter (`collect_exports`).
+            if default && function.id.is_none() {
+                self.store_export("default", closure);
+            }
+        }
+    }
+
+    /// One binding of an `export var/let/const`, hoisted as `hoist` hoists the bare declaration's.
+    fn hoist_exported_binding(&mut self, name: &str, kind: oxc_ast::ast::VariableDeclarationKind) {
+        let slot = self.declare(name);
+        let shared = self.shared.contains(name);
+        if kind.is_var() {
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            self.write(slot, undefined);
+            if shared {
+                self.make_cell(slot);
+            }
+            return;
+        }
+        if shared {
+            self.make_cell(slot);
+            self.scope_mut().predeclared.insert(slot);
+        }
+        if kind == oxc_ast::ast::VariableDeclarationKind::Const {
+            self.mark_immutable(name, Immutable::Const);
+        }
+        self.enter_tdz(name);
+    }
+
+    /// `export default <expr | function | class>` — evaluate it and store it as the `default` export.
+    fn lower_export_default(&mut self, declaration: &oxc_ast::ast::ExportDefaultDeclaration<'_>) {
+        use oxc_ast::ast::ExportDefaultDeclarationKind as K;
+        let value = match &declaration.declaration {
+            // Made, bound and exported by `hoist_module` before any statement (D-420).
+            K::FunctionDeclaration(_) => return,
+            // `export default class C` binds `C` in the module, hoisted into its dead zone by
+            // `hoist_module` (D-420); an anonymous one is named `default`.
+            K::ClassDeclaration(class) => match &class.id {
+                Some(id) => {
+                    let name = id.name.to_string();
+                    let reuse = self.scope().slots.get(&name).copied();
+                    let value = self.class(class, &name, reuse, false);
+                    self.leave_tdz(&name);
+                    value
+                }
+                None => self.class(class, "default", None, true),
+            },
+            // `export default <anonymous function or class>` is named `default` (D-411).
+            other => match other.as_expression() {
+                Some(expression) => self.named_value(expression, "default"),
+                None => self.placeholder(),
+            },
+        };
+        self.store_export("default", value);
+    }
+
+    /// Records every binding an `import` introduces, so a later read of the name loads from the
+    /// exporting module's registry slot (D-294). A bare `import 'm'` for its side effects binds nothing.
+    fn register_imports(
+        &mut self,
+        declaration: &oxc_ast::ast::ImportDeclaration<'_>,
+        specifiers: &HashMap<String, u32>,
+    ) {
+        use oxc_ast::ast::ImportDeclarationSpecifier as S;
+        let key = dynamic::request_key(
+            &declaration.source.value,
+            dynamic::with_type(declaration.with_clause.as_deref()),
+        );
+        let Some(&from) = specifiers.get(&key) else {
+            return;
+        };
+        let Some(specs) = &declaration.specifiers else {
+            return;
+        };
+        for spec in specs {
+            match spec {
+                S::ImportSpecifier(specifier) => {
+                    self.module_imports.insert(
+                        specifier.local.name.to_string(),
+                        ModuleImport::Named(from, module_export_name(&specifier.imported)),
+                    );
+                }
+                S::ImportDefaultSpecifier(specifier) => {
+                    self.module_imports.insert(
+                        specifier.local.name.to_string(),
+                        ModuleImport::Default(from),
+                    );
+                }
+                S::ImportNamespaceSpecifier(specifier) => {
+                    self.module_imports.insert(
+                        specifier.local.name.to_string(),
+                        if declaration.phase == Some(oxc_ast::ast::ImportPhase::Defer) {
+                            ModuleImport::DeferredNamespace(from)
+                        } else {
+                            ModuleImport::Namespace(from)
+                        },
+                    );
+                }
+            }
         }
     }
 
     fn scope(&self) -> &Scope {
         self.scopes.last().expect("a scope is always open")
+    }
+
+    /// Lowers a function expression under the debug name `name` and closes over it.
+    fn anonymous_function_expression(
+        &mut self,
+        function: &oxc_ast::ast::Function<'_>,
+        name: &str,
+    ) -> ValueId {
+        let (id, names) = if function.generator || function.r#async {
+            self.lower_generator(
+                name,
+                &function.params,
+                function.body.as_deref(),
+                None,
+                function.r#async,
+                function.r#async && function.generator,
+                true,
+            )
+        } else {
+            self.lower_function(
+                name,
+                &function.params,
+                function.body.as_deref(),
+                None,
+                true,
+                &[],
+            )
+        };
+        // An object literal's method or accessor has no `[[Construct]]` (D-428).
+        if self.method_functions.contains(&function.span.start) {
+            self.non_constructors.insert(id.0);
+        }
+        self.close_over(id, &names)
+    }
+
+    /// `NamedEvaluation` (D-407): `expression`'s value, and when it is an anonymous function
+    /// definition — a function, generator, async function or arrow with no name of its own, or an
+    /// anonymous class, parenthesized or not — the definition takes `name` as its `.name`. Anything
+    /// else is lowered as it always is.
+    fn named_value(&mut self, expression: &Expression<'_>, name: &str) -> ValueId {
+        match expression.without_parentheses() {
+            Expression::FunctionExpression(function) if function.id.is_none() => {
+                self.next_js_name = Some(name.to_owned());
+                let value = self.value_expression(expression);
+                self.next_js_name = None;
+                value
+            }
+            Expression::ArrowFunctionExpression(_) => {
+                self.next_js_name = Some(name.to_owned());
+                let value = self.value_expression(expression);
+                self.next_js_name = None;
+                value
+            }
+            Expression::ClassExpression(class) if class.id.is_none() => {
+                self.class(class, name, None, true)
+            }
+            _ => self.value_expression(expression),
+        }
+    }
+
+    /// The JS-visible name for a function lowered under `name` — [`js_name_of`], unless a name was
+    /// set aside for it (`next_js_name`).
+    fn js_name(&mut self, name: &str) -> String {
+        self.next_js_name.take().unwrap_or_else(|| js_name_of(name))
+    }
+
+    /// The type the IR gave a value, or `Unknown` if it was produced somewhere that did not record
+    /// one (a block parameter, say). `Unknown` is the safe answer — it only ever causes *more*
+    /// rooting, never less.
+    fn type_of(&self, id: ValueId) -> Type {
+        self.scope()
+            .value_types
+            .get(id.index() as usize)
+            .copied()
+            .unwrap_or(Type::Unknown)
     }
 
     fn scope_mut(&mut self) -> &mut Scope {
@@ -184,8 +2114,2937 @@ impl Lowering {
     }
 
     fn program(&mut self, program: &Program<'_>) {
+        if self.completion.is_some() {
+            // Declared before anything is hoisted, so it is the program's own slot whatever the
+            // source names; the leading space keeps it out of every name the source can spell.
+            let slot = self.declare(" completion");
+            // A directive is an expression statement, so the last one is the completion until a
+            // statement replaces it — `eval('"use strict"; ')` is `"use strict"`.
+            let initial = match program.directives.last() {
+                Some(directive) => self.emit(
+                    Type::String,
+                    Op::Const(string_constant(
+                        &directive.expression.value,
+                        directive.expression.lone_surrogates,
+                    )),
+                ),
+                None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+            };
+            self.write(slot, initial);
+            self.completion = Some(slot);
+        }
+        // **A script's top-level `var` and function declarations are global bindings** (D-406).
+        // Each stays a cell, so the script's own reads and writes are cell accesses, and the global
+        // object gets an accessor over that same cell — `this.x++` and `x` then see one variable.
+        let mut global_vars = Vec::new();
+        let mut global_functions = Vec::new();
+        if self.script_globals {
+            collect_var_names(&program.body, &mut global_vars);
+            for statement in &program.body {
+                if let Statement::FunctionDeclaration(declaration) = statement
+                    && let Some(id) = &declaration.id
+                {
+                    global_functions.push(id.name.to_string());
+                }
+            }
+            if !self.strict {
+                for (name, _) in annexb_functions(&program.body, &std::collections::HashSet::new())
+                {
+                    if !global_vars.contains(&name) {
+                        global_vars.push(name);
+                    }
+                }
+            }
+            global_vars.retain(|name| !global_functions.contains(name));
+            for name in global_vars.iter().chain(&global_functions) {
+                self.shared.insert(name.clone());
+            }
+        }
+        self.hoist_annexb(&program.body, &std::collections::HashSet::new());
+        self.hoist(&program.body);
+        for (names, function) in [(&global_functions, true), (&global_vars, false)] {
+            let mut bound = std::collections::HashSet::new();
+            for name in names {
+                if !bound.insert(name.clone()) {
+                    continue;
+                }
+                let slot = self.slot(name);
+                let cell = self.emit(Type::Object(None), Op::Load { slot });
+                self.emit_effect(Op::BindGlobal {
+                    name: PropertyKey::new(name),
+                    cell,
+                    function,
+                });
+            }
+        }
+        // **A sloppy `eval`'s `var`s are global bindings** (D-381). They stay slots while the code
+        // runs, so every read inside it is a plain load; each starts from the global's current value
+        // (a re-declared `var` keeps it), and is published back when the code completes.
+        let mut published = Vec::new();
+        if self.publish_vars {
+            collect_var_names(&program.body, &mut published);
+            for name in &published {
+                let current = self.emit(
+                    Type::Unknown,
+                    Op::GlobalLoadOptional {
+                        name: PropertyKey::new(name),
+                    },
+                );
+                let current = self.propagate(current);
+                let slot = self.slot(name);
+                self.write(slot, current);
+            }
+        }
+        // **A script's top-level function declarations are properties of the global object**
+        // (`CreateGlobalFunctionBinding`, D-380): `globalThis.f` and `hasOwnProperty.call(globalThis,
+        // "f")` see them — test262's `asyncTest` checks for `$DONE` exactly that way. The binding itself
+        // stays a slot (reads are not routed through the global object), so a later reassignment of
+        // the name is not mirrored; a function declaration is rarely reassigned.
+        let declared: Vec<String> = program
+            .body
+            .iter()
+            .filter_map(|statement| match statement {
+                Statement::FunctionDeclaration(declaration) => {
+                    declaration.id.as_ref().map(|id| id.name.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        // Run-time code publishes its functions only when it is a sloppy `eval`; a strict one keeps
+        // them in its own variable environment (D-381).
+        if !declared.is_empty()
+            && !self.script_globals
+            && (self.completion.is_none() || self.publish_vars)
+        {
+            let global = self.emit(
+                Type::Unknown,
+                Op::GlobalLoad {
+                    name: PropertyKey::new("globalThis"),
+                },
+            );
+            let global = self.propagate(global);
+            for name in declared {
+                let slot = self.slot(&name);
+                let value = self.read(slot);
+                self.emit_effect(Op::PropertyDefine {
+                    object: global,
+                    key: PropertyKey::new(&name),
+                    value,
+                });
+            }
+        }
         for statement in &program.body {
             self.statement(statement);
+        }
+        if self.scope().terminated {
+            return;
+        }
+        if !published.is_empty() {
+            let global = self.emit(
+                Type::Unknown,
+                Op::GlobalLoad {
+                    name: PropertyKey::new("globalThis"),
+                },
+            );
+            let global = self.propagate(global);
+            for name in &published {
+                let slot = self.slot(name);
+                let value = self.read(slot);
+                let stored = self.emit(
+                    Type::Unknown,
+                    Op::PropertyStore {
+                        object: global,
+                        key: PropertyKey::new(name),
+                        value,
+                        strict: false,
+                    },
+                );
+                self.propagate(stored);
+            }
+        }
+        if let Some(slot) = self.completion {
+            let value = self.read(slot);
+            self.terminate(Terminator::Return(Some(value)));
+        }
+    }
+
+    /// `delete o.x` and `delete o[k]`.
+    ///
+    /// **`delete` on anything that is not a property access is `true`** and does nothing —
+    /// `delete 1` and `delete someVariable` are not errors outside strict mode, and answering
+    /// `false` for them would be as wrong as refusing to compile.
+    fn delete(&mut self, unary: &UnaryExpression<'_>) -> ValueId {
+        let (object, key) = match &unary.argument {
+            Expression::StaticMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                // The static name becomes a string constant, so one IR operation covers both
+                // spellings of the same question.
+                let key = self.emit(
+                    Type::String,
+                    Op::Const(Constant::String(member.property.name.to_string())),
+                );
+                (object, key)
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let key = self.expression(&member.expression);
+                (object, key)
+            }
+            // `delete x` inside a `with` body deletes the object's property when the object has
+            // the name (D-405).
+            Expression::Identifier(identifier) if !self.with_scopes.is_empty() => {
+                let name = identifier.name.as_str();
+                let Some(target) = self.with_reference(name) else {
+                    self.identifier_value(name);
+                    return self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+                };
+                return self.with_split(
+                    target,
+                    |me, object| {
+                        let key =
+                            me.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+                        let removed = me.emit(
+                            Type::Bool,
+                            Op::Delete {
+                                object,
+                                key,
+                                strict: me.strict,
+                            },
+                        );
+                        me.propagate(removed)
+                    },
+                    |me| {
+                        me.identifier_value(name);
+                        me.emit(Type::Bool, Op::Const(Constant::Bool(true)))
+                    },
+                );
+            }
+            other => {
+                self.expression(other);
+                return self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+            }
+        };
+        let removed = self.emit(
+            Type::Bool,
+            Op::Delete {
+                object,
+                key,
+                strict: self.strict,
+            },
+        );
+        self.propagate(removed)
+    }
+
+    /// `i++`, `++i`, `i--`, `--i`.
+    ///
+    /// **Postfix yields the value from *before* the update and prefix the value after**, which
+    /// is the entire difference between them and is invisible in a statement like `i++;`. The
+    /// distinction only shows where the result is used — `a[i++]` indexes with the old `i` —
+    /// so a lowering that got it backwards would pass every loop test.
+    ///
+    /// The operand goes through `+`, not a numeric add: `i` may not be a number, and `ToNumber`
+    /// is what the specification applies. That is the same helper `i + 1` uses, so the two
+    /// spellings cannot disagree.
+    fn update(&mut self, update: &oxc_ast::ast::UpdateExpression<'_>, discarded: bool) -> ValueId {
+        use oxc_ast::ast::SimpleAssignmentTarget as Target;
+        let increment = matches!(update.operator, oxc_ast::ast::UpdateOperator::Increment);
+        // A postfix update whose value nobody reads steps exactly as a prefix one does.
+        let prefix = update.prefix || discarded;
+        // **`ToNumeric`, then one step of the matching kind** (D-427): a BigInt counter stays a
+        // BigInt, and `x++` answers the *converted* old value (`"5"++` answers `5`). The prefix
+        // form is one operation — a single add on a known number, one runtime call otherwise —
+        // and the postfix one converts first so it can answer the old value. Both can throw (an
+        // object's `valueOf`, a symbol), so the first operation is checked. Answers
+        // `(answer, new value)`.
+        let step = |me: &mut Self, before: ValueId| -> (ValueId, ValueId) {
+            let op = if increment {
+                UnaryOp::Increment
+            } else {
+                UnaryOp::Decrement
+            };
+            if prefix {
+                let after = me.emit(
+                    Type::Unknown,
+                    Op::Unary {
+                        op,
+                        operand: before,
+                    },
+                );
+                let after = me.propagate(after);
+                return (after, after);
+            }
+            let old = me.emit(
+                Type::Unknown,
+                Op::Unary {
+                    op: UnaryOp::ToNumeric,
+                    operand: before,
+                },
+            );
+            let old = me.propagate(old);
+            let after = me.emit(Type::Unknown, Op::Unary { op, operand: old });
+            (old, after)
+        };
+        // `++x` answers the new value, `x++` the old. A member target evaluates its object (and a
+        // computed key) once, so `a[i()]++` calls `i` a single time, and its load and store are
+        // propagated like any member access that can raise (D-275).
+        match &update.argument {
+            Target::AssignmentTargetIdentifier(identifier) => {
+                let name = identifier.name.as_str();
+                // Inside a `with` body: resolved once, read and written through it (D-405).
+                if let Some(target) = self.with_reference(name) {
+                    let before = self.name_get(name, Some(target));
+                    let (answer, after) = step(self, before);
+                    self.name_put(name, Some(target), after);
+                    return answer;
+                }
+                // Strict code with no binding for the name reads and writes the global, so a
+                // missing one is a `ReferenceError` (D-385).
+                if self.strict_unresolved(name) {
+                    let before = self.global_read(name);
+                    let (answer, after) = step(self, before);
+                    self.global_store(name, after);
+                    return answer;
+                }
+                let slot = self.slot(name);
+                let before = self.read(slot);
+                let (answer, after) = step(self, before);
+                if !self.assignment_refused(name) {
+                    self.write(slot, after);
+                }
+                answer
+            }
+            Target::StaticMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let key = PropertyKey::new(member.property.name.as_str());
+                let before = self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object,
+                        key: key.clone(),
+                    },
+                );
+                let before = self.propagate(before);
+                let (answer, after) = step(self, before);
+                let stored = self.emit(
+                    Type::Unknown,
+                    Op::PropertyStore {
+                        object,
+                        key,
+                        value: after,
+                        strict: self.strict,
+                    },
+                );
+                self.propagate(stored);
+                answer
+            }
+            Target::ComputedMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let key = self.expression(&member.expression);
+                let before = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
+                let before = self.propagate(before);
+                let (answer, after) = step(self, before);
+                let stored = self.emit(
+                    Type::Unknown,
+                    Op::ComputedStore {
+                        object,
+                        key,
+                        value: after,
+                        strict: self.strict,
+                    },
+                );
+                self.propagate(stored);
+                answer
+            }
+            // `this.#x++` — `PrivateGet`, step, `PrivateSet` (D-275, D-417).
+            Target::PrivateFieldExpression(member) => {
+                let object = self.expression(&member.object);
+                let before = self.private_get(object, &member.field);
+                let (answer, after) = step(self, before);
+                self.private_set(object, &member.field, after);
+                answer
+            }
+            _ => {
+                self.note(
+                    "update of something other than a variable or member",
+                    update.span.start,
+                );
+                self.placeholder()
+            }
+        }
+    }
+
+    /// `let`/`const`/`var`, which a `for` initialiser also uses.
+    fn variable_declaration(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'_>) {
+        self.variable_declaration_body(declaration);
+        if !declaration.kind.is_var() {
+            let mut names = Vec::new();
+            for declarator in &declaration.declarations {
+                collect_binding_names(&declarator.id, &mut names);
+            }
+            for name in &names {
+                self.leave_tdz(name);
+            }
+        }
+        // A `const` is immutable from here on (D-408); `hoist` marked it already for code lowered
+        // ahead of the statement.
+        if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const
+            || declaration.kind.is_using()
+        {
+            let mut names = Vec::new();
+            for declarator in &declaration.declarations {
+                collect_binding_names(&declarator.id, &mut names);
+            }
+            for name in names {
+                self.mark_immutable(&name, Immutable::Const);
+            }
+        }
+    }
+
+    /// [`Lowering::variable_declaration`]'s bindings.
+    fn variable_declaration_body(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'_>) {
+        let hoisted = declaration.kind.is_var();
+        for declarator in &declaration.declarations {
+            // **A `var` with no initialiser does nothing here.** The hoist already set it to
+            // `undefined`; assigning again would clobber a value an earlier statement gave it,
+            // which is what `var x;` after `x = 1` must not do. Only a plain identifier can be
+            // written without an initialiser — a destructuring declaration's grammar requires
+            // one — so this stays on the identifier fast path.
+            if let oxc_ast::ast::BindingPattern::BindingIdentifier(identifier) = &declarator.id {
+                if hoisted && declarator.init.is_none() {
+                    continue;
+                }
+                // Inside a `with` body a `var`'s name is resolved before its initialiser runs, and
+                // the object has it first (D-405).
+                let target = if hoisted {
+                    self.with_reference(identifier.name.as_str())
+                } else {
+                    None
+                };
+                // `var f = function () {}` / `const C = class {}` — an anonymous function, arrow or
+                // class takes the declared name as its `.name`, NamedEvaluation (D-298, D-407).
+                let value = match &declarator.init {
+                    Some(init) => self.named_value(init, identifier.name.as_str()),
+                    None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                };
+                // `using`'s `AddDisposableResource` comes before the binding is initialized (D-419).
+                if declaration.kind.is_using() {
+                    self.add_disposable(declaration.kind.is_await(), value);
+                }
+                if hoisted {
+                    // The binding already exists, from the hoist. `slot` finds it; `declare`
+                    // would make a second one and leave every reader of the first looking at
+                    // `undefined`.
+                    self.write_var(identifier.name.as_str(), target, value);
+                } else {
+                    // `declare`, not `slot`: a `let` shadows an outer binding rather than
+                    // capturing it.
+                    let slot = self.declare(identifier.name.as_str());
+                    self.bind(identifier.name.as_str(), slot, value);
+                }
+                continue;
+            }
+            // The initialiser is evaluated first, so it may suspend: `const { a } = await p` (D-420).
+            let value = match &declarator.init {
+                Some(init) => self.value_expression(init),
+                None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+            };
+            self.bind_pattern(&declarator.id, value, hoisted, declarator.span.start);
+        }
+    }
+
+    /// Binds `value` to a destructuring `pattern`, declaring (or, for a hoisted `var`, writing)
+    /// each name it names. Recursive, because a pattern nests: `{a: [b, c]}` reads `a` and then
+    /// destructures the array it holds. `span` is only for the notes the unsupported parts emit.
+    ///
+    /// **Array elements are read through the iterator protocol, one step each**, and an iterator
+    /// left unfinished is closed ([`Lowering::destructure_iterable`], D-393). Object properties are
+    /// read by name (or through the computed path), left to right.
+    fn bind_pattern(
+        &mut self,
+        pattern: &oxc_ast::ast::BindingPattern<'_>,
+        value: ValueId,
+        hoisted: bool,
+        span: u32,
+    ) {
+        match pattern {
+            oxc_ast::ast::BindingPattern::BindingIdentifier(identifier) => {
+                if hoisted {
+                    let target = self.with_reference(identifier.name.as_str());
+                    self.write_var(identifier.name.as_str(), target, value);
+                } else {
+                    let slot = self.declare(identifier.name.as_str());
+                    self.bind(identifier.name.as_str(), slot, value);
+                }
+            }
+            // `left = default`: the default is taken only when the value is `undefined`, and its
+            // expression runs only then, because it may have effects.
+            oxc_ast::ast::BindingPattern::AssignmentPattern(assignment) => {
+                let name = assignment
+                    .left
+                    .get_binding_identifier()
+                    .map(|id| id.name.as_str());
+                // A binding default may `await`/`yield` (`var { x = await y } = o`): nothing of the
+                // pattern's is live across it but what the enclosing arms parked in slots.
+                let resolved =
+                    self.default_if_undefined_suspending(value, &assignment.right, name, true);
+                self.bind_pattern(&assignment.left, resolved, hoisted, span);
+            }
+            oxc_ast::ast::BindingPattern::ObjectPattern(object) => {
+                // `RequireObjectCoercible`: a named property's read throws on `null`/`undefined`
+                // by itself, but `{}` and `{ ...rest }` read none (D-423).
+                if object.properties.is_empty() {
+                    self.require_coercible(value);
+                }
+                // **A default that suspends** loses every compiler temporary across the suspension,
+                // the source object among them — so it is parked in a slot and read back for each
+                // property (and the rest copy) after.
+                let parked = (self.scope().generator.is_some()
+                    && self.pattern_may_suspend(pattern))
+                .then(|| self.spill(value));
+                let source = |me: &mut Self| parked.map_or(value, |slot| me.reload(slot));
+                for property in &object.properties {
+                    let object_value = source(self);
+                    let read =
+                        self.read_binding_key(object_value, &property.key, property.computed, span);
+                    self.bind_pattern(&property.value, read, hoisted, span);
+                }
+                let value = source(self);
+                if let Some(rest) = &object.rest {
+                    // A rest element binds a fresh object holding every own enumerable property not
+                    // already named — a copy of the source (`{ ...value }`) with the named keys
+                    // deleted (D-260).
+                    let shape = crisol_value::Shapes::new().root();
+                    let remainder = self.emit(Type::Object(None), Op::CreateObject { shape });
+                    let extended = self.emit(
+                        Type::Undefined,
+                        Op::ObjectExtend {
+                            object: remainder,
+                            source: value,
+                        },
+                    );
+                    self.propagate(extended);
+                    for property in &object.properties {
+                        if let Some(key) =
+                            self.binding_key_value(&property.key, property.computed, span)
+                        {
+                            self.emit_effect(Op::Delete {
+                                object: remainder,
+                                key,
+                                strict: false,
+                            });
+                        }
+                    }
+                    self.bind_pattern(&rest.argument, remainder, hoisted, span);
+                }
+            }
+            oxc_ast::ast::BindingPattern::ArrayPattern(array) => {
+                let elements: Vec<ArrayElement<'_, '_>> = array
+                    .elements
+                    .iter()
+                    .map(|element| {
+                        element
+                            .as_ref()
+                            .map_or(ArrayElement::Hole, ArrayElement::Binding)
+                    })
+                    .collect();
+                let rest = array
+                    .rest
+                    .as_ref()
+                    .map(|rest| ArrayRest::Binding(&rest.argument));
+                self.destructure_iterable(value, &elements, rest, hoisted, span);
+            }
+        }
+    }
+
+    /// Array destructuring through the iterator protocol, **one step per element** (D-393): `[a] =
+    /// endless()` takes one value and stops, an elision still steps, a rest element gathers what is
+    /// left, and an iterator not run to the end is closed — with its error reported after a normal
+    /// finish, and suppressed when a default or a nested pattern threw. A `next` that throws, or an
+    /// iterator that finished, is not closed. An array is walked by index, as `for-of` walks it
+    /// (`Op::IterateOpen`, D-392).
+    fn destructure_iterable(
+        &mut self,
+        value: ValueId,
+        elements: &[ArrayElement<'_, '_>],
+        rest: Option<ArrayRest<'_, '_>>,
+        hoisted: bool,
+        span: u32,
+    ) {
+        let opened = self.emit(Type::Unknown, Op::IterateOpen { object: value });
+        let opened = self.propagate(opened);
+        let record = self.temporary();
+        self.write(record, opened);
+        // `[[Done]]`: set before each step, cleared when the step produced a value — so a throwing
+        // `next` and an exhausted iterator both leave it set, and neither is closed.
+        let done = self.temporary();
+        let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.write(done, no);
+        let land = self.new_block();
+        self.scope_mut().handlers.push(land);
+
+        for (index, element) in elements.iter().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "a destructuring arity")]
+            let position = index as f64;
+            let position = self.emit(Type::Number, Op::Const(Constant::Number(position)));
+            let read = self.destructure_step(record, done, position);
+            match element {
+                ArrayElement::Hole => {}
+                ArrayElement::Binding(pattern) => self.bind_pattern(pattern, read, hoisted, span),
+                ArrayElement::Assign(target) => self.assign_maybe_default(target, read, span),
+            }
+        }
+        if let Some(rest) = rest {
+            let gathered = self.emit(
+                Type::Object(None),
+                Op::CreateArray {
+                    elements: Vec::new(),
+                },
+            );
+            let gathered_slot = self.temporary();
+            self.write(gathered_slot, gathered);
+            let count = self.temporary();
+            let zero = self.emit(Type::Number, Op::Const(Constant::Number(0.0)));
+            self.write(count, zero);
+            let header = self.new_block();
+            let step = self.new_block();
+            let more = self.new_block();
+            let exit = self.new_block();
+            self.terminate(Terminator::Jump {
+                target: header,
+                args: Vec::new(),
+            });
+            self.switch_to(header);
+            let finished = self.read(done);
+            self.terminate(Terminator::Branch {
+                condition: finished,
+                then_block: exit,
+                then_args: Vec::new(),
+                else_block: step,
+                else_args: Vec::new(),
+            });
+            self.switch_to(step);
+            let yes = self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+            self.write(done, yes);
+            let held = self.read(record);
+            #[expect(clippy::cast_precision_loss, reason = "a destructuring arity")]
+            let base = self.emit(
+                Type::Number,
+                Op::Const(Constant::Number(elements.len() as f64)),
+            );
+            let at = self.read(count);
+            let index = self.emit(
+                Type::Unknown,
+                Op::Binary {
+                    op: BinaryOp::Add,
+                    left: base,
+                    right: at,
+                },
+            );
+            let next = self.emit(
+                Type::Unknown,
+                Op::IterateStep {
+                    record: held,
+                    index,
+                },
+            );
+            let next = self.propagate(next);
+            let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+            let ended = self.emit(
+                Type::Bool,
+                Op::Compare {
+                    op: CompareOp::StrictEqual,
+                    left: next,
+                    right: hole,
+                },
+            );
+            self.terminate(Terminator::Branch {
+                condition: ended,
+                then_block: exit,
+                then_args: Vec::new(),
+                else_block: more,
+                else_args: Vec::new(),
+            });
+            self.switch_to(more);
+            let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+            self.write(done, no);
+            let into = self.read(gathered_slot);
+            let at = self.read(count);
+            self.emit_effect(Op::ComputedStore {
+                object: into,
+                key: at,
+                value: next,
+                strict: false,
+            });
+            let one = self.emit(Type::Number, Op::Const(Constant::Number(1.0)));
+            let at = self.read(count);
+            let advanced = self.emit(
+                Type::Unknown,
+                Op::Binary {
+                    op: BinaryOp::Add,
+                    left: at,
+                    right: one,
+                },
+            );
+            self.write(count, advanced);
+            self.terminate(Terminator::Jump {
+                target: header,
+                args: Vec::new(),
+            });
+            self.switch_to(exit);
+            let gathered = self.read(gathered_slot);
+            match rest {
+                ArrayRest::Binding(pattern) => self.bind_pattern(pattern, gathered, hoisted, span),
+                ArrayRest::Assign(target) => self.assign_to(target, gathered, span),
+            }
+        }
+        self.scope_mut().handlers.pop();
+
+        // Finished normally: close an iterator that still has values, reporting its error.
+        let after = self.new_block();
+        if !self.scope().terminated {
+            let close = self.new_block();
+            let finished = self.read(done);
+            self.terminate(Terminator::Branch {
+                condition: finished,
+                then_block: after,
+                then_args: Vec::new(),
+                else_block: close,
+                else_args: Vec::new(),
+            });
+            self.switch_to(close);
+            let held = self.read(record);
+            let closed = self.emit(
+                Type::Unknown,
+                Op::IterateClose {
+                    record: held,
+                    suppress: false,
+                },
+            );
+            self.propagate(closed);
+            if !self.scope().terminated {
+                self.terminate(Terminator::Jump {
+                    target: after,
+                    args: Vec::new(),
+                });
+            }
+        }
+
+        // A throw while binding: close (suppressed) unless the iterator is done, then rethrow.
+        self.switch_to(land);
+        let caught = self.emit(Type::Unknown, Op::CaughtValue);
+        let caught_slot = self.temporary();
+        self.write(caught_slot, caught);
+        let close = self.new_block();
+        let rethrow = self.new_block();
+        let finished = self.read(done);
+        self.terminate(Terminator::Branch {
+            condition: finished,
+            then_block: rethrow,
+            then_args: Vec::new(),
+            else_block: close,
+            else_args: Vec::new(),
+        });
+        self.switch_to(close);
+        let held = self.read(record);
+        self.emit(
+            Type::Unknown,
+            Op::IterateClose {
+                record: held,
+                suppress: true,
+            },
+        );
+        self.terminate(Terminator::Jump {
+            target: rethrow,
+            args: Vec::new(),
+        });
+        self.switch_to(rethrow);
+        let thrown = self.read(caught_slot);
+        let signal = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::Throw,
+                operand: thrown,
+            },
+        );
+        self.propagate(signal);
+        if !self.scope().terminated {
+            self.terminate(Terminator::Return(Some(signal)));
+        }
+        self.switch_to(after);
+    }
+
+    /// One destructuring step: the next value, or `undefined` once the iterator is done (and every
+    /// step after it), keeping `done` as [`Lowering::destructure_iterable`] describes.
+    fn destructure_step(&mut self, record: u32, done: u32, position: ValueId) -> ValueId {
+        let result = self.temporary();
+        let finished = self.read(done);
+        let step = self.new_block();
+        let got = self.new_block();
+        let missing = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: finished,
+            then_block: missing,
+            then_args: Vec::new(),
+            else_block: step,
+            else_args: Vec::new(),
+        });
+        self.switch_to(step);
+        let yes = self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+        self.write(done, yes);
+        let held = self.read(record);
+        let next = self.emit(
+            Type::Unknown,
+            Op::IterateStep {
+                record: held,
+                index: position,
+            },
+        );
+        let next = self.propagate(next);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        let ended = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: next,
+                right: hole,
+            },
+        );
+        self.terminate(Terminator::Branch {
+            condition: ended,
+            then_block: missing,
+            then_args: Vec::new(),
+            else_block: got,
+            else_args: Vec::new(),
+        });
+        self.switch_to(got);
+        let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.write(done, no);
+        self.write(result, next);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(missing);
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.write(result, undefined);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(result)
+    }
+
+    /// Every identifier a binding pattern introduces, left to right. A generator's outer stub and
+    /// its body both walk the parameters this way, so they agree on which names to stash on and
+    /// read back from the generator object (D-259).
+    fn collect_binding_names(
+        &self,
+        pattern: &oxc_ast::ast::BindingPattern<'_>,
+        out: &mut Vec<String>,
+    ) {
+        match pattern {
+            oxc_ast::ast::BindingPattern::BindingIdentifier(identifier) => {
+                out.push(identifier.name.to_string());
+            }
+            oxc_ast::ast::BindingPattern::AssignmentPattern(assignment) => {
+                self.collect_binding_names(&assignment.left, out);
+            }
+            oxc_ast::ast::BindingPattern::ObjectPattern(object) => {
+                for property in &object.properties {
+                    self.collect_binding_names(&property.value, out);
+                }
+                if let Some(rest) = &object.rest {
+                    self.collect_binding_names(&rest.argument, out);
+                }
+            }
+            oxc_ast::ast::BindingPattern::ArrayPattern(array) => {
+                for element in array.elements.iter().flatten() {
+                    self.collect_binding_names(element, out);
+                }
+                if let Some(rest) = &array.rest {
+                    self.collect_binding_names(&rest.argument, out);
+                }
+            }
+        }
+    }
+
+    /// Reads the property a binding pattern's key names — `{a}` and `{a: x}` by name, `{[k]: x}`
+    /// and `{0: x}` through the computed path, where the number-to-name rule lives.
+    fn read_binding_key(
+        &mut self,
+        object: ValueId,
+        key: &Key<'_>,
+        computed: bool,
+        span: u32,
+    ) -> ValueId {
+        let name = if computed {
+            None
+        } else {
+            match key {
+                Key::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
+                Key::StringLiteral(literal) if !needs_computed_key(literal) => {
+                    Some(literal.value.to_string())
+                }
+                _ => None,
+            }
+        };
+        let read = match name {
+            Some(name) => self.emit(
+                Type::Unknown,
+                Op::PropertyLoad {
+                    object,
+                    key: PropertyKey::new(&name),
+                },
+            ),
+            None => match self.property_key_value(key) {
+                Some(key) => self.emit(Type::Unknown, Op::ComputedLoad { object, key }),
+                None => {
+                    self.note("property key", span);
+                    self.emit(Type::Undefined, Op::Const(Constant::Undefined))
+                }
+            },
+        };
+        self.propagate(read)
+    }
+
+    /// A binding pattern's key as a value, for deleting it from an object rest's copy. A named key
+    /// becomes a string constant; a computed or numeric key goes through the shared key-value path
+    /// (which re-evaluates a computed key — a rare `{ [k]: x, ...r }` runs `k` twice).
+    fn binding_key_value(&mut self, key: &Key<'_>, computed: bool, _span: u32) -> Option<ValueId> {
+        if !computed {
+            match key {
+                Key::StaticIdentifier(identifier) => {
+                    return Some(self.emit(
+                        Type::String,
+                        Op::Const(Constant::String(identifier.name.to_string())),
+                    ));
+                }
+                Key::StringLiteral(literal) => {
+                    return Some(self.emit(
+                        Type::String,
+                        Op::Const(string_constant(&literal.value, literal.lone_surrogates)),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        self.property_key_value(key)
+    }
+
+    /// Assigns `value` to an assignment target — the left side of `=` that is not a declaration.
+    /// Identifiers and member expressions write directly; array and object targets destructure, so
+    /// `[a, b] = pair` and `({ x } = o)` reach the bindings or members that already exist (D-260).
+    fn assign_to(
+        &mut self,
+        target: &oxc_ast::ast::AssignmentTarget<'_>,
+        value: ValueId,
+        span: u32,
+    ) {
+        use oxc_ast::ast::AssignmentTarget as Target;
+        use oxc_ast::ast::AssignmentTargetProperty as Property;
+        match target {
+            Target::AssignmentTargetIdentifier(identifier) => {
+                self.assign_name(identifier.name.as_str(), value);
+            }
+            Target::StaticMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let outcome = self.emit(
+                    Type::Unknown,
+                    Op::PropertyStore {
+                        object,
+                        key: PropertyKey::new(member.property.name.as_str()),
+                        value,
+                        strict: self.strict,
+                    },
+                );
+                self.propagate(outcome);
+            }
+            Target::ComputedMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let key = self.expression(&member.expression);
+                let outcome = self.emit(
+                    Type::Unknown,
+                    Op::ComputedStore {
+                        object,
+                        key,
+                        value,
+                        strict: self.strict,
+                    },
+                );
+                self.propagate(outcome);
+            }
+            // `this.#x = v`, or `[this.#x] = v` — `PrivateSet` (D-417).
+            Target::PrivateFieldExpression(member) => {
+                let object = self.expression(&member.object);
+                self.private_set(object, &member.field, value);
+            }
+            Target::ArrayAssignmentTarget(array) => {
+                let elements: Vec<ArrayElement<'_, '_>> = array
+                    .elements
+                    .iter()
+                    .map(|element| {
+                        element
+                            .as_ref()
+                            .map_or(ArrayElement::Hole, ArrayElement::Assign)
+                    })
+                    .collect();
+                let rest = array
+                    .rest
+                    .as_ref()
+                    .map(|rest| ArrayRest::Assign(&rest.target));
+                self.destructure_iterable(value, &elements, rest, false, span);
+            }
+            Target::ObjectAssignmentTarget(object) => {
+                if object.properties.is_empty() {
+                    self.require_coercible(value);
+                }
+                for property in &object.properties {
+                    match property {
+                        Property::AssignmentTargetPropertyIdentifier(shorthand) => {
+                            // `{ a }` or `{ a = 1 }`: read `value.a`, apply the default, write `a`.
+                            let read = self.emit(
+                                Type::Unknown,
+                                Op::PropertyLoad {
+                                    object: value,
+                                    key: PropertyKey::new(shorthand.binding.name.as_str()),
+                                },
+                            );
+                            let read = self.propagate(read);
+                            let resolved = match &shorthand.init {
+                                Some(default) => self.default_if_undefined_named(
+                                    read,
+                                    default,
+                                    Some(shorthand.binding.name.as_str()),
+                                ),
+                                None => read,
+                            };
+                            self.assign_name(shorthand.binding.name.as_str(), resolved);
+                        }
+                        Property::AssignmentTargetPropertyProperty(renamed) => {
+                            // `{ key: target }` or `{ key: target = default }`.
+                            let read =
+                                self.read_binding_key(value, &renamed.name, renamed.computed, span);
+                            self.assign_maybe_default(&renamed.binding, read, span);
+                        }
+                    }
+                }
+                if let Some(rest) = &object.rest {
+                    let shape = crisol_value::Shapes::new().root();
+                    let remainder = self.emit(Type::Object(None), Op::CreateObject { shape });
+                    let extended = self.emit(
+                        Type::Undefined,
+                        Op::ObjectExtend {
+                            object: remainder,
+                            source: value,
+                        },
+                    );
+                    self.propagate(extended);
+                    for property in &object.properties {
+                        let key = match property {
+                            Property::AssignmentTargetPropertyIdentifier(shorthand) => {
+                                Some(self.emit(
+                                    Type::String,
+                                    Op::Const(Constant::String(shorthand.binding.name.to_string())),
+                                ))
+                            }
+                            Property::AssignmentTargetPropertyProperty(renamed) => {
+                                self.binding_key_value(&renamed.name, renamed.computed, span)
+                            }
+                        };
+                        if let Some(key) = key {
+                            self.emit_effect(Op::Delete {
+                                object: remainder,
+                                key,
+                                strict: false,
+                            });
+                        }
+                    }
+                    self.assign_to(&rest.target, remainder, span);
+                }
+            }
+            _ => self.note("assignment target", span),
+        }
+    }
+
+    /// An array element or renamed property target, which may carry its own default.
+    fn assign_maybe_default(
+        &mut self,
+        maybe: &oxc_ast::ast::AssignmentTargetMaybeDefault<'_>,
+        value: ValueId,
+        span: u32,
+    ) {
+        match maybe {
+            oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
+                with_default,
+            ) => {
+                let name = match &with_default.binding {
+                    oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+                        Some(identifier.name.as_str())
+                    }
+                    _ => None,
+                };
+                let resolved = self.default_if_undefined_named(value, &with_default.init, name);
+                self.assign_to(&with_default.binding, resolved, span);
+            }
+            other => {
+                if let Some(target) = other.as_assignment_target() {
+                    self.assign_to(target, value, span);
+                }
+            }
+        }
+    }
+
+    /// `value` unless it is `undefined`, in which case the `default` expression — evaluated only
+    /// then, since it may have effects. The branch-and-join a conditional uses (see
+    /// [`Self::conditional`]).
+    ///
+    /// When the target is the identifier `name`, an anonymous function, arrow or class default
+    /// takes the name (NamedEvaluation, D-407).
+    fn default_if_undefined_named(
+        &mut self,
+        value: ValueId,
+        default: &Expression<'_>,
+        name: Option<&str>,
+    ) -> ValueId {
+        self.default_if_undefined_suspending(value, default, name, false)
+    }
+
+    /// Whether a binding pattern has a default that may `await` or `yield` here — the case
+    /// [`Self::bind_pattern`] parks its source object for (D-420).
+    fn pattern_may_suspend(&self, pattern: &oxc_ast::ast::BindingPattern<'_>) -> bool {
+        use oxc_ast::ast::BindingPattern as P;
+        match pattern {
+            P::BindingIdentifier(_) => false,
+            P::AssignmentPattern(assignment) => {
+                self.expression_may_yield(&assignment.right)
+                    || self.pattern_may_suspend(&assignment.left)
+            }
+            P::ObjectPattern(object) => {
+                object
+                    .properties
+                    .iter()
+                    .any(|property| self.pattern_may_suspend(&property.value))
+                    || object
+                        .rest
+                        .as_ref()
+                        .is_some_and(|rest| self.pattern_may_suspend(&rest.argument))
+            }
+            P::ArrayPattern(array) => {
+                array
+                    .elements
+                    .iter()
+                    .flatten()
+                    .any(|element| self.pattern_may_suspend(element))
+                    || array
+                        .rest
+                        .as_ref()
+                        .is_some_and(|rest| self.pattern_may_suspend(&rest.argument))
+            }
+        }
+    }
+
+    /// [`Self::default_if_undefined_named`], with `suspend` letting the default be an `await` or
+    /// `yield` — for a caller that keeps nothing it needs after in a compiler temporary.
+    fn default_if_undefined_suspending(
+        &mut self,
+        value: ValueId,
+        default: &Expression<'_>,
+        name: Option<&str>,
+        suspend: bool,
+    ) -> ValueId {
+        let slot = self.temporary();
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let missing = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: value,
+                right: undefined,
+            },
+        );
+        let then_block = self.new_block();
+        let else_block = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: missing,
+            then_block,
+            then_args: Vec::new(),
+            else_block,
+            else_args: Vec::new(),
+        });
+
+        self.switch_to(then_block);
+        let fallback = match name {
+            Some(name) if is_anonymous_definition(default) => self.named_value(default, name),
+            _ if suspend => self.value_expression(default),
+            _ => self.expression(default),
+        };
+        self.emit_effect(Op::Store {
+            slot,
+            value: fallback,
+        });
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+
+        self.switch_to(else_block);
+        self.emit_effect(Op::Store { slot, value });
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+
+        self.switch_to(join);
+        self.emit(Type::Unknown, Op::Load { slot })
+    }
+
+    /// `for (name in object) body`.
+    ///
+    /// Lowered as an ordinary counted loop over a list of names taken **before** the body runs.
+    /// The specification allows a property deleted during the loop to be skipped and one added
+    /// not to be visited, so taking the list up front is within it — and it keeps the loop from
+    /// depending on an enumeration order that its own body is changing.
+    ///
+    /// `continue` goes to the increment and not the test, for the same reason it does in a
+    /// `for` loop: skipping the increment is a hang rather than a wrong answer.
+    /// Pushes a loop's `break` and `continue` targets, attaching a pending label to them if a
+    /// `LabeledStatement` set one (D-262). Returns whether a label was attached, for `leave_loop`.
+    fn enter_loop(&mut self, break_to: BlockId, continue_to: BlockId) -> usize {
+        self.scope_mut().breaks.push(break_to);
+        self.scope_mut().continues.push(continue_to);
+        let pending = std::mem::take(&mut self.pending_labels);
+        let count = pending.len();
+        for label in pending {
+            self.scope_mut()
+                .labels
+                .push((label, break_to, Some(continue_to)));
+        }
+        count
+    }
+
+    /// Pops what [`Self::enter_loop`] pushed — the `break`/`continue` targets and `count` labels.
+    fn leave_loop(&mut self, count: usize) {
+        self.scope_mut().breaks.pop();
+        self.scope_mut().continues.pop();
+        for _ in 0..count {
+            self.scope_mut().labels.pop();
+        }
+    }
+
+    /// A named label's `break` target and its `continue` target (`None` for a non-loop label),
+    /// searched innermost first (D-262).
+    fn label_targets(&self, name: &str) -> Option<(BlockId, Option<BlockId>)> {
+        self.scope()
+            .labels
+            .iter()
+            .rev()
+            .find(|(label, _, _)| label == name)
+            .map(|(_, break_to, continue_to)| (*break_to, *continue_to))
+    }
+
+    fn for_in_statement(&mut self, statement: &oxc_ast::ast::ForInStatement<'_>) {
+        let subject = self.expression(&statement.right);
+        let names = self.emit(Type::Object(None), Op::Enumerate { object: subject });
+        // A proxy's trap may throw while the names are gathered (D-420).
+        let names = self.propagate(names);
+        let saved = self.enter_lexical(loop_head_names(&statement.left));
+        self.indexed_loop(names, &statement.left, &statement.body);
+        self.leave_lexical(saved);
+    }
+
+    /// `for (name of iterable) body`.
+    ///
+    /// **This is not the iterator protocol.** There is no `Symbol`, so there is no
+    /// `Symbol.iterator` to look up and a user-defined iterable cannot work. What this does
+    /// cover is an array or a string, which `crisol_iterate` turns into something indexable and
+    /// anything else rejects with a `TypeError` — the same error the protocol would raise, for
+    /// a different reason.
+    ///
+    /// An array is indexed **live**, not copied, so its `length` is re-read each step and a
+    /// `push` inside the loop is seen. That matches the array iterator, which is also why
+    /// `for (const x of a) a.push(x)` does not terminate here any more than it does in a real
+    /// engine.
+    fn for_of_statement(&mut self, statement: &oxc_ast::ast::ForOfStatement<'_>) {
+        if statement.r#await {
+            self.lower_for_await_of(statement);
+            return;
+        }
+        let subject = self.loop_head_subject(statement);
+        // `GetIterator` — raises on a non-iterable, so the signal is honoured before the loop.
+        let record = self.emit(Type::Unknown, Op::IterateOpen { object: subject });
+        let record = self.propagate(record);
+        let saved = self.enter_lexical(loop_head_names(&statement.left));
+        self.iteration_loop(
+            record,
+            &mut Self::sync_step,
+            &mut Self::sync_close,
+            &mut |this, value, exit, step| {
+                this.for_of_turn(&statement.left, &statement.body, value, exit, step);
+            },
+        );
+        self.leave_lexical(saved);
+    }
+
+    /// A `for-of` (or `for await`) loop's iterated expression. It is evaluated with the head's
+    /// lexical names in their dead zone (§14.7.5.6 `TDZnames`), so `for (let x of [x])` is a
+    /// `ReferenceError`; a subject that names none of them lowers as a plain expression.
+    fn loop_head_subject(&mut self, statement: &oxc_ast::ast::ForOfStatement<'_>) -> ValueId {
+        let names: Vec<String> = loop_head_names(&statement.left)
+            .into_iter()
+            .filter(|name| expression_mentions(&statement.right, name))
+            .collect();
+        if names.is_empty() {
+            return self.expression(&statement.right);
+        }
+        let saved = self.enter_lexical(names.clone());
+        for name in &names {
+            if !self.scope().slots.contains_key(name) {
+                self.declare(name);
+            }
+            self.enter_tdz(name);
+        }
+        let subject = self.expression(&statement.right);
+        self.leave_lexical(saved);
+        subject
+    }
+
+    /// One turn of a `for-of` or `for await` body: binds the visited value and runs the body. A
+    /// `using` head is the turn's own disposal scope (D-419) — inside the loop's targets, so a
+    /// `break` or `continue` from the body runs the disposal as it leaves the turn.
+    fn for_of_turn(
+        &mut self,
+        left: &oxc_ast::ast::ForStatementLeft<'_>,
+        body: &Statement<'_>,
+        value: ValueId,
+        exit: BlockId,
+        step: BlockId,
+    ) {
+        let using = match left {
+            oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration)
+                if declaration.kind.is_using() =>
+            {
+                Some(declaration.kind.is_await())
+            }
+            _ => None,
+        };
+        let Some(is_async) = using else {
+            self.bind_loop_variable(left, value);
+            let labeled = self.enter_loop(exit, step);
+            self.statement(body);
+            self.leave_loop(labeled);
+            return;
+        };
+        let labeled = self.enter_loop(exit, step);
+        self.disposal_scope(is_async, &mut |this| {
+            this.bind_loop_variable(left, value);
+            this.statement(body);
+        });
+        self.leave_loop(labeled);
+    }
+
+    /// `for-of`'s turn: `Op::IterateStep` on the record (D-392).
+    fn sync_step(&mut self, record: u32, position: u32) -> ValueId {
+        let held = self.read(record);
+        let at = self.read(position);
+        let next = self.emit(
+            Type::Unknown,
+            Op::IterateStep {
+                record: held,
+                index: at,
+            },
+        );
+        self.propagate(next)
+    }
+
+    /// `for-of`'s `IteratorClose` (D-392).
+    fn sync_close(&mut self, record: u32, suppress: bool) {
+        let held = self.read(record);
+        let closed = self.emit(
+            Type::Unknown,
+            Op::IterateClose {
+                record: held,
+                suppress,
+            },
+        );
+        if !suppress {
+            self.propagate(closed);
+        }
+    }
+
+    /// A `for-of` loop over what `Op::IterateOpen` answered, one `Op::IterateStep` per turn (D-392).
+    ///
+    /// **Lazy, and closed when left early.** The loop sits inside the same finalizer scaffolding a
+    /// `try … finally` builds (D-253), whose finally block runs `IteratorClose` when the body was
+    /// running — `break`, a labelled jump out, `return`, or a throw from the body or the binding —
+    /// and not when the iterator finished or its own `next` threw. A throw keeps its exception
+    /// whatever `return()` does; the other exits let `return()`'s error replace them.
+    ///
+    /// `body` lowers one turn given the value, the loop's exit and its continue target; `yield*`
+    /// shares the loop with a body that only yields (D-393).
+    ///
+    /// `advance` takes the record and position slots and answers the next value or the hole marker;
+    /// `shut` closes the record, suppressing its errors when told to. [`Self::sync_step`] and
+    /// [`Self::sync_close`] are `for-of`'s; `for await` passes awaiting ones (D-394).
+    fn iteration_loop(
+        &mut self,
+        record_value: ValueId,
+        advance: &mut dyn FnMut(&mut Self, u32, u32) -> ValueId,
+        shut: &mut dyn FnMut(&mut Self, u32, bool),
+        body: &mut dyn FnMut(&mut Self, ValueId, BlockId, BlockId),
+    ) {
+        // `self.write`/`self.read` throughout, so the loop's state survives a suspension in the body
+        // of a generator (D-292).
+        let record = self.temporary();
+        self.write(record, record_value);
+        let position = self.temporary();
+        let zero = self.emit(Type::Number, Op::Const(Constant::Number(0.0)));
+        self.write(position, zero);
+        let current = self.temporary();
+        let in_body = self.temporary();
+        let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.write(in_body, no);
+
+        let completion = self.temporary();
+        let value = self.temporary();
+        let finally_entry = self.new_block();
+        let after = self.new_block();
+        let throw_land = self.new_block();
+        let breaks_len = self.scope().breaks.len();
+        let continues_len = self.scope().continues.len();
+        self.scope_mut().finalizers.push(Finalizer {
+            entry: finally_entry,
+            completion,
+            value,
+            breaks_len,
+            continues_len,
+            pending: Vec::new(),
+            next_code: 3.0,
+        });
+        self.scope_mut().handlers.push(throw_land);
+
+        let header = self.new_block();
+        let turn = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Jump {
+            target: header,
+            args: Vec::new(),
+        });
+
+        self.switch_to(header);
+        let next = advance(self, record, position);
+        self.write(current, next);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        let done = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: next,
+                right: hole,
+            },
+        );
+        self.terminate(Terminator::Branch {
+            condition: done,
+            then_block: exit,
+            then_args: Vec::new(),
+            else_block: turn,
+            else_args: Vec::new(),
+        });
+
+        self.switch_to(turn);
+        let yes = self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+        self.write(in_body, yes);
+        let visiting = self.read(current);
+        body(self, visiting, exit, step);
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: step,
+                args: Vec::new(),
+            });
+        }
+
+        self.switch_to(step);
+        let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.write(in_body, no);
+        let at = self.read(position);
+        let one = self.emit(Type::Number, Op::Const(Constant::Number(1.0)));
+        let advanced = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op: BinaryOp::Add,
+                left: at,
+                right: one,
+            },
+        );
+        self.write(position, advanced);
+        self.terminate(Terminator::Jump {
+            target: header,
+            args: Vec::new(),
+        });
+
+        // Done, or left by this loop's own `break`: both arrive here and run the finally, which
+        // closes only in the second case (the body flag is still set).
+        self.switch_to(exit);
+        self.set_completion(completion, 0.0);
+        self.terminate(Terminator::Jump {
+            target: finally_entry,
+            args: Vec::new(),
+        });
+
+        self.scope_mut().handlers.pop();
+        let finalizer = self.scope_mut().finalizers.pop().expect("just pushed");
+
+        self.switch_to(throw_land);
+        let caught = self.emit(Type::Unknown, Op::CaughtValue);
+        self.write(value, caught);
+        self.set_completion(completion, 2.0);
+        self.terminate(Terminator::Jump {
+            target: finally_entry,
+            args: Vec::new(),
+        });
+
+        self.switch_to(finally_entry);
+        let close = self.new_block();
+        let dispatch = self.new_block();
+        let running = self.read(in_body);
+        self.terminate(Terminator::Branch {
+            condition: running,
+            then_block: close,
+            then_args: Vec::new(),
+            else_block: dispatch,
+            else_args: Vec::new(),
+        });
+        self.switch_to(close);
+        let suppressed = self.new_block();
+        let reported = self.new_block();
+        self.branch_if_completion(completion, 2.0, suppressed, reported);
+        self.switch_to(suppressed);
+        shut(self, record, true);
+        self.terminate(Terminator::Jump {
+            target: dispatch,
+            args: Vec::new(),
+        });
+        self.switch_to(reported);
+        shut(self, record, false);
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: dispatch,
+                args: Vec::new(),
+            });
+        }
+        self.switch_to(dispatch);
+        self.emit_finally_dispatch(&finalizer, after);
+        self.switch_to(after);
+    }
+
+    /// `for await (x of iterable)` (D-267): walk through the iterator protocol, `await`-ing each
+    /// `next()`. One `await` sits in the loop header and is re-entered each turn, exactly as a
+    /// `while (true) { await … }` would be. The same loop serves an async iterable (whose `next()`
+    /// answers a promise) and a sync one (whose result `await` passes straight through), because
+    /// `await` of a non-promise is the value itself.
+    fn lower_for_await_of(&mut self, statement: &oxc_ast::ast::ForOfStatement<'_>) {
+        // `await` reuses the generator suspension, so this only lowers inside an async body.
+        if self.scope().generator.is_none() {
+            self.note(
+                "for-await-of outside an async function",
+                statement.span.start,
+            );
+            return;
+        }
+        // `self.write`/`self.read` throughout, not raw slot access: the iterator and the awaited
+        // result have to survive the `await` in the loop header, so inside the generator they live on
+        // the generator object. With raw slots the iterator was lost at the first `await` and the loop
+        // ran zero turns (D-292).
+        let iterable = self.loop_head_subject(statement);
+        let iterable_slot = self.temporary();
+        self.write(iterable_slot, iterable);
+        // `iterator = (iterable[Symbol.asyncIterator] ?? iterable[Symbol.iterator]).call(iterable)`.
+        let method = self.async_iterator_method(iterable_slot);
+        let iterable = self.read(iterable_slot);
+        let iterator = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee: method,
+                this_value: iterable,
+                args: Vec::new(),
+            },
+        );
+        let iterator = self.propagate(iterator);
+        // The loop, closing, and finalizer routing are `for-of`'s (D-392); the turn awaits `next()`
+        // and the close awaits `return()` (D-394).
+        let saved = self.enter_lexical(loop_head_names(&statement.left));
+        self.iteration_loop(
+            iterator,
+            &mut Self::async_step,
+            &mut Self::async_close,
+            &mut |this, value, exit, step| {
+                this.for_of_turn(&statement.left, &statement.body, value, exit, step);
+            },
+        );
+        self.leave_lexical(saved);
+    }
+
+    /// `for await`'s turn: `awaited = await iterator.next()`, the hole marker when `awaited.done`,
+    /// else `await awaited.value`. Awaiting the value too is what a `for await` over a *sync*
+    /// iterable needs (`CreateAsyncFromSyncIterator`) — `for await (x of [p1, p2])` binds the
+    /// resolved values — and passes an async iterator's settled value straight through (D-292).
+    fn async_step(&mut self, iterator_slot: u32, _position: u32) -> ValueId {
+        let iterator = self.read(iterator_slot);
+        let next = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: iterator,
+                key: PropertyKey::new("next"),
+            },
+        );
+        let next = self.propagate(next);
+        let iterator = self.read(iterator_slot);
+        let result = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee: next,
+                this_value: iterator,
+                args: Vec::new(),
+            },
+        );
+        let result = self.propagate(result);
+        let awaited = self.yield_value(result, true);
+        let awaited_slot = self.temporary();
+        self.write(awaited_slot, awaited);
+        let awaited = self.read(awaited_slot);
+        let done = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: awaited,
+                key: PropertyKey::new("done"),
+            },
+        );
+        let done = self.propagate(done);
+        let out = self.temporary();
+        let finished = self.new_block();
+        let more = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: done,
+            then_block: finished,
+            then_args: Vec::new(),
+            else_block: more,
+            else_args: Vec::new(),
+        });
+        self.switch_to(finished);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        self.write(out, hole);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(more);
+        let awaited = self.read(awaited_slot);
+        let value = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: awaited,
+                key: PropertyKey::new("value"),
+            },
+        );
+        let value = self.propagate(value);
+        let value = self.yield_value(value, true);
+        self.write(out, value);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(out)
+    }
+
+    /// `AsyncIteratorClose` for a `for await` left early: calls the iterator's `return()` and awaits
+    /// what it answered — for a throw completion dropping any error from either, so the loop's own
+    /// exception is the one that continues (D-394).
+    fn async_close(&mut self, iterator_slot: u32, suppress: bool) {
+        let iterator = self.read(iterator_slot);
+        let closed = self.emit(
+            Type::Unknown,
+            Op::IterateClose {
+                record: iterator,
+                suppress,
+            },
+        );
+        if suppress {
+            // A throw completion still awaits what `return()` answered, but a rejection of it is
+            // dropped: the loop's own exception is the one that continues.
+            let ignore = self.new_block();
+            let resume = self.new_block();
+            self.scope_mut().handlers.push(ignore);
+            self.yield_value(closed, true);
+            self.scope_mut().handlers.pop();
+            if !self.scope().terminated {
+                self.terminate(Terminator::Jump {
+                    target: resume,
+                    args: Vec::new(),
+                });
+            }
+            self.switch_to(ignore);
+            self.emit(Type::Unknown, Op::CaughtValue);
+            self.terminate(Terminator::Jump {
+                target: resume,
+                args: Vec::new(),
+            });
+            self.switch_to(resume);
+        } else {
+            let closed = self.propagate(closed);
+            self.yield_value(closed, true);
+        }
+    }
+
+    /// The iterator method `for await` uses: `iterable[Symbol.asyncIterator]`, or its
+    /// `[Symbol.iterator]` when that is nullish (so a sync iterable works too). `iterable` is read
+    /// from its slot in each block, since the two reads live on different sides of the branch.
+    fn async_iterator_method(&mut self, iterable_slot: u32) -> ValueId {
+        let result = self.temporary();
+        let iterable = self.read(iterable_slot);
+        let async_key = self.well_known_symbol_value("asyncIterator");
+        let async_method = self.emit(
+            Type::Unknown,
+            Op::ComputedLoad {
+                object: iterable,
+                key: async_key,
+            },
+        );
+        let async_method = self.propagate(async_method);
+        self.write(result, async_method);
+        let nullish = self.is_nullish(async_method);
+        let fallback = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: nullish,
+            then_block: fallback,
+            then_args: Vec::new(),
+            else_block: join,
+            else_args: Vec::new(),
+        });
+
+        self.switch_to(fallback);
+        let iterable = self.read(iterable_slot);
+        let iterator_key = self.well_known_symbol_value("iterator");
+        let sync_method = self.emit(
+            Type::Unknown,
+            Op::ComputedLoad {
+                object: iterable,
+                key: iterator_key,
+            },
+        );
+        let sync_method = self.propagate(sync_method);
+        self.write(result, sync_method);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+
+        self.switch_to(join);
+        self.read(result)
+    }
+
+    /// `Symbol.<name>` as a value — a global `Symbol` load followed by the named property.
+    fn well_known_symbol_value(&mut self, name: &str) -> ValueId {
+        let symbol = self.emit(
+            Type::Unknown,
+            Op::GlobalLoad {
+                name: PropertyKey::new("Symbol"),
+            },
+        );
+        let symbol = self.propagate(symbol);
+        let key = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: symbol,
+                key: PropertyKey::new(name),
+            },
+        );
+        self.propagate(key)
+    }
+
+    /// The loop both `for-in` and `for-of` are: walk `list` by index, binding each element.
+    ///
+    /// `length` is read in the header rather than once before it, so a list that grows or
+    /// shrinks during the body is followed rather than snapshotted.
+    ///
+    /// `continue` goes to the increment and not the test, for the same reason it does in a
+    /// `for` loop: skipping the increment is a hang rather than a wrong answer.
+    fn indexed_loop(
+        &mut self,
+        subject: ValueId,
+        left: &oxc_ast::ast::ForStatementLeft<'_>,
+        body_statement: &Statement<'_>,
+    ) {
+        // `self.write`/`self.read`, not a raw `Op::Store`/`Op::Load`: inside a generator the loop's
+        // list and position then live on the generator object and survive a suspension in the body,
+        // so `for (x of xs) { await … }` keeps its place and keeps iterating rather than losing the
+        // list at the first `await` and stopping after one turn (D-292). Outside a generator both
+        // lower to exactly the raw slot access they replace.
+        let list = self.temporary();
+        self.write(list, subject);
+        let position = self.temporary();
+        let zero = self.emit(Type::Number, Op::Const(Constant::Number(0.0)));
+        self.write(position, zero);
+
+        let header = self.new_block();
+        let body = self.new_block();
+        let step = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Jump {
+            target: header,
+            args: Vec::new(),
+        });
+
+        self.switch_to(header);
+        let held = self.read(list);
+        let length = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: held,
+                key: PropertyKey::new("length"),
+            },
+        );
+        let at = self.read(position);
+        let more = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::Less,
+                left: at,
+                right: length,
+            },
+        );
+        self.terminate(Terminator::Branch {
+            condition: more,
+            then_block: body,
+            then_args: Vec::new(),
+            else_block: exit,
+            else_args: Vec::new(),
+        });
+
+        self.switch_to(body);
+        let held = self.read(list);
+        let at = self.read(position);
+        let name = self.emit(
+            Type::Unknown,
+            Op::ComputedLoad {
+                object: held,
+                key: at,
+            },
+        );
+        self.bind_loop_variable(left, name);
+
+        let labeled = self.enter_loop(exit, step);
+        self.statement(body_statement);
+        self.leave_loop(labeled);
+        self.terminate(Terminator::Jump {
+            target: step,
+            args: Vec::new(),
+        });
+
+        self.switch_to(step);
+        let at = self.read(position);
+        let one = self.emit(Type::Number, Op::Const(Constant::Number(1.0)));
+        let next = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op: BinaryOp::Add,
+                left: at,
+                right: one,
+            },
+        );
+        self.write(position, next);
+        self.terminate(Terminator::Jump {
+            target: header,
+            args: Vec::new(),
+        });
+
+        self.switch_to(exit);
+    }
+
+    /// Binds the name or value the loop is currently visiting.
+    ///
+    /// `for (let k in o)` declares `k`; `for (k in o)` assigns to whatever `k` already names.
+    /// Treating the second as a declaration would shadow the outer binding, so the loop would
+    /// run correctly and leave nothing behind.
+    fn bind_loop_variable(&mut self, left: &oxc_ast::ast::ForStatementLeft<'_>, value: ValueId) {
+        match left {
+            oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) => {
+                let Some(first) = declaration.declarations.first() else {
+                    return;
+                };
+                match first.id.get_identifier_name() {
+                    // `for (var x in o)` inside a `with` body writes through the object (D-405).
+                    Some(name) if declaration.kind.is_var() && !self.with_scopes.is_empty() => {
+                        let target = self.with_reference(name.as_str());
+                        self.write_var(name.as_str(), target, value);
+                    }
+                    Some(name) => {
+                        if declaration.kind.is_using() {
+                            self.add_disposable(declaration.kind.is_await(), value);
+                        }
+                        let slot = self.declare(name.as_str());
+                        self.bind(name.as_str(), slot, value);
+                    }
+                    // `for (const [a, b] of pairs)` / `for (const {x} in obj)`: the loop variable
+                    // is a destructuring pattern, bound afresh each iteration. `let`-scoped, so
+                    // `declare` (hoisted = false).
+                    None => self.bind_pattern(&first.id, value, false, declaration.span.start),
+                }
+                if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const
+                    || declaration.kind.is_using()
+                {
+                    let mut names = Vec::new();
+                    collect_binding_names(&first.id, &mut names);
+                    for name in names {
+                        self.mark_immutable(&name, Immutable::Const);
+                    }
+                }
+            }
+            // Not a declaration, so an assignment target — a plain name, a member (`for (o.x of …)`),
+            // or a destructuring pattern (`for ([a, b] of …)`). `assign_to` binds each, assigning to
+            // bindings or members that already exist rather than declaring (D-269).
+            other => {
+                if let Some(target) = other.as_assignment_target() {
+                    self.assign_to(target, value, 0);
+                } else {
+                    self.note("for-in binding that is not a plain name", 0);
+                }
+            }
+        }
+    }
+
+    /// `for (init; test; update) body`.
+    ///
+    /// Four blocks rather than three, because **`continue` goes to the update, not the test**.
+    /// Sharing a block for them would make `for (i = 0; i < 3; i = i + 1) { continue; }` skip
+    /// the increment and loop forever — a hang rather than a wrong answer, and one that only
+    /// appears when a `continue` is present.
+    ///
+    /// An absent test means `true`: `for (;;)` is an infinite loop, not one that never runs.
+    fn for_statement(&mut self, statement: &oxc_ast::ast::ForStatement<'_>) {
+        // A `let`/`const` head is the loop's own lexical environment (D-384).
+        let mut names = Vec::new();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration)) =
+            &statement.init
+            && !declaration.kind.is_var()
+        {
+            for declarator in &declaration.declarations {
+                collect_binding_names(&declarator.id, &mut names);
+            }
+        }
+        let saved = self.enter_lexical(names);
+        // A `using` head is disposed once, when the whole loop is left (D-419).
+        match &statement.init {
+            Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration))
+                if declaration.kind.is_using() =>
+            {
+                self.disposal_scope(declaration.kind.is_await(), &mut |this| {
+                    this.for_statement_body(statement);
+                });
+            }
+            _ => self.for_statement_body(statement),
+        }
+        self.leave_lexical(saved);
+    }
+
+    fn for_statement_body(&mut self, statement: &oxc_ast::ast::ForStatement<'_>) {
+        // The `let` names the header declares, whose bindings are renewed per iteration.
+        let mut per_iteration_slots: Vec<u32> = Vec::new();
+        if let Some(init) = &statement.init {
+            match init {
+                oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration) => {
+                    self.variable_declaration(declaration);
+                    if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Let {
+                        let mut names = Vec::new();
+                        for declarator in &declaration.declarations {
+                            collect_binding_names(&declarator.id, &mut names);
+                        }
+                        for name in names {
+                            if let Some(slot) = self.scope().slots.get(&name).copied() {
+                                per_iteration_slots.push(slot);
+                            }
+                        }
+                    }
+                }
+                other => {
+                    if let Some(expression) = other.as_expression() {
+                        self.value_expression(expression);
+                    } else {
+                        self.note("for initialiser", statement.span.start);
+                    }
+                }
+            }
+        }
+
+        let header = self.new_block();
+        let body = self.new_block();
+        let update = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Jump {
+            target: header,
+            args: Vec::new(),
+        });
+
+        self.switch_to(header);
+        match &statement.test {
+            Some(test) => {
+                let condition = self.value_expression(test);
+                self.terminate(Terminator::Branch {
+                    condition,
+                    then_block: body,
+                    then_args: Vec::new(),
+                    else_block: exit,
+                    else_args: Vec::new(),
+                });
+            }
+            None => self.terminate(Terminator::Jump {
+                target: body,
+                args: Vec::new(),
+            }),
+        }
+
+        self.switch_to(body);
+        let labeled = self.enter_loop(exit, update);
+        self.statement(&statement.body);
+        self.leave_loop(labeled);
+        self.terminate(Terminator::Jump {
+            target: update,
+            args: Vec::new(),
+        });
+
+        self.switch_to(update);
+        // **`CreatePerIterationEnvironment`**: each iteration of `for (let i …)` gets its own `i`, so a
+        // closure made in the body keeps the value of *its* iteration —
+        // `for (let i = 0; i < 3; i++) fs.push(() => i)` answers 0, 1, 2, not 3, 3, 3. Only a
+        // variable held in a cell can be captured that way, and for those the slot gets a fresh cell
+        // carrying the current value before the update runs; earlier closures keep the old one.
+        for slot in per_iteration_slots {
+            if self.scope().cells.contains(&slot) {
+                let current = self.read(slot);
+                self.make_cell(slot);
+                self.write(slot, current);
+            }
+        }
+        if let Some(step) = &statement.update {
+            // The step's value is discarded, so `i++` there costs what `++i` does (D-427).
+            if let Expression::UpdateExpression(update) = step {
+                self.update(update, true);
+            } else {
+                self.value_expression(step);
+            }
+        }
+        self.terminate(Terminator::Jump {
+            target: header,
+            args: Vec::new(),
+        });
+
+        self.switch_to(exit);
+    }
+
+    /// Follows a value that may be the exception signal with the branch that propagates it.
+    ///
+    /// **This is what "explicit result propagation" means, written down.** A call returns the
+    /// signal instead of a result, so every call is followed by a test and a branch: into the
+    /// enclosing `catch` if there is one, and out of the function otherwise. The unwinding is
+    /// ordinary control flow the verifier already checks, rather than metadata a backend has to
+    /// remember to honour.
+    ///
+    /// Returns the value, so a caller can use it where the call's result was expected — on the
+    /// path where it is not the signal, which is the only path that continues.
+    fn propagate(&mut self, value: ValueId) -> ValueId {
+        let raised = self.emit(
+            Type::Bool,
+            Op::Unary {
+                op: UnaryOp::IsException,
+                operand: value,
+            },
+        );
+        let unwind = self.new_block();
+        let normal = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: raised,
+            then_block: unwind,
+            then_args: Vec::new(),
+            else_block: normal,
+            else_args: Vec::new(),
+        });
+
+        self.switch_to(unwind);
+        match self.scope().handlers.last().copied() {
+            Some(handler) => self.terminate(Terminator::Jump {
+                target: handler,
+                args: Vec::new(),
+            }),
+            // Nothing here catches it, so it leaves as this function's result and the caller
+            // runs the same test.
+            None => self.terminate(Terminator::Return(Some(value))),
+        }
+
+        self.switch_to(normal);
+        value
+    }
+
+    /// `try { … } catch (e) { … }`.
+    fn try_statement(&mut self, statement: &oxc_ast::ast::TryStatement<'_>) {
+        if statement.finalizer.is_some() {
+            self.try_finally(statement);
+            return;
+        }
+        let Some(catch) = &statement.handler else {
+            self.note("try without catch", statement.span.start);
+            return;
+        };
+
+        let handler = self.new_block();
+        let end = self.new_block();
+
+        self.scope_mut().handlers.push(handler);
+        // Each statement list hoists its own declarations (see `Statement::BlockStatement`).
+        let saved = self.enter_lexical(block_lexical_names(&statement.block.body));
+        self.scoped_statements(&statement.block.body);
+        self.leave_lexical(saved);
+        self.scope_mut().handlers.pop();
+        self.terminate(Terminator::Jump {
+            target: end,
+            args: Vec::new(),
+        });
+
+        self.switch_to(handler);
+        let caught_names = self.enter_lexical(catch_parameter_names(catch));
+        self.bind_caught(catch);
+        let saved = self.enter_lexical(block_lexical_names(&catch.body.body));
+        self.scoped_statements(&catch.body.body);
+        self.leave_lexical(saved);
+        self.leave_lexical(caught_names);
+        self.terminate(Terminator::Jump {
+            target: end,
+            args: Vec::new(),
+        });
+
+        self.switch_to(end);
+    }
+
+    /// Binds the exception to a `catch (e)` parameter, reading it from the runtime. Shared by the
+    /// try/catch and try/catch/finally paths.
+    fn bind_caught(&mut self, catch: &oxc_ast::ast::CatchClause<'_>) {
+        let caught = self.emit(Type::Unknown, Op::CaughtValue);
+        if let Some(parameter) = &catch.param {
+            // `catch (e)` and `catch ({ code })` alike: `bind_pattern` handles the identifier fast
+            // path and the destructuring one, so a destructured catch parameter is no longer refused
+            // (D-260).
+            self.bind_pattern(&parameter.pattern, caught, false, catch.span.start);
+        }
+    }
+
+    /// `try … finally` (with or without a `catch`), D-253. The finally block runs on **every** way
+    /// out of the protected region: falling off the end, an uncaught throw, a `return`, and a
+    /// `break`/`continue` that leaves it. Each exit records a completion code (and a value) in two
+    /// slots and jumps to the one finally block, which runs once and then replays the completion —
+    /// so the finally is lowered once, not per exit, and a finally that itself completes abruptly
+    /// (`try { return 1 } finally { return 2 }` is `2`) wins because its own statements terminate
+    /// the block before the replay.
+    fn try_finally(&mut self, statement: &oxc_ast::ast::TryStatement<'_>) {
+        let finally_body = statement
+            .finalizer
+            .as_ref()
+            .expect("try_finally is only called with a finalizer");
+        let completion = self.temporary();
+        let value = self.temporary();
+        let finally_entry = self.new_block();
+        let after = self.new_block();
+        let throw_land = self.new_block();
+
+        // Push the finalizer so a `return`/`break`/`continue` in the body (or catch) routes through
+        // the finally. It records the loop depths so a `break` knows which finallys its jump crosses.
+        let breaks_len = self.scope().breaks.len();
+        let continues_len = self.scope().continues.len();
+        self.scope_mut().finalizers.push(Finalizer {
+            entry: finally_entry,
+            completion,
+            value,
+            breaks_len,
+            continues_len,
+            pending: Vec::new(),
+            next_code: 3.0,
+        });
+
+        // The try body runs under a handler: the `catch` if there is one, else the finally's throw
+        // path directly. A throw the catch does not exist to take therefore still runs the finally.
+        let catch_entry = statement.handler.as_ref().map(|_| self.new_block());
+        let body_handler = catch_entry.unwrap_or(throw_land);
+        self.scope_mut().handlers.push(body_handler);
+        let saved = self.enter_lexical(block_lexical_names(&statement.block.body));
+        self.scoped_statements(&statement.block.body);
+        self.leave_lexical(saved);
+        self.scope_mut().handlers.pop();
+        if !self.scope().terminated {
+            self.set_completion(completion, 0.0);
+            self.terminate(Terminator::Jump {
+                target: finally_entry,
+                args: Vec::new(),
+            });
+        }
+
+        // The catch, if present. Its own throws (and `return`/`break`/`continue`) still run the
+        // finally, so its handler is the finally's throw path and the finalizer is still active.
+        if let (Some(catch_entry), Some(catch)) = (catch_entry, statement.handler.as_ref()) {
+            self.switch_to(catch_entry);
+            let caught_names = self.enter_lexical(catch_parameter_names(catch));
+            self.bind_caught(catch);
+            self.scope_mut().handlers.push(throw_land);
+            let saved = self.enter_lexical(block_lexical_names(&catch.body.body));
+            self.scoped_statements(&catch.body.body);
+            self.leave_lexical(saved);
+            self.scope_mut().handlers.pop();
+            self.leave_lexical(caught_names);
+            if !self.scope().terminated {
+                self.set_completion(completion, 0.0);
+                self.terminate(Terminator::Jump {
+                    target: finally_entry,
+                    args: Vec::new(),
+                });
+            }
+        }
+
+        // Pop the finalizer, but keep it — its `pending` list (filled by breaks/continues above) and
+        // its slots drive the dispatch built below. Popping first means the finally body lowers with
+        // the *outer* finalizers active, so its own abrupt completions route correctly.
+        let finalizer = self.scope_mut().finalizers.pop().expect("just pushed");
+
+        // The throw path: an uncaught throw from the body, or a throw from the catch, lands here and
+        // records a throw completion carrying the thrown value.
+        self.switch_to(throw_land);
+        let caught = self.emit(Type::Unknown, Op::CaughtValue);
+        self.write(value, caught);
+        self.set_completion(completion, 2.0);
+        self.terminate(Terminator::Jump {
+            target: finally_entry,
+            args: Vec::new(),
+        });
+
+        // The finally block: run the body, then replay whatever completion brought us here.
+        self.switch_to(finally_entry);
+        let saved = self.enter_lexical(block_lexical_names(&finally_body.body));
+        self.scoped_statements(&finally_body.body);
+        self.leave_lexical(saved);
+        if !self.scope().terminated {
+            self.emit_finally_dispatch(&finalizer, after);
+        }
+
+        self.switch_to(after);
+    }
+
+    /// Hoists and lowers a statement list — a block's, a `try`'s, a `catch`'s, a `finally`'s — as a
+    /// disposal scope when it declares a `using` (D-419), and exactly as before when it does not.
+    fn scoped_statements(&mut self, statements: &[Statement<'_>]) {
+        let mut lower = |this: &mut Self| {
+            this.hoist(statements);
+            for statement in statements {
+                this.statement(statement);
+            }
+        };
+        match using_declarations(statements) {
+            Some(is_async) => self.disposal_scope(is_async, &mut lower),
+            None => lower(self),
+        }
+    }
+
+    /// A scope holding `using` declarations (D-419): `body` runs inside the `try … finally`
+    /// scaffolding [`Self::try_finally`] builds (D-253), whose finally is `DisposeResources` over the
+    /// scope's resource stack. Every exit — falling off the end, `return`, `break`/`continue`, a
+    /// throw — runs it; a disposal error replaces the completion (suppressing a throw in flight),
+    /// otherwise the completion is replayed. With `is_async` (an `await using` in the scope) the
+    /// disposal's promise is awaited, unless it finished without needing to.
+    fn disposal_scope(&mut self, is_async: bool, body: &mut dyn FnMut(&mut Self)) {
+        // The stack is `undefined` until the first resource, so a scope whose `using` never runs
+        // allocates nothing.
+        let stack = self.temporary();
+        let none = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.write(stack, none);
+        let completion = self.temporary();
+        let value = self.temporary();
+        let finally_entry = self.new_block();
+        let after = self.new_block();
+        let throw_land = self.new_block();
+        let breaks_len = self.scope().breaks.len();
+        let continues_len = self.scope().continues.len();
+        self.scope_mut().finalizers.push(Finalizer {
+            entry: finally_entry,
+            completion,
+            value,
+            breaks_len,
+            continues_len,
+            pending: Vec::new(),
+            next_code: 3.0,
+        });
+        self.scope_mut().handlers.push(throw_land);
+        self.using_stacks.push(stack);
+        body(self);
+        self.using_stacks.pop();
+        self.scope_mut().handlers.pop();
+        if !self.scope().terminated {
+            self.set_completion(completion, 0.0);
+            self.terminate(Terminator::Jump {
+                target: finally_entry,
+                args: Vec::new(),
+            });
+        }
+        let finalizer = self.scope_mut().finalizers.pop().expect("just pushed");
+
+        self.switch_to(throw_land);
+        let caught = self.emit(Type::Unknown, Op::CaughtValue);
+        self.write(value, caught);
+        self.set_completion(completion, 2.0);
+        self.terminate(Terminator::Jump {
+            target: finally_entry,
+            args: Vec::new(),
+        });
+
+        // The disposal is told the exception in flight, or the hole marker. Two calls rather than
+        // one through a slot: a slot of a suspended body lives on its generator object, where the
+        // hole marker would not survive.
+        self.switch_to(finally_entry);
+        let thrown = self.new_block();
+        let normal = self.new_block();
+        let dispatch = self.new_block();
+        self.branch_if_completion(completion, 2.0, thrown, normal);
+        self.switch_to(thrown);
+        let error = self.read(value);
+        self.emit_dispose(stack, error, is_async, dispatch);
+        self.switch_to(normal);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        self.emit_dispose(stack, hole, is_async, dispatch);
+        self.switch_to(dispatch);
+        self.emit_finally_dispatch(&finalizer, after);
+        self.switch_to(after);
+    }
+
+    /// `DisposeResources` over the stack in `stack` with `error` (or the hole marker) in flight,
+    /// then on to `dispatch`: a disposal error propagates; an async scope awaits the promise
+    /// [`BinaryOp::DisposeAsync`] answers, unless it answered the hole marker (D-419).
+    fn emit_dispose(&mut self, stack: u32, error: ValueId, is_async: bool, dispatch: BlockId) {
+        let held = self.read(stack);
+        let op = if is_async {
+            BinaryOp::DisposeAsync
+        } else {
+            BinaryOp::Dispose
+        };
+        let disposed = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op,
+                left: held,
+                right: error,
+            },
+        );
+        let disposed = self.propagate(disposed);
+        if is_async {
+            let wait = self.new_block();
+            let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+            let finished = self.emit(
+                Type::Bool,
+                Op::Compare {
+                    op: CompareOp::StrictEqual,
+                    left: disposed,
+                    right: hole,
+                },
+            );
+            self.terminate(Terminator::Branch {
+                condition: finished,
+                then_block: dispatch,
+                then_args: Vec::new(),
+                else_block: wait,
+                else_args: Vec::new(),
+            });
+            self.switch_to(wait);
+            self.yield_value(disposed, true);
+        }
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: dispatch,
+                args: Vec::new(),
+            });
+        }
+    }
+
+    /// `AddDisposableResource` for a `using` (or, with `is_async`, `await using`) binding of
+    /// `value` (D-419): records it on the innermost disposal scope's stack, raising when it is not
+    /// disposable.
+    fn add_disposable(&mut self, is_async: bool, value: ValueId) {
+        let Some(stack) = self.using_stacks.last().copied() else {
+            self.note("using outside a disposal scope", 0);
+            return;
+        };
+        let held = self.read(stack);
+        let op = if is_async {
+            BinaryOp::AwaitUsingAdd
+        } else {
+            BinaryOp::UsingAdd
+        };
+        let added = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op,
+                left: held,
+                right: value,
+            },
+        );
+        let added = self.propagate(added);
+        self.write(stack, added);
+    }
+
+    /// Stores a completion code in `slot`.
+    fn set_completion(&mut self, slot: u32, code: f64) {
+        let value = self.emit(Type::Number, Op::Const(Constant::Number(code)));
+        self.write(slot, value);
+    }
+
+    /// After a finally body runs, replays the recorded completion: `1` returns, `2` re-throws, a
+    /// registered break/continue code jumps to its target (or on to the next-outer finally), and
+    /// anything else (`0`) is normal completion, continuing at `after`.
+    fn emit_finally_dispatch(&mut self, finalizer: &Finalizer, after: BlockId) {
+        // Return.
+        let return_block = self.new_block();
+        let next = self.new_block();
+        self.branch_if_completion(finalizer.completion, 1.0, return_block, next);
+        self.switch_to(return_block);
+        let value = self.read(finalizer.value);
+        self.emit_return(Some(value));
+        self.switch_to(next);
+
+        // Throw — re-raise, which reaches the outer handler this try's finalizer sat inside.
+        let throw_block = self.new_block();
+        let next = self.new_block();
+        self.branch_if_completion(finalizer.completion, 2.0, throw_block, next);
+        self.switch_to(throw_block);
+        let value = self.read(finalizer.value);
+        let signal = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::Throw,
+                operand: value,
+            },
+        );
+        self.propagate(signal);
+        if !self.scope().terminated {
+            // The value after a throw never flows on; the block still needs an end.
+            self.terminate(Terminator::Return(Some(signal)));
+        }
+        self.switch_to(next);
+
+        // Each break/continue that routed through this finally.
+        for pending in &finalizer.pending {
+            let case_block = self.new_block();
+            let next = self.new_block();
+            self.branch_if_completion(finalizer.completion, pending.code, case_block, next);
+            self.switch_to(case_block);
+            match &pending.action {
+                PendingAction::Jump(target) => {
+                    self.terminate(Terminator::Jump {
+                        target: *target,
+                        args: Vec::new(),
+                    });
+                }
+                PendingAction::Route {
+                    entry,
+                    completion,
+                    code,
+                } => {
+                    self.set_completion(*completion, *code);
+                    self.terminate(Terminator::Jump {
+                        target: *entry,
+                        args: Vec::new(),
+                    });
+                }
+            }
+            self.switch_to(next);
+        }
+
+        // Normal completion.
+        self.terminate(Terminator::Jump {
+            target: after,
+            args: Vec::new(),
+        });
+    }
+
+    /// Branches to `then_block` when the completion slot holds `code`, else to `else_block`.
+    fn branch_if_completion(
+        &mut self,
+        completion: u32,
+        code: f64,
+        then_block: BlockId,
+        else_block: BlockId,
+    ) {
+        let current = self.read(completion);
+        let code_value = self.emit(Type::Number, Op::Const(Constant::Number(code)));
+        let matches = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: current,
+                right: code_value,
+            },
+        );
+        self.terminate(Terminator::Branch {
+            condition: matches,
+            then_block,
+            then_args: Vec::new(),
+            else_block,
+            else_args: Vec::new(),
+        });
+    }
+
+    /// `return value` — routing through any active finally first, then finishing a generator with
+    /// the value or returning it plainly (D-253).
+    fn emit_return(&mut self, value: Option<ValueId>) {
+        // A derived constructor's bare `return;` answers its `this` binding (D-375).
+        let value = match value {
+            None if self.scope().returns_this => {
+                let this_slot = self.slot("this");
+                Some(self.read(this_slot))
+            }
+            other => other,
+        };
+        if let Some(finalizer) = self.scope().finalizers.last() {
+            let (entry, completion, value_slot) =
+                (finalizer.entry, finalizer.completion, finalizer.value);
+            let value =
+                value.unwrap_or_else(|| self.emit(Type::Undefined, Op::Const(Constant::Undefined)));
+            self.write(value_slot, value);
+            self.set_completion(completion, 1.0);
+            self.terminate(Terminator::Jump {
+                target: entry,
+                args: Vec::new(),
+            });
+            return;
+        }
+        if self.scope().generator.is_some() {
+            let value =
+                value.unwrap_or_else(|| self.emit(Type::Undefined, Op::Const(Constant::Undefined)));
+            let this_slot = self.slot("this");
+            let this = self.read(this_slot);
+            self.emit_effect(Op::PropertyStore {
+                object: this,
+                key: PropertyKey::new(GEN_RETURN_KEY),
+                value,
+                strict: false,
+            });
+            let done = self.emit(Type::Number, Op::Const(Constant::Number(GEN_DONE_SIGNAL)));
+            self.terminate(Terminator::Return(Some(done)));
+            return;
+        }
+        // A derived constructor's `return v`, once every `finally` has run: an object is the
+        // result, `undefined` means the `this` binding, and anything else is a `TypeError` thrown
+        // by the construction rather than the body — no `catch` in it sees it (D-423).
+        let value = match value {
+            Some(value) if self.scope().returns_this => Some(self.derived_return(value)),
+            other => other,
+        };
+        self.terminate(Terminator::Return(value));
+    }
+
+    /// What a derived constructor's `return value` answers (D-423): `value` when it is an object,
+    /// the `this` binding when it is `undefined`, and otherwise a `TypeError`.
+    fn derived_return(&mut self, value: ValueId) -> ValueId {
+        let out = self.temporary();
+        self.write(out, value);
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let is_undefined = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: value,
+                right: undefined,
+            },
+        );
+        let use_this = self.new_block();
+        let check = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: is_undefined,
+            then_block: use_this,
+            then_args: Vec::new(),
+            else_block: check,
+            else_args: Vec::new(),
+        });
+        self.switch_to(use_this);
+        let this_slot = self.slot("this");
+        let this = self.read(this_slot);
+        self.write(out, this);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(check);
+        // `require_object`'s test, but the failure leaves the function directly.
+        let handlers = std::mem::take(&mut self.scope_mut().handlers);
+        self.require_object(
+            value,
+            "a derived constructor may only return an object or undefined",
+        );
+        self.scope_mut().handlers = handlers;
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(out)
+    }
+
+    /// `break`/`continue` to `target`, running any finallys the jump crosses first (D-253). A jump
+    /// that crosses none is a plain jump; one that crosses finallys routes through the innermost,
+    /// whose dispatch runs it and routes on to the next until the outermost jumps to `target`.
+    fn exit_loop(&mut self, target: BlockId, is_continue: bool) {
+        let depth = if is_continue {
+            self.scope().continues.len()
+        } else {
+            self.scope().breaks.len()
+        };
+        // The finallys between the jump and its target, innermost last: every one pushed after the
+        // target loop was entered. **A labelled jump can leave several loops**, so this is by the
+        // target's position, not the current depth — which crossed only the finallys of the
+        // innermost loop, so `continue outer` from inside a `try … finally` (or a `for-of`, whose
+        // iterator a finally closes, D-392) in an inner loop skipped them. A target that is not a
+        // loop (a labelled block) keeps the depth rule.
+        let target_index = {
+            let targets = if is_continue {
+                &self.scope().continues
+            } else {
+                &self.scope().breaks
+            };
+            targets.iter().rposition(|candidate| *candidate == target)
+        };
+        let crossed: Vec<usize> = self
+            .scope()
+            .finalizers
+            .iter()
+            .enumerate()
+            .filter(|(_, finalizer)| {
+                let pushed_at = if is_continue {
+                    finalizer.continues_len
+                } else {
+                    finalizer.breaks_len
+                };
+                target_index.map_or(depth == pushed_at, |index| pushed_at > index)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if crossed.is_empty() {
+            self.terminate(Terminator::Jump {
+                target,
+                args: Vec::new(),
+            });
+            return;
+        }
+        // One code per crossed finally, linked outermost-to-innermost: the outermost jumps to the
+        // target, each inner one routes to the next-outer.
+        let codes: Vec<f64> = crossed
+            .iter()
+            .map(|&index| {
+                let code = self.scope().finalizers[index].next_code;
+                self.scope_mut().finalizers[index].next_code += 1.0;
+                code
+            })
+            .collect();
+        for (position, &index) in crossed.iter().enumerate() {
+            let action = if position == 0 {
+                PendingAction::Jump(target)
+            } else {
+                let outer = &self.scope().finalizers[crossed[position - 1]];
+                PendingAction::Route {
+                    entry: outer.entry,
+                    completion: outer.completion,
+                    code: codes[position - 1],
+                }
+            };
+            self.scope_mut().finalizers[index].pending.push(Pending {
+                code: codes[position],
+                action,
+            });
+        }
+        let inner = *crossed.last().expect("crossed is non-empty");
+        let (entry, completion) = {
+            let finalizer = &self.scope().finalizers[inner];
+            (finalizer.entry, finalizer.completion)
+        };
+        self.set_completion(completion, *codes.last().expect("codes is non-empty"));
+        self.terminate(Terminator::Jump {
+            target: entry,
+            args: Vec::new(),
+        });
+    }
+
+    /// `switch`, as a chain of strict comparisons and a run of fall-through blocks.
+    ///
+    /// Two things make it more than a nest of `if`s, and both are observable:
+    ///
+    /// - **Cases fall through.** A body with no `break` continues into the next one, which is
+    ///   why the bodies are a chain rather than branches of a conditional.
+    /// - **`default` is tested last but runs in its source position.** `switch (x) { default:
+    ///   a(); case 1: b(); }` with `x === 1` runs only `b()`, and with anything else runs
+    ///   `a()` *and then* `b()`. Lowering `default` as the final body would be wrong for the
+    ///   second, and treating it as a first-match arm wrong for the first.
+    ///
+    /// The discriminant is evaluated **once**, into a temporary, because the comparisons read
+    /// it repeatedly and `switch (f())` must not call `f` per case.
+    fn switch_statement(&mut self, statement: &oxc_ast::ast::SwitchStatement<'_>) {
+        // The case block is one lexical environment (D-384).
+        let names: Vec<String> = statement
+            .cases
+            .iter()
+            .flat_map(|case| block_lexical_names(&case.consequent))
+            .collect();
+        let saved = self.enter_lexical(names);
+        // A `using` in any case belongs to the one case block (D-419).
+        let using = statement
+            .cases
+            .iter()
+            .filter_map(|case| using_declarations(&case.consequent))
+            .reduce(|first, second| first || second);
+        match using {
+            Some(is_async) => self.disposal_scope(is_async, &mut |this| {
+                this.switch_statement_body(statement);
+            }),
+            None => self.switch_statement_body(statement),
+        }
+        self.leave_lexical(saved);
+    }
+
+    fn switch_statement_body(&mut self, statement: &oxc_ast::ast::SwitchStatement<'_>) {
+        let slot = self.temporary();
+        let discriminant = self.expression(&statement.discriminant);
+        self.emit_effect(Op::Store {
+            slot,
+            value: discriminant,
+        });
+
+        // The cases share one block scope, so their declarations are hoisted before any test runs.
+        for case in &statement.cases {
+            self.hoist(&case.consequent);
+        }
+        let bodies: Vec<BlockId> = statement.cases.iter().map(|_| self.new_block()).collect();
+        let end = self.new_block();
+        let default = statement
+            .cases
+            .iter()
+            .position(|case| case.test.is_none())
+            .map(|index| bodies[index]);
+
+        for (index, case) in statement.cases.iter().enumerate() {
+            let Some(test) = &case.test else {
+                // `default` takes no test here; it is where control goes once every test has
+                // failed, which is decided after this loop.
+                continue;
+            };
+            let next = self.new_block();
+            let left = self.emit(Type::Unknown, Op::Load { slot });
+            let right = self.expression(test);
+            let matched = self.emit(
+                Type::Bool,
+                Op::Compare {
+                    op: CompareOp::StrictEqual,
+                    left,
+                    right,
+                },
+            );
+            self.terminate(Terminator::Branch {
+                condition: matched,
+                then_block: bodies[index],
+                then_args: Vec::new(),
+                else_block: next,
+                else_args: Vec::new(),
+            });
+            self.switch_to(next);
+        }
+        // Every test failed.
+        self.terminate(Terminator::Jump {
+            target: default.unwrap_or(end),
+            args: Vec::new(),
+        });
+
+        self.scope_mut().breaks.push(end);
+        // A `switch` is a `break` target but not a `continue` one, so a label on it carries no
+        // continue block (D-262).
+        let pending = std::mem::take(&mut self.pending_labels);
+        let labelled = pending.len();
+        for label in pending {
+            self.scope_mut().labels.push((label, end, None));
+        }
+        for (index, case) in statement.cases.iter().enumerate() {
+            self.switch_to(bodies[index]);
+            for inner in &case.consequent {
+                self.statement(inner);
+            }
+            // Falls into the next body, or out. A body that already returned or broke is
+            // terminated, and `terminate` leaves it alone.
+            self.terminate(Terminator::Jump {
+                target: bodies.get(index + 1).copied().unwrap_or(end),
+                args: Vec::new(),
+            });
+        }
+        self.scope_mut().breaks.pop();
+        for _ in 0..labelled {
+            self.scope_mut().labels.pop();
+        }
+        self.switch_to(end);
+    }
+
+    /// Binds every function declared in `statements`, before any of them runs.
+    ///
+    /// **A function declaration is usable above its own text.** `f(); function f() {}` is
+    /// ordinary JavaScript and the whole of test262's own harness depends on it — `assert.js`
+    /// defines helpers below the code that calls them. Lowering declarations where they appear
+    /// left the name unbound until control reached it, so every one of the 12,719 cases was
+    /// refused for the same reason.
+    ///
+    /// Only the declarations at this level. A function inside a block is hoisted to that
+    /// block's scope, which needs block scoping the lowering does not model, so those are left
+    /// where they are and still refused — visibly, rather than bound in the wrong scope.
+    fn hoist(&mut self, statements: &[Statement<'_>]) {
+        // **`var` is hoisted too, and that is not a detail.** A `var` is function-scoped, so
+        // its name exists from the top of the function whatever line declares it. Declaring it
+        // where it appears left every hoisted function above it unable to see it — and
+        // test262's `propertyHelper.js` is exactly that shape: `var __getOwnPropertyDescriptor
+        // = …` at the top of the file, read by `verifyProperty`, a hoisted function lowered
+        // before the assignment was reached. The name resolved to nothing, became a global
+        // load, and the case failed with `__getOwnPropertyDescriptor is not defined`.
+        let mut names = Vec::new();
+        collect_var_names(statements, &mut names);
+        for name in names {
+            if self.scope().slots.contains_key(&name) {
+                continue;
+            }
+            let slot = self.declare(&name);
+            // Hoisted means *declared*, not assigned: reading before the declaring statement
+            // runs gives `undefined`, which is what distinguishes `var` from `let`.
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            self.write(slot, undefined);
+            if self.shared.contains(&name) {
+                self.make_cell(slot);
+            }
+        }
+
+        let named: Vec<(String, &oxc_ast::ast::Function<'_>)> = statements
+            .iter()
+            .filter_map(|statement| {
+                let Statement::FunctionDeclaration(declaration) = statement else {
+                    return None;
+                };
+                let name = declaration
+                    .id
+                    .as_ref()
+                    .map_or_else(|| "anonymous".to_owned(), |id| id.name.to_string());
+                Some((name, declaration.as_ref()))
+            })
+            .collect();
+
+        // **Every name first, then every body.** One pass would lower a function before a
+        // declaration further down the list had been declared, so a reference to it would
+        // resolve to nothing and become a global — which is exactly what happened when
+        // test262's `assert.js` was concatenated ahead of the `sta.js` that defines
+        // `Test262Error`.
+        //
+        // Binding before lowering is also what lets a function refer to *itself*: the closure
+        // captures the cell rather than the empty slot that preceded it.
+        for (name, _) in &named {
+            let slot = self.declare(name);
+            if self.shared.contains(name) {
+                self.make_cell(slot);
+            }
+        }
+
+        // **`let`/`const` at this level are bound from the top of the scope too** — only the binding,
+        // not a value (the declaration is in its temporal dead zone until its statement runs). A
+        // function declaration is lowered here, before any statement, and resolved a name that did
+        // not exist yet as a *global*: `const t = 1; function f() { return t; }` read `t is not
+        // defined`, and so did every test262 case shaped `const x = …; function helper() { … x … }`.
+        // The cell, when the name is shared, is made here so the closure and the later declaration
+        // share it; `bind` skips its own `make_cell` for these slots (`predeclared`).
+        let mut lexical = Vec::new();
+        let mut constants = Vec::new();
+        for statement in statements {
+            if let Statement::VariableDeclaration(declaration) = statement
+                && !declaration.kind.is_var()
+            {
+                for declarator in &declaration.declarations {
+                    collect_binding_names(&declarator.id, &mut lexical);
+                    if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const
+                        || declaration.kind.is_using()
+                    {
+                        collect_binding_names(&declarator.id, &mut constants);
+                    }
+                }
+            }
+        }
+        for name in lexical {
+            if !self.scope().slots.contains_key(&name) {
+                let slot = self.declare(&name);
+                if self.shared.contains(&name) {
+                    self.make_cell(slot);
+                    self.scope_mut().predeclared.insert(slot);
+                }
+            }
+            // A closure lowered before the `const` statement already sees it as immutable (D-408).
+            if constants.contains(&name) {
+                self.mark_immutable(&name, Immutable::Const);
+            }
+            // Until its declaration runs, the binding is in its dead zone (D-409).
+            self.enter_tdz(&name);
+        }
+
+        // A class declaration binds its name from the top of the scope too, so a function or an
+        // earlier class lowered before it can capture a sibling declared later — `class A { m() {
+        // return new B(); } } class B {}`. Only the *binding* is hoisted, not a value: a class is
+        // in its temporal dead zone until its own statement runs, which is where the constructor
+        // is written into this slot (D-273). The cell, when the name is shared, is made here so
+        // the capturing closure and the later declaration share it.
+        for statement in statements {
+            if let Statement::ClassDeclaration(class) = statement
+                && let Some(id) = &class.id
+            {
+                let name = id.name.to_string();
+                if self.scope().slots.contains_key(&name) {
+                    continue;
+                }
+                let slot = self.declare(&name);
+                if self.shared.contains(&name) {
+                    self.make_cell(slot);
+                }
+                self.enter_tdz(&name);
+            }
+        }
+
+        for (name, declaration) in &named {
+            let (id, captures) = if declaration.generator || declaration.r#async {
+                // An async generator (`async function*`) is both — the body takes `yield` and
+                // `await`, and the outer returns an async generator (D-267).
+                self.lower_generator(
+                    name,
+                    &declaration.params,
+                    declaration.body.as_deref(),
+                    None,
+                    declaration.r#async,
+                    declaration.r#async && declaration.generator,
+                    true,
+                )
+            } else {
+                self.lower_function(
+                    name,
+                    &declaration.params,
+                    declaration.body.as_deref(),
+                    None,
+                    true,
+                    &[],
+                )
+            };
+            let closure = self.close_over(id, &captures);
+            let slot = self.declare(name);
+            self.write(slot, closure);
         }
     }
 
@@ -219,6 +5078,14 @@ impl Lowering {
 
     fn emit(&mut self, ty: Type, op: Op) -> ValueId {
         let result = self.function_mut().value();
+        // Record the result's type so a later step can ask an operand's — arithmetic uses it to
+        // tell a Number result (needs no rooting) from one that might be a BigInt (does).
+        let index = result.index() as usize;
+        let scope = self.scope_mut();
+        if scope.value_types.len() <= index {
+            scope.value_types.resize(index + 1, Type::Unknown);
+        }
+        scope.value_types[index] = ty;
         // The live set is empty because locals are in slots rather than in SSA values, so
         // nothing an allocation could invalidate is being held in one. When `mem2reg` lands
         // (M12) and values start living across allocations, this is where the live set gets
@@ -250,7 +5117,622 @@ impl Lowering {
         }
     }
 
+    /// Reads a variable, going through its cell when it has one.
+    ///
+    /// Every read of a local goes through here, so a shared variable cannot be read directly by
+    /// some path that forgot — which would produce a stale value rather than a failure.
+    fn read(&mut self, slot: u32) -> ValueId {
+        // A parameter of a mapped-`arguments` function lives on the `arguments` object (D-399).
+        if let Some((arguments, index)) = self.mapped_parameter(slot) {
+            let object = self.emit(Type::Object(None), Op::Load { slot: arguments });
+            return self.emit(
+                Type::Unknown,
+                Op::ParamGet {
+                    arguments: object,
+                    index,
+                },
+            );
+        }
+        // A generator local is a property of the generator object (`this`), read fresh each time so
+        // a value stored before a suspension is seen after it.
+        if let Some(key) = self.gen_local_key(slot) {
+            let this_slot = self.this_slot();
+            let this = self.emit(Type::Unknown, Op::Load { slot: this_slot });
+            let stored = self.emit(
+                Type::Unknown,
+                Op::PropertyLoad {
+                    object: this,
+                    key: PropertyKey::new(&key),
+                },
+            );
+            // A *shared* generator local keeps its cell on the generator object — so the reference
+            // survives a suspension and a nested closure can capture it — and is read through the
+            // cell. A plain one keeps its value there directly (D-291).
+            if self.scope().cells.contains(&slot) {
+                return self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object: stored,
+                        key: PropertyKey::new(CELL_KEY),
+                    },
+                );
+            }
+            return stored;
+        }
+        let held = self.emit(Type::Unknown, Op::Load { slot });
+        if self.scope().cells.contains(&slot) {
+            return self.emit(
+                Type::Unknown,
+                Op::PropertyLoad {
+                    object: held,
+                    key: PropertyKey::new(CELL_KEY),
+                },
+            );
+        }
+        held
+    }
+
+    /// Writes a variable, through its cell when it has one, or onto the generator object when it is
+    /// a generator local.
+    fn write(&mut self, slot: u32, value: ValueId) {
+        if let Some((arguments, index)) = self.mapped_parameter(slot) {
+            let object = self.emit(Type::Object(None), Op::Load { slot: arguments });
+            self.emit_effect(Op::ParamSet {
+                arguments: object,
+                index,
+                value,
+            });
+            return;
+        }
+        if let Some(key) = self.gen_local_key(slot) {
+            let this_slot = self.this_slot();
+            let this = self.emit(Type::Unknown, Op::Load { slot: this_slot });
+            // A shared generator local stores through the cell kept on the generator object, so the
+            // write is seen by every closure holding that cell; a plain one stores its value there
+            // directly (D-291).
+            if self.scope().cells.contains(&slot) {
+                let cell = self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object: this,
+                        key: PropertyKey::new(&key),
+                    },
+                );
+                self.emit_effect(Op::PropertyStore {
+                    object: cell,
+                    key: PropertyKey::new(CELL_KEY),
+                    value,
+                    strict: false,
+                });
+                return;
+            }
+            self.emit_effect(Op::PropertyStore {
+                object: this,
+                key: PropertyKey::new(&key),
+                value,
+                strict: false,
+            });
+            return;
+        }
+        if self.scope().cells.contains(&slot) {
+            let cell = self.emit(Type::Unknown, Op::Load { slot });
+            self.emit_effect(Op::PropertyStore {
+                object: cell,
+                key: PropertyKey::new(CELL_KEY),
+                value,
+                strict: false,
+            });
+            return;
+        }
+        self.emit_effect(Op::Store { slot, value });
+    }
+
+    /// When `slot` is a parameter of the current function and that function's `arguments` object is
+    /// mapped (D-399): the slot holding the object, and the parameter's position. `None` otherwise —
+    /// one map lookup that misses for every function but the mapped few.
+    fn mapped_parameter(&self, slot: u32) -> Option<(u32, u32)> {
+        let mapped = self.mapped.get(&self.scope().function)?;
+        let index = mapped.slots.iter().position(|known| *known == slot)?;
+        Some((mapped.arguments, u32::try_from(index).ok()?))
+    }
+
+    /// The hidden key a slot's value lives under on the generator object, or `None` when the slot is
+    /// not a generator local (an ordinary function, `this`, or a capture).
+    fn gen_local_key(&self, slot: u32) -> Option<String> {
+        self.scope().generator.as_ref()?.locals.get(&slot).cloned()
+    }
+
+    /// The slot holding the current function's `this` — the generator object, in a generator body.
+    fn this_slot(&self) -> u32 {
+        self.functions[self.scope().function]
+            .this_slot
+            .expect("a function that reads a generator local binds `this`")
+    }
+
+    /// Binds a freshly declared variable to its first value.
+    ///
+    /// A variable closures must share gets its cell here, at the declaration — not where it is
+    /// later resolved. A captured name already holds the cell the enclosing scope made, and
+    /// making a second one at the use site would hand the closure a private copy, which is
+    /// precisely the bug cells exist to fix.
+    fn bind(&mut self, name: &str, slot: u32, value: ValueId) {
+        // A slot `hoist` pre-declared already has its cell, which hoisted functions captured.
+        let predeclared = self.scope_mut().predeclared.remove(&slot);
+        if self.shared.contains(name) && !predeclared {
+            self.make_cell(slot);
+        }
+        self.write(slot, value);
+    }
+
+    /// Gives `slot` a fresh cell, for a variable closures must share rather than copy.
+    ///
+    /// Called where the variable is *declared*, not where it is resolved: a captured name
+    /// already holds the cell the enclosing scope made, and making a second one there would
+    /// give the closure a private copy — exactly the bug this exists to fix.
+    fn make_cell(&mut self, slot: u32) {
+        let shape = crisol_value::Shapes::new().root();
+        let cell = self.emit(Type::Object(None), Op::CreateObject { shape });
+        // A generator local lives on the generator object, not the raw slot — a cell kept in the slot
+        // would be lost at the first suspension. Put it where the local lives so it survives and a
+        // captured write through it stays visible (D-291). `gen_local_key` is set here already: the
+        // slot was `declare`d (which marks it) before this runs.
+        if let Some(key) = self.gen_local_key(slot) {
+            let this_slot = self.this_slot();
+            let this = self.emit(Type::Unknown, Op::Load { slot: this_slot });
+            self.emit_effect(Op::PropertyStore {
+                object: this,
+                key: PropertyKey::new(&key),
+                value: cell,
+                strict: false,
+            });
+        } else {
+            self.emit_effect(Op::Store { slot, value: cell });
+        }
+        self.scope_mut().cells.insert(slot);
+    }
+
+    /// Whether `name` names a binding anywhere in scope.
+    ///
+    /// A name that resolves nowhere is a **global**, not a new local. Treating it as a local is
+    /// what made `Object` a fresh empty variable rather than something the runtime provides,
+    /// so every test that used a builtin compared against `undefined`.
+    /// Binds `arguments` in the nearest enclosing function that has one, on first mention.
+    ///
+    /// **Lazily, and that is the point.** A function that never names `arguments` keeps the
+    /// slot numbering it had before the feature existed, and its prologue builds nothing.
+    /// Declaring the slot in every function shifted every parameter down by one and broke
+    /// closures — visibly only under GC stress, because the damage was to the frame the
+    /// collector reads rather than to any value a test printed.
+    ///
+    /// Returns the slot in the *current* scope, which for an arrow is the capture the ordinary
+    /// machinery just created.
+    fn bind_arguments(&mut self) -> Option<u32> {
+        let owner = *self.binds_arguments.last()?;
+        // Declared in the owning scope, which is the innermost one belonging to that function.
+        let depth = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.function == owner)?;
+        let next = self.scopes[depth].next_slot;
+        self.scopes[depth].next_slot += 1;
+        self.scopes[depth]
+            .slots
+            .insert("arguments".to_owned(), next);
+        self.functions[owner].arguments_slot = Some(next);
+        // Now resolve it from here: inside the owner that is the slot just made, and inside an
+        // arrow it walks out and becomes a capture, exactly as `this` does.
+        Some(self.slot("arguments"))
+    }
+
+    /// The rest parameter of function `index`: a fresh `Array` of the arguments from `start` on,
+    /// which the prologue builds into a temporary slot (`crisol_rest_from`).
+    fn rest_parameter(&mut self, index: usize, start: usize) -> ValueId {
+        let slot = self.temporary();
+        self.functions[index].rest = Some(RestParameter {
+            slot,
+            start: u32::try_from(start).unwrap_or(u32::MAX),
+        });
+        self.emit(Type::Object(None), Op::Load { slot })
+    }
+
+    /// The slot holding `new.target`, declared lazily the first time a body reads it — the same
+    /// deal `arguments` gets, so a function that never mentions it keeps its old slot numbering
+    /// (D-279). `None` at the top level, where there is no function to own it. An arrow finds the
+    /// enclosing non-arrow function's slot by walking out, exactly as it does for `this`.
+    fn new_target_slot(&mut self) -> Option<u32> {
+        if self.resolves(" newtarget") {
+            return Some(self.slot(" newtarget"));
+        }
+        let owner = *self.binds_new_target.last()?;
+        let depth = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.function == owner)?;
+        let next = self.scopes[depth].next_slot;
+        self.scopes[depth].next_slot += 1;
+        self.scopes[depth]
+            .slots
+            .insert(" newtarget".to_owned(), next);
+        self.functions[owner].new_target_slot = Some(next);
+        Some(self.slot(" newtarget"))
+    }
+
+    /// **`Function(…)`/`new Function(…)`/`eval(…)` whose source text is known at build time is
+    /// compiled now, with the rest of the program** (D-383): no run-time compiler, no parse at run
+    /// time, native code from the first call. Applies when the callee is the global `Function` or
+    /// `eval` (not a local of that name) and every argument is a string literal (or a template with no
+    /// substitutions). The source goes through the same `lower_dynamic_function`/`lower_eval` the
+    /// run-time compiler uses; the unit's functions are appended to this program with their ids
+    /// renumbered, and the call becomes `Op::PrecompiledDynamic`, which runs the unit only if the
+    /// global is still the built-in. Source that does not parse, or uses something the lowering does
+    /// not handle, is left to the run-time path — so its error is the one it always was.
+    fn precompiled_dynamic(
+        &mut self,
+        callee: &Expression<'_>,
+        arguments: &[oxc_ast::ast::Argument<'_>],
+        construct: bool,
+    ) -> Option<ValueId> {
+        let Expression::Identifier(identifier) = callee else {
+            return None;
+        };
+        let name = identifier.name.as_str();
+        if !(name == "Function" || name == "eval") || self.resolves(name) {
+            return None;
+        }
+        let texts: Vec<String> = arguments
+            .iter()
+            .map(|argument| match argument.as_expression()? {
+                Expression::StringLiteral(literal) => Some(literal.value.to_string()),
+                Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
+                    template
+                        .quasis
+                        .first()
+                        .and_then(|quasi| quasi.value.cooked.as_ref())
+                        .map(ToString::to_string)
+                }
+                _ => None,
+            })
+            .collect::<Option<Vec<String>>>()?;
+        if name == "eval" {
+            // `new eval(…)` is a TypeError and `eval()` is `undefined`; both stay on the ordinary path.
+            if construct || texts.is_empty() {
+                return None;
+            }
+            return self.inline_direct_eval(texts);
+        }
+        let (kind, unit) = {
+            let (parameters, body) = match texts.split_last() {
+                Some((body, parameters)) => (parameters.join(","), body.clone()),
+                None => (String::new(), String::new()),
+            };
+            let unit = lower_dynamic_function(DynamicFunctionKind::Normal, &parameters, &body)
+                .or_else(|failed| throws_syntax_error(&failed))
+                .ok()?;
+            (u8::from(construct), unit)
+        };
+        if !unit.is_faithful() {
+            return None;
+        }
+        // Append the unit, renumbering every function id it uses past this program's own.
+        let base = u32::try_from(self.functions.len()).ok()?;
+        for mut function in unit.functions {
+            function.id = FunctionId(function.id.0 + base);
+            for block in &mut function.blocks {
+                for instruction in &mut block.instructions {
+                    if let Op::Closure {
+                        function: callee, ..
+                    } = &mut instruction.op
+                    {
+                        *callee = FunctionId(callee.0 + base);
+                    }
+                }
+            }
+            self.functions.push(function);
+        }
+        let entry = self.emit(
+            Type::Object(None),
+            Op::Closure {
+                function: FunctionId(base),
+                captures: Vec::new(),
+                // `Function(...)` makes an ordinary, constructible function.
+                constructor: true,
+            },
+        );
+        let elements: Vec<ValueId> = texts
+            .into_iter()
+            .map(|text| self.emit(Type::String, Op::Const(Constant::String(text))))
+            .collect();
+        let arguments = self.emit(Type::Object(None), Op::CreateArray { elements });
+        let result = self.emit(
+            Type::Unknown,
+            Op::PrecompiledDynamic {
+                kind,
+                entry,
+                arguments,
+            },
+        );
+        Some(self.propagate(result))
+    }
+
+    /// **A direct `eval` of source known at build time is lowered inline, in the caller's scope**
+    /// (D-387): the code reads and writes the caller's locals, `this`, `arguments` and `new.target`
+    /// directly, as slots, and its `throw`s land in the caller's handlers. Its `let`/`const`/`class`
+    /// (and, in strict code, its `var`s and functions) live only for the eval; a sloppy eval's `var`s
+    /// join the caller's function scope — and, at a script's top level, the global object.
+    ///
+    /// Guarded so it is never observable: `crisol_precompiled_dynamic` (kind 2) answers the hole
+    /// marker while the global `eval` is still the built-in, and the inline code runs; if a program
+    /// replaced `eval`, the replacement is called with the original strings instead. Source that does
+    /// not parse throws its `SyntaxError` when the call runs; source the lowering cannot handle is
+    /// left to the run-time path (`None`).
+    fn inline_direct_eval(&mut self, texts: Vec<String>) -> Option<ValueId> {
+        let strict_caller = self.strict;
+        // The caller's strictness is the eval's: parse it as such, so a strict-only early error
+        // (`with`, legacy octal) is reported.
+        let parse_text = if strict_caller {
+            format!("\"use strict\";{}", texts[0])
+        } else {
+            texts[0].clone()
+        };
+        // The private names of the classes around the call are the eval's too (D-417).
+        let private_names = self
+            .private_scopes
+            .iter()
+            .map(|scope| scope.keys().cloned().collect())
+            .collect();
+        let new_target = self.eval_permits.in_field || !self.binds_new_target.is_empty();
+        let unit = crate::early::Unit::DirectEval {
+            strict: false,
+            super_call: self.eval_permits.super_call,
+            in_field: self.eval_permits.in_field,
+            new_target,
+        };
+        let source = match lower_eval_unit("eval", &parse_text, unit, private_names) {
+            Ok(unit) if unit.is_faithful() => parse_text,
+            Ok(_) => return None,
+            Err(failed) => syntax_error_source(&failed),
+        };
+
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let elements: Vec<ValueId> = texts
+            .into_iter()
+            .map(|text| self.emit(Type::String, Op::Const(Constant::String(text))))
+            .collect();
+        let arguments = self.emit(Type::Object(None), Op::CreateArray { elements });
+        let replaced = self.emit(
+            Type::Unknown,
+            Op::PrecompiledDynamic {
+                kind: 2,
+                entry: undefined,
+                arguments,
+            },
+        );
+        let replaced = self.propagate(replaced);
+        let result = self.temporary();
+        self.write(result, replaced);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        let intrinsic = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: replaced,
+                right: hole,
+            },
+        );
+        let inline = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: intrinsic,
+            then_block: inline,
+            then_args: Vec::new(),
+            else_block: join,
+            else_args: Vec::new(),
+        });
+
+        self.switch_to(inline);
+        let allocator = Allocator::default();
+        let parsed = if new_target {
+            parse_eval_with_new_target(&allocator, &source).ok()?
+        } else {
+            parse_script(&allocator, &source).ok()?
+        };
+        let body = &parsed.program.body;
+        let strict = strict_caller || has_use_strict(&parsed.program.directives);
+        let was_strict = std::mem::replace(&mut self.strict, strict);
+        let completion = self.temporary();
+        // **A directive is an expression statement too**, so `eval('"bj"')` is `"bj"`: the last
+        // one is the completion until a statement replaces it. The `"use strict"` this lowering
+        // prepended for a strict caller is not the source's, and is skipped.
+        let synthetic = usize::from(strict_caller);
+        let initial = match parsed
+            .program
+            .directives
+            .get(synthetic..)
+            .and_then(<[_]>::last)
+        {
+            Some(directive) => self.emit(
+                Type::String,
+                Op::Const(string_constant(
+                    &directive.expression.value,
+                    directive.expression.lone_surrogates,
+                )),
+            ),
+            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+        };
+        self.write(completion, initial);
+        let was_completion = self.completion.replace(completion);
+        let was_depth = std::mem::replace(&mut self.completion_depth, self.scopes.len());
+
+        let mut names = lexical_names(body);
+        let mut vars = Vec::new();
+        collect_var_names(body, &mut vars);
+        for statement in body {
+            if let Statement::FunctionDeclaration(declaration) = statement
+                && let Some(id) = &declaration.id
+            {
+                vars.push(id.name.to_string());
+            }
+        }
+        if strict {
+            // A strict eval has a variable environment of its own.
+            names.extend(vars.iter().cloned());
+        }
+        let saved = self.enter_lexical(names);
+        let at_top = self.scopes.len() == 1;
+        let mut annex_vars = Vec::new();
+        for name in self.hoist_annexb_from(body, &std::collections::HashSet::new(), at_top) {
+            if !vars.contains(&name) {
+                annex_vars.push(name.clone());
+                vars.push(name);
+            }
+        }
+        self.hoist(body);
+        for statement in body {
+            self.statement(statement);
+        }
+        self.leave_lexical(saved);
+
+        self.completion = was_completion;
+        self.completion_depth = was_depth;
+        self.strict = was_strict;
+        if !self.scope().terminated {
+            // At a sloppy script's top level the eval's `var`s and functions are global bindings,
+            // as an indirect eval's are (D-381).
+            if !strict && self.scopes.len() == 1 && !vars.is_empty() {
+                let global = self.emit(
+                    Type::Unknown,
+                    Op::GlobalLoad {
+                        name: PropertyKey::new("globalThis"),
+                    },
+                );
+                let global = self.propagate(global);
+                for name in &vars {
+                    let slot = self.slot(name);
+                    let value = self.read(slot);
+                    // An Annex B `var` sets the global's value and leaves an existing property's
+                    // attributes alone (B.3.3.3); a new one is created as a `var` is.
+                    if annex_vars.contains(name) {
+                        self.emit_effect(Op::PropertyStore {
+                            object: global,
+                            key: PropertyKey::new(name),
+                            value,
+                            strict: false,
+                        });
+                    } else {
+                        self.emit_effect(Op::PropertyDefine {
+                            object: global,
+                            key: PropertyKey::new(name),
+                            value,
+                        });
+                    }
+                }
+            }
+            let value = self.read(completion);
+            self.write(result, value);
+            self.terminate(Terminator::Jump {
+                target: join,
+                args: Vec::new(),
+            });
+        }
+        self.switch_to(join);
+        Some(self.read(result))
+    }
+
+    /// Whether assigning to `name` here is an **assignment to an unresolvable reference**: no
+    /// binding in any scope, not `arguments` about to be bound, not a module import. Such an
+    /// assignment writes the global object's property — in strict code only when it exists, else a
+    /// `ReferenceError` (D-385); in sloppy code creating it, the implicit global (D-403). Sloppy code
+    /// made a hidden local of the assigning function instead.
+    fn strict_unresolved(&self, name: &str) -> bool {
+        !self.resolves(name)
+            && !(name == "arguments" && !self.binds_arguments.is_empty())
+            && !self.module_imports.contains_key(name)
+    }
+
+    /// Assigns `value` to the variable `name` — a slot, or the global in the strict unresolved case.
+    /// Inside a `with` body the name is resolved against the statement's objects first (D-405) — at
+    /// the write, which for a destructuring target is after its value was read.
+    fn assign_name(&mut self, name: &str, value: ValueId) {
+        let target = self.with_reference(name);
+        self.name_put(name, target, value);
+    }
+
+    /// [`Lowering::assign_name`] once no `with` object has the name.
+    fn assign_binding(&mut self, name: &str, value: ValueId) {
+        if self.assignment_refused(name) {
+            return;
+        }
+        if self.strict_unresolved(name) {
+            self.global_store(name, value);
+        } else {
+            let slot = self.slot(name);
+            self.write(slot, value);
+        }
+    }
+
+    /// Reads the global `name`, raising a `ReferenceError` when there is none.
+    fn global_read(&mut self, name: &str) -> ValueId {
+        let value = self.emit(
+            Type::Unknown,
+            Op::GlobalLoad {
+                name: PropertyKey::new(name),
+            },
+        );
+        self.propagate(value)
+    }
+
+    /// A strict assignment to the unresolved name `name` (D-385).
+    fn global_store(&mut self, name: &str, value: ValueId) {
+        let stored = self.emit(
+            Type::Unknown,
+            Op::GlobalStore {
+                name: PropertyKey::new(name),
+                value,
+                strict: self.strict,
+            },
+        );
+        self.propagate(stored);
+    }
+
+    /// Whether `arguments` already resolves to a binding of the function that owns it here — that
+    /// function's own (bound lazily) or a parameter or variable named `arguments` from it inward.
+    /// An *enclosing* function's `arguments` does not count: a nested function has its own, so
+    /// `function f() { arguments; return function () { return arguments.length; }; }` used to read
+    /// `f`'s from the inner function (D-423).
+    fn arguments_bound(&self) -> bool {
+        let Some(owner) = self.binds_arguments.last() else {
+            return self.resolves("arguments");
+        };
+        let Some(depth) = self
+            .scopes
+            .iter()
+            .rposition(|scope| scope.function == *owner)
+        else {
+            return self.resolves("arguments");
+        };
+        self.scopes[depth..]
+            .iter()
+            .any(|scope| scope.slots.contains_key("arguments"))
+    }
+
+    /// Whether `name` here is a module import — not shadowed by a nearer binding (D-420).
+    fn imported(&self, name: &str) -> bool {
+        self.module_imports.contains_key(name) && !self.resolves(name)
+    }
+
+    fn resolves(&self, name: &str) -> bool {
+        self.scopes
+            .iter()
+            .any(|scope| scope.slots.contains_key(name))
+    }
+
     fn slot(&mut self, name: &str) -> u32 {
+        if name == "arguments"
+            && !self.arguments_bound()
+            && let Some(slot) = self.bind_arguments()
+        {
+            return slot;
+        }
         if let Some(slot) = self.scope().slots.get(name) {
             return *slot;
         }
@@ -266,9 +5748,298 @@ impl Lowering {
 
         let slot = self.declare(name);
         if captured {
+            // A capture is not a generator local: it re-loads from the closure at every resume, so
+            // it must not be redirected onto the generator object (where nothing stores it).
+            if let Some(generator) = self.scope_mut().generator.as_mut() {
+                generator.locals.remove(&slot);
+            }
             self.scope_mut().captures.push((name.to_owned(), slot));
+            if self.shared.contains(name) {
+                // The value arriving is the *cell* the enclosing scope made, not a copy of
+                // what was in it — which is what makes a write here visible out there.
+                self.scope_mut().cells.insert(slot);
+            }
         }
         slot
+    }
+
+    // ---- `with` (D-405) -----------------------------------------------------------------
+
+    /// `with (object) body`: the object, `ToObject`ed, goes into a hidden slot of this function
+    /// for the body's identifiers to ask first. A function nested in the body captures the slot
+    /// like any other outer name, so its free identifiers ask the same object at call time.
+    fn with_statement(&mut self, statement: &oxc_ast::ast::WithStatement<'_>) {
+        // An early error in strict code, which the parser leaves to semantic analysis: the unit is
+        // a `SyntaxError`, as a parse error makes it.
+        if self.strict {
+            self.early_errors.push(format!(
+                "`with` is not allowed in strict mode (byte {})",
+                statement.span.start
+            ));
+            return;
+        }
+        let value = self.expression(&statement.object);
+        let object = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ToObject,
+                operand: value,
+            },
+        );
+        let object = self.propagate(object);
+        let slot_name = format!(" with{}", self.with_counter);
+        self.with_counter += 1;
+        // Taken before the hidden slot exists, so the slot is not mistaken for a name the body
+        // declared — though no identifier can spell it anyway.
+        let outer = self.scope().slots.clone();
+        let slot = self.declare(&slot_name);
+        self.write(slot, object);
+        self.with_scopes.push(WithScope {
+            slot_name,
+            depth: self.scopes.len() - 1,
+            outer,
+        });
+        self.statement(&statement.body);
+        self.with_scopes.pop();
+    }
+
+    /// The `with` objects a reference to `name` here asks first, innermost first, by hidden slot
+    /// name. Empty — and free — outside every `with` body, and for a name an inner binding
+    /// answers: a declaration in the body's blocks, or a nested function's own local, parameter
+    /// or `arguments`. Such a binding sits inside the object environment, so neither it nor any
+    /// `with` further out is consulted.
+    fn with_objects(&self, name: &str) -> Vec<String> {
+        let mut objects = Vec::new();
+        for with in self.with_scopes.iter().rev() {
+            if self.bound_inside(with, name) {
+                break;
+            }
+            objects.push(with.slot_name.clone());
+        }
+        objects
+    }
+
+    /// Whether `name` has a binding declared inside `with`'s body — one that shadows the object.
+    fn bound_inside(&self, with: &WithScope, name: &str) -> bool {
+        let own = |scope: &Scope| {
+            scope.slots.contains_key(name)
+                && !scope.captures.iter().any(|(captured, _)| captured == name)
+        };
+        if self.scopes[with.depth + 1..].iter().any(own) {
+            return true;
+        }
+        // `arguments` is bound lazily, on first mention: it is inner when the function it would
+        // belong to is nested in the body.
+        if name == "arguments" {
+            return self
+                .binds_arguments
+                .last()
+                .and_then(|owner| {
+                    self.scopes
+                        .iter()
+                        .rposition(|scope| scope.function == *owner)
+                })
+                .is_some_and(|depth| depth > with.depth);
+        }
+        let owner = &self.scopes[with.depth];
+        owner.slots.get(name).is_some_and(|slot| {
+            with.outer.get(name) != Some(slot)
+                && !owner.captures.iter().any(|(captured, _)| captured == name)
+        })
+    }
+
+    /// Resolves the identifier `name` against the enclosing `with` objects — `HasBinding`, once,
+    /// when the reference is evaluated: a temporary holding the first object that has the name,
+    /// or `undefined` when none does and the name resolves as it would outside the `with` (the
+    /// object is never `undefined`, having been through `ToObject`). Also exactly the `this` a
+    /// call through the reference passes. `None`, emitting nothing, when no `with` applies.
+    fn with_reference(&mut self, name: &str) -> Option<u32> {
+        let objects = self.with_objects(name);
+        if objects.is_empty() {
+            return None;
+        }
+        let target = self.temporary();
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.write(target, undefined);
+        let done = self.new_block();
+        for slot_name in &objects {
+            let slot = self.slot(slot_name);
+            let object = self.read(slot);
+            let has = self.emit(
+                Type::Unknown,
+                Op::WithHas {
+                    object,
+                    name: PropertyKey::new(name),
+                },
+            );
+            let has = self.propagate(has);
+            let hit = self.new_block();
+            let miss = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: has,
+                then_block: hit,
+                then_args: Vec::new(),
+                else_block: miss,
+                else_args: Vec::new(),
+            });
+            self.switch_to(hit);
+            self.write(target, object);
+            self.terminate(Terminator::Jump {
+                target: done,
+                args: Vec::new(),
+            });
+            self.switch_to(miss);
+        }
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: Vec::new(),
+        });
+        self.switch_to(done);
+        Some(target)
+    }
+
+    /// Branches on what [`Lowering::with_reference`] resolved: `on_object` with the `with` object
+    /// when one has the name, `on_binding` when none does. Answers the value of the path taken.
+    fn with_split(
+        &mut self,
+        target: u32,
+        on_object: impl FnOnce(&mut Self, ValueId) -> ValueId,
+        on_binding: impl FnOnce(&mut Self) -> ValueId,
+    ) -> ValueId {
+        let result = self.temporary();
+        let held = self.read(target);
+        let hit = self.new_block();
+        let miss = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: held,
+            then_block: hit,
+            then_args: Vec::new(),
+            else_block: miss,
+            else_args: Vec::new(),
+        });
+        self.switch_to(hit);
+        let object = self.read(target);
+        let value = on_object(self, object);
+        self.write(result, value);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(miss);
+        let value = on_binding(self);
+        self.write(result, value);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(result)
+    }
+
+    /// The value of the identifier `name`, through the `with` object `target` resolved, if any.
+    fn name_get(&mut self, name: &str, target: Option<u32>) -> ValueId {
+        let Some(target) = target else {
+            return self.identifier_value(name);
+        };
+        self.with_split(
+            target,
+            |me, object| {
+                let value = me.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object,
+                        key: PropertyKey::new(name),
+                    },
+                );
+                me.propagate(value)
+            },
+            |me| me.identifier_value(name),
+        )
+    }
+
+    /// Writes `value` to the identifier `name`: `Set` on the `with` object `target` resolved (its
+    /// proxy `set` trap, its setter), or the binding when none did.
+    fn name_put(&mut self, name: &str, target: Option<u32>, value: ValueId) {
+        let Some(target) = target else {
+            self.assign_binding(name, value);
+            return;
+        };
+        self.with_split(
+            target,
+            |me, object| {
+                let stored = me.emit(
+                    Type::Unknown,
+                    Op::PropertyStore {
+                        object,
+                        key: PropertyKey::new(name),
+                        value,
+                        strict: me.strict,
+                    },
+                );
+                me.propagate(stored)
+            },
+            |me| {
+                me.assign_binding(name, value);
+                me.emit(Type::Undefined, Op::Const(Constant::Undefined))
+            },
+        );
+    }
+
+    /// A hoisted `var`'s write — its initialiser, or a `for (var x in …)` step. The binding is the
+    /// function's, but inside a `with` body the name still asks the object first (D-405), so
+    /// `with ({x: 1}) { var x = 2; }` writes the object's `x`.
+    fn write_var(&mut self, name: &str, target: Option<u32>, value: ValueId) {
+        // A `var` the hoist did not see (a `for (var x in …)` head) is declared on first write.
+        // It is still the function's binding, not one the body introduced, so the enclosing
+        // `with`s this function owns record it as outer.
+        if !self.with_scopes.is_empty() && !self.resolves(name) {
+            let slot = self.declare(name);
+            let depth = self.scopes.len() - 1;
+            for with in &mut self.with_scopes {
+                if with.depth == depth {
+                    with.outer.insert(name.to_owned(), slot);
+                }
+            }
+        }
+        if target.is_some() {
+            self.name_put(name, target, value);
+        } else {
+            let slot = self.slot(name);
+            self.write(slot, value);
+        }
+    }
+
+    /// Reads the identifier `name` with no `with` object in the way: an import, a local or capture,
+    /// or a global (a missing one a `ReferenceError`).
+    fn identifier_value(&mut self, name: &str) -> ValueId {
+        if name == "undefined" {
+            return self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        }
+        // An imported binding is a live read from the exporting module's exports object in the
+        // registry, not a variable or a global (D-294). Checked before `resolves` because an
+        // import is never a local slot, and before the global load so it does not look missing.
+        if let Some(value) = self.module_import_read(name) {
+            return value;
+        }
+        // `arguments` resolves to a binding that does not exist until it is asked for, so the
+        // check has to admit it — otherwise the first mention falls through to a global load and
+        // reports the binding missing that it was about to create.
+        if self.resolves(name) || (name == "arguments" && !self.binds_arguments.is_empty()) {
+            let slot = self.slot(name);
+            let value = self.read(slot);
+            self.check_tdz(name, value);
+            return value;
+        }
+        let value = self.emit(
+            Type::Unknown,
+            Op::GlobalLoad {
+                name: PropertyKey::new(name),
+            },
+        );
+        // A missing global is a `ReferenceError`, so the read can throw and has to be followed by
+        // the same check a call is.
+        self.propagate(value)
     }
 
     /// Makes a name local to the current function, whatever it meant outside.
@@ -277,6 +6048,327 @@ impl Lowering {
     /// outer binding rather than capturing it. Going through `slot` there would capture the
     /// outer one and then immediately overwrite it, which is the difference between
     /// `let x = 1` inside a closure and `x = 1`.
+    /// Enters a lexical environment for a block (D-384): every `let`/`const`/`class` name in `names`
+    /// that already has a binding in this function gets a **fresh slot** for the block's lifetime,
+    /// so the block's declaration shadows the outer one instead of overwriting it — `let x = 1;
+    /// { let x = 2; } x` was `2`, because slots were keyed by name per function. Returns what each
+    /// name meant before, for [`Lowering::leave_lexical`]; a name new to the block is recorded too,
+    /// so it stops resolving once the block ends.
+    fn enter_lexical(&mut self, names: Vec<String>) -> Vec<(String, Option<u32>)> {
+        let mut saved: Vec<(String, Option<u32>)> = Vec::new();
+        for name in names {
+            if saved.iter().any(|(known, _)| *known == name) {
+                continue;
+            }
+            let previous = self.scope().slots.get(&name).copied();
+            if previous.is_some() {
+                let scope = self.scope_mut();
+                let slot = scope.next_slot;
+                scope.next_slot += 1;
+                scope.slots.insert(name.clone(), slot);
+                // A generator local lives on the generator object under a key; the shadowing slot
+                // needs a key of its own or the two bindings would share the property.
+                if let Some(generator) = scope.generator.as_mut() {
+                    generator.locals.insert(slot, format!("$g_{name}#{slot}"));
+                }
+                // As `hoist` does for a lexical name a sibling function may capture: the cell is
+                // made at block entry and the declaration's own binding fills it.
+                if self.shared.contains(&name) {
+                    self.make_cell(slot);
+                    self.scope_mut().predeclared.insert(slot);
+                }
+            }
+            saved.push((name, previous));
+        }
+        saved
+    }
+
+    /// Leaves a lexical environment entered with [`Lowering::enter_lexical`]: each name means again
+    /// what it meant before the block, or nothing at all.
+    fn leave_lexical(&mut self, saved: Vec<(String, Option<u32>)>) {
+        for (name, previous) in saved.into_iter().rev() {
+            match previous {
+                Some(slot) => {
+                    self.scope_mut().slots.insert(name, slot);
+                }
+                None => {
+                    self.scope_mut().slots.remove(&name);
+                }
+            }
+        }
+    }
+
+    /// Annex B.3.3 (D-418): declares the function-level `var` each qualifying block-level function
+    /// declaration in `statements` also creates — `undefined` until the declaration is evaluated,
+    /// which then copies the function into it — and answers their names. Sloppy code only; a name
+    /// in `excluded` (a parameter) or already bound here keeps its binding.
+    fn hoist_annexb(
+        &mut self,
+        statements: &[Statement<'_>],
+        excluded: &std::collections::HashSet<String>,
+    ) -> Vec<String> {
+        self.hoist_annexb_from(statements, excluded, false)
+    }
+
+    /// [`Lowering::hoist_annexb`]; with `from_global` (a sloppy `eval` at a script's top level) each
+    /// `var` starts from the global object's current value, which an existing global keeps rather
+    /// than being reset to `undefined` (B.3.3.3).
+    fn hoist_annexb_from(
+        &mut self,
+        statements: &[Statement<'_>],
+        excluded: &std::collections::HashSet<String>,
+        from_global: bool,
+    ) -> Vec<String> {
+        if self.strict {
+            return Vec::new();
+        }
+        let found = annexb_functions(statements, excluded);
+        let mut names = Vec::new();
+        let function = self.scope().function;
+        for (name, span) in found {
+            self.annexb_spans.insert(span);
+            if !self.scope().slots.contains_key(&name) {
+                let slot = self.declare(&name);
+                let initial = if from_global {
+                    let current = self.emit(
+                        Type::Unknown,
+                        Op::GlobalLoadOptional {
+                            name: PropertyKey::new(&name),
+                        },
+                    );
+                    self.propagate(current)
+                } else {
+                    self.emit(Type::Undefined, Op::Const(Constant::Undefined))
+                };
+                self.write(slot, initial);
+                if self.shared.contains(&name) {
+                    self.make_cell(slot);
+                }
+            }
+            if let Some(slot) = self.scope().slots.get(&name).copied() {
+                self.annexb_slots.insert((function, name.clone()), slot);
+            }
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    }
+
+    /// An `if` branch: a sloppy function declaration there is as if wrapped in a block (Annex
+    /// B.3.4), so it binds its name for the branch and, per B.3.3, the function's `var`.
+    fn branch(&mut self, statement: &Statement<'_>) {
+        if let Statement::FunctionDeclaration(declaration) = statement
+            && let Some(id) = &declaration.id
+        {
+            let saved = self.enter_lexical(vec![id.name.to_string()]);
+            self.hoist(std::slice::from_ref(statement));
+            self.statement(statement);
+            self.leave_lexical(saved);
+        } else {
+            self.statement(statement);
+        }
+    }
+
+    /// Marks the binding `name` currently maps to in this function as immutable (D-408).
+    fn mark_immutable(&mut self, name: &str, how: Immutable) {
+        let function = self.scope().function;
+        if let Some(slot) = self.scope().slots.get(name).copied() {
+            self.immutable.insert((function, slot), how);
+        }
+    }
+
+    /// How the binding `name` resolves to here refuses an assignment, if it is immutable: the
+    /// innermost scope that owns the name (a capture is a reference, not an owner) decides.
+    fn immutability(&self, name: &str) -> Option<Immutable> {
+        for scope in self.scopes.iter().rev() {
+            let Some(slot) = scope.slots.get(name) else {
+                continue;
+            };
+            if scope.captures.iter().any(|(captured, _)| captured == name) {
+                continue;
+            }
+            return self.immutable.get(&(scope.function, *slot)).copied();
+        }
+        None
+    }
+
+    /// The (function, slot) owning the binding `name` resolves to here: the innermost scope that
+    /// has the name as its own (a capture is a reference to an outer owner, not an owner).
+    fn binding_owner(&self, name: &str) -> Option<(usize, u32)> {
+        for scope in self.scopes.iter().rev() {
+            let Some(slot) = scope.slots.get(name) else {
+                continue;
+            };
+            if scope.captures.iter().any(|(captured, _)| captured == name) {
+                continue;
+            }
+            return Some((scope.function, *slot));
+        }
+        None
+    }
+
+    /// Puts the lexical binding `name` (just declared in this function) in its temporal dead zone
+    /// (D-409): its slot holds the hole marker until the declaration runs.
+    fn enter_tdz(&mut self, name: &str) {
+        let function = self.scope().function;
+        let Some(slot) = self.scope().slots.get(name).copied() else {
+            return;
+        };
+        let block = self.scope().current;
+        let length = |me: &mut Self| {
+            me.functions[function]
+                .get_mut(block)
+                .map_or(0, |block| block.instructions.len())
+        };
+        let constant_at = length(self);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        self.write(slot, hole);
+        let end = length(self);
+        // Recorded only when the constant and its store landed in this block, last.
+        if end > constant_at + 1 && self.scope().current == block {
+            self.hole_stores
+                .insert((function, slot), (function, block, constant_at, end - 1));
+        }
+        self.tdz.insert((function, slot), false);
+    }
+
+    /// Puts the parameters a non-simple list binds through a pattern or a default in their dead
+    /// zone before any default runs, so `(x = x)` throws a `ReferenceError` rather than reading an
+    /// outer `x` (D-423), and answers their names for [`Self::leave_tdz`] once all are bound. A plain
+    /// parameter's slot is where the argument arrives, so it is left alone; a simple list has no
+    /// default to observe anything.
+    fn enter_parameter_tdz(&mut self, params: &oxc_ast::ast::FormalParameters<'_>) -> Vec<String> {
+        let mut names = Vec::new();
+        for param in &params.items {
+            if param.initializer.is_some()
+                || !matches!(
+                    param.pattern,
+                    oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                )
+            {
+                collect_binding_names(&param.pattern, &mut names);
+            }
+        }
+        if let Some(rest) = &params.rest
+            && !names.is_empty()
+        {
+            collect_binding_names(&rest.rest.argument, &mut names);
+        }
+        if !params.items.iter().any(|param| param.initializer.is_some()) {
+            return Vec::new();
+        }
+        for name in &names {
+            let slot = self.declare(name);
+            if self.shared.contains(name) {
+                self.make_cell(slot);
+                self.scope_mut().predeclared.insert(slot);
+            }
+            self.enter_tdz(name);
+        }
+        names
+    }
+
+    /// Records that the declaration of the lexical binding `name` has run, so uses lowered from
+    /// here on need no dead-zone check (D-409).
+    fn leave_tdz(&mut self, name: &str) {
+        let function = self.scope().function;
+        if let Some(slot) = self.scope().slots.get(name).copied()
+            && let Some(initialised) = self.tdz.get_mut(&(function, slot))
+        {
+            *initialised = true;
+        }
+    }
+
+    /// A `ReferenceError` when `value`, just read from the binding `name`, is still the hole marker
+    /// — emitted only while the lowering cannot tell the declaration has run (D-409).
+    fn check_tdz(&mut self, name: &str, value: ValueId) {
+        let Some(owner) = self.binding_owner(name) else {
+            return;
+        };
+        if self.tdz.get(&owner) != Some(&false) {
+            return;
+        }
+        self.needs_hole.insert(owner);
+        let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+        let uninitialised = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: value,
+                right: hole,
+            },
+        );
+        let throw = self.new_block();
+        let fine = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: uninitialised,
+            then_block: throw,
+            then_args: Vec::new(),
+            else_block: fine,
+            else_args: Vec::new(),
+        });
+        self.switch_to(throw);
+        let text = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+        let thrown = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ThrowUninitialized,
+                operand: text,
+            },
+        );
+        self.propagate(thrown);
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: fine,
+                args: Vec::new(),
+            });
+        }
+        self.switch_to(fine);
+    }
+
+    /// Whether an assignment to the binding `name` must not write it (D-408): when it is
+    /// immutable, a `TypeError` is thrown here where the specification's `SetMutableBinding` would
+    /// throw, or — for a sloppy write to a function expression's own name — nothing happens.
+    fn assignment_refused(&mut self, name: &str) -> bool {
+        // An imported binding is immutable: assigning it is a `TypeError` (D-420).
+        if self.imported(name) {
+            let text = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+            let thrown = self.emit(
+                Type::Unknown,
+                Op::Unary {
+                    op: UnaryOp::ThrowConstAssign,
+                    operand: text,
+                },
+            );
+            self.propagate(thrown);
+            return true;
+        }
+        // An assignment in the dead zone is a `ReferenceError` too (D-409).
+        if let Some(owner) = self.binding_owner(name)
+            && self.tdz.get(&owner) == Some(&false)
+        {
+            let slot = self.slot(name);
+            let current = self.read(slot);
+            self.check_tdz(name, current);
+        }
+        let Some(how) = self.immutability(name) else {
+            return false;
+        };
+        if how == Immutable::Const || self.strict {
+            let text = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+            let thrown = self.emit(
+                Type::Unknown,
+                Op::Unary {
+                    op: UnaryOp::ThrowConstAssign,
+                    operand: text,
+                },
+            );
+            self.propagate(thrown);
+        }
+        true
+    }
+
     fn declare(&mut self, name: &str) -> u32 {
         let scope = self.scope_mut();
         if let Some(slot) = scope.slots.get(name) {
@@ -285,6 +6377,14 @@ impl Lowering {
         let slot = scope.next_slot;
         scope.next_slot += 1;
         scope.slots.insert(name.to_owned(), slot);
+        // In a generator body a newly declared local lives on the generator object, so it survives
+        // a suspension. `this` is the object itself and is never redirected; captures are removed
+        // from this set again in `slot`, since they re-load from the closure on their own.
+        if name != "this"
+            && let Some(generator) = scope.generator.as_mut()
+        {
+            generator.locals.insert(slot, format!("$g_{name}"));
+        }
         slot
     }
 
@@ -314,33 +6414,78 @@ impl Lowering {
         }
         match statement {
             Statement::ExpressionStatement(statement) => {
-                self.expression(&statement.expression);
-            }
-            Statement::VariableDeclaration(declaration) => {
-                for declarator in &declaration.declarations {
-                    let Some(name) = declarator.id.get_identifier_name() else {
-                        self.note("destructuring declaration", declarator.span.start);
-                        continue;
+                // A `yield e;` at statement level suspends and discards the sent value — the safe,
+                // common position where nothing is live across the suspension.
+                if self.is_plain_yield(&statement.expression) {
+                    let Expression::YieldExpression(yield_expression) = &statement.expression
+                    else {
+                        unreachable!("is_plain_yield checked the shape")
                     };
-                    let value = match &declarator.init {
-                        Some(init) => self.expression(init),
-                        None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                    self.lower_yield(yield_expression.argument.as_ref(), false);
+                } else if self.is_plain_await(&statement.expression) {
+                    // `await e;` suspends and discards the settled value.
+                    let Expression::AwaitExpression(await_expression) = &statement.expression
+                    else {
+                        unreachable!("is_plain_await checked the shape")
                     };
-                    // `declare`, not `slot`: a `let` shadows an outer binding rather than
-                    // capturing it.
-                    let slot = self.declare(name.as_str());
-                    self.emit_effect(Op::Store { slot, value });
+                    self.lower_yield(Some(&await_expression.argument), true);
+                } else if matches!(&statement.expression,
+                    Expression::YieldExpression(delegating) if delegating.delegate)
+                    && self.scope().generator.is_some()
+                {
+                    // `yield* inner;` at statement level: delegate to the iterable (D-262).
+                    let Expression::YieldExpression(delegating) = &statement.expression else {
+                        unreachable!("matched the shape just above")
+                    };
+                    self.lower_yield_delegate(delegating.argument.as_ref());
+                } else if let Expression::UpdateExpression(update) = &statement.expression
+                    && self.completion.is_none()
+                {
+                    // `i++;` — nobody reads the value, so it steps as `++i` does (D-427).
+                    self.update(update, true);
+                } else {
+                    // `value_expression`: nothing is live at a statement's start, so the expression
+                    // may suspend where that shape allows it (`yield 1, yield 2;`, D-423).
+                    let value = self.value_expression(&statement.expression);
+                    // Run-time code's result is the last expression statement's value (D-381) —
+                    // only one in the program function itself, not in a nested function's body.
+                    if let Some(slot) = self.completion
+                        && self.scopes.len() == self.completion_depth
+                    {
+                        self.write(slot, value);
+                    }
                 }
             }
+            Statement::VariableDeclaration(declaration) => {
+                self.variable_declaration(declaration);
+            }
             Statement::ReturnStatement(statement) => {
+                // `value_expression` so `return await p` / `return yield x` suspend first. The
+                // value is `None` for a bare `return;`, which `emit_return` keeps as such (a plain
+                // `Return(None)`) unless a finally or generator needs a concrete value. `emit_return`
+                // routes through any active finally, then finishes a generator or returns (D-253).
                 let value = statement
                     .argument
                     .as_ref()
-                    .map(|argument| self.expression(argument));
-                self.terminate(Terminator::Return(value));
+                    .map(|argument| self.value_expression(argument));
+                // An async generator's `return e` awaits `e` in the body (D-389), so the consumer
+                // gets the settled value and a rejection meets the body's own `try`.
+                let value = match value {
+                    Some(value)
+                        if self
+                            .scope()
+                            .generator
+                            .as_ref()
+                            .is_some_and(|generator| generator.is_async_generator) =>
+                    {
+                        Some(self.yield_value(value, true))
+                    }
+                    other => other,
+                };
+                self.emit_return(value);
             }
             Statement::IfStatement(statement) => {
-                let condition = self.expression(&statement.test);
+                let condition = self.value_expression(&statement.test);
                 let then_block = self.new_block();
                 let else_block = self.new_block();
                 let join = self.new_block();
@@ -353,7 +6498,7 @@ impl Lowering {
                 });
 
                 self.switch_to(then_block);
-                self.statement(&statement.consequent);
+                self.branch(&statement.consequent);
                 self.terminate(Terminator::Jump {
                     target: join,
                     args: Vec::new(),
@@ -361,7 +6506,7 @@ impl Lowering {
 
                 self.switch_to(else_block);
                 if let Some(alternate) = &statement.alternate {
-                    self.statement(alternate);
+                    self.branch(alternate);
                 }
                 self.terminate(Terminator::Jump {
                     target: join,
@@ -382,7 +6527,7 @@ impl Lowering {
                 // The test goes in its own block because it runs again on every iteration —
                 // putting it before the jump would run it once.
                 self.switch_to(header);
-                let condition = self.expression(&statement.test);
+                let condition = self.value_expression(&statement.test);
                 self.terminate(Terminator::Branch {
                     condition,
                     then_block: body,
@@ -392,7 +6537,9 @@ impl Lowering {
                 });
 
                 self.switch_to(body);
+                let labeled = self.enter_loop(exit, header);
                 self.statement(&statement.body);
+                self.leave_loop(labeled);
                 self.terminate(Terminator::Jump {
                     target: header,
                     args: Vec::new(),
@@ -400,51 +6547,183 @@ impl Lowering {
 
                 self.switch_to(exit);
             }
+            Statement::ForStatement(statement) => self.for_statement(statement),
+            Statement::ForInStatement(statement) => self.for_in_statement(statement),
+            Statement::ForOfStatement(statement) => self.for_of_statement(statement),
+            Statement::DoWhileStatement(statement) => {
+                let body = self.new_block();
+                let header = self.new_block();
+                let exit = self.new_block();
+                // Straight into the body: `do … while` runs it once before testing anything,
+                // which is the whole difference from `while`.
+                self.terminate(Terminator::Jump {
+                    target: body,
+                    args: Vec::new(),
+                });
+
+                self.switch_to(body);
+                // `continue` goes to the *test*, not back to the top — it ends this iteration
+                // rather than skipping the condition.
+                let labeled = self.enter_loop(exit, header);
+                self.statement(&statement.body);
+                self.leave_loop(labeled);
+                self.terminate(Terminator::Jump {
+                    target: header,
+                    args: Vec::new(),
+                });
+
+                self.switch_to(header);
+                let condition = self.value_expression(&statement.test);
+                self.terminate(Terminator::Branch {
+                    condition,
+                    then_block: body,
+                    then_args: Vec::new(),
+                    else_block: exit,
+                    else_args: Vec::new(),
+                });
+
+                self.switch_to(exit);
+            }
+            Statement::ContinueStatement(statement) => match &statement.label {
+                // `continue label` resumes the named loop (D-262); the label must name a loop, not
+                // a switch or a plain block.
+                Some(label) => match self.label_targets(label.name.as_str()) {
+                    Some((_, Some(target))) => self.exit_loop(target, true),
+                    Some((_, None)) => {
+                        self.note("continue to a non-loop label", statement.span.start);
+                    }
+                    None => self.note("continue to an unknown label", statement.span.start),
+                },
+                None => {
+                    if let Some(target) = self.scope().continues.last().copied() {
+                        // Runs any finallys the jump crosses first (D-253).
+                        self.exit_loop(target, true);
+                    } else {
+                        self.note("continue outside a loop", statement.span.start);
+                    }
+                }
+            },
             Statement::BlockStatement(block) => {
                 // No scope of its own: locals are slots keyed by name, so a shadowing `let`
                 // inside a block would reuse the outer slot. Recorded rather than pretended
                 // away — see the note in `slot`.
-                for statement in &block.body {
-                    self.statement(statement);
-                }
+                //
+                // **Its function declarations are hoisted to the top of the block**, as at the top
+                // of a function: `Statement::FunctionDeclaration` lowers to nothing on the
+                // understanding that `hoist` bound it, so a block that skipped `hoist` dropped every
+                // function it declared — `{ function f() {} f(); }` read `f is not defined`.
+                let saved = self.enter_lexical(block_lexical_names(&block.body));
+                self.scoped_statements(&block.body);
+                self.leave_lexical(saved);
             }
             Statement::ThrowStatement(statement) => {
                 let value = self.expression(&statement.argument);
-                self.terminate(Terminator::Throw(value));
-            }
-            Statement::FunctionDeclaration(declaration) => {
-                let name = declaration
-                    .id
-                    .as_ref()
-                    .map_or_else(|| "anonymous".to_owned(), |id| id.name.to_string());
-                let (id, names) = self.lower_function(
-                    &name,
-                    &declaration.params,
-                    declaration.body.as_deref(),
-                    None,
-                    true,
+                // An operation and then the ordinary propagation, rather than a terminator of
+                // its own. A `throw` inside a `try` has to reach the handler, and giving it a
+                // second path to there is how one of them ends up missing a case.
+                let signal = self.emit(
+                    Type::Unknown,
+                    Op::Unary {
+                        op: UnaryOp::Throw,
+                        operand: value,
+                    },
                 );
-                let closure = self.close_over(id, &names);
-                // A declaration binds its name in the enclosing scope. Hoisting is not modelled
-                // — the binding appears where the declaration does, so a call before it reads
-                // an unset slot rather than working. Recorded rather than silently half-right.
-                self.note("function declaration hoisting", declaration.span.start);
-                let slot = self.declare(&name);
-                self.emit_effect(Op::Store {
-                    slot,
-                    value: closure,
-                });
+                self.propagate(signal);
             }
+            Statement::TryStatement(statement) => self.try_statement(statement),
+            // Already bound by `hoist`, before any statement in this list ran. A sloppy block-level
+            // one also assigns the function's `var` of its name here (Annex B.3.3, D-418).
+            Statement::FunctionDeclaration(declaration) => {
+                if self.annexb_spans.contains(&declaration.span.start)
+                    && let Some(id) = &declaration.id
+                {
+                    let name = id.name.to_string();
+                    let function = self.scope().function;
+                    if let Some(var_slot) =
+                        self.annexb_slots.get(&(function, name.clone())).copied()
+                    {
+                        let slot = self.slot(&name);
+                        let value = self.read(slot);
+                        self.write(var_slot, value);
+                    }
+                }
+            }
+            Statement::SwitchStatement(switch) => self.switch_statement(switch),
+            Statement::BreakStatement(statement) => match &statement.label {
+                // `break label` leaves the named loop, switch, or block (D-262).
+                Some(label) => match self.label_targets(label.name.as_str()) {
+                    Some((target, _)) => self.exit_loop(target, false),
+                    None => self.note("break to an unknown label", statement.span.start),
+                },
+                None => {
+                    if let Some(target) = self.scope().breaks.last().copied() {
+                        // Runs any finallys the jump crosses first (D-253).
+                        self.exit_loop(target, false);
+                    } else {
+                        self.note("break outside a switch or loop", statement.span.start);
+                    }
+                }
+            },
             Statement::ClassDeclaration(class) => {
                 let name = class
                     .id
                     .as_ref()
                     .map_or_else(|| "anonymous".to_owned(), |id| id.name.to_string());
-                let value = self.class(class, &name);
-                let slot = self.declare(&name);
-                self.emit_effect(Op::Store { slot, value });
+                // `hoist` already made a named class's slot (D-273); reuse it so the write-back
+                // fills the cell a sibling may have captured.
+                let reuse = class
+                    .id
+                    .as_ref()
+                    .and_then(|_| self.scope().slots.get(&name).copied());
+                let value = self.class(class, &name, reuse, false);
+                self.leave_tdz(&name);
+                // A *named* class already bound its name, in this scope, as the inner binding its
+                // methods capture (D-271) — so binding it again here would shadow that with a
+                // second slot the methods do not share. Only an anonymous one (`export default
+                // class {}`) still needs its synthesised name bound.
+                if class.id.is_none() {
+                    let slot = self.declare(&name);
+                    self.bind(&name, slot, value);
+                }
+            }
+            Statement::LabeledStatement(labeled) => {
+                let label = labeled.label.name.to_string();
+                // A label on a loop or switch is attached to that construct's own `break`/`continue`
+                // targets, which it registers as it is lowered. A label on anything else is a
+                // `break`-only target that leaves the statement (D-262).
+                if matches!(
+                    labeled.body,
+                    Statement::ForStatement(_)
+                        | Statement::ForInStatement(_)
+                        | Statement::ForOfStatement(_)
+                        | Statement::WhileStatement(_)
+                        | Statement::DoWhileStatement(_)
+                        | Statement::SwitchStatement(_)
+                ) {
+                    self.pending_labels.push(label.clone());
+                    self.statement(&labeled.body);
+                    // The construct drains the pending labels; this drops ours only if an early
+                    // refusal left it, so it cannot wrongly attach to a later loop.
+                    self.pending_labels.retain(|pending| pending != &label);
+                } else {
+                    let after = self.new_block();
+                    self.scope_mut().labels.push((label, after, None));
+                    self.statement(&labeled.body);
+                    self.scope_mut().labels.pop();
+                    if !self.scope().terminated {
+                        self.terminate(Terminator::Jump {
+                            target: after,
+                            args: Vec::new(),
+                        });
+                    }
+                    self.switch_to(after);
+                }
             }
             Statement::EmptyStatement(_) => {}
+            Statement::WithStatement(statement) => self.with_statement(statement),
+            // `debugger;` is a breakpoint hint with no runtime effect — a no-op, like the empty
+            // statement above (D-285).
+            Statement::DebuggerStatement(_) => {}
             other => {
                 self.note(kind_of(other), 0);
             }
@@ -460,54 +6739,98 @@ impl Lowering {
             }
             Expression::StringLiteral(literal) => self.emit(
                 Type::String,
-                Op::Const(Constant::String(literal.value.to_string())),
+                Op::Const(string_constant(&literal.value, literal.lone_surrogates)),
+            ),
+            // `literal.value` is already the base-10 digits the parser normalised `0xFFn` and
+            // `0b101n` down to, so the runtime parses one radix and the frontend needs no
+            // arbitrary-precision arithmetic of its own.
+            Expression::BigIntLiteral(literal) => self.emit(
+                Type::Unknown,
+                Op::Const(Constant::BigInt(literal.value.to_string())),
             ),
             Expression::BooleanLiteral(literal) => {
                 self.emit(Type::Bool, Op::Const(Constant::Bool(literal.value)))
             }
             Expression::NullLiteral(_) => self.emit(Type::Null, Op::Const(Constant::Null)),
+            // Inside a `with` body the name asks the statement's objects first (D-405); everywhere
+            // else `with_reference` is `None` and emits nothing.
             Expression::Identifier(identifier) => {
-                if identifier.name == "undefined" {
-                    return self.emit(Type::Undefined, Op::Const(Constant::Undefined));
-                }
-                let slot = self.slot(identifier.name.as_str());
-                self.emit(Type::Unknown, Op::Load { slot })
+                let name = identifier.name.as_str();
+                let target = self.with_reference(name);
+                self.name_get(name, target)
             }
             Expression::BinaryExpression(binary) => self.binary(binary),
             Expression::AssignmentExpression(assignment) => {
-                let value = self.expression(&assignment.right);
-                // Matched on the target's *shape*, not on `get_identifier_name`: that helper
-                // reports the **property** name for `this.x`, so using it turned `this.x = x`
-                // into `x = x` — a silently wrong translation with no note, which is the one
-                // outcome the unsupported list exists to prevent.
-                match &assignment.left {
-                    oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
-                        let slot = self.slot(identifier.name.as_str());
-                        self.emit_effect(Op::Store { slot, value });
-                    }
-                    oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member) => {
-                        let object = self.expression(&member.object);
-                        self.emit_effect(Op::PropertyStore {
-                            object,
-                            key: PropertyKey::new(member.property.name.as_str()),
-                            value,
-                        });
-                    }
-                    _ => self.note("assignment target", assignment.span.start),
+                use oxc_ast::ast::AssignmentOperator as AsgOp;
+                // `&&=`, `||=`, `??=` short-circuit — the right side runs only conditionally.
+                if matches!(
+                    assignment.operator,
+                    AsgOp::LogicalAnd | AsgOp::LogicalOr | AsgOp::LogicalNullish
+                ) {
+                    return self.logical_assignment(assignment);
                 }
+                // `+=`, `-=`, … read the target, combine with the right side, and store — the
+                // operator was being ignored, so `x += 1` compiled as `x = 1` (D-254).
+                if let Some(binop) = compound_binop(assignment.operator) {
+                    return self.compound_assignment(assignment, binop);
+                }
+                // `x = v` inside a `with` body: the reference — which object, if any, has `x` — is
+                // resolved before the right side runs, as the specification orders it (D-405).
+                if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) =
+                    &assignment.left
+                    && let Some(target) = self.with_reference(identifier.name.as_str())
+                {
+                    let value = self.named_value(&assignment.right, identifier.name.as_str());
+                    self.name_put(identifier.name.as_str(), Some(target), value);
+                    return value;
+                }
+                // Plain `=`. The right side is evaluated first, so a `yield` there is safe: the
+                // target is resolved afterwards, with nothing live across the suspension. An
+                // identifier target names an anonymous function or class on the right (D-407).
+                // A parenthesized target (`(fn) = function () {}`) is not an identifier reference
+                // for NamedEvaluation; the parentheses are gone from the AST but not from the span.
+                let value = match &assignment.left {
+                    oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier)
+                        if identifier.span.start == assignment.span.start =>
+                    {
+                        self.named_value(&assignment.right, identifier.name.as_str())
+                    }
+                    _ => self.value_expression(&assignment.right),
+                };
+                // `assign_to` matches on the target's *shape* — never `get_identifier_name`, which
+                // reports the **property** name for `this.x` and would turn `this.x = x` into
+                // `x = x` — and handles identifiers, members, and destructuring targets alike
+                // (D-260).
+                self.assign_to(&assignment.left, value, assignment.span.start);
                 value
             }
             Expression::StaticMemberExpression(member) => {
-                let object = self.expression(&member.object);
-                self.emit(
+                // `super.x` reads from the parent prototype; every other object reads from itself.
+                let object = if matches!(member.object, Expression::Super(_)) {
+                    let proto_slot = self.slot(" superproto");
+                    self.read(proto_slot)
+                } else {
+                    // The object is evaluated first, so nothing is live if it suspends:
+                    // `(await p).value` (D-420).
+                    self.value_expression(&member.object)
+                };
+                let value = self.emit(
                     Type::Unknown,
                     Op::PropertyLoad {
                         object,
                         key: PropertyKey::new(member.property.name.as_str()),
                     },
-                )
+                );
+                // Reading a property of `null` throws, so this is followed by the same check a
+                // call is. Every operation that can raise gets one — that is what makes the
+                // unwinding visible in the graph rather than implied (D-104).
+                self.propagate(value)
             }
             Expression::CallExpression(call) => {
+                if let Some(value) = self.precompiled_dynamic(&call.callee, &call.arguments, false)
+                {
+                    return value;
+                }
                 // A method call must pass its receiver. `o.m()` has `this === o` inside `m`,
                 // and losing that is **silent** — the call still happens and still returns
                 // something, it is only `this` that is wrong.
@@ -515,8 +6838,47 @@ impl Lowering {
                 // The object is evaluated once and reused, because `f().m()` must not call
                 // `f` twice.
                 let (callee, this_value) = match &call.callee {
+                    // `super(...)`: call the captured parent constructor with the current `this`,
+                    // which its body then initialises (crisol allocates `this` up front, so
+                    // `super` initialises rather than allocates — the this-before-super TDZ is not
+                    // enforced, D-243).
+                    Expression::Super(_) => {
+                        let super_slot = self.slot(" super");
+                        let super_ctor = self.read(super_slot);
+                        let this_slot = self.slot("this");
+                        let this_value = self.read(this_slot);
+                        (super_ctor, this_value)
+                    }
+                    // `super.m(...)`: the method comes from the parent prototype, but the receiver
+                    // is the current `this`, not the prototype.
+                    Expression::StaticMemberExpression(member)
+                        if matches!(member.object, Expression::Super(_)) =>
+                    {
+                        let proto_slot = self.slot(" superproto");
+                        let proto = self.read(proto_slot);
+                        let method = self.emit(
+                            Type::Unknown,
+                            Op::PropertyLoad {
+                                object: proto,
+                                key: PropertyKey::new(member.property.name.as_str()),
+                            },
+                        );
+                        let this_slot = self.slot("this");
+                        (method, self.read(this_slot))
+                    }
+                    Expression::ComputedMemberExpression(member)
+                        if matches!(member.object, Expression::Super(_)) =>
+                    {
+                        let proto_slot = self.slot(" superproto");
+                        let proto = self.read(proto_slot);
+                        let key = self.expression(&member.expression);
+                        let method =
+                            self.emit(Type::Unknown, Op::ComputedLoad { object: proto, key });
+                        let this_slot = self.slot("this");
+                        (method, self.read(this_slot))
+                    }
                     Expression::StaticMemberExpression(member) => {
-                        let object = self.expression(&member.object);
+                        let object = self.value_expression(&member.object);
                         let method = self.emit(
                             Type::Unknown,
                             Op::PropertyLoad {
@@ -526,6 +6888,36 @@ impl Lowering {
                         );
                         (method, object)
                     }
+                    // **`o[k]()` is a method call too.** Only the dotted form passed a
+                    // receiver, so `a["push"](1)` and `it[Symbol.iterator]()` ran with `this`
+                    // as `undefined` — and, as the note above says, losing it is silent: the
+                    // call happens, something comes back, and only `this` is wrong.
+                    Expression::ComputedMemberExpression(member) => {
+                        let object = self.expression(&member.object);
+                        let (object, key) = self.computed_key_after(object, &member.expression);
+                        let method = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
+                        (method, object)
+                    }
+                    // `this.#m()` is a method call too, so it passes its receiver — otherwise a
+                    // private method that calls another (`this.#a()` inside `#b`) would run with
+                    // `this` undefined (D-274, D-417).
+                    Expression::PrivateFieldExpression(member) => {
+                        let object = self.expression(&member.object);
+                        let method = self.private_get(object, &member.field);
+                        (method, object)
+                    }
+                    // `f()` inside a `with` body whose object has `f` calls it with the object as
+                    // `this`; the resolved target is the object, or `undefined` (D-405).
+                    Expression::Identifier(identifier) if !self.with_scopes.is_empty() => {
+                        let name = identifier.name.as_str();
+                        let target = self.with_reference(name);
+                        let callee = self.name_get(name, target);
+                        let this_value = match target {
+                            Some(target) => self.read(target),
+                            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                        };
+                        (callee, this_value)
+                    }
                     other => {
                         let callee = self.expression(other);
                         // A plain call passes `undefined` explicitly rather than omitting a
@@ -534,112 +6926,657 @@ impl Lowering {
                         (callee, undefined)
                     }
                 };
-                let mut args = Vec::with_capacity(call.arguments.len());
-                for argument in &call.arguments {
-                    match argument.as_expression() {
-                        Some(expression) => args.push(self.expression(expression)),
-                        None => {
-                            self.note("spread argument", call.span.start);
-                            let placeholder = self.placeholder();
-                            args.push(placeholder);
+                // A spread argument (`f(...xs)`) makes the count dynamic, so the arguments are
+                // gathered into an array and the call goes through `crisol_apply` (D-250). A call
+                // with none stays a fixed-operand `Op::Call` and costs exactly what it did before.
+                let spread = call
+                    .arguments
+                    .iter()
+                    .any(|argument| matches!(argument, oxc_ast::ast::Argument::SpreadElement(_)));
+                // A `yield` among the arguments (fixed-arity only) leaves the callee, the receiver,
+                // and any earlier argument live across the suspension — so each is spilled to a
+                // generator local before the `yield` and read back after (D-276). `value_expression`
+                // lowers a plain `yield`/`await` argument; a nested one recurses into its own
+                // handler, which spills for itself. A spread with a `yield` stays refused.
+                if !spread
+                    && self.scope().generator.is_some()
+                    && call.arguments.iter().any(|argument| {
+                        argument
+                            .as_expression()
+                            .is_some_and(|expression| self.expression_may_yield(expression))
+                    })
+                {
+                    let callee_slot = self.spill(callee);
+                    let this_slot = self.spill(this_value);
+                    let mut arg_slots = Vec::with_capacity(call.arguments.len());
+                    for argument in &call.arguments {
+                        if let Some(expression) = argument.as_expression() {
+                            let value = self.value_expression(expression);
+                            arg_slots.push(self.spill(value));
                         }
                     }
+                    let callee = self.reload(callee_slot);
+                    let this_value = self.reload(this_slot);
+                    let args: Vec<ValueId> =
+                        arg_slots.iter().map(|slot| self.reload(*slot)).collect();
+                    let result = self.emit(
+                        Type::Unknown,
+                        Op::Call {
+                            callee,
+                            this_value,
+                            args,
+                        },
+                    );
+                    return self.propagate(result);
                 }
-                self.emit(
-                    Type::Unknown,
-                    Op::Call {
-                        callee,
-                        this_value,
-                        args,
-                    },
-                )
+                // A `yield` in a *spread* call's arguments — the source `f(...(yield xs))` or a
+                // plain argument beside a spread — keeps the callee, the receiver, and the array
+                // being gathered alive across the suspension, each spilled to a generator local and
+                // read back (D-283). The array is extended one argument at a time, reloaded around
+                // each `yield`, exactly as the array literal does (D-277).
+                if spread
+                    && self.scope().generator.is_some()
+                    && call.arguments.iter().any(|argument| match argument {
+                        oxc_ast::ast::Argument::SpreadElement(element) => {
+                            self.expression_may_yield(&element.argument)
+                        }
+                        other => other
+                            .as_expression()
+                            .is_some_and(|expression| self.expression_may_yield(expression)),
+                    })
+                {
+                    let callee_slot = self.spill(callee);
+                    let this_slot = self.spill(this_value);
+                    let array = self.emit(
+                        Type::Object(None),
+                        Op::CreateArray {
+                            elements: Vec::new(),
+                        },
+                    );
+                    let array_slot = self.spill(array);
+                    for argument in &call.arguments {
+                        if let oxc_ast::ast::Argument::SpreadElement(element) = argument {
+                            let value = self.value_expression(&element.argument);
+                            let array = self.reload(array_slot);
+                            let extended = self.emit(
+                                Type::Undefined,
+                                Op::ArrayExtend {
+                                    array,
+                                    value,
+                                    spread: true,
+                                },
+                            );
+                            self.propagate(extended);
+                        } else if let Some(expression) = argument.as_expression() {
+                            let value = self.value_expression(expression);
+                            let array = self.reload(array_slot);
+                            self.emit_effect(Op::ArrayExtend {
+                                array,
+                                value,
+                                spread: false,
+                            });
+                        }
+                    }
+                    let callee = self.reload(callee_slot);
+                    let this_value = self.reload(this_slot);
+                    let array = self.reload(array_slot);
+                    let result = self.emit(
+                        Type::Unknown,
+                        Op::CallSpread {
+                            callee,
+                            this_value,
+                            arguments: array,
+                        },
+                    );
+                    return self.propagate(result);
+                }
+                let result = if spread {
+                    let array = self.emit(
+                        Type::Object(None),
+                        Op::CreateArray {
+                            elements: Vec::new(),
+                        },
+                    );
+                    for argument in &call.arguments {
+                        if let oxc_ast::ast::Argument::SpreadElement(element) = argument {
+                            let value = self.expression(&element.argument);
+                            let extended = self.emit(
+                                Type::Undefined,
+                                Op::ArrayExtend {
+                                    array,
+                                    value,
+                                    spread: true,
+                                },
+                            );
+                            self.propagate(extended);
+                        } else if let Some(expression) = argument.as_expression() {
+                            let value = self.expression(expression);
+                            self.emit_effect(Op::ArrayExtend {
+                                array,
+                                value,
+                                spread: false,
+                            });
+                        }
+                    }
+                    // `super(...xs)` forwards this frame's `new.target`, exactly as the
+                    // non-spread `super(args)` below does.
+                    if matches!(call.callee, Expression::Super(_)) {
+                        let new_target = match self.new_target_slot() {
+                            Some(slot) => self.read(slot),
+                            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                        };
+                        self.emit(
+                            Type::Unknown,
+                            Op::SuperCallSpread {
+                                callee,
+                                this_value,
+                                new_target,
+                                arguments: array,
+                            },
+                        )
+                    } else {
+                        self.emit(
+                            Type::Unknown,
+                            Op::CallSpread {
+                                callee,
+                                this_value,
+                                arguments: array,
+                            },
+                        )
+                    }
+                } else {
+                    let mut args = Vec::with_capacity(call.arguments.len());
+                    for argument in &call.arguments {
+                        if let Some(expression) = argument.as_expression() {
+                            args.push(self.expression(expression));
+                        }
+                    }
+                    // `super(args)` forwards this frame's own `new.target`, so a base constructor
+                    // reached through it sees the derived class that was `new`ed rather than
+                    // `undefined` (D-284). Every other call passes the `undefined` a plain call does.
+                    if matches!(call.callee, Expression::Super(_)) {
+                        let new_target = match self.new_target_slot() {
+                            Some(slot) => self.read(slot),
+                            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                        };
+                        self.emit(
+                            Type::Unknown,
+                            Op::SuperCall {
+                                callee,
+                                this_value,
+                                new_target,
+                                args,
+                            },
+                        )
+                    } else {
+                        self.emit(
+                            Type::Unknown,
+                            Op::Call {
+                                callee,
+                                this_value,
+                                args,
+                            },
+                        )
+                    }
+                };
+                let value = self.propagate(result);
+                // **`super(...)` binds `this`** to what it evaluates to — the receiver, or the object
+                // the parent constructor returned instead (D-375).
+                if matches!(call.callee, Expression::Super(_)) {
+                    let this_slot = self.slot("this");
+                    self.write(this_slot, value);
+                }
+                value
             }
             Expression::ObjectExpression(object) => self.object(object),
+            // A named function expression whose body refers to its own name binds that name to
+            // itself, in an environment between the enclosing scope and the function (D-408): a
+            // fresh cell the function captures, filled once the closure exists, immutable, and gone
+            // again after the expression — so it neither leaks nor clobbers an enclosing binding.
+            Expression::FunctionExpression(function)
+                if !std::mem::take(&mut self.dynamic_function)
+                    && function
+                        .id
+                        .as_ref()
+                        .is_some_and(|id| function_mentions(function, id.name.as_str())) =>
+            {
+                let name = function
+                    .id
+                    .as_ref()
+                    .map(|id| id.name.to_string())
+                    .unwrap_or_default();
+                let previous = self.scope().slots.get(&name).copied();
+                let slot = {
+                    let scope = self.scope_mut();
+                    let fresh = scope.next_slot;
+                    scope.next_slot += 1;
+                    scope.slots.insert(name.clone(), fresh);
+                    fresh
+                };
+                if let Some(generator) = self.scope_mut().generator.as_mut() {
+                    generator.locals.insert(slot, format!("$g_{name}#{slot}"));
+                }
+                // Always a cell: the closure captures the binding before the binding holds it.
+                self.shared.insert(name.clone());
+                self.make_cell(slot);
+                let function_index = self.scope().function;
+                self.immutable
+                    .insert((function_index, slot), Immutable::FunctionName);
+                let closure = self.anonymous_function_expression(function, &name);
+                self.write(slot, closure);
+                match previous {
+                    Some(previous) => {
+                        self.scope_mut().slots.insert(name, previous);
+                    }
+                    None => {
+                        self.scope_mut().slots.remove(&name);
+                    }
+                }
+                closure
+            }
             Expression::FunctionExpression(function) => {
                 let name = function
                     .id
                     .as_ref()
                     .map_or_else(|| "anonymous".to_owned(), |id| id.name.to_string());
-                let (id, names) = self.lower_function(
-                    &name,
-                    &function.params,
-                    function.body.as_deref(),
-                    None,
-                    true,
-                );
-                self.close_over(id, &names)
+                self.anonymous_function_expression(function, &name)
             }
             Expression::ArrowFunctionExpression(arrow) => {
                 // A concise body — `x => x + 1` — and a block body are distinct shapes in the
                 // AST, so the distinction is read off the type rather than reconstructed from
                 // a boolean plus a guess at the single statement inside.
-                let (id, names) = match (arrow.get_expression(), arrow.get_function_body()) {
-                    (Some(expression), _) => {
-                        self.lower_function("arrow", &arrow.params, None, Some(expression), false)
-                    }
-                    (None, Some(body)) => {
-                        self.lower_function("arrow", &arrow.params, Some(body), None, false)
-                    }
+                let (block, expression) = match (arrow.get_expression(), arrow.get_function_body())
+                {
+                    (Some(expression), _) => (None, Some(expression)),
+                    (None, Some(body)) => (Some(body), None),
                     (None, None) => {
                         self.note("arrow with no body", arrow.span.start);
                         return self.placeholder();
                     }
                 };
+                let (id, names) = if arrow.r#async {
+                    // An async arrow is an async function with lexical `this`: the generator
+                    // machinery (so `await` works), `binds_this: false` (so a `this` inside resolves
+                    // outward and is captured, exactly as a plain arrow's), and never a generator —
+                    // there is no `async *` arrow (D-291).
+                    self.lower_generator(
+                        "arrow",
+                        &arrow.params,
+                        block,
+                        expression,
+                        true,
+                        false,
+                        false,
+                    )
+                } else {
+                    self.lower_function("arrow", &arrow.params, block, expression, false, &[])
+                };
+                // An arrow has no `[[Construct]]` (D-428); an async one is marked as async.
+                self.non_constructors.insert(id.0);
                 self.close_over(id, &names)
             }
             Expression::NewExpression(new) => {
-                let callee = self.expression(&new.callee);
-                let mut args = Vec::with_capacity(new.arguments.len());
-                for argument in &new.arguments {
-                    match argument.as_expression() {
-                        Some(expression) => args.push(self.expression(expression)),
-                        None => {
-                            self.note("spread argument", new.span.start);
-                            let placeholder = self.placeholder();
-                            args.push(placeholder);
+                if let Some(value) = self.precompiled_dynamic(&new.callee, &new.arguments, true) {
+                    return value;
+                }
+                // The callee is evaluated first, with nothing live: `new (await C)` suspends there.
+                let callee = self.value_expression(&new.callee);
+                let spread = new
+                    .arguments
+                    .iter()
+                    .any(|argument| matches!(argument, oxc_ast::ast::Argument::SpreadElement(_)));
+                if spread {
+                    // `new F(...xs)` gathers its arguments into an array — as a spread call does —
+                    // and constructs through `Reflect.construct(F, array)`, whose default new-target
+                    // is the target, which is what `new` uses (D-264). (This reads the `Reflect`
+                    // global, so replacing it is observed — a narrow deviation noted rather than a
+                    // new IR op for a rare form.)
+                    let array = self.emit(
+                        Type::Object(None),
+                        Op::CreateArray {
+                            elements: Vec::new(),
+                        },
+                    );
+                    for argument in &new.arguments {
+                        if let oxc_ast::ast::Argument::SpreadElement(element) = argument {
+                            let value = self.expression(&element.argument);
+                            let extended = self.emit(
+                                Type::Undefined,
+                                Op::ArrayExtend {
+                                    array,
+                                    value,
+                                    spread: true,
+                                },
+                            );
+                            self.propagate(extended);
+                        } else if let Some(expression) = argument.as_expression() {
+                            let value = self.expression(expression);
+                            self.emit_effect(Op::ArrayExtend {
+                                array,
+                                value,
+                                spread: false,
+                            });
                         }
                     }
+                    let reflect = self.emit(
+                        Type::Unknown,
+                        Op::GlobalLoad {
+                            name: PropertyKey::new("Reflect"),
+                        },
+                    );
+                    let reflect = self.propagate(reflect);
+                    let construct = self.emit(
+                        Type::Unknown,
+                        Op::PropertyLoad {
+                            object: reflect,
+                            key: PropertyKey::new("construct"),
+                        },
+                    );
+                    let construct = self.propagate(construct);
+                    let result = self.emit(
+                        Type::Object(None),
+                        Op::Call {
+                            callee: construct,
+                            this_value: reflect,
+                            args: vec![callee, array],
+                        },
+                    );
+                    return self.propagate(result);
                 }
-                self.emit(Type::Object(None), Op::Construct { callee, args })
+                // A `yield` among the arguments (fixed-arity) needs the callee and any earlier
+                // argument to survive the suspension, so each is spilled and read back, exactly as a
+                // call does (D-281). A spread with a `yield` stays refused.
+                if self.scope().generator.is_some()
+                    && new.arguments.iter().any(|argument| {
+                        argument
+                            .as_expression()
+                            .is_some_and(|expression| self.expression_may_yield(expression))
+                    })
+                {
+                    let callee_slot = self.spill(callee);
+                    let mut arg_slots = Vec::with_capacity(new.arguments.len());
+                    for argument in &new.arguments {
+                        if let Some(expression) = argument.as_expression() {
+                            let value = self.value_expression(expression);
+                            arg_slots.push(self.spill(value));
+                        }
+                    }
+                    let callee = self.reload(callee_slot);
+                    let args: Vec<ValueId> =
+                        arg_slots.iter().map(|slot| self.reload(*slot)).collect();
+                    let result = self.emit(Type::Object(None), Op::Construct { callee, args });
+                    return self.propagate(result);
+                }
+                let mut args = Vec::with_capacity(new.arguments.len());
+                for argument in &new.arguments {
+                    if let Some(expression) = argument.as_expression() {
+                        args.push(self.expression(expression));
+                    }
+                }
+                let result = self.emit(Type::Object(None), Op::Construct { callee, args });
+                self.propagate(result)
             }
             Expression::ClassExpression(class) => {
+                // An anonymous class's `.name` is empty unless a binding names it (D-407).
                 let name = class
                     .id
                     .as_ref()
-                    .map_or_else(|| "anonymous".to_owned(), |id| id.name.to_string());
-                self.class(class, &name)
+                    .map_or_else(String::new, |id| id.name.to_string());
+                // An expression's inner name is scoped to the body, so it never reuses a slot the
+                // surrounding scope already holds — a fresh one, always (D-273).
+                self.class(class, &name, None, true)
             }
             Expression::ThisExpression(_) => {
                 let slot = self.slot("this");
-                self.emit(Type::Unknown, Op::Load { slot })
+                let this = self.read(slot);
+                // In a generator body the `this` slot is the generator object; the caller's `this`
+                // is kept on it under `GEN_THIS_KEY`.
+                if self.scope().generator.is_some() {
+                    return self.emit(
+                        Type::Unknown,
+                        Op::PropertyLoad {
+                            object: this,
+                            key: PropertyKey::new(GEN_THIS_KEY),
+                        },
+                    );
+                }
+                this
+            }
+            Expression::YieldExpression(yield_expression) => {
+                // A `yield` handled in a safe position (a statement, or the right of an initialiser
+                // or simple assignment) never reaches here. Anywhere else it could leave a compiler
+                // temporary live across the suspension, which this lowering cannot spill yet, so it
+                // is refused rather than miscompiled.
+                if self.scope().generator.is_none() {
+                    self.note("yield outside a generator", yield_expression.span.start);
+                } else {
+                    self.note("yield in expression position", yield_expression.span.start);
+                }
+                self.placeholder()
             }
             Expression::UnaryExpression(unary) => self.unary(unary),
+            Expression::TemplateLiteral(template) => self.template(template),
+            Expression::RegExpLiteral(literal) => {
+                // The pattern is compiled when the literal is evaluated, so an invalid one
+                // raises a `SyntaxError` there rather than inside whatever later called `test`.
+                let regexp = self.emit(
+                    Type::Object(None),
+                    Op::CreateRegExp {
+                        source: literal.regex.pattern.text.to_string(),
+                        flags: literal.regex.flags.to_string(),
+                    },
+                );
+                self.propagate(regexp)
+            }
             Expression::LogicalExpression(logical) => self.logical(logical),
             Expression::ConditionalExpression(conditional) => self.conditional(conditional),
             Expression::ArrayExpression(array) => {
+                // A `yield` among the elements needs the array being built, and every element
+                // already in it, to survive the suspension — so the array is kept in a
+                // generator-local slot and extended one element at a time, reloaded around each
+                // `yield` (D-276). The value just computed is appended before the next element runs,
+                // so it never crosses a later suspension. A hole stays refused.
+                if self.scope().generator.is_some()
+                    && array.elements.iter().any(|element| match element {
+                        ArrayExpressionElement::SpreadElement(spread) => {
+                            self.expression_may_yield(&spread.argument)
+                        }
+                        ArrayExpressionElement::Elision(_) => false,
+                        other => other
+                            .as_expression()
+                            .is_some_and(|expression| self.expression_may_yield(expression)),
+                    })
+                {
+                    let created = self.emit(
+                        Type::Object(None),
+                        Op::CreateArray {
+                            elements: Vec::new(),
+                        },
+                    );
+                    let array_slot = self.spill(created);
+                    for element in &array.elements {
+                        match element {
+                            ArrayExpressionElement::SpreadElement(spread) => {
+                                let value = self.value_expression(&spread.argument);
+                                let array = self.reload(array_slot);
+                                let extended = self.emit(
+                                    Type::Undefined,
+                                    Op::ArrayExtend {
+                                        array,
+                                        value,
+                                        spread: true,
+                                    },
+                                );
+                                self.propagate(extended);
+                            }
+                            ArrayExpressionElement::Elision(_) => {
+                                // A hole — appended as the hole marker so the array stays sparse
+                                // (D-282).
+                                let empty = self.emit(Type::Undefined, Op::Const(Constant::Empty));
+                                let array = self.reload(array_slot);
+                                self.emit_effect(Op::ArrayExtend {
+                                    array,
+                                    value: empty,
+                                    spread: false,
+                                });
+                            }
+                            other => {
+                                let Some(expression) = other.as_expression() else {
+                                    continue;
+                                };
+                                let value = self.value_expression(expression);
+                                let array = self.reload(array_slot);
+                                self.emit_effect(Op::ArrayExtend {
+                                    array,
+                                    value,
+                                    spread: false,
+                                });
+                            }
+                        }
+                    }
+                    return self.reload(array_slot);
+                }
                 let mut elements = Vec::with_capacity(array.elements.len());
+                // **The leading run is built in one go and the rest is appended.** An array
+                // with no spread costs exactly what it did before — one `CreateArray` — and
+                // only what follows a spread pays for being appended one piece at a time.
+                // `result` is `Some` exactly once a spread (or a later hole) has forced the array
+                // into existence, which is the one bit of state the elements after it need.
+                let mut result = None;
                 for element in &array.elements {
-                    match element.as_expression() {
-                        Some(expression) => elements.push(self.expression(expression)),
-                        None => {
-                            // A hole in `[1, , 3]`, or a spread. Holes are not `undefined`
-                            // (D-64) and the IR has no way to say so yet, so this is recorded
-                            // rather than filled in with a value that would read the same and
-                            // answer `in` differently.
-                            self.note("array hole or spread", array.span.start);
-                            let placeholder = self.placeholder();
-                            elements.push(placeholder);
+                    match element {
+                        ArrayExpressionElement::SpreadElement(spread) => {
+                            let array = *result.get_or_insert_with(|| {
+                                self.emit(
+                                    Type::Object(None),
+                                    Op::CreateArray {
+                                        elements: std::mem::take(&mut elements),
+                                    },
+                                )
+                            });
+                            let value = self.expression(&spread.argument);
+                            let extended = self.emit(
+                                Type::Undefined,
+                                Op::ArrayExtend {
+                                    array,
+                                    value,
+                                    spread: true,
+                                },
+                            );
+                            self.propagate(extended);
+                        }
+                        // A hole in `[1, , 3]` — the hole marker, so the array stays sparse: it reads
+                        // back as `undefined` but `in` and the hole-skipping methods tell it apart
+                        // from a stored `undefined` (D-282, which the runtime now represents).
+                        ArrayExpressionElement::Elision(_) => {
+                            let empty = self.emit(Type::Undefined, Op::Const(Constant::Empty));
+                            if let Some(array) = result {
+                                self.emit_effect(Op::ArrayExtend {
+                                    array,
+                                    value: empty,
+                                    spread: false,
+                                });
+                            } else {
+                                elements.push(empty);
+                            }
+                        }
+                        other => {
+                            let Some(expression) = other.as_expression() else {
+                                continue;
+                            };
+                            let value = self.expression(expression);
+                            if let Some(array) = result {
+                                self.emit_effect(Op::ArrayExtend {
+                                    array,
+                                    value,
+                                    spread: false,
+                                });
+                            } else {
+                                elements.push(value);
+                            }
                         }
                     }
                 }
-                self.emit(Type::Object(None), Op::CreateArray { elements })
+                result
+                    .unwrap_or_else(|| self.emit(Type::Object(None), Op::CreateArray { elements }))
             }
+            Expression::ComputedMemberExpression(member) => {
+                let object = if matches!(member.object, Expression::Super(_)) {
+                    let proto_slot = self.slot(" superproto");
+                    self.read(proto_slot)
+                } else {
+                    self.expression(&member.object)
+                };
+                let (object, key) = self.computed_key_after(object, &member.expression);
+                let value = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
+                self.propagate(value)
+            }
+            Expression::UpdateExpression(update) => self.update(update, false),
             Expression::ParenthesizedExpression(inner) => self.expression(&inner.expression),
+            Expression::ChainExpression(chain) => self.chain(chain),
+            // `(a, b, c)` — evaluate each for its effects, answer the last (D-268).
+            Expression::SequenceExpression(sequence) => {
+                let mut result = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+                for expression in &sequence.expressions {
+                    result = self.expression(expression);
+                }
+                result
+            }
+            Expression::TaggedTemplateExpression(tagged) => self.tagged_template(tagged),
+            // `obj.#x` — `PrivateGet` under the class's private name for `#x` (D-417).
+            Expression::PrivateFieldExpression(member) => {
+                let object = self.expression(&member.object);
+                self.private_get(object, &member.field)
+            }
+            // `new.target`: the constructor for a `new` call, `undefined` otherwise. A generator or
+            // async body can never be constructed, so it is `undefined` there; the top level has no
+            // function to own it, likewise `undefined`. Elsewhere it reads the slot the backend
+            // fills from the third incoming argument, which an arrow captures from its enclosing
+            // function (D-279).
+            Expression::NewTarget(_) => {
+                if self.scope().generator.is_some() {
+                    self.emit(Type::Undefined, Op::Const(Constant::Undefined))
+                } else {
+                    match self.new_target_slot() {
+                        Some(slot) => self.read(slot),
+                        None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                    }
+                }
+            }
+            // `import(specifier [, options])` and `import.meta` (D-411).
+            Expression::ImportExpression(import) => self.dynamic_import(import),
+            Expression::ImportMeta(meta) => self.import_meta(meta.span.start),
+            // `#x in obj` — the ergonomic brand check (D-417). Nothing is live before the right
+            // side, so it may suspend: `#x in (yield)`, `#x in await v` (D-423).
+            Expression::PrivateInExpression(expression) => {
+                let object = self.value_expression(&expression.right);
+                self.private_in(&expression.left, object)
+            }
             other => {
                 self.note(expression_kind(other), 0);
                 self.placeholder()
             }
         }
+    }
+
+    /// Evaluates a binary operator's two operands, left then right, spilling the left across the
+    /// right when the right can suspend — `a + (yield b)` must keep `a` while the `yield` returns,
+    /// and a plain `yield` in either position is lowered rather than refused (D-276).
+    fn binary_operands(
+        &mut self,
+        left: &Expression<'_>,
+        right: &Expression<'_>,
+    ) -> (ValueId, ValueId) {
+        if self.scope().generator.is_some() && self.expression_may_yield(right) {
+            let left_value = self.value_expression(left);
+            let left_slot = self.spill(left_value);
+            let right_value = self.value_expression(right);
+            let left_value = self.reload(left_slot);
+            return (left_value, right_value);
+        }
+        let left_value = self.value_expression(left);
+        let right_value = self.value_expression(right);
+        (left_value, right_value)
     }
 
     fn binary(&mut self, binary: &BinaryExpression<'_>) -> ValueId {
@@ -652,9 +7589,21 @@ impl Lowering {
             BinaryOperator::GreaterEqualThan => CompareOp::GreaterEqual,
             other => return self.arithmetic(binary, other),
         };
-        let left = self.expression(&binary.left);
-        let right = self.expression(&binary.right);
-        self.emit(Type::Bool, Op::Compare { op, left, right })
+        let (left, right) = self.binary_operands(&binary.left, &binary.right);
+        let both_numbers =
+            self.type_of(left) == Type::Number && self.type_of(right) == Type::Number;
+        let result = self.emit(Type::Bool, Op::Compare { op, left, right });
+        // **`<` and its kin can raise** unless both operands are proven Numbers: `ToPrimitive` runs
+        // user code, and a symbol meeting `ToNumeric` is a `TypeError`. The numeric case stays a
+        // plain instruction with no unwind branch.
+        let relational = matches!(
+            op,
+            CompareOp::Less | CompareOp::LessEqual | CompareOp::Greater | CompareOp::GreaterEqual
+        );
+        if relational && !both_numbers {
+            return self.propagate(result);
+        }
+        result
     }
 
     /// The operators that produce a value rather than a boolean.
@@ -672,7 +7621,10 @@ impl Lowering {
             BinaryOperator::ShiftLeft => BinaryOp::ShiftLeft,
             BinaryOperator::ShiftRight => BinaryOp::ShiftRight,
             BinaryOperator::ShiftRightZeroFill => BinaryOp::UnsignedShiftRight,
-            // `==`, `!=`, `in`, `instanceof` — each needs machinery this does not have yet.
+            BinaryOperator::Instanceof => BinaryOp::InstanceOf,
+            BinaryOperator::Equality => BinaryOp::LooseEqual,
+            BinaryOperator::Inequality => BinaryOp::LooseNotEqual,
+            BinaryOperator::In => BinaryOp::In,
             _ => {
                 self.note(
                     &format!("binary operator {}", operator.as_str()),
@@ -681,37 +7633,185 @@ impl Lowering {
                 return self.placeholder();
             }
         };
-        let left = self.expression(&binary.left);
-        let right = self.expression(&binary.right);
-        // Everything except `+` coerces with `ToNumber` and produces a number. `+` may
-        // concatenate, so its result is `Unknown` unless something later proves otherwise —
-        // typing it `Number` would let codegen emit a float add for a string concatenation.
-        let ty = if op.is_always_numeric() {
+        let (left, right) = self.binary_operands(&binary.left, &binary.right);
+        // **A result is a Number only when both operands are provably Numbers.** Then it cannot be
+        // a BigInt or a string, so codegen may inline it and the collector need not root it. With
+        // anything else an operand could be a BigInt — and every arithmetic operator on two
+        // BigInts *produces* one (D-248), a heap reference the collector has to see — so the result
+        // is `Unknown` and gets rooted. Typing it `Number` unconditionally, as this once did, left
+        // a BigInt result invisible to the collector and freed under GC stress.
+        let both_numbers =
+            self.type_of(left) == Type::Number && self.type_of(right) == Type::Number;
+        let ty = if op.is_always_boolean() {
+            Type::Bool
+        } else if matches!(op, BinaryOp::Add) {
+            // `+` stays `unknown` even for two numbers: codegen never inlines it, and typing it a
+            // Number could let a *consumer* inline a string concatenation as a float add. It may
+            // also concatenate or add BigInts.
+            Type::Unknown
+        } else if both_numbers {
             Type::Number
         } else {
             Type::Unknown
         };
-        self.emit(ty, Op::Binary { op, left, right })
+        let result = self.emit(ty, Op::Binary { op, left, right });
+        // **`in` can always raise**, so it always checks — and so can `instanceof`, whose walk
+        // asks a proxy's `getPrototypeOf` trap.
+        if matches!(op, BinaryOp::In | BinaryOp::InstanceOf) {
+            return self.propagate(result);
+        }
+        // `==` converts an object operand with `ToPrimitive`, whose `valueOf` may throw; two proven
+        // Numbers cannot.
+        if matches!(op, BinaryOp::LooseEqual | BinaryOp::LooseNotEqual) && !both_numbers {
+            return self.propagate(result);
+        }
+        // A BigInt operator raises on a type mismatch (`1n + 1`), a zero divisor (`1n / 0n`) or an
+        // unsigned right shift. It cannot when both operands are proven Numbers — then `ty` is
+        // `Number` — so the common numeric path stays a plain instruction with no unwind branch,
+        // and only the `Unknown` case pays for the check.
+        let arithmetic = matches!(
+            op,
+            BinaryOp::Add
+                | BinaryOp::Subtract
+                | BinaryOp::Multiply
+                | BinaryOp::Divide
+                | BinaryOp::Remainder
+                | BinaryOp::Exponent
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::ShiftLeft
+                | BinaryOp::ShiftRight
+                | BinaryOp::UnsignedShiftRight
+        );
+        if arithmetic && ty == Type::Unknown {
+            return self.propagate(result);
+        }
+        result
     }
 
     fn unary(&mut self, unary: &UnaryExpression<'_>) -> ValueId {
         let (op, ty) = match unary.operator {
-            UnaryOperator::UnaryNegation => (UnaryOp::Negate, Type::Number),
+            UnaryOperator::UnaryNegation => {
+                let operand = self.value_expression(&unary.argument);
+                // `-x` is a Number when `x` is one; on a BigInt it stays a BigInt — a reference
+                // the collector must see — so an unproven operand yields `Unknown`, which roots it.
+                let ty = if self.type_of(operand) == Type::Number {
+                    Type::Number
+                } else {
+                    Type::Unknown
+                };
+                let negated = self.emit(
+                    ty,
+                    Op::Unary {
+                        op: UnaryOp::Negate,
+                        operand,
+                    },
+                );
+                // An unproven operand may be an object whose `valueOf` throws, or a symbol.
+                return if ty == Type::Number {
+                    negated
+                } else {
+                    self.propagate(negated)
+                };
+            }
+            // `+` is always a Number: on a BigInt it throws, and the exception signal is a
+            // singleton that needs no rooting, so `Number` stays sound.
             UnaryOperator::UnaryPlus => (UnaryOp::ToNumber, Type::Number),
             // `!` is `ToBoolean` inverted, so it always produces a boolean and never fails.
             UnaryOperator::LogicalNot => (UnaryOp::Not, Type::Bool),
-            UnaryOperator::BitwiseNot => (UnaryOp::BitNot, Type::Number),
+            // `~x` is a Number when `x` is one; on a BigInt it is a BigInt, so an unproven operand
+            // yields `Unknown`, and may throw (an object's `valueOf`, a symbol).
+            UnaryOperator::BitwiseNot => {
+                let operand = self.value_expression(&unary.argument);
+                let numeric = self.type_of(operand) == Type::Number;
+                let ty = if numeric { Type::Number } else { Type::Unknown };
+                let inverted = self.emit(
+                    ty,
+                    Op::Unary {
+                        op: UnaryOp::BitNot,
+                        operand,
+                    },
+                );
+                return if numeric {
+                    inverted
+                } else {
+                    self.propagate(inverted)
+                };
+            }
             // `typeof` produces one of a fixed set of strings, and is the only operator that
             // does not throw on an undeclared identifier.
-            UnaryOperator::Typeof => (UnaryOp::TypeOf, Type::String),
-            UnaryOperator::Void => (UnaryOp::Void, Type::Undefined),
-            UnaryOperator::Delete => {
-                self.note("delete operator", unary.span.start);
-                return self.placeholder();
+            // **`typeof` is the one operator that does not throw on an undeclared name.** The
+            // comment here said so long before the code did: the operand went through the
+            // ordinary global load, which raises, so `typeof nothing` was a `ReferenceError`
+            // instead of the string `"undefined"`.
+            UnaryOperator::Typeof => {
+                // `typeof x` inside a `with` body: the object's property when it has the name, and
+                // otherwise the ordinary answer — `"undefined"` for a missing global (D-405).
+                if let Expression::Identifier(identifier) = &unary.argument
+                    && let Some(target) = self.with_reference(identifier.name.as_str())
+                {
+                    let name = identifier.name.as_str();
+                    let value = self.with_split(
+                        target,
+                        |me, object| {
+                            let value = me.emit(
+                                Type::Unknown,
+                                Op::PropertyLoad {
+                                    object,
+                                    key: PropertyKey::new(name),
+                                },
+                            );
+                            me.propagate(value)
+                        },
+                        |me| {
+                            if me.resolves(name) || me.imported(name) {
+                                me.identifier_value(name)
+                            } else {
+                                me.emit(
+                                    Type::Unknown,
+                                    Op::GlobalLoadOptional {
+                                        name: PropertyKey::new(name),
+                                    },
+                                )
+                            }
+                        },
+                    );
+                    return self.emit(
+                        Type::String,
+                        Op::Unary {
+                            op: UnaryOp::TypeOf,
+                            operand: value,
+                        },
+                    );
+                }
+                if let Expression::Identifier(identifier) = &unary.argument
+                    && !self.resolves(identifier.name.as_str())
+                    && !self.imported(identifier.name.as_str())
+                {
+                    let name = PropertyKey::new(identifier.name.as_str());
+                    let value = self.emit(Type::Unknown, Op::GlobalLoadOptional { name });
+                    return self.emit(
+                        Type::String,
+                        Op::Unary {
+                            op: UnaryOp::TypeOf,
+                            operand: value,
+                        },
+                    );
+                }
+                (UnaryOp::TypeOf, Type::String)
             }
+            UnaryOperator::Void => (UnaryOp::Void, Type::Undefined),
+            UnaryOperator::Delete => return self.delete(unary),
         };
-        let operand = self.expression(&unary.argument);
-        self.emit(ty, Op::Unary { op, operand })
+        let operand = self.value_expression(&unary.argument);
+        let result = self.emit(ty, Op::Unary { op, operand });
+        // `+x` raises a `TypeError` on a BigInt — the one coercion the language forbids. A proven
+        // Number cannot, so only the unproven case checks.
+        if matches!(op, UnaryOp::ToNumber) && self.type_of(operand) != Type::Number {
+            return self.propagate(result);
+        }
+        result
     }
 
     /// `&&`, `||` and `??`, which are **control flow rather than operators**.
@@ -726,7 +7826,11 @@ impl Lowering {
     /// the language in the first place.
     fn logical(&mut self, logical: &LogicalExpression<'_>) -> ValueId {
         let slot = self.temporary();
-        let left = self.expression(&logical.left);
+        // `value_expression` for both sides, so a `yield` in either lowers (D-276). No spill: the
+        // left is consumed by the branch before any suspension, and when the right is evaluated its
+        // `yield` resumes and overwrites `slot` before the join reads it — so nothing of this
+        // expression is live across a suspension. The short-circuit path has no `yield` at all.
+        let left = self.value_expression(&logical.left);
         self.emit_effect(Op::Store { slot, value: left });
 
         let right_block = self.new_block();
@@ -755,7 +7859,7 @@ impl Lowering {
         });
 
         self.switch_to(right_block);
-        let right = self.expression(&logical.right);
+        let right = self.value_expression(&logical.right);
         self.emit_effect(Op::Store { slot, value: right });
         self.terminate(Terminator::Jump {
             target: join,
@@ -766,42 +7870,658 @@ impl Lowering {
         self.emit(Type::Unknown, Op::Load { slot })
     }
 
-    /// `a === null || a === undefined`, as `??` and `?.` need it.
+    /// `a === null || a === undefined`, as `??` and `?.` need it — two bit compares in the
+    /// generated code. Not `a == null`: the `[[IsHTMLDDA]]` object is loosely equal to `null` but is
+    /// not nullish, so `document.all ?? x` keeps it (D-428).
     fn is_nullish(&mut self, value: ValueId) -> ValueId {
-        let null = self.emit(Type::Null, Op::Const(Constant::Null));
-        let is_null = self.emit(
-            Type::Bool,
-            Op::Compare {
-                op: CompareOp::StrictEqual,
-                left: value,
-                right: null,
-            },
-        );
-        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
-        let is_undefined = self.emit(
-            Type::Bool,
-            Op::Compare {
-                op: CompareOp::StrictEqual,
-                left: value,
-                right: undefined,
-            },
-        );
-        // A bitwise or, not a logical one: both operands are already booleans, so there is
-        // nothing to short-circuit and no side effect to skip.
         self.emit(
             Type::Bool,
-            Op::Binary {
-                op: BinaryOp::BitOr,
-                left: is_null,
-                right: is_undefined,
+            Op::Unary {
+                op: UnaryOp::IsNullish,
+                operand: value,
             },
         )
+    }
+
+    /// `target op= rhs` — reads the target, combines it with the right side under `op`, stores the
+    /// result and answers it (D-254). The target reference is evaluated once: `o[k()] += v` calls
+    /// `k` a single time. The combine can throw (a BigInt mix, a getter), so its result propagates.
+    fn compound_assignment(
+        &mut self,
+        assignment: &oxc_ast::ast::AssignmentExpression<'_>,
+        binop: BinaryOp,
+    ) -> ValueId {
+        match &assignment.left {
+            oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+                let name = identifier.name.as_str();
+                // Inside a `with` body: resolved once, read and written through what it found
+                // (D-405). The current value is parked, as it may have to outlive a suspension.
+                if let Some(target) = self.with_reference(name) {
+                    let current = self.name_get(name, Some(target));
+                    let parked = self.spill(current);
+                    let rhs = self.value_expression(&assignment.right);
+                    let current = self.reload(parked);
+                    let combined = self.emit(
+                        Type::Unknown,
+                        Op::Binary {
+                            op: binop,
+                            left: current,
+                            right: rhs,
+                        },
+                    );
+                    let combined = self.propagate(combined);
+                    self.name_put(name, Some(target), combined);
+                    return combined;
+                }
+                // A strict assignment to an unbound name reads and writes the global (D-385).
+                let slot = (!self.strict_unresolved(name)).then(|| self.slot(name));
+                let current = match slot {
+                    Some(slot) => self.read(slot),
+                    None => self.global_read(name),
+                };
+                // `s += await x` / `s += yield x`: the current value is live across the suspension
+                // the right side contains, so it is spilled and read back — the same rule a binary
+                // operand follows (D-289).
+                let spilled = (self.scope().generator.is_some()
+                    && self.expression_may_yield(&assignment.right))
+                .then(|| self.spill(current));
+                let rhs = self.value_expression(&assignment.right);
+                let current = match spilled {
+                    Some(slot) => self.reload(slot),
+                    None => current,
+                };
+                let combined = self.emit(
+                    Type::Unknown,
+                    Op::Binary {
+                        op: binop,
+                        left: current,
+                        right: rhs,
+                    },
+                );
+                let combined = self.propagate(combined);
+                match slot {
+                    Some(_) if self.assignment_refused(name) => {}
+                    Some(slot) => self.write(slot, combined),
+                    None => self.global_store(name, combined),
+                }
+                combined
+            }
+            oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let current = self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object,
+                        key: PropertyKey::new(member.property.name.as_str()),
+                    },
+                );
+                let current = self.propagate(current);
+                // `o.x += await y`: the receiver and the loaded value are both live across the
+                // suspension on the right, so both are spilled and read back (D-289).
+                let spills = (self.scope().generator.is_some()
+                    && self.expression_may_yield(&assignment.right))
+                .then(|| (self.spill(object), self.spill(current)));
+                let rhs = self.value_expression(&assignment.right);
+                let (object, current) = match spills {
+                    Some((object_slot, current_slot)) => {
+                        (self.reload(object_slot), self.reload(current_slot))
+                    }
+                    None => (object, current),
+                };
+                let combined = self.emit(
+                    Type::Unknown,
+                    Op::Binary {
+                        op: binop,
+                        left: current,
+                        right: rhs,
+                    },
+                );
+                let combined = self.propagate(combined);
+                let outcome = self.emit(
+                    Type::Unknown,
+                    Op::PropertyStore {
+                        object,
+                        key: PropertyKey::new(member.property.name.as_str()),
+                        value: combined,
+                        strict: self.strict,
+                    },
+                );
+                self.propagate(outcome);
+                combined
+            }
+            oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let key = self.expression(&member.expression);
+                let current = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
+                let current = self.propagate(current);
+                // `o[k] += await v`: receiver, key, and loaded value all survive the suspension on
+                // the right (D-289).
+                let spills = (self.scope().generator.is_some()
+                    && self.expression_may_yield(&assignment.right))
+                .then(|| (self.spill(object), self.spill(key), self.spill(current)));
+                let rhs = self.value_expression(&assignment.right);
+                let (object, key, current) = match spills {
+                    Some((object_slot, key_slot, current_slot)) => (
+                        self.reload(object_slot),
+                        self.reload(key_slot),
+                        self.reload(current_slot),
+                    ),
+                    None => (object, key, current),
+                };
+                let combined = self.emit(
+                    Type::Unknown,
+                    Op::Binary {
+                        op: binop,
+                        left: current,
+                        right: rhs,
+                    },
+                );
+                let combined = self.propagate(combined);
+                let outcome = self.emit(
+                    Type::Unknown,
+                    Op::ComputedStore {
+                        object,
+                        key,
+                        value: combined,
+                        strict: self.strict,
+                    },
+                );
+                self.propagate(outcome);
+                combined
+            }
+            // `this.#x += y` — `PrivateGet`, combine, `PrivateSet` (D-417). The object is evaluated
+            // once, so a side-effecting receiver runs a single time.
+            oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) => {
+                let object = self.expression(&member.object);
+                let current = self.private_get(object, &member.field);
+                // `this.#x += await v`: receiver and loaded value survive the suspension (D-289).
+                let spills = (self.scope().generator.is_some()
+                    && self.expression_may_yield(&assignment.right))
+                .then(|| (self.spill(object), self.spill(current)));
+                let rhs = self.value_expression(&assignment.right);
+                let (object, current) = match spills {
+                    Some((object_slot, current_slot)) => {
+                        (self.reload(object_slot), self.reload(current_slot))
+                    }
+                    None => (object, current),
+                };
+                let combined = self.emit(
+                    Type::Unknown,
+                    Op::Binary {
+                        op: binop,
+                        left: current,
+                        right: rhs,
+                    },
+                );
+                let combined = self.propagate(combined);
+                self.private_set(object, &member.field, combined);
+                combined
+            }
+            _ => {
+                self.note("assignment target", assignment.span.start);
+                self.value_expression(&assignment.right)
+            }
+        }
+    }
+
+    /// `x &&= y`, `x ||= y`, `x ??= y` — the right side is evaluated and stored only when the
+    /// current value permits it (truthy, falsy, nullish), and the expression answers the final
+    /// value (D-254). An identifier, member or private-field (D-423) target.
+    fn logical_assignment(
+        &mut self,
+        assignment: &oxc_ast::ast::AssignmentExpression<'_>,
+    ) -> ValueId {
+        use oxc_ast::ast::AssignmentOperator as AsgOp;
+        // The target is resolved once — the object and any computed key are evaluated a single time,
+        // before the branch — so `o[k()] ||= v` runs `k` once whether or not it assigns (D-264).
+        let target = match &assignment.left {
+            oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+                let name = identifier.name.as_str();
+                if let Some(target) = self.with_reference(name) {
+                    LogicalTarget::With {
+                        name: name.to_owned(),
+                        target,
+                    }
+                } else if self.strict_unresolved(name) {
+                    LogicalTarget::Global(name.to_owned())
+                } else {
+                    LogicalTarget::Slot(self.slot(name))
+                }
+            }
+            oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                LogicalTarget::Static {
+                    object,
+                    name: member.property.name.to_string(),
+                }
+            }
+            oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let key = self.expression(&member.expression);
+                LogicalTarget::Computed { object, key }
+            }
+            oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) => {
+                LogicalTarget::Private(self.expression(&member.object))
+            }
+            _ => {
+                self.note("logical assignment target", assignment.span.start);
+                return self.value_expression(&assignment.right);
+            }
+        };
+        // The current value, through the ordinary read for the kind of target.
+        let current = match &target {
+            LogicalTarget::Slot(slot) => self.read(*slot),
+            LogicalTarget::Global(name) => self.global_read(name),
+            LogicalTarget::With { name, target } => self.name_get(name, Some(*target)),
+            LogicalTarget::Static { object, name } => {
+                let read = self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object: *object,
+                        key: PropertyKey::new(name),
+                    },
+                );
+                self.propagate(read)
+            }
+            LogicalTarget::Computed { object, key } => {
+                let read = self.emit(
+                    Type::Unknown,
+                    Op::ComputedLoad {
+                        object: *object,
+                        key: *key,
+                    },
+                );
+                self.propagate(read)
+            }
+            LogicalTarget::Private(object) => match &assignment.left {
+                oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) => {
+                    self.private_get(*object, &member.field)
+                }
+                _ => unreachable!("a private logical target comes from a private field"),
+            },
+        };
+        // The result travels through a slot, so the short-circuit and the assignment both write one
+        // place — a member target has no slot of its own to re-read.
+        let result = self.temporary();
+        self.write(result, current);
+        let assign = self.new_block();
+        let skip = self.new_block();
+        let join = self.new_block();
+        // The branch runs the assignment only when the operator says to: `&&=` on a truthy value,
+        // `||=` on a falsy one, `??=` on a nullish one.
+        match assignment.operator {
+            AsgOp::LogicalAnd => self.terminate(Terminator::Branch {
+                condition: current,
+                then_block: assign,
+                then_args: Vec::new(),
+                else_block: skip,
+                else_args: Vec::new(),
+            }),
+            AsgOp::LogicalOr => self.terminate(Terminator::Branch {
+                condition: current,
+                then_block: skip,
+                then_args: Vec::new(),
+                else_block: assign,
+                else_args: Vec::new(),
+            }),
+            _ => {
+                let nullish = self.is_nullish(current);
+                self.terminate(Terminator::Branch {
+                    condition: nullish,
+                    then_block: assign,
+                    then_args: Vec::new(),
+                    else_block: skip,
+                    else_args: Vec::new(),
+                });
+            }
+        }
+        self.switch_to(assign);
+        // `o.#x ??= yield v`: a member target's receiver and key survive the suspension (D-289,
+        // D-423).
+        let spills = (self.scope().generator.is_some()
+            && self.expression_may_yield(&assignment.right))
+        .then(|| match &target {
+            LogicalTarget::Static { object, .. } | LogicalTarget::Private(object) => {
+                (Some(self.spill(*object)), None)
+            }
+            LogicalTarget::Computed { object, key } => {
+                (Some(self.spill(*object)), Some(self.spill(*key)))
+            }
+            _ => (None, None),
+        });
+        // `x ||= function () {}` names the function `x` (NamedEvaluation, D-407).
+        let rhs = match &assignment.left {
+            oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+                self.named_value(&assignment.right, identifier.name.as_str())
+            }
+            _ => self.value_expression(&assignment.right),
+        };
+        let target = match (spills, target) {
+            (Some((Some(object), _)), LogicalTarget::Static { name, .. }) => {
+                LogicalTarget::Static {
+                    object: self.reload(object),
+                    name,
+                }
+            }
+            (Some((Some(object), _)), LogicalTarget::Private(_)) => {
+                LogicalTarget::Private(self.reload(object))
+            }
+            (Some((Some(object), Some(key))), LogicalTarget::Computed { .. }) => {
+                LogicalTarget::Computed {
+                    object: self.reload(object),
+                    key: self.reload(key),
+                }
+            }
+            (_, target) => target,
+        };
+        self.write(result, rhs);
+        match &target {
+            LogicalTarget::Slot(slot) => {
+                if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) =
+                    &assignment.left
+                    && self.assignment_refused(identifier.name.as_str())
+                {
+                } else {
+                    self.write(*slot, rhs);
+                }
+            }
+            LogicalTarget::Global(name) => self.global_store(name, rhs),
+            LogicalTarget::With { name, target } => self.name_put(name, Some(*target), rhs),
+            LogicalTarget::Static { object, name } => {
+                let stored = self.emit(
+                    Type::Unknown,
+                    Op::PropertyStore {
+                        object: *object,
+                        key: PropertyKey::new(name),
+                        value: rhs,
+                        strict: self.strict,
+                    },
+                );
+                self.propagate(stored);
+            }
+            LogicalTarget::Computed { object, key } => {
+                let stored = self.emit(
+                    Type::Unknown,
+                    Op::ComputedStore {
+                        object: *object,
+                        key: *key,
+                        value: rhs,
+                        strict: self.strict,
+                    },
+                );
+                self.propagate(stored);
+            }
+            LogicalTarget::Private(object) => {
+                if let oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) =
+                    &assignment.left
+                {
+                    self.private_set(*object, &member.field, rhs);
+                }
+            }
+        }
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(skip);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(result)
+    }
+
+    /// `a?.b.c`, `a?.[k]`, `f?.()` — an optional chain (D-251). Each `?.` short-circuits the whole
+    /// chain to `undefined` when its base is nullish; otherwise it evaluates as an ordinary access
+    /// or call. The result travels through a slot so the short-circuit and the full evaluation both
+    /// write one place.
+    fn chain(&mut self, chain: &oxc_ast::ast::ChainExpression<'_>) -> ValueId {
+        let result = self.temporary();
+        let short = self.new_block();
+        let end = self.new_block();
+        let value = match &chain.expression {
+            oxc_ast::ast::ChainElement::CallExpression(call) => self.chain_call(call, short),
+            element => match element.as_member_expression() {
+                Some(oxc_ast::ast::MemberExpression::StaticMemberExpression(member)) => {
+                    self.chain_static(member, short)
+                }
+                Some(oxc_ast::ast::MemberExpression::ComputedMemberExpression(member)) => {
+                    self.chain_computed(member, short)
+                }
+                // `a?.#x` — a private field at the end of a chain, keyed like any private read (D-280).
+                Some(oxc_ast::ast::MemberExpression::PrivateFieldExpression(member)) => {
+                    self.chain_private(member, short)
+                }
+                // A TS-only element (`foo?.bar!`) is not lowered.
+                _ => {
+                    self.note("optional chain", chain.span.start);
+                    self.placeholder()
+                }
+            },
+        };
+        self.emit_effect(Op::Store {
+            slot: result,
+            value,
+        });
+        self.terminate(Terminator::Jump {
+            target: end,
+            args: Vec::new(),
+        });
+
+        self.switch_to(short);
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.emit_effect(Op::Store {
+            slot: result,
+            value: undefined,
+        });
+        self.terminate(Terminator::Jump {
+            target: end,
+            args: Vec::new(),
+        });
+
+        self.switch_to(end);
+        self.emit(Type::Unknown, Op::Load { slot: result })
+    }
+
+    /// One link of a chain: a member access or call recurses here so its own `?.`s reach the same
+    /// short-circuit block; anything else is the chain's base and lowers normally.
+    fn chain_expr(&mut self, expression: &Expression<'_>, short: BlockId) -> ValueId {
+        match expression {
+            Expression::StaticMemberExpression(member) => self.chain_static(member, short),
+            Expression::ComputedMemberExpression(member) => self.chain_computed(member, short),
+            Expression::PrivateFieldExpression(member) => self.chain_private(member, short),
+            Expression::CallExpression(call) => self.chain_call(call, short),
+            Expression::ParenthesizedExpression(inner) => self.chain_expr(&inner.expression, short),
+            other => self.expression(other),
+        }
+    }
+
+    /// Branches to `short` when `value` is nullish, otherwise continues in a fresh block — the one
+    /// `?.` link.
+    fn short_circuit_if_nullish(&mut self, value: ValueId, short: BlockId) {
+        let nullish = self.is_nullish(value);
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: nullish,
+            then_block: short,
+            then_args: Vec::new(),
+            else_block: cont,
+            else_args: Vec::new(),
+        });
+        self.switch_to(cont);
+    }
+
+    fn chain_static(
+        &mut self,
+        member: &oxc_ast::ast::StaticMemberExpression<'_>,
+        short: BlockId,
+    ) -> ValueId {
+        let object = self.chain_expr(&member.object, short);
+        if member.optional {
+            self.short_circuit_if_nullish(object, short);
+        }
+        let value = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object,
+                key: PropertyKey::new(member.property.name.as_str()),
+            },
+        );
+        self.propagate(value)
+    }
+
+    fn chain_computed(
+        &mut self,
+        member: &oxc_ast::ast::ComputedMemberExpression<'_>,
+        short: BlockId,
+    ) -> ValueId {
+        let object = self.chain_expr(&member.object, short);
+        if member.optional {
+            self.short_circuit_if_nullish(object, short);
+        }
+        let key = self.expression(&member.expression);
+        let value = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
+        self.propagate(value)
+    }
+
+    fn chain_private(
+        &mut self,
+        member: &oxc_ast::ast::PrivateFieldExpression<'_>,
+        short: BlockId,
+    ) -> ValueId {
+        let object = self.chain_expr(&member.object, short);
+        if member.optional {
+            self.short_circuit_if_nullish(object, short);
+        }
+        // The same `PrivateGet` a non-optional `this.#x` read is (D-280, D-417).
+        self.private_get(object, &member.field)
+    }
+
+    fn chain_call(&mut self, call: &oxc_ast::ast::CallExpression<'_>, short: BlockId) -> ValueId {
+        // The callee, and the receiver a method call must pass — the same shapes the plain call
+        // path handles, but with each member's `?.` short-circuiting the chain.
+        let (callee, this_value) = match &call.callee {
+            Expression::StaticMemberExpression(member) => {
+                let object = self.chain_expr(&member.object, short);
+                if member.optional {
+                    self.short_circuit_if_nullish(object, short);
+                }
+                let method = self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object,
+                        key: PropertyKey::new(member.property.name.as_str()),
+                    },
+                );
+                (self.propagate(method), object)
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let object = self.chain_expr(&member.object, short);
+                if member.optional {
+                    self.short_circuit_if_nullish(object, short);
+                }
+                let key = self.expression(&member.expression);
+                let method = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
+                (self.propagate(method), object)
+            }
+            // `o?.#m()` / `o.#m?.()` — a private method called on its receiver (D-417).
+            Expression::PrivateFieldExpression(member) => {
+                let object = self.chain_expr(&member.object, short);
+                if member.optional {
+                    self.short_circuit_if_nullish(object, short);
+                }
+                (self.private_get(object, &member.field), object)
+            }
+            // `f?.()` inside a `with` body: the object as `this` when it has `f` (D-405).
+            Expression::Identifier(identifier) if !self.with_scopes.is_empty() => {
+                let name = identifier.name.as_str();
+                let target = self.with_reference(name);
+                let callee = self.name_get(name, target);
+                let this_value = match target {
+                    Some(target) => self.read(target),
+                    None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                };
+                (callee, this_value)
+            }
+            other => {
+                let callee = self.chain_expr(other, short);
+                let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+                (callee, undefined)
+            }
+        };
+        if call.optional {
+            self.short_circuit_if_nullish(callee, short);
+        }
+        // A spread argument gathers the arguments into an array and goes through `CallSpread`, as a
+        // non-optional call's does (D-269); without one the fixed-operand `Op::Call` is unchanged.
+        let spread = call
+            .arguments
+            .iter()
+            .any(|argument| matches!(argument, oxc_ast::ast::Argument::SpreadElement(_)));
+        let result = if spread {
+            let array = self.emit(
+                Type::Object(None),
+                Op::CreateArray {
+                    elements: Vec::new(),
+                },
+            );
+            for argument in &call.arguments {
+                if let oxc_ast::ast::Argument::SpreadElement(element) = argument {
+                    let value = self.expression(&element.argument);
+                    let extended = self.emit(
+                        Type::Undefined,
+                        Op::ArrayExtend {
+                            array,
+                            value,
+                            spread: true,
+                        },
+                    );
+                    self.propagate(extended);
+                } else if let Some(expression) = argument.as_expression() {
+                    let value = self.expression(expression);
+                    self.emit_effect(Op::ArrayExtend {
+                        array,
+                        value,
+                        spread: false,
+                    });
+                }
+            }
+            self.emit(
+                Type::Unknown,
+                Op::CallSpread {
+                    callee,
+                    this_value,
+                    arguments: array,
+                },
+            )
+        } else {
+            let mut args = Vec::with_capacity(call.arguments.len());
+            for argument in &call.arguments {
+                if let Some(expression) = argument.as_expression() {
+                    args.push(self.expression(expression));
+                }
+            }
+            self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee,
+                    this_value,
+                    args,
+                },
+            )
+        };
+        self.propagate(result)
     }
 
     /// `test ? consequent : alternate`, which is control flow for the same reason as `&&`.
     fn conditional(&mut self, conditional: &oxc_ast::ast::ConditionalExpression<'_>) -> ValueId {
         let slot = self.temporary();
-        let condition = self.expression(&conditional.test);
+        // `value_expression` throughout, so a `yield` in the test or either branch lowers (D-276).
+        // No operand is spilled: the test is consumed by the branch before any suspension, and a
+        // branch writes its value to `slot` *after* its own `yield` resumes, so nothing of this
+        // expression is live across one — the block structure already separates the three parts.
+        let condition = self.value_expression(&conditional.test);
         let then_block = self.new_block();
         let else_block = self.new_block();
         let join = self.new_block();
@@ -814,7 +8534,7 @@ impl Lowering {
         });
 
         self.switch_to(then_block);
-        let consequent = self.expression(&conditional.consequent);
+        let consequent = self.value_expression(&conditional.consequent);
         self.emit_effect(Op::Store {
             slot,
             value: consequent,
@@ -825,7 +8545,7 @@ impl Lowering {
         });
 
         self.switch_to(else_block);
-        let alternate = self.expression(&conditional.alternate);
+        let alternate = self.value_expression(&conditional.alternate);
         self.emit_effect(Op::Store {
             slot,
             value: alternate,
@@ -837,6 +8557,1574 @@ impl Lowering {
 
         self.switch_to(join);
         self.emit(Type::Unknown, Op::Load { slot })
+    }
+
+    /// Lowers `function* name(params) { body }` and returns the **outer** function — the one a call
+    /// runs — plus the names it captures. The outer builds a generator object and returns it
+    /// without running the body; a separate *body* function is the state machine `next` steps
+    /// (D-246). Locals and parameters live on that object, so a loop counter survives a `yield`; a
+    /// `yield` is handled in statement or simple-assignment position, and refused elsewhere (where a
+    /// compiler temporary could be live across the suspension).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "name, params, the two body shapes, and the three flags a generator/async/arrow \
+                  form varies over — bundling them into a struct would obscure the call sites"
+    )]
+    fn lower_generator(
+        &mut self,
+        name: &str,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+        body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+        // A concise arrow body — `async x => await y` — whose single expression is the return value.
+        // `None` for every block-bodied form; exactly one of `body`/`expression_body` is `Some`.
+        expression_body: Option<&Expression<'_>>,
+        is_async: bool,
+        is_async_generator: bool,
+        // `false` for an async arrow: it does not bind its own `this`, so the outer stub captures the
+        // enclosing `this` rather than reading an incoming argument — lexical `this`, like a plain
+        // arrow's (D-291). Every non-arrow form passes `true`.
+        binds_this: bool,
+    ) -> (FunctionId, Vec<String>) {
+        let strict = self.strict || body.is_some_and(|body| has_use_strict(&body.directives));
+        let was = std::mem::replace(&mut self.strict, strict);
+        let permits = self.eval_permits;
+        if binds_this {
+            self.eval_permits = EvalPermits::default();
+        }
+        let lowered = self.lower_generator_inner(
+            name,
+            params,
+            body,
+            expression_body,
+            is_async,
+            is_async_generator,
+            binds_this,
+        );
+        self.eval_permits = permits;
+        self.strict = was;
+        let kind = if is_async_generator {
+            3
+        } else if is_async {
+            2
+        } else {
+            1
+        };
+        self.function_kinds.insert(lowered.0.0, kind);
+        self.non_constructors.insert(lowered.0.0);
+        // The outer stub binds the caller's `this`; the body's `this` is the generator object.
+        if binds_this && !strict {
+            self.functions[lowered.0.0 as usize].sloppy_this = true;
+        }
+        lowered
+    }
+
+    /// [`Lowering::lower_generator`] once its strictness is settled.
+    #[expect(clippy::too_many_arguments, reason = "mirrors lower_generator")]
+    fn lower_generator_inner(
+        &mut self,
+        name: &str,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+        body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+        expression_body: Option<&Expression<'_>>,
+        is_async: bool,
+        is_async_generator: bool,
+        binds_this: bool,
+    ) -> (FunctionId, Vec<String>) {
+        // A generator or async function that names `arguments` gets its own (D-414): the stub builds
+        // the arguments object in its prologue and hands it to the body like a parameter. An async
+        // arrow has none of its own, and a body that never names it pays nothing.
+        let wants_arguments = binds_this && mentions_arguments(params, body);
+        let (body_id, body_captures) = self.lower_generator_body(
+            name,
+            params,
+            body,
+            expression_body,
+            is_async,
+            is_async_generator,
+            wants_arguments,
+        );
+
+        let index = self.functions.len();
+        let mut outer = Function::new(name);
+        outer.id = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
+        // The user's closure is this outer stub, so `.length`/`.name` go on it (D-298).
+        outer.arity = arity_of(params);
+        outer.js_name = self.js_name(name);
+        let entry = outer.entry;
+        self.functions.push(outer);
+        self.scopes.push(Scope {
+            function: index,
+            current: entry,
+            terminated: false,
+            slots: HashMap::new(),
+            next_slot: 0,
+            captures: Vec::new(),
+            cells: std::collections::HashSet::new(),
+            breaks: Vec::new(),
+            handlers: Vec::new(),
+            continues: Vec::new(),
+            generator: None,
+            value_types: Vec::new(),
+            finalizers: Vec::new(),
+            labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
+            returns_this: false,
+        });
+        // A non-arrow declares `this` as slot 0, so codegen binds the incoming `this` argument to it.
+        // An async arrow does not: its `this` is lexical, so it is left to resolve outward and be
+        // captured when the stub reads it below (D-291).
+        if binds_this {
+            let this_slot = self.declare("this");
+            self.functions[index].this_slot = Some(this_slot);
+        }
+        if wants_arguments {
+            self.binds_arguments.push(index);
+            let simple = params.rest.is_none()
+                && params.items.iter().all(|param| {
+                    param.initializer.is_none()
+                        && matches!(
+                            param.pattern,
+                            oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                        )
+                });
+            // Unmapped either way: the parameters live on the generator object, so a mapped
+            // object's aliasing could not be kept; a sloppy simple list keeps a callable `callee`.
+            self.functions[index].strict_arguments = self.strict || !simple;
+        }
+        // The outer stub binds its parameters exactly as an ordinary function does — defaults
+        // applied, patterns destructured, the rest gathered — into its own locals, then copies each
+        // resulting binding onto the generator object for the body to read (D-259).
+        let mut parameter_slots = Vec::with_capacity(params.items.len());
+        let mut parameter_names = Vec::new();
+        // An async function's parameters are evaluated as part of its body: a default or a pattern
+        // that throws rejects the promise it returns rather than throwing at the call (D-423).
+        let rejects = (is_async && !is_async_generator)
+            && (params.rest.is_some()
+                || params.items.iter().any(|param| {
+                    param.initializer.is_some()
+                        || !matches!(
+                            param.pattern,
+                            oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                        )
+                }));
+        let reject_block = rejects.then(|| self.new_block());
+        if let Some(block) = reject_block {
+            self.scope_mut().handlers.push(block);
+        }
+        let pending = self.enter_parameter_tdz(params);
+        for param in &params.items {
+            match (&param.pattern, &param.initializer) {
+                (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) => {
+                    parameter_slots.push(self.declare(identifier.name.as_str()));
+                    parameter_names.push(identifier.name.to_string());
+                }
+                (pattern, initializer) => {
+                    let slot = self.temporary();
+                    parameter_slots.push(slot);
+                    let mut arrived = self.emit(Type::Unknown, Op::Load { slot });
+                    if let Some(default) = initializer {
+                        let name = pattern.get_binding_identifier().map(|id| id.name.as_str());
+                        arrived = self.default_if_undefined_named(arrived, default, name);
+                    }
+                    self.bind_pattern(pattern, arrived, false, param.span.start);
+                    self.collect_binding_names(pattern, &mut parameter_names);
+                }
+            }
+        }
+        if let Some(rest) = &params.rest {
+            let gathered = self.rest_parameter(index, params.items.len());
+            self.bind_pattern(&rest.rest.argument, gathered, false, rest.rest.span.start);
+            self.collect_binding_names(&rest.rest.argument, &mut parameter_names);
+        }
+        for name in pending {
+            self.leave_tdz(&name);
+        }
+        if reject_block.is_some() {
+            self.scope_mut().handlers.pop();
+        }
+        if wants_arguments {
+            // Bound now if a default did not already (`slot` binds it lazily), and passed on.
+            let _ = self.slot("arguments");
+            if !parameter_names.iter().any(|name| name == "arguments") {
+                parameter_names.push("arguments".to_owned());
+            }
+            self.binds_arguments.pop();
+        }
+        // Build the generator object over the body closure and the caller's `this`, store each
+        // bound name on it under the key the body reads it by, and return it. `slot("this")` reads
+        // the local the stub declared (a non-arrow), or resolves outward and captures the enclosing
+        // `this` (an async arrow) — either way it is the `this` the body sees under `GEN_THIS_KEY`.
+        let body_closure = self.close_over(body_id, &body_captures);
+        let this_slot = self.slot("this");
+        let this_value = self.read(this_slot);
+        let generator = self.emit(
+            Type::Object(None),
+            Op::MakeGenerator {
+                body: body_closure,
+                this_value,
+            },
+        );
+        for name in &parameter_names {
+            let slot = self.slot(name);
+            let value = self.read(slot);
+            self.emit_effect(Op::PropertyStore {
+                object: generator,
+                key: PropertyKey::new(&format!("$g_{name}")),
+                value,
+                strict: false,
+            });
+        }
+        self.functions[index].parameters = parameter_slots;
+        // A sync generator returns the generator object; an async function returns the promise
+        // `crisol_async_start` settles as it drives the body to completion (D-249); an async
+        // generator returns the body made into an async generator, whose methods answer promises
+        // (D-267).
+        let result = if is_async_generator {
+            self.emit(
+                Type::Object(None),
+                Op::Unary {
+                    op: UnaryOp::AsyncGenerator,
+                    operand: generator,
+                },
+            )
+        } else if is_async {
+            self.emit(
+                Type::Object(None),
+                Op::Unary {
+                    op: UnaryOp::AsyncStart,
+                    operand: generator,
+                },
+            )
+        } else {
+            generator
+        };
+        self.terminate(Terminator::Return(Some(result)));
+        if let Some(block) = reject_block {
+            // `Promise.reject(error)` for a parameter that threw.
+            self.switch_to(block);
+            let error = self.emit(Type::Unknown, Op::CaughtValue);
+            let promise = self.emit(
+                Type::Unknown,
+                Op::GlobalLoad {
+                    name: PropertyKey::new("Promise"),
+                },
+            );
+            let promise = self.propagate(promise);
+            let reject = self.emit(
+                Type::Unknown,
+                Op::PropertyLoad {
+                    object: promise,
+                    key: PropertyKey::new("reject"),
+                },
+            );
+            let reject = self.propagate(reject);
+            let rejected = self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: reject,
+                    this_value: promise,
+                    args: vec![error],
+                },
+            );
+            let rejected = self.propagate(rejected);
+            self.terminate(Terminator::Return(Some(rejected)));
+        }
+
+        let scope = self.scopes.pop().expect("just pushed");
+        let names: Vec<String> = scope
+            .captures
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let slots: Vec<u32> = scope.captures.iter().map(|(_, slot)| *slot).collect();
+        self.functions[index].captures = slots;
+        (
+            FunctionId(u32::try_from(index).expect("functions fit in u32")),
+            names,
+        )
+    }
+
+    /// The state-machine body of a generator. Its `this` is the generator object; `yield` stores
+    /// the value and the next state on it and returns a signal; the entry dispatches on the stored
+    /// state to the block after the `yield` that suspended.
+    #[expect(clippy::too_many_arguments, reason = "mirrors lower_generator")]
+    fn lower_generator_body(
+        &mut self,
+        name: &str,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+        body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+        expression_body: Option<&Expression<'_>>,
+        is_async: bool,
+        is_async_generator: bool,
+        wants_arguments: bool,
+    ) -> (FunctionId, Vec<String>) {
+        let mut parameters = Vec::new();
+        for param in &params.items {
+            collect_binding_names(&param.pattern, &mut parameters);
+        }
+        if let Some(rest) = &params.rest {
+            collect_binding_names(&rest.rest.argument, &mut parameters);
+        }
+        let parameters: std::collections::HashSet<String> = parameters.into_iter().collect();
+        self.lower_generator_body_with(
+            name,
+            Some(params),
+            is_async,
+            is_async_generator,
+            wants_arguments,
+            |lowering| {
+                if let Some(body) = body {
+                    lowering.hoist_annexb(&body.statements, &parameters);
+                    // Hoist here, exactly as an ordinary function body does (D-291): a `var` read
+                    // before its declaration is `undefined`, a nested `function` is visible above its
+                    // own line, and — the reason this was missing mattered — a *shared* local is given
+                    // its cell now, on the start path so it is made once. `make_cell` stores that cell
+                    // on the generator object, so it survives a suspension and a closure can capture
+                    // it; without the hoist a captured `var` read `undefined`. Runs in the start block,
+                    // not the entry dispatch, so a resume skips it.
+                    lowering.hoist(&body.statements);
+                    let mut lower = |this: &mut Self| {
+                        for statement in &body.statements {
+                            this.statement(statement);
+                        }
+                    };
+                    // A body declaring a `using` disposes its resources however it is left (D-419).
+                    match using_declarations(&body.statements) {
+                        Some(is_async) => lowering.disposal_scope(is_async, &mut lower),
+                        None => lower(lowering),
+                    }
+                } else if let Some(expression) = expression_body {
+                    // A concise arrow body — `async x => EXPR` — is `return EXPR`: `value_expression`
+                    // so a bare `await` in it suspends first, then `emit_return` finishes the
+                    // generator with it (storing `GEN_RETURN_KEY` and signalling done) exactly as a
+                    // `return` statement does.
+                    let value = lowering.value_expression(expression);
+                    lowering.emit_return(Some(value));
+                }
+            },
+        )
+    }
+
+    /// [`Lowering::lower_generator_body`] with what the start block runs given as `contents` — a
+    /// function's statements, or a module body that awaits at top level (D-411), which has no
+    /// parameters.
+    fn lower_generator_body_with(
+        &mut self,
+        name: &str,
+        params: Option<&oxc_ast::ast::FormalParameters<'_>>,
+        is_async: bool,
+        is_async_generator: bool,
+        wants_arguments: bool,
+        contents: impl FnOnce(&mut Self),
+    ) -> (FunctionId, Vec<String>) {
+        let index = self.functions.len();
+        let mut function = Function::new(&format!("{name}~body"));
+        function.id = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
+        let entry = function.entry;
+        self.functions.push(function);
+        self.scopes.push(Scope {
+            function: index,
+            current: entry,
+            terminated: false,
+            slots: HashMap::new(),
+            next_slot: 0,
+            captures: Vec::new(),
+            cells: std::collections::HashSet::new(),
+            breaks: Vec::new(),
+            handlers: Vec::new(),
+            continues: Vec::new(),
+            generator: Some(GenState {
+                next_state: 1,
+                resumes: Vec::new(),
+                locals: HashMap::new(),
+                is_async,
+                is_async_generator,
+            }),
+            value_types: Vec::new(),
+            finalizers: Vec::new(),
+            labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
+            returns_this: false,
+        });
+        // The body's `this` is the generator object — how it reaches its resume state and its
+        // locals.
+        let this_slot = self.declare("this");
+        self.functions[index].this_slot = Some(this_slot);
+        // Declare every name the parameters introduce as a generator local (`declare` marks them,
+        // so reads redirect to the generator object). The outer stub stores each incoming value
+        // under the matching key, so the body sees them and they survive suspension. Destructuring
+        // and rest parameters contribute every name they bind, not just a single identifier
+        // (D-259).
+        let mut parameter_names = Vec::new();
+        if let Some(params) = params {
+            for param in &params.items {
+                self.collect_binding_names(&param.pattern, &mut parameter_names);
+            }
+            if let Some(rest) = &params.rest {
+                self.collect_binding_names(&rest.rest.argument, &mut parameter_names);
+            }
+        }
+        if wants_arguments && !parameter_names.iter().any(|name| name == "arguments") {
+            parameter_names.push("arguments".to_owned());
+        }
+        for name in &parameter_names {
+            self.declare(name);
+        }
+
+        // Lower the body into a start block; the entry (block zero) becomes the dispatch below.
+        let start = self.new_block();
+        self.switch_to(start);
+        contents(self);
+        // Falling off the end finishes with `undefined`.
+        if !self.scope().terminated {
+            let this = self.read(this_slot);
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            self.emit_effect(Op::PropertyStore {
+                object: this,
+                key: PropertyKey::new(GEN_RETURN_KEY),
+                value: undefined,
+                strict: false,
+            });
+            let done = self.emit(Type::Number, Op::Const(Constant::Number(GEN_DONE_SIGNAL)));
+            self.terminate(Terminator::Return(Some(done)));
+        }
+
+        // The entry dispatch: read the stored state and jump to the matching resume block. State 0
+        // is the start; each `yield` recorded its own. Re-read `this`/state per comparison so no
+        // value has to live across the chain's blocks.
+        let resumes = self
+            .scope()
+            .generator
+            .as_ref()
+            .map(|generator| generator.resumes.clone())
+            .unwrap_or_default();
+        self.switch_to(entry);
+        let mut targets = vec![(0u32, start)];
+        targets.extend(resumes);
+        for (state, block) in targets {
+            let this = self.read(this_slot);
+            let stored = self.emit(
+                Type::Unknown,
+                Op::PropertyLoad {
+                    object: this,
+                    key: PropertyKey::new(GEN_STATE_KEY),
+                },
+            );
+            let wanted = self.emit(Type::Number, Op::Const(Constant::Number(f64::from(state))));
+            let matches = self.emit(
+                Type::Bool,
+                Op::Compare {
+                    op: CompareOp::StrictEqual,
+                    left: stored,
+                    right: wanted,
+                },
+            );
+            let next = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: matches,
+                then_block: block,
+                then_args: Vec::new(),
+                else_block: next,
+                else_args: Vec::new(),
+            });
+            self.switch_to(next);
+        }
+        // An unreachable state (or an exhausted generator re-entered) simply finishes.
+        let done = self.emit(Type::Number, Op::Const(Constant::Number(GEN_DONE_SIGNAL)));
+        self.terminate(Terminator::Return(Some(done)));
+
+        let scope = self.scopes.pop().expect("just pushed");
+        let names: Vec<String> = scope
+            .captures
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let slots: Vec<u32> = scope.captures.iter().map(|(_, slot)| *slot).collect();
+        self.functions[index].captures = slots;
+        (
+            FunctionId(u32::try_from(index).expect("functions fit in u32")),
+            names,
+        )
+    }
+
+    /// The mechanics of one `yield`: store the value and the next resume state on the generator,
+    /// return the yield signal, then continue in a fresh resume block whose value is what `next`
+    /// sent in. The caller must be in statement or simple-assignment position, so no compiler
+    /// temporary is live across the suspension (the resume block is entered from the entry
+    /// dispatch, not from before the `yield`).
+    fn lower_yield(&mut self, argument: Option<&Expression<'_>>, is_await: bool) -> ValueId {
+        // The operand is the first thing evaluated, so it may itself suspend — `yield await v`,
+        // `yield yield v`, `await await x` (D-420, D-423).
+        let value = match argument {
+            Some(argument) => self.value_expression(argument),
+            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+        };
+        // **An async generator's `yield v` awaits `v` first** (`AsyncGeneratorYield`, D-389): the
+        // consumer's `next()` settles with the fulfilled value, never the promise, and a rejection is
+        // thrown into the generator at the `yield`. The await is its own suspension, and the settled
+        // value it resumes with is what the yield then hands out.
+        let value = if !is_await
+            && self
+                .scope()
+                .generator
+                .as_ref()
+                .is_some_and(|generator| generator.is_async_generator)
+        {
+            self.yield_value(value, true)
+        } else {
+            value
+        };
+        self.yield_value(value, is_await)
+    }
+
+    /// Suspends the generator on an already-evaluated `value` and resumes with the sent value — the
+    /// core of [`Self::lower_yield`], shared with `yield*` delegation (D-262). `is_await` records
+    /// whether the suspension is an `await` rather than a `yield`, which an async generator's driver
+    /// reads (D-267).
+    fn yield_value(&mut self, value: ValueId, is_await: bool) -> ValueId {
+        let this_slot = self.slot("this");
+        let this = self.read(this_slot);
+        self.emit_effect(Op::PropertyStore {
+            object: this,
+            key: PropertyKey::new(GEN_YIELDED_KEY),
+            value,
+            strict: false,
+        });
+        // In an async generator, record which kind of suspension this is so the driver can tell a
+        // yield (surface to the consumer) from an await (chain and resume). Elsewhere it is unread.
+        if self
+            .scope()
+            .generator
+            .as_ref()
+            .is_some_and(|generator| generator.is_async_generator)
+        {
+            let this = self.read(this_slot);
+            let flag = self.emit(Type::Bool, Op::Const(Constant::Bool(is_await)));
+            self.emit_effect(Op::PropertyStore {
+                object: this,
+                key: PropertyKey::new(GEN_AWAITING_KEY),
+                value: flag,
+                strict: false,
+            });
+        }
+        let state = {
+            let generator = self
+                .scope_mut()
+                .generator
+                .as_mut()
+                .expect("a yield outside a generator is refused by the caller");
+            let state = generator.next_state;
+            generator.next_state += 1;
+            state
+        };
+        let this = self.read(this_slot);
+        let state_const = self.emit(Type::Number, Op::Const(Constant::Number(f64::from(state))));
+        self.emit_effect(Op::PropertyStore {
+            object: this,
+            key: PropertyKey::new(GEN_STATE_KEY),
+            value: state_const,
+            strict: false,
+        });
+        let signal = self.emit(Type::Number, Op::Const(Constant::Number(GEN_YIELD_SIGNAL)));
+        self.terminate(Terminator::Return(Some(signal)));
+
+        let resume = self.new_block();
+        self.scope_mut()
+            .generator
+            .as_mut()
+            .expect("checked above")
+            .resumes
+            .push((state, resume));
+        self.switch_to(resume);
+        let this = self.read(this_slot);
+        let sent = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: this,
+                key: PropertyKey::new(GEN_SENT_KEY),
+            },
+        );
+        // A resume may be a *throw* rather than a value — a rejected `await` or `generator.throw()`
+        // sets the flag on the generator object (D-293). Read and clear it; when it was set, raise the
+        // sent value *here*, at the suspension point, so the body's own `try`/`catch` catches it (and
+        // when nothing does, route it out as the body's result exactly as `propagate` would). A normal
+        // resume falls through to `cont` and returns the sent value, as before.
+        let this = self.read(this_slot);
+        let throwing = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: this,
+                key: PropertyKey::new(GEN_THROW_KEY),
+            },
+        );
+        let this = self.read(this_slot);
+        let cleared = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.emit_effect(Op::PropertyStore {
+            object: this,
+            key: PropertyKey::new(GEN_THROW_KEY),
+            value: cleared,
+            strict: false,
+        });
+        let not_throwing = self.emit(
+            Type::Bool,
+            Op::Unary {
+                op: UnaryOp::Not,
+                operand: throwing,
+            },
+        );
+        let is_throwing = self.emit(
+            Type::Bool,
+            Op::Unary {
+                op: UnaryOp::Not,
+                operand: not_throwing,
+            },
+        );
+        let raise = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: is_throwing,
+            then_block: raise,
+            then_args: Vec::new(),
+            else_block: cont,
+            else_args: Vec::new(),
+        });
+        self.switch_to(raise);
+        let signal = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::Throw,
+                operand: sent,
+            },
+        );
+        // Route through `propagate`, the same path a `throw` statement takes — an `is_exception`
+        // branch into the enclosing `catch`, or out of the body when none — rather than an outright
+        // jump to the handler. The signal is always the exception, so `propagate`'s non-exception
+        // continuation is unreachable; close it off into `cont` to keep the block terminated.
+        self.propagate(signal);
+        self.terminate(Terminator::Jump {
+            target: cont,
+            args: Vec::new(),
+        });
+        self.switch_to(cont);
+        // **A `yield` can also be resumed as a `return`** — the generator's `return(v)`, which a
+        // `for-of` left early calls to close it (D-392). The suspension becomes `return v` right here,
+        // routed through every `finally` around it. Only a yield: an await is never resumed that way.
+        // The runtime sets and clears the flag around the resume, so reading it is all this costs.
+        if !is_await {
+            let this = self.read(this_slot);
+            let returning = self.emit(
+                Type::Unknown,
+                Op::PropertyLoad {
+                    object: this,
+                    key: PropertyKey::new(GEN_RETURNING_KEY),
+                },
+            );
+            let finish = self.new_block();
+            let resume = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: returning,
+                then_block: finish,
+                then_args: Vec::new(),
+                else_block: resume,
+                else_args: Vec::new(),
+            });
+            self.switch_to(finish);
+            self.emit_return(Some(sent));
+            if !self.scope().terminated {
+                self.terminate(Terminator::Jump {
+                    target: resume,
+                    args: Vec::new(),
+                });
+            }
+            self.switch_to(resume);
+        }
+        sent
+    }
+
+    /// `yield* inner` (D-423), the specification's delegation loop: the inner iterator and its
+    /// `next` are read once; each `next(v)` the delegating generator receives is forwarded as
+    /// `next(v)`, a `throw(e)` to the inner `throw` (closing the iterator and throwing a `TypeError`
+    /// when it has none), a `return(v)` to the inner `return` (returning `v` when it has none); each
+    /// result must be an object, and the value of the inner result that is `done` is the value of
+    /// the expression — or, under a forwarded `return`, what the delegating generator returns.
+    ///
+    /// In an async generator the inner iterator is `inner[Symbol.asyncIterator]()` and every result
+    /// is awaited; a sync iterator standing in for a missing async one gets the effect of
+    /// `CreateAsyncFromSyncIterator` instead — its results are not awaited, their values are. The
+    /// loop's state lives in generator locals, since every turn suspends.
+    ///
+    /// Recorded shortcut: a sync generator yields the inner result's `value` rather than handing the
+    /// inner result object itself through.
+    fn lower_yield_delegate(&mut self, argument: Option<&Expression<'_>>) -> ValueId {
+        let is_async = self
+            .scope()
+            .generator
+            .as_ref()
+            .is_some_and(|generator| generator.is_async_generator);
+        let source = match argument {
+            Some(argument) => self.value_expression(argument),
+            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+        };
+        let source_slot = self.temporary();
+        self.write(source_slot, source);
+        let iterator_slot = self.temporary();
+        let wrapped_slot = is_async.then(|| self.temporary());
+        if let Some(wrapped_slot) = wrapped_slot {
+            // `GetIterator(inner, async)`: `inner[Symbol.asyncIterator]`, or a sync iterator from
+            // `inner[Symbol.iterator]` when that is nullish.
+            let source = self.read(source_slot);
+            let key = self.well_known_symbol_value("asyncIterator");
+            let method = self.emit(
+                Type::Unknown,
+                Op::ComputedLoad {
+                    object: source,
+                    key,
+                },
+            );
+            let method = self.propagate(method);
+            let method_slot = self.temporary();
+            self.write(method_slot, method);
+            let nullish = self.is_nullish(method);
+            let sync_block = self.new_block();
+            let async_block = self.new_block();
+            let join = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: nullish,
+                then_block: sync_block,
+                then_args: Vec::new(),
+                else_block: async_block,
+                else_args: Vec::new(),
+            });
+            for (block, wrapped) in [(sync_block, true), (async_block, false)] {
+                self.switch_to(block);
+                let method = if wrapped {
+                    let source = self.read(source_slot);
+                    let key = self.well_known_symbol_value("iterator");
+                    let method = self.emit(
+                        Type::Unknown,
+                        Op::ComputedLoad {
+                            object: source,
+                            key,
+                        },
+                    );
+                    self.propagate(method)
+                } else {
+                    self.read(method_slot)
+                };
+                let source = self.read(source_slot);
+                let iterator = self.emit(
+                    Type::Unknown,
+                    Op::Call {
+                        callee: method,
+                        this_value: source,
+                        args: Vec::new(),
+                    },
+                );
+                let iterator = self.propagate(iterator);
+                self.write(iterator_slot, iterator);
+                let flag = self.emit(Type::Bool, Op::Const(Constant::Bool(wrapped)));
+                self.write(wrapped_slot, flag);
+                self.terminate(Terminator::Jump {
+                    target: join,
+                    args: Vec::new(),
+                });
+            }
+            self.switch_to(join);
+        } else {
+            let source = self.read(source_slot);
+            let key = self.well_known_symbol_value("iterator");
+            let method = self.emit(
+                Type::Unknown,
+                Op::ComputedLoad {
+                    object: source,
+                    key,
+                },
+            );
+            let method = self.propagate(method);
+            let source = self.read(source_slot);
+            let iterator = self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: method,
+                    this_value: source,
+                    args: Vec::new(),
+                },
+            );
+            let iterator = self.propagate(iterator);
+            self.write(iterator_slot, iterator);
+        }
+        let iterator = self.read(iterator_slot);
+        self.require_object(iterator, "the iterator is not an object");
+        let iterator = self.read(iterator_slot);
+        let next = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: iterator,
+                key: PropertyKey::new("next"),
+            },
+        );
+        let next = self.propagate(next);
+        let next_slot = self.temporary();
+        self.write(next_slot, next);
+        // What the delegating generator was resumed with, and how: 0 `next`, 1 `throw`, 2 `return`.
+        let received_slot = self.temporary();
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.write(received_slot, undefined);
+        let mode_slot = self.temporary();
+        let zero = self.emit(Type::Number, Op::Const(Constant::Number(0.0)));
+        self.write(mode_slot, zero);
+        let inner_slot = self.temporary();
+        let result_slot = self.temporary();
+
+        let head = self.new_block();
+        let got = self.new_block();
+        let exit = self.new_block();
+        self.terminate(Terminator::Jump {
+            target: head,
+            args: Vec::new(),
+        });
+        self.switch_to(head);
+        let forward_next = self.new_block();
+        let other = self.new_block();
+        let forward_throw = self.new_block();
+        let forward_return = self.new_block();
+        let is_next = self.mode_is(mode_slot, 0.0);
+        self.terminate(Terminator::Branch {
+            condition: is_next,
+            then_block: forward_next,
+            then_args: Vec::new(),
+            else_block: other,
+            else_args: Vec::new(),
+        });
+        self.switch_to(other);
+        let is_throw = self.mode_is(mode_slot, 1.0);
+        self.terminate(Terminator::Branch {
+            condition: is_throw,
+            then_block: forward_throw,
+            then_args: Vec::new(),
+            else_block: forward_return,
+            else_args: Vec::new(),
+        });
+
+        // `next(received)`, through the `next` read once.
+        self.switch_to(forward_next);
+        let next = self.read(next_slot);
+        self.delegate_call(next, iterator_slot, received_slot, inner_slot);
+        self.terminate(Terminator::Jump {
+            target: got,
+            args: Vec::new(),
+        });
+
+        // `throw(received)`: forwarded, or — with no `throw` to forward to — the iterator closed and
+        // a `TypeError` raised, since the inner iterator never learned of the error.
+        self.switch_to(forward_throw);
+        let iterator = self.read(iterator_slot);
+        let method = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: iterator,
+                key: PropertyKey::new("throw"),
+            },
+        );
+        let method = self.propagate(method);
+        let method_slot = self.temporary();
+        self.write(method_slot, method);
+        let missing = self.is_nullish(method);
+        let call_throw = self.new_block();
+        let no_throw = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: missing,
+            then_block: no_throw,
+            then_args: Vec::new(),
+            else_block: call_throw,
+            else_args: Vec::new(),
+        });
+        self.switch_to(call_throw);
+        let method = self.read(method_slot);
+        self.delegate_call(method, iterator_slot, received_slot, inner_slot);
+        self.terminate(Terminator::Jump {
+            target: got,
+            args: Vec::new(),
+        });
+        self.switch_to(no_throw);
+        self.delegate_close(iterator_slot, wrapped_slot);
+        self.throw_type_error("the delegated iterator has no throw method");
+        self.terminate(Terminator::Jump {
+            target: exit,
+            args: Vec::new(),
+        });
+
+        // `return(received)`: forwarded, or — with no `return` — the delegating generator returns.
+        // An async generator awaits a value it is returned with first (`AsyncGeneratorYield`).
+        self.switch_to(forward_return);
+        if is_async {
+            let received = self.read(received_slot);
+            let received = self.yield_value(received, true);
+            self.write(received_slot, received);
+        }
+        let iterator = self.read(iterator_slot);
+        let method = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: iterator,
+                key: PropertyKey::new("return"),
+            },
+        );
+        let method = self.propagate(method);
+        self.write(method_slot, method);
+        let missing = self.is_nullish(method);
+        let call_return = self.new_block();
+        let no_return = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: missing,
+            then_block: no_return,
+            then_args: Vec::new(),
+            else_block: call_return,
+            else_args: Vec::new(),
+        });
+        self.switch_to(call_return);
+        let method = self.read(method_slot);
+        self.delegate_call(method, iterator_slot, received_slot, inner_slot);
+        self.terminate(Terminator::Jump {
+            target: got,
+            args: Vec::new(),
+        });
+        self.switch_to(no_return);
+        let received = self.read(received_slot);
+        let received = if is_async {
+            self.yield_value(received, true)
+        } else {
+            received
+        };
+        self.emit_return(Some(received));
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: exit,
+                args: Vec::new(),
+            });
+        }
+
+        // The inner result: awaited (an async iterator's), required to be an object, then `done`.
+        self.switch_to(got);
+        if let Some(wrapped_slot) = wrapped_slot {
+            let wrapped = self.read(wrapped_slot);
+            let awaiting = self.new_block();
+            let checked = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: wrapped,
+                then_block: checked,
+                then_args: Vec::new(),
+                else_block: awaiting,
+                else_args: Vec::new(),
+            });
+            self.switch_to(awaiting);
+            let inner = self.read(inner_slot);
+            let inner = self.yield_value(inner, true);
+            self.write(inner_slot, inner);
+            self.terminate(Terminator::Jump {
+                target: checked,
+                args: Vec::new(),
+            });
+            self.switch_to(checked);
+        }
+        let inner = self.read(inner_slot);
+        self.require_object(inner, "the iterator result is not an object");
+        let inner = self.read(inner_slot);
+        let done = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: inner,
+                key: PropertyKey::new("done"),
+            },
+        );
+        let done = self.propagate(done);
+        let finished = self.new_block();
+        let more = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: done,
+            then_block: finished,
+            then_args: Vec::new(),
+            else_block: more,
+            else_args: Vec::new(),
+        });
+
+        // Done: the value is the expression's — or, under a forwarded `return`, the generator's.
+        self.switch_to(finished);
+        let value = self.delegate_value(inner_slot, wrapped_slot);
+        self.write(result_slot, value);
+        let returning = self.mode_is(mode_slot, 2.0);
+        let finish_return = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: returning,
+            then_block: finish_return,
+            then_args: Vec::new(),
+            else_block: exit,
+            else_args: Vec::new(),
+        });
+        self.switch_to(finish_return);
+        let value = self.read(result_slot);
+        let value = if is_async {
+            self.yield_value(value, true)
+        } else {
+            value
+        };
+        self.emit_return(Some(value));
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: exit,
+                args: Vec::new(),
+            });
+        }
+
+        // Not done: yield the value — not awaited again in an async generator — and loop with what
+        // the generator is resumed with.
+        self.switch_to(more);
+        let value = self.delegate_value(inner_slot, wrapped_slot);
+        self.delegate_suspend(value, received_slot, mode_slot);
+        self.terminate(Terminator::Jump {
+            target: head,
+            args: Vec::new(),
+        });
+
+        self.switch_to(exit);
+        self.read(result_slot)
+    }
+
+    /// Whether the `yield*` resumption mode in `slot` is `mode`.
+    fn mode_is(&mut self, slot: u32, mode: f64) -> ValueId {
+        let held = self.read(slot);
+        let wanted = self.emit(Type::Number, Op::Const(Constant::Number(mode)));
+        self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: held,
+                right: wanted,
+            },
+        )
+    }
+
+    /// `method.call(iterator, received)` for `yield*`, its result left in `inner_slot`.
+    fn delegate_call(
+        &mut self,
+        method: ValueId,
+        iterator_slot: u32,
+        received_slot: u32,
+        inner_slot: u32,
+    ) {
+        let iterator = self.read(iterator_slot);
+        let received = self.read(received_slot);
+        let inner = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee: method,
+                this_value: iterator,
+                args: vec![received],
+            },
+        );
+        let inner = self.propagate(inner);
+        self.write(inner_slot, inner);
+    }
+
+    /// The `value` of the inner result in `inner_slot` — awaited when a sync iterator stands in for
+    /// an async one (`CreateAsyncFromSyncIterator`).
+    fn delegate_value(&mut self, inner_slot: u32, wrapped_slot: Option<u32>) -> ValueId {
+        let inner = self.read(inner_slot);
+        let value = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: inner,
+                key: PropertyKey::new("value"),
+            },
+        );
+        let value = self.propagate(value);
+        let Some(wrapped_slot) = wrapped_slot else {
+            return value;
+        };
+        let out = self.temporary();
+        self.write(out, value);
+        let wrapped = self.read(wrapped_slot);
+        let awaiting = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: wrapped,
+            then_block: awaiting,
+            then_args: Vec::new(),
+            else_block: join,
+            else_args: Vec::new(),
+        });
+        self.switch_to(awaiting);
+        let value = self.read(out);
+        let value = self.yield_value(value, true);
+        self.write(out, value);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(out)
+    }
+
+    /// Closes the `yield*` iterator in `iterator_slot` with a normal completion — its `return()`
+    /// called when it has one, the result awaited for an async iterator and required to be an object.
+    fn delegate_close(&mut self, iterator_slot: u32, wrapped_slot: Option<u32>) {
+        let iterator = self.read(iterator_slot);
+        let method = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: iterator,
+                key: PropertyKey::new("return"),
+            },
+        );
+        let method = self.propagate(method);
+        let method_slot = self.temporary();
+        self.write(method_slot, method);
+        let missing = self.is_nullish(method);
+        let call = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: missing,
+            then_block: join,
+            then_args: Vec::new(),
+            else_block: call,
+            else_args: Vec::new(),
+        });
+        self.switch_to(call);
+        let method = self.read(method_slot);
+        let iterator = self.read(iterator_slot);
+        let result = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee: method,
+                this_value: iterator,
+                args: Vec::new(),
+            },
+        );
+        let result = self.propagate(result);
+        let result_slot = self.temporary();
+        self.write(result_slot, result);
+        if let Some(wrapped_slot) = wrapped_slot {
+            let wrapped = self.read(wrapped_slot);
+            let awaiting = self.new_block();
+            let checked = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: wrapped,
+                then_block: checked,
+                then_args: Vec::new(),
+                else_block: awaiting,
+                else_args: Vec::new(),
+            });
+            self.switch_to(awaiting);
+            let result = self.read(result_slot);
+            let result = self.yield_value(result, true);
+            self.write(result_slot, result);
+            self.terminate(Terminator::Jump {
+                target: checked,
+                args: Vec::new(),
+            });
+            self.switch_to(checked);
+        }
+        let result = self.read(result_slot);
+        self.require_object(result, "the iterator's return() result is not an object");
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+    }
+
+    /// Suspends a `yield*` on `value` — a `yield` the delegation loop resumes itself: what the
+    /// generator was resumed with goes to `received_slot` and how (0 `next`, 1 `throw`, 2 `return`)
+    /// to `mode_slot`, where [`Self::yield_value`] would raise or return on the spot.
+    fn delegate_suspend(&mut self, value: ValueId, received_slot: u32, mode_slot: u32) {
+        let this_slot = self.slot("this");
+        let this = self.read(this_slot);
+        self.emit_effect(Op::PropertyStore {
+            object: this,
+            key: PropertyKey::new(GEN_YIELDED_KEY),
+            value,
+            strict: false,
+        });
+        if self
+            .scope()
+            .generator
+            .as_ref()
+            .is_some_and(|generator| generator.is_async_generator)
+        {
+            let this = self.read(this_slot);
+            let flag = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+            self.emit_effect(Op::PropertyStore {
+                object: this,
+                key: PropertyKey::new(GEN_AWAITING_KEY),
+                value: flag,
+                strict: false,
+            });
+        }
+        let state = {
+            let generator = self
+                .scope_mut()
+                .generator
+                .as_mut()
+                .expect("yield* is lowered only inside a generator");
+            let state = generator.next_state;
+            generator.next_state += 1;
+            state
+        };
+        let this = self.read(this_slot);
+        let state_const = self.emit(Type::Number, Op::Const(Constant::Number(f64::from(state))));
+        self.emit_effect(Op::PropertyStore {
+            object: this,
+            key: PropertyKey::new(GEN_STATE_KEY),
+            value: state_const,
+            strict: false,
+        });
+        let signal = self.emit(Type::Number, Op::Const(Constant::Number(GEN_YIELD_SIGNAL)));
+        self.terminate(Terminator::Return(Some(signal)));
+
+        let resume = self.new_block();
+        self.scope_mut()
+            .generator
+            .as_mut()
+            .expect("checked above")
+            .resumes
+            .push((state, resume));
+        self.switch_to(resume);
+        let this = self.read(this_slot);
+        let sent = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: this,
+                key: PropertyKey::new(GEN_SENT_KEY),
+            },
+        );
+        self.write(received_slot, sent);
+        let this = self.read(this_slot);
+        let throwing = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: this,
+                key: PropertyKey::new(GEN_THROW_KEY),
+            },
+        );
+        let this = self.read(this_slot);
+        let cleared = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.emit_effect(Op::PropertyStore {
+            object: this,
+            key: PropertyKey::new(GEN_THROW_KEY),
+            value: cleared,
+            strict: false,
+        });
+        let this = self.read(this_slot);
+        let returning = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object: this,
+                key: PropertyKey::new(GEN_RETURNING_KEY),
+            },
+        );
+        let join = self.new_block();
+        for (condition, mode) in [(throwing, 1.0), (returning, 2.0)] {
+            let set = self.new_block();
+            let rest = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition,
+                then_block: set,
+                then_args: Vec::new(),
+                else_block: rest,
+                else_args: Vec::new(),
+            });
+            self.switch_to(set);
+            let mode = self.emit(Type::Number, Op::Const(Constant::Number(mode)));
+            self.write(mode_slot, mode);
+            self.terminate(Terminator::Jump {
+                target: join,
+                args: Vec::new(),
+            });
+            self.switch_to(rest);
+        }
+        let mode = self.emit(Type::Number, Op::Const(Constant::Number(0.0)));
+        self.write(mode_slot, mode);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+    }
+
+    /// Throws a `TypeError` when `value` is `null` or `undefined` — `RequireObjectCoercible`.
+    fn require_coercible(&mut self, value: ValueId) {
+        let nullish = self.is_nullish(value);
+        let fail = self.new_block();
+        let ok = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: nullish,
+            then_block: fail,
+            then_args: Vec::new(),
+            else_block: ok,
+            else_args: Vec::new(),
+        });
+        self.switch_to(fail);
+        self.throw_type_error("cannot destructure null or undefined");
+        self.terminate(Terminator::Jump {
+            target: ok,
+            args: Vec::new(),
+        });
+        self.switch_to(ok);
+    }
+
+    /// Throws a `TypeError` carrying `message` unless `value` is an object (or a function).
+    fn require_object(&mut self, value: ValueId, message: &str) {
+        let kind = self.emit(
+            Type::String,
+            Op::Unary {
+                op: UnaryOp::TypeOf,
+                operand: value,
+            },
+        );
+        let function = self.emit(
+            Type::String,
+            Op::Const(Constant::String("function".to_owned())),
+        );
+        let is_function = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: kind,
+                right: function,
+            },
+        );
+        let ok = self.new_block();
+        let not_function = self.new_block();
+        let maybe_null = self.new_block();
+        let fail = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: is_function,
+            then_block: ok,
+            then_args: Vec::new(),
+            else_block: not_function,
+            else_args: Vec::new(),
+        });
+        self.switch_to(not_function);
+        let object = self.emit(
+            Type::String,
+            Op::Const(Constant::String("object".to_owned())),
+        );
+        let is_object = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: kind,
+                right: object,
+            },
+        );
+        self.terminate(Terminator::Branch {
+            condition: is_object,
+            then_block: maybe_null,
+            then_args: Vec::new(),
+            else_block: fail,
+            else_args: Vec::new(),
+        });
+        self.switch_to(maybe_null);
+        let null = self.emit(Type::Null, Op::Const(Constant::Null));
+        let is_null = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: value,
+                right: null,
+            },
+        );
+        self.terminate(Terminator::Branch {
+            condition: is_null,
+            then_block: fail,
+            then_args: Vec::new(),
+            else_block: ok,
+            else_args: Vec::new(),
+        });
+        self.switch_to(fail);
+        self.throw_type_error(message);
+        self.terminate(Terminator::Jump {
+            target: ok,
+            args: Vec::new(),
+        });
+        self.switch_to(ok);
+    }
+
+    /// Whether an expression is a `yield` that [`Self::lower_yield`] can handle here (not a
+    /// delegating `yield*`, and inside a generator).
+    fn is_plain_yield(&self, expression: &Expression<'_>) -> bool {
+        matches!(expression, Expression::YieldExpression(yield_expression)
+            if !yield_expression.delegate)
+            && self.scope().generator.is_some()
+    }
+
+    /// Whether an expression is an `await` this position can suspend on (D-249) — inside an async
+    /// body, where `await` reuses the `yield` machinery. Like `yield`, only the simple positions
+    /// below take it; a complex one keeps no compiler temporary live across the suspension only
+    /// because it is refused.
+    fn is_plain_await(&self, expression: &Expression<'_>) -> bool {
+        matches!(expression, Expression::AwaitExpression(_))
+            && self
+                .scope()
+                .generator
+                .as_ref()
+                .is_some_and(|generator| generator.is_async)
+    }
+
+    /// Parks `value` in a generator-local slot — a property of the generator object — so it
+    /// survives a suspension, returning the slot to read it back with [`Self::reload`]. A `yield`
+    /// in expression position leaves the operands evaluated before it live across the return the
+    /// suspension compiles to; as compiler temporaries they would be gone when the generator is
+    /// re-entered, so they are spilled here and reloaded after (D-276).
+    fn spill(&mut self, value: ValueId) -> u32 {
+        let name = format!(" spill{}", self.spill_counter);
+        self.spill_counter += 1;
+        let slot = self.declare(&name);
+        self.write(slot, value);
+        slot
+    }
+
+    /// `object[key]`'s key, evaluated after `object` — which, when the key may suspend (`o[yield]`),
+    /// is spilled across the suspension and read back (D-423). Answers both.
+    fn computed_key_after(&mut self, object: ValueId, key: &Expression<'_>) -> (ValueId, ValueId) {
+        if self.scope().generator.is_some() && self.expression_may_yield(key) {
+            let slot = self.spill(object);
+            let key = self.value_expression(key);
+            return (self.reload(slot), key);
+        }
+        (object, self.expression(key))
+    }
+
+    /// Reads back a value [`Self::spill`] parked, after the suspension it had to survive (D-276).
+    fn reload(&mut self, slot: u32) -> ValueId {
+        self.read(slot)
+    }
+
+    /// Whether evaluating `expression` could suspend here — a `yield`, or an `await` in an async
+    /// body — not counting one inside a nested function or class, which belongs to that body. Used
+    /// to decide whether a compound expression must spill its earlier operands before this one
+    /// (D-276). **Conservative in the safe direction:** an unrecognised shape answers `false`, and
+    /// the cost of a missed suspension is only that the plain path refuses it rather than a value
+    /// lost across a resume — the general `yield`-in-expression arm still refuses what no handler
+    /// has spilled for.
+    fn expression_may_yield(&self, expression: &Expression<'_>) -> bool {
+        use Expression as E;
+        use oxc_ast::ast::Argument;
+        use oxc_ast::ast::ArrayExpressionElement as Element;
+        let is_async = self
+            .scope()
+            .generator
+            .as_ref()
+            .is_some_and(|generator| generator.is_async);
+        let yields = |me: &Self, expression: &Expression<'_>| me.expression_may_yield(expression);
+        let argument_yields = |me: &Self, argument: &Argument<'_>| {
+            argument
+                .as_expression()
+                .is_some_and(|expression| me.expression_may_yield(expression))
+        };
+        match expression {
+            E::YieldExpression(_) => true,
+            E::AwaitExpression(_) => is_async,
+            E::ParenthesizedExpression(inner) => yields(self, &inner.expression),
+            E::UnaryExpression(unary) => yields(self, &unary.argument),
+            E::BinaryExpression(binary) => {
+                yields(self, &binary.left) || yields(self, &binary.right)
+            }
+            E::LogicalExpression(logical) => {
+                yields(self, &logical.left) || yields(self, &logical.right)
+            }
+            E::PrivateInExpression(private_in) => yields(self, &private_in.right),
+            E::ConditionalExpression(conditional) => {
+                yields(self, &conditional.test)
+                    || yields(self, &conditional.consequent)
+                    || yields(self, &conditional.alternate)
+            }
+            E::SequenceExpression(sequence) => sequence.expressions.iter().any(|e| yields(self, e)),
+            E::AssignmentExpression(assignment) => yields(self, &assignment.right),
+            E::StaticMemberExpression(member) => yields(self, &member.object),
+            E::ComputedMemberExpression(member) => {
+                yields(self, &member.object) || yields(self, &member.expression)
+            }
+            E::CallExpression(call) => {
+                yields(self, &call.callee)
+                    || call.arguments.iter().any(|a| argument_yields(self, a))
+            }
+            E::NewExpression(new) => {
+                yields(self, &new.callee) || new.arguments.iter().any(|a| argument_yields(self, a))
+            }
+            E::ArrayExpression(array) => array.elements.iter().any(|element| match element {
+                Element::SpreadElement(spread) => yields(self, &spread.argument),
+                Element::Elision(_) => false,
+                other => other
+                    .as_expression()
+                    .is_some_and(|expression| yields(self, expression)),
+            }),
+            E::ObjectExpression(object) => self.object_may_yield(object),
+            _ => false,
+        }
+    }
+
+    /// Whether an object literal has a `yield`/`await` in a property value, a computed key, or a
+    /// spread source — the parts that are evaluated as the object is built (D-281). An accessor's
+    /// value is a function literal, built synchronously, so it is not one; its computed *key* is.
+    fn object_may_yield(&self, object: &oxc_ast::ast::ObjectExpression<'_>) -> bool {
+        object.properties.iter().any(|property| match property {
+            ObjectPropertyKind::ObjectProperty(property) => {
+                let value_yields = matches!(property.kind, oxc_ast::ast::PropertyKind::Init)
+                    && self.expression_may_yield(&property.value);
+                let key_yields = property.computed
+                    && property
+                        .key
+                        .as_expression()
+                        .is_some_and(|expression| self.expression_may_yield(expression));
+                value_yields || key_yields
+            }
+            ObjectPropertyKind::SpreadProperty(spread) => {
+                self.expression_may_yield(&spread.argument)
+            }
+        })
+    }
+
+    /// A value expression that may itself be a `yield` or an `await` — the right side of an
+    /// initialiser or a simple assignment, the positions where the sent/awaited value is bound
+    /// with nothing else live across the suspension.
+    fn value_expression(&mut self, expression: &Expression<'_>) -> ValueId {
+        // See through parentheses: `(yield x)`, which is how a `yield` reaches an operand position
+        // at all — its precedence needs them — wraps the yield this handles (D-276).
+        if let Expression::ParenthesizedExpression(inner) = expression {
+            return self.value_expression(&inner.expression);
+        }
+        // `a, b`: each operand's value is dropped before the next runs, so any may suspend.
+        if let Expression::SequenceExpression(sequence) = expression {
+            let mut result = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            for expression in &sequence.expressions {
+                result = self.value_expression(expression);
+            }
+            return result;
+        }
+        if self.is_plain_yield(expression) {
+            let Expression::YieldExpression(yield_expression) = expression else {
+                unreachable!("is_plain_yield checked the shape")
+            };
+            return self.lower_yield(yield_expression.argument.as_ref(), false);
+        }
+        // `v = yield* inner`: the delegation keeps its state in generator locals, so it is safe
+        // wherever a plain `yield` is (D-423).
+        if let Expression::YieldExpression(delegating) = expression
+            && delegating.delegate
+            && self.scope().generator.is_some()
+        {
+            return self.lower_yield_delegate(delegating.argument.as_ref());
+        }
+        if self.is_plain_await(expression) {
+            let Expression::AwaitExpression(await_expression) = expression else {
+                unreachable!("is_plain_await checked the shape")
+            };
+            // `await e` suspends exactly as `yield e` does; the driver resumes with the settled
+            // value, which becomes the expression's result.
+            return self.lower_yield(Some(&await_expression.argument), true);
+        }
+        self.expression(expression)
     }
 
     /// Lowers a nested function and returns its id plus the names it captured.
@@ -852,6 +10140,43 @@ impl Lowering {
     /// not, so a `this` inside it resolves outward and becomes an ordinary capture (D-81) —
     /// which is exactly what the language specifies, and it falls out of the scope machinery
     /// rather than needing a rule of its own.
+    /// A class or object method's function, routed to the generator machinery when it is `async`,
+    /// `*`, or both — exactly as a `function` declaration is. The class member loop used to call
+    /// `lower_function` unconditionally, so `async m() { await x }`, `*g() { yield }`, and
+    /// `static async m()` refused `await`/`yield`; an object literal's methods already took this
+    /// path, so only class bodies were wrong (D-289).
+    fn lower_method(
+        &mut self,
+        name: &str,
+        function: &oxc_ast::ast::Function<'_>,
+    ) -> (FunctionId, Vec<String>) {
+        // A class method or accessor has no `[[Construct]]` (D-428).
+        let lowered = {
+            if function.generator || function.r#async {
+                self.lower_generator(
+                    name,
+                    &function.params,
+                    function.body.as_deref(),
+                    None,
+                    function.r#async,
+                    function.r#async && function.generator,
+                    true,
+                )
+            } else {
+                self.lower_function(
+                    name,
+                    &function.params,
+                    function.body.as_deref(),
+                    None,
+                    true,
+                    &[],
+                )
+            }
+        };
+        self.non_constructors.insert(lowered.0.0);
+        lowered
+    }
+
     fn lower_function(
         &mut self,
         name: &str,
@@ -859,9 +10184,56 @@ impl Lowering {
         body: Option<&oxc_ast::ast::FunctionBody<'_>>,
         expression_body: Option<&Expression<'_>>,
         binds_this: bool,
+        // Instance fields to run before the body — non-empty only for a base class's explicit
+        // constructor, where they initialise each instance ahead of the user's code (D-263).
+        constructor_fields: &[(FieldKey, Option<&Expression<'_>>)],
     ) -> (FunctionId, Vec<String>) {
+        // Strict if the enclosing code is, or its own directive prologue says so.
+        let strict = self.strict || body.is_some_and(|body| has_use_strict(&body.directives));
+        let was = std::mem::replace(&mut self.strict, strict);
+        let permits = self.eval_permits;
+        if binds_this {
+            self.eval_permits = EvalPermits {
+                super_call: self.derived_constructor_pending,
+                in_field: false,
+            };
+        }
+        let lowered = self.lower_function_inner(
+            name,
+            params,
+            body,
+            expression_body,
+            binds_this,
+            constructor_fields,
+        );
+        self.eval_permits = permits;
+        self.strict = was;
+        if binds_this && !strict {
+            self.functions[lowered.0.0 as usize].sloppy_this = true;
+        }
+        lowered
+    }
+
+    /// [`Lowering::lower_function`] once its strictness is settled.
+    fn lower_function_inner(
+        &mut self,
+        name: &str,
+        params: &oxc_ast::ast::FormalParameters<'_>,
+        body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+        expression_body: Option<&Expression<'_>>,
+        binds_this: bool,
+        constructor_fields: &[(FieldKey, Option<&Expression<'_>>)],
+    ) -> (FunctionId, Vec<String>) {
+        let returns_this = std::mem::take(&mut self.derived_constructor_pending);
         let index = self.functions.len();
-        let function = Function::new(name);
+        let mut function = Function::new(name);
+        // Stamped here rather than left at zero: `verify_module` checks it against the
+        // position, so a missed one fails the build instead of producing a closure that runs
+        // whichever function happens to be first.
+        function.id = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
+        // The JS-visible `.length` and `.name` the runtime stamps on the closure (D-298).
+        function.arity = arity_of(params);
+        function.js_name = self.js_name(name);
         let entry = function.entry;
         self.functions.push(function);
         self.scopes.push(Scope {
@@ -871,32 +10243,191 @@ impl Lowering {
             slots: HashMap::new(),
             next_slot: 0,
             captures: Vec::new(),
+            cells: std::collections::HashSet::new(),
+            breaks: Vec::new(),
+            handlers: Vec::new(),
+            continues: Vec::new(),
+            generator: None,
+            value_types: Vec::new(),
+            finalizers: Vec::new(),
+            labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
+            returns_this,
         });
 
         if binds_this {
             // Ahead of the parameters so it is slot 0 in every ordinary function. `this` is a
             // reserved word, so no source name can collide with it.
-            self.declare("this");
+            //
+            // Recorded on the function rather than left to that ordering: the backend has to
+            // know which slot to bind the incoming `this` to, and inferring it from the
+            // position would break silently the day anything is declared earlier.
+            let this_slot = self.declare("this");
+            self.functions[index].this_slot = Some(this_slot);
+
+            // `arguments` is **not** declared here. It is bound lazily, the first time a body
+            // names it (see `slot`), so a function that never mentions it has exactly the slot
+            // numbering it had before `arguments` existed. Declaring it eagerly shifted every
+            // parameter down by one in every function, which broke closures in a way that only
+            // showed under GC stress.
+            self.binds_arguments.push(index);
+            // A strict function, or one whose parameter list is not simple, gets the unmapped
+            // `arguments` object whose `callee` throws (§10.4.4.6); a sloppy simple one gets
+            // `callee` = itself.
+            let simple = params.rest.is_none()
+                && params.items.iter().all(|param| {
+                    param.initializer.is_none()
+                        && matches!(
+                            param.pattern,
+                            oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                        )
+                });
+            self.functions[index].strict_arguments = self.strict || !simple;
+            // Same ownership for `new.target`: this non-arrow function is where one reached from
+            // here binds, and an arrow lowered inside it walks out to this (D-279).
+            self.binds_new_target.push(index);
         }
 
-        let mut parameter_slots = Vec::with_capacity(params.items.len());
-        for param in &params.items {
-            match param.pattern.get_identifier_name() {
-                // `declare`, not `slot`: a parameter shadows an outer binding of the same name.
-                Some(param_name) => parameter_slots.push(self.declare(param_name.as_str())),
-                None => {
-                    self.note("destructuring parameter", param.span.start);
-                    // Still consumes a position, or every later parameter would shift down one
-                    // and silently receive the wrong argument.
-                    let placeholder = self.temporary();
-                    parameter_slots.push(placeholder);
-                }
+        // Whether this function gets the **mapped** `arguments` object (D-399): a sloppy plain
+        // function (not a class constructor) whose simple parameters and body pass `maps_arguments`.
+        let maps = binds_this
+            && !self.strict
+            && constructor_fields.is_empty()
+            && !returns_this
+            && body.is_some_and(|body| maps_arguments(params, body));
+        // A constructor's instance-field initialisers run before the user's body in a base class
+        // (D-263) and immediately after `super()` returns in a derived one (D-266), which is where
+        // `this` first exists. Which it is falls out of whether the body calls `super`. In a base
+        // class they run before the parameters are bound, too — `InitializeInstanceElements`
+        // precedes the body's evaluation, defaults included — so `constructor(o = this.#x)` sees
+        // the field, and no initialiser can name a parameter (D-423).
+        let fields_after_super = !constructor_fields.is_empty()
+            && body.is_some_and(|body| body.statements.iter().any(is_super_call_statement));
+        if !constructor_fields.is_empty() && !fields_after_super {
+            let this_slot = self.slot("this");
+            self.emit_field_inits(this_slot, constructor_fields);
+            // An initialiser naming an outer binding the parameters shadow captured it under that
+            // name; the parameters get slots of their own, the capture keeps its slot.
+            let mut names = Vec::new();
+            for param in &params.items {
+                collect_binding_names(&param.pattern, &mut names);
+            }
+            if let Some(rest) = &params.rest {
+                collect_binding_names(&rest.rest.argument, &mut names);
+            }
+            let scope = self.scope_mut();
+            for name in names {
+                scope.slots.remove(&name);
             }
         }
 
+        let mut parameter_slots = Vec::with_capacity(params.items.len());
+        let mut shared_parameters = Vec::new();
+        let pending = self.enter_parameter_tdz(params);
+        for param in &params.items {
+            match (&param.pattern, &param.initializer) {
+                // A plain parameter with no default: its slot *is* the binding, and the incoming
+                // argument lands there directly. `declare`, not `slot`: a parameter shadows an
+                // outer binding. A mapped function's parameter never needs a cell — it holds no
+                // closure that could share it, whatever the by-name escape pass guessed.
+                (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) => {
+                    let slot = self.declare(identifier.name.as_str());
+                    if self.shared.contains(identifier.name.as_str()) && !maps {
+                        shared_parameters.push(slot);
+                    }
+                    parameter_slots.push(slot);
+                }
+                // A default (`a = 1` — oxc keeps the default in `initializer`, not the pattern),
+                // an object, or an array parameter: a fresh slot receives the argument, the
+                // default is applied if the argument was `undefined`, then `bind_pattern`
+                // destructures it into the real bindings — the machinery a destructuring `let`
+                // already uses (D-259).
+                (pattern, initializer) => {
+                    let slot = self.temporary();
+                    parameter_slots.push(slot);
+                    let mut arrived = self.emit(Type::Unknown, Op::Load { slot });
+                    if let Some(default) = initializer {
+                        let name = pattern.get_binding_identifier().map(|id| id.name.as_str());
+                        arrived = self.default_if_undefined_named(arrived, default, name);
+                    }
+                    self.bind_pattern(pattern, arrived, false, param.span.start);
+                }
+            }
+        }
+        // A rest parameter (`...rest`) gathers the arguments past the fixed ones into a fresh
+        // `Array`, built by the prologue from the function's own `argc`/`argv` — **not** from the
+        // `arguments` object, which is an ordinary object the program can change (and an arrow
+        // has none of its own).
+        if let Some(rest) = &params.rest {
+            let gathered = self.rest_parameter(index, params.items.len());
+            self.bind_pattern(&rest.rest.argument, gathered, false, rest.rest.span.start);
+        }
+        for name in pending {
+            self.leave_tdz(&name);
+        }
+
+        // A shared parameter arrives as a plain value — the caller has no cell to pass — so it
+        // is wrapped here, before any of the body can read it. Read first, then make the cell:
+        // `make_cell` overwrites the slot, and the incoming argument is what goes inside.
+        for slot in shared_parameters {
+            let arrived = self.emit(Type::Unknown, Op::Load { slot });
+            self.make_cell(slot);
+            self.write(slot, arrived);
+        }
+
+        // A sloppy plain function with simple parameters whose body names `arguments` gets the
+        // **mapped** object (D-399): its parameters live on it from here on. Bound now rather than
+        // at the first mention, so the object exists before any parameter is read, and copied into
+        // a private slot so a sloppy `arguments = …` cannot move the parameters with it.
+        if maps && let Some(arguments_slot) = self.bind_arguments() {
+            let object = self.emit(
+                Type::Object(None),
+                Op::Load {
+                    slot: arguments_slot,
+                },
+            );
+            let arguments = self.temporary();
+            self.emit_effect(Op::Store {
+                slot: arguments,
+                value: object,
+            });
+            self.functions[index].mapped_parameters =
+                u32::try_from(parameter_slots.len()).unwrap_or(u32::MAX);
+            self.mapped.insert(
+                index,
+                MappedParameters {
+                    arguments,
+                    slots: parameter_slots.clone(),
+                },
+            );
+        }
+
         if let Some(body) = body {
-            for statement in &body.statements {
-                self.statement(statement);
+            let mut parameters = Vec::new();
+            for param in &params.items {
+                collect_binding_names(&param.pattern, &mut parameters);
+            }
+            if let Some(rest) = &params.rest {
+                collect_binding_names(&rest.rest.argument, &mut parameters);
+            }
+            let parameters: std::collections::HashSet<String> = parameters.into_iter().collect();
+            self.hoist_annexb(&body.statements, &parameters);
+            self.hoist(&body.statements);
+            let mut fields_injected = !fields_after_super;
+            let mut lower = |this: &mut Self| {
+                for statement in &body.statements {
+                    this.statement(statement);
+                    if !fields_injected && is_super_call_statement(statement) {
+                        let this_slot = this.slot("this");
+                        this.emit_field_inits(this_slot, constructor_fields);
+                        fields_injected = true;
+                    }
+                }
+            };
+            // A body declaring a `using` disposes its resources however it is left (D-419).
+            match using_declarations(&body.statements) {
+                Some(is_async) => self.disposal_scope(is_async, &mut lower),
+                None => lower(self),
             }
         } else if let Some(expression) = expression_body {
             // A concise arrow body is an implicit return, not a statement.
@@ -904,10 +10435,23 @@ impl Lowering {
             self.terminate(Terminator::Return(Some(value)));
         }
         if !self.scope().terminated {
-            // A function that runs off the end returns `undefined`.
-            self.terminate(Terminator::Return(None));
+            if self.scope().returns_this {
+                // A derived constructor that runs off the end answers its `this` binding (D-375).
+                let this_slot = self.slot("this");
+                let this = self.read(this_slot);
+                self.terminate(Terminator::Return(Some(this)));
+            } else {
+                // A function that runs off the end returns `undefined`.
+                self.terminate(Terminator::Return(None));
+            }
         }
 
+        if binds_this {
+            // Paired with the push above. Without this an arrow lowered after a nested function
+            // would look up `arguments` in a function that had already finished.
+            self.binds_arguments.pop();
+            self.binds_new_target.pop();
+        }
         let scope = self.scopes.pop().expect("just pushed");
         let names: Vec<String> = scope
             .captures
@@ -932,10 +10476,52 @@ impl Lowering {
                 // read two functions down is captured at each level, which is what makes a
                 // chain of closures work.
                 let slot = self.slot(name);
-                self.emit(Type::Unknown, Op::Load { slot })
+                // Capture from where the variable actually lives: a generator local is on the
+                // generator object (its raw slot holds nothing), everything else in its slot. Either
+                // way this yields the value for a plain variable and the *cell* for a shared one, so a
+                // write through the capture stays visible and a capture of a generator's local reads
+                // the value it holds rather than `undefined` (D-291).
+                if let Some(key) = self.gen_local_key(slot) {
+                    let this_slot = self.this_slot();
+                    let this = self.emit(Type::Unknown, Op::Load { slot: this_slot });
+                    self.emit(
+                        Type::Unknown,
+                        Op::PropertyLoad {
+                            object: this,
+                            key: PropertyKey::new(&key),
+                        },
+                    )
+                } else {
+                    self.emit(Type::Unknown, Op::Load { slot })
+                }
             })
             .collect();
-        self.emit(Type::Object(None), Op::Closure { function, captures })
+        // An arrow, a method, an accessor, a generator or an async function has no
+        // `[[Construct]]` (D-428).
+        let constructor = !self.non_constructors.contains(&function.0);
+        let closure = self.emit(
+            Type::Object(None),
+            Op::Closure {
+                function,
+                captures,
+                constructor,
+            },
+        );
+        // Stamp the closure with its `.length` and `.name` (D-298). Read from the function the frontend
+        // just lowered; a user function had neither property before this.
+        let js_name = self.functions[function.index() as usize].js_name.clone();
+        let arity = self.functions[function.index() as usize].arity;
+        let name = self.emit(Type::String, Op::Const(Constant::String(js_name)));
+        let length = self.emit(Type::Number, Op::Const(Constant::Number(f64::from(arity))));
+        self.emit_effect(Op::NameClosure {
+            closure,
+            name,
+            length,
+        });
+        if let Some(&kind) = self.function_kinds.get(&function.0) {
+            self.emit_effect(Op::FunctionKind { closure, kind });
+        }
+        closure
     }
 
     /// Lowers a class to the two objects it is made of.
@@ -946,77 +10532,995 @@ impl Lowering {
     /// which is why methods are stored on it once rather than copied per instance — an
     /// implementation that stored them on the instance would work until someone compared two
     /// objects' methods for identity, or counted `Object.keys`.
-    fn class(&mut self, class: &oxc_ast::ast::Class<'_>, name: &str) -> ValueId {
-        if class.heritage.is_some() {
-            // `extends` needs the prototype chain wired through the parent *and* `super`
-            // resolved inside methods. Half of that would produce a class that constructs and
-            // then fails its first inherited call.
-            self.note("class extends", class.span.start);
+    fn class(
+        &mut self,
+        class: &oxc_ast::ast::Class<'_>,
+        name: &str,
+        reuse_slot: Option<u32>,
+        is_expression: bool,
+    ) -> ValueId {
+        // **Decorators are refused, not dropped** (D-428): lowering the class without them would
+        // build a different class than the program asked for — a silent miscompile.
+        let decorated = !class.decorators.is_empty()
+            || class.body.body.iter().any(|element| match element {
+                oxc_ast::ast::ClassElement::MethodDefinition(method) => {
+                    !method.decorators.is_empty()
+                }
+                oxc_ast::ast::ClassElement::PropertyDefinition(field) => {
+                    !field.decorators.is_empty()
+                }
+                oxc_ast::ast::ClassElement::AccessorProperty(field) => !field.decorators.is_empty(),
+                _ => false,
+            });
+        if decorated {
+            self.note("decorator", class.span.start);
         }
+        // **All parts of a class are strict code**, whatever surrounds it.
+        let was = std::mem::replace(&mut self.strict, true);
+        let value = self.class_body(class, name, reuse_slot, is_expression);
+        self.strict = was;
+        value
+    }
 
+    /// [`Lowering::class`] under strict mode.
+    fn class_body(
+        &mut self,
+        class: &oxc_ast::ast::Class<'_>,
+        name: &str,
+        reuse_slot: Option<u32>,
+        is_expression: bool,
+    ) -> ValueId {
+        // A named class binds its own name for its methods to see — `class C { m() { return C; }
+        // }`. The binding is made here, before any method is lowered, so a method captures it; a
+        // cell when the name is shared, exactly as a named function's own name is (see `hoist`),
+        // because the value it will hold — the constructor — does not exist until the bottom of
+        // this function, where it is written back (D-271). For a class *declaration* this is also
+        // the outer binding, so its statement does not bind the name again.
+        //
+        // A declaration's slot was already made by `hoist`, so a sibling could capture it — that
+        // slot is reused here rather than shadowed, so the write-back lands in the cell the
+        // sibling holds (D-273). An expression makes a fresh one, and its name is scoped to the
+        // body: what the name meant outside is remembered and restored below, so the expression
+        // does not leak or clobber an enclosing binding of the same name (D-273).
+        let shadowed = if is_expression && class.id.is_some() {
+            Some(self.scope().slots.get(name).copied())
+        } else {
+            None
+        };
+        let name_slot = class.id.as_ref().map(|_| {
+            if let Some(slot) = reuse_slot {
+                return slot;
+            }
+            // A *fresh* slot, not `declare`'s — which reuses the slot a same-named outer binding
+            // already holds, so the inner name would alias and overwrite it (`var C = 1; class C
+            // {}`). Allocated directly and pointed at, then restored below (D-273).
+            let slot = {
+                let scope = self.scope_mut();
+                let fresh = scope.next_slot;
+                scope.next_slot += 1;
+                scope.slots.insert(name.to_owned(), fresh);
+                fresh
+            };
+            if self.shared.contains(name) {
+                self.make_cell(slot);
+            }
+            slot
+        });
+        // `extends`: evaluate the parent once and expose it to the methods as the grammar-illegal
+        // names ` super` (the parent constructor) and ` superproto` (its prototype), which a
+        // method or the constructor captures exactly when it writes `super`.
+        // `value_expression`: nothing is live yet, so `class extends (yield) {}` may suspend here.
+        let parent = class
+            .heritage
+            .as_ref()
+            .map(|heritage| self.value_expression(&heritage.expression));
+        let mut parent_prototype = None;
+        if let Some(parent) = parent {
+            // `null`, or a constructor whose `prototype` is an object or `null`; anything else is
+            // a `TypeError` before any member is defined (D-428).
+            let proto = self.emit(
+                Type::Unknown,
+                Op::Unary {
+                    op: UnaryOp::ClassHeritage,
+                    operand: parent,
+                },
+            );
+            let proto = self.propagate(proto);
+            let super_slot = self.declare(" super");
+            self.bind(" super", super_slot, parent);
+            let proto_slot = self.declare(" superproto");
+            self.bind(" superproto", proto_slot, proto);
+            parent_prototype = Some(proto);
+        }
+        // The class's private names, made fresh for this evaluation — so a class expression evaluated
+        // twice has two distinct `#x`s — and in scope for every member, the heritage aside (D-417).
+        let (private_names, instance_brand, static_brand) = self.declare_private_names(class);
+        self.private_scopes.push(private_names);
+
+        // Inside a generator a computed key may suspend (`[yield]`), so what the class keeps live
+        // across its members — the prototype, the parent, the static members awaiting the
+        // constructor — is held in generator locals there and read back at each use (D-423).
+        // Elsewhere a value is held as itself, which costs nothing.
+        let suspends = self.scope().generator.is_some();
+        let parent = parent.map(|parent| self.hold(parent, suspends));
         let shape = crisol_value::Shapes::new().root();
         let prototype = self.emit(Type::Object(None), Op::CreateObject { shape });
-        let mut constructor = None;
-
-        for element in &class.body.body {
-            let oxc_ast::ast::ClassElement::MethodDefinition(method) = element else {
-                self.note("class member that is not a method", class.span.start);
-                continue;
-            };
-            if method.r#static {
-                self.note("static class member", method.span.start);
-                continue;
-            }
-            let Some(key) = method.key.static_name() else {
-                self.note("computed method name", method.span.start);
-                continue;
-            };
-            let method_name = key.to_string();
-            let (id, captures) = self.lower_function(
-                &format!("{name}.{method_name}"),
-                &method.value.params,
-                method.value.body.as_deref(),
-                None,
-                true,
-            );
-            let closure = self.close_over(id, &captures);
-            if method_name == "constructor" {
-                // Remembered, **not returned**. Returning here dropped every method declared
-                // after the constructor — and `constructor` conventionally comes first, so the
-                // common ordering was the broken one.
-                constructor = Some(closure);
-                continue;
-            }
-            self.emit_effect(Op::PropertyStore {
+        // An instance inherits the parent's methods through the prototype chain:
+        // `B.prototype.[[Prototype]] = A.prototype`.
+        if let Some(parent_prototype) = parent_prototype {
+            self.emit_effect(Op::SetPrototype {
                 object: prototype,
-                key: PropertyKey::new(&method_name),
-                value: closure,
+                prototype: parent_prototype,
             });
         }
+        let prototype = self.hold(prototype, suspends);
+        // The explicit constructor's definition, stashed rather than lowered in the loop: its field
+        // initialisers are not all collected until the loop finishes, and a base class injects them
+        // into its body (D-263).
+        let mut constructor_method: Option<&oxc_ast::ast::MethodDefinition<'_>> = None;
+        // Instance fields, in source order, each with its initialiser. They are run in the
+        // constructor on every instance (D-252); collected here and injected below.
+        let mut fields: Vec<(FieldKey, Option<&Expression<'_>>)> = Vec::new();
+        // Static methods and fields go on the constructor, which does not exist until after this
+        // loop — so they are collected (the methods already lowered to closures) and installed once
+        // it does (D-261).
+        let mut static_methods: Vec<(String, oxc_ast::ast::MethodDefinitionKind, Held)> =
+            Vec::new();
+        // Static fields and `static {}` blocks, in source order, for the static initialiser (D-417).
+        let mut static_fields: Vec<StaticElement<'_, '_>> = Vec::new();
+        // Static *computed* members — `static [k]() {}`, `static get [k]() {}`. The key is a value
+        // evaluated at definition (above), paired with its kind and closure, and installed on the
+        // constructor once it exists (D-270), the same deferral the named statics use.
+        let mut static_computed: Vec<(Held, oxc_ast::ast::MethodDefinitionKind, Held)> = Vec::new();
 
-        let constructor = match constructor {
-            Some(closure) => closure,
+        // One synthetic slot per computed field key, named apart from any identifier by its space.
+        let mut computed_field_slots = 0usize;
+        for element in &class.body.body {
+            let method = match element {
+                oxc_ast::ast::ClassElement::MethodDefinition(method) => method,
+                // `x = 1;` / `static x = 1;` / `#x = 1;` — an instance or static field, named,
+                // private, or computed. A private name keeps its `#` and is otherwise an ordinary
+                // named field (D-274).
+                oxc_ast::ast::ClassElement::PropertyDefinition(property) => {
+                    // `#x = v`: added under the class's private name for `#x` (D-417).
+                    if let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &property.key {
+                        let Some(binding) = self.private_binding(field.name.as_str()) else {
+                            continue;
+                        };
+                        let key = FieldKey::Private(binding.key, private_key(field));
+                        if property.r#static {
+                            static_fields.push(StaticElement::Field(key, property.value.as_ref()));
+                        } else {
+                            fields.push((key, property.value.as_ref()));
+                        }
+                        continue;
+                    }
+                    // A numeric key is named by its canonical string (`0.0000001` is `"1e-7"`), which the
+                    // computed path's `ToPropertyKey` produces (D-423).
+                    let named = property
+                        .key
+                        .static_name()
+                        .filter(|_| !matches!(property.key, Key::NumericLiteral(_)))
+                        .map(|key| key.to_string());
+                    match named {
+                        Some(name) if property.r#static => {
+                            static_fields.push(StaticElement::Field(
+                                FieldKey::Named(name),
+                                property.value.as_ref(),
+                            ));
+                        }
+                        Some(name) => {
+                            fields.push((FieldKey::Named(name), property.value.as_ref()));
+                        }
+                        // `[k] = v` / `static [k] = v` (and a numeric key, which is a name not
+                        // known until coerced). The key is evaluated here, in source order, and
+                        // parked in a slot the constructor reads so it is computed once rather than
+                        // per instance (D-270).
+                        None => {
+                            let Some(key_value) = self.class_key_value(&property.key) else {
+                                self.note("computed class field", property.span.start);
+                                continue;
+                            };
+                            let slot_name = format!(" fieldkey{computed_field_slots}");
+                            computed_field_slots += 1;
+                            let slot = self.declare(&slot_name);
+                            self.bind(&slot_name, slot, key_value);
+                            let field = (FieldKey::Computed(slot_name), property.value.as_ref());
+                            if property.r#static {
+                                static_fields.push(StaticElement::Field(field.0, field.1));
+                            } else {
+                                fields.push(field);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // `static { … }` — run with the static fields, in source order (D-417).
+                oxc_ast::ast::ClassElement::StaticBlock(block) => {
+                    static_fields.push(StaticElement::Block(block));
+                    continue;
+                }
+                _ => {
+                    self.note("class member that is not a method", class.span.start);
+                    continue;
+                }
+            };
+            // `#m() {}`, `get #x() {}`: the closure goes into the cell `declare_private_names` made
+            // for it, never onto the prototype or the constructor — an object reaches it only by
+            // passing the class's brand check (D-417).
+            if let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &method.key {
+                let binding = self.private_binding(field.name.as_str());
+                let (cell, label) = match method.kind {
+                    oxc_ast::ast::MethodDefinitionKind::Get => (
+                        binding.and_then(|binding| binding.getter),
+                        format!("get #{}", field.name),
+                    ),
+                    oxc_ast::ast::MethodDefinitionKind::Set => (
+                        binding.and_then(|binding| binding.setter),
+                        format!("set #{}", field.name),
+                    ),
+                    _ => (
+                        binding.and_then(|binding| binding.method),
+                        format!("#{}", field.name),
+                    ),
+                };
+                self.next_js_name = Some(label);
+                let home = self.enter_static_home(method, parent.is_some());
+                let (id, captures) =
+                    self.lower_method(&format!("{name}.#{}", field.name), &method.value);
+                let closure = self.close_over(id, &captures);
+                self.leave_static_home(home);
+                if let Some(cell) = cell {
+                    let slot = self.slot(&cell);
+                    self.write(slot, closure);
+                }
+                continue;
+            }
+            // A method name, or a computed one that falls to the `else`.
+            // A numeric key is named by its canonical string (`0.0000001` is `"1e-7"`), which the
+            // computed path's `ToPropertyKey` produces (D-423).
+            let named = method
+                .key
+                .static_name()
+                .filter(|_| !matches!(method.key, Key::NumericLiteral(_)))
+                .map(|key| key.to_string());
+            let Some(method_name) = named else {
+                // A computed member — `[k]() {}`, `get [k]() {}`, `static [k]() {}`. The key is
+                // evaluated here, in source order with the other members, whatever it lands on: a
+                // method goes through the computed store, an accessor through the computed accessor
+                // operation (D-270), and a `static` one is parked until the constructor it belongs
+                // on exists (D-261).
+                let Some(computed_key) = self.class_key_value(&method.key) else {
+                    self.note("computed method name", method.span.start);
+                    continue;
+                };
+                let home = self.enter_static_home(method, parent.is_some());
+                let (id, captures) =
+                    self.lower_method(&format!("{name}.<computed>"), &method.value);
+                let closure = self.close_over(id, &captures);
+                self.leave_static_home(home);
+                // A computed *method* is named from its key at run time (D-324) — a computed accessor
+                // is named by the runtime define-accessor op instead (D-323), so this is only the
+                // plain-method case. Named here, before a `static` one is parked, so the stamp travels
+                // with the closure to wherever it is installed.
+                if matches!(method.kind, oxc_ast::ast::MethodDefinitionKind::Method) {
+                    self.emit_effect(Op::NameComputed {
+                        closure,
+                        key: computed_key,
+                    });
+                }
+                if method.r#static {
+                    let key = self.hold(computed_key, suspends);
+                    let closure = self.hold(closure, suspends);
+                    static_computed.push((key, method.kind, closure));
+                    continue;
+                }
+                let prototype = self.fetch(prototype);
+                let absent = self.placeholder();
+                match method.kind {
+                    oxc_ast::ast::MethodDefinitionKind::Get => {
+                        self.emit_effect(Op::ComputedDefineAccessor {
+                            object: prototype,
+                            key: computed_key,
+                            getter: closure,
+                            setter: absent,
+                        });
+                    }
+                    oxc_ast::ast::MethodDefinitionKind::Set => {
+                        self.emit_effect(Op::ComputedDefineAccessor {
+                            object: prototype,
+                            key: computed_key,
+                            getter: absent,
+                            setter: closure,
+                        });
+                    }
+                    _ => {
+                        self.emit_effect(Op::ComputedDefine {
+                            object: prototype,
+                            key: computed_key,
+                            value: closure,
+                        });
+                    }
+                }
+                continue;
+            };
+            if method_name == "constructor" && !method.r#static {
+                // Stashed, not lowered here: the fields it must run first are still being
+                // collected. Lowered once the loop finishes (D-263).
+                constructor_method = Some(method);
+                continue;
+            }
+            let home = self.enter_static_home(method, parent.is_some());
+            let (id, captures) = self.lower_method(&format!("{name}.{method_name}"), &method.value);
+            let closure = self.close_over(id, &captures);
+            self.leave_static_home(home);
+            // A static method goes on the constructor, which is not built yet — collected and
+            // installed below (D-261).
+            if method.r#static {
+                let closure = self.hold(closure, suspends);
+                static_methods.push((method_name, method.kind, closure));
+                continue;
+            }
+            let prototype = self.fetch(prototype);
+            // A class body's accessors are accessors, exactly as a literal's are — and a
+            // class method is **not** enumerable, which `crisol_define_accessor` does not
+            // arrange, so that difference is recorded rather than quietly wrong (D-213).
+            match method.kind {
+                oxc_ast::ast::MethodDefinitionKind::Get => {
+                    let absent = self.placeholder();
+                    self.emit_effect(Op::DefineAccessor {
+                        object: prototype,
+                        key: PropertyKey::new(&method_name),
+                        getter: closure,
+                        setter: absent,
+                    });
+                }
+                oxc_ast::ast::MethodDefinitionKind::Set => {
+                    let absent = self.placeholder();
+                    self.emit_effect(Op::DefineAccessor {
+                        object: prototype,
+                        key: PropertyKey::new(&method_name),
+                        getter: absent,
+                        setter: closure,
+                    });
+                }
+                _ => {
+                    self.emit_effect(Op::PropertyDefine {
+                        object: prototype,
+                        key: PropertyKey::new(&method_name),
+                        value: closure,
+                    });
+                }
+            }
+        }
+
+        // Every instance gains the brand before its first field (D-417).
+        if let Some(brand) = instance_brand {
+            fields.insert(0, (FieldKey::Brand(brand), None));
+        }
+        let has_parent = parent.is_some();
+        let constructor = match constructor_method {
+            Some(method) => {
+                // The fields are injected into the constructor body — at the top for a base class,
+                // after `super()` for a derived one, which `lower_function` tells apart by whether
+                // the body calls `super` (D-263/D-266).
+                self.derived_constructor_pending = has_parent;
+                let (id, captures) = self.lower_function(
+                    &format!("{name}.constructor"),
+                    &method.value.params,
+                    method.value.body.as_deref(),
+                    None,
+                    true,
+                    &fields,
+                );
+                self.close_over(id, &captures)
+            }
             None => {
-                // No explicit constructor: the class still needs one, because `new` has to
-                // call something. It does nothing.
-                let (id, captures) = self.implicit_constructor(name);
+                // No explicit constructor: the class still needs one, because `new` has to call
+                // something. A base class's runs the field initialisers; a derived class's calls
+                // `super()` first so the parent runs before the fields (D-252).
+                let (id, captures) = if has_parent {
+                    self.implicit_derived_constructor(name, &fields)
+                } else {
+                    self.implicit_constructor(name, &fields)
+                };
                 self.close_over(id, &captures)
             }
         };
+        let prototype = self.fetch(prototype);
         self.emit_effect(Op::PropertyStore {
             object: constructor,
             key: PropertyKey::new("prototype"),
             value: prototype,
+            strict: false,
         });
+        // `C.prototype.constructor === C` (made non-enumerable with the methods below).
+        self.emit_effect(Op::PropertyStore {
+            object: prototype,
+            key: PropertyKey::new("constructor"),
+            value: constructor,
+            strict: false,
+        });
+        // A static call reaches the parent's statics through the constructor's own chain:
+        // `B.[[Prototype]] = A`.
+        if let Some(parent) = parent {
+            let parent = self.fetch(parent);
+            self.emit_effect(Op::SetPrototype {
+                object: constructor,
+                prototype: parent,
+            });
+        }
+        // Static members live on the constructor (D-261). The parent-chain link above already lets a
+        // static method reach an inherited one. A static field's initialiser runs here, at class
+        // definition — in the class scope, so `this` is the enclosing one rather than the
+        // constructor, which is right for the `static x = 5` and `static y = Name.other` that make up
+        // nearly all of them and recorded as a gap for the rest.
+        for (method_name, kind, closure) in static_methods {
+            // `static ['prototype']() {}` — a computed key spelled as a string, which the early
+            // errors let through: defining over the non-configurable `prototype` is a `TypeError`
+            // (D-423).
+            if method_name == "prototype" {
+                self.throw_type_error("Classes may not have a static property named 'prototype'");
+                break;
+            }
+            let closure = self.fetch(closure);
+            match kind {
+                oxc_ast::ast::MethodDefinitionKind::Get => {
+                    let absent = self.placeholder();
+                    self.emit_effect(Op::DefineAccessor {
+                        object: constructor,
+                        key: PropertyKey::new(&method_name),
+                        getter: closure,
+                        setter: absent,
+                    });
+                }
+                oxc_ast::ast::MethodDefinitionKind::Set => {
+                    let absent = self.placeholder();
+                    self.emit_effect(Op::DefineAccessor {
+                        object: constructor,
+                        key: PropertyKey::new(&method_name),
+                        getter: absent,
+                        setter: closure,
+                    });
+                }
+                _ => {
+                    self.emit_effect(Op::PropertyDefine {
+                        object: constructor,
+                        key: PropertyKey::new(&method_name),
+                        value: closure,
+                    });
+                }
+            }
+        }
+        // Static computed members, their keys already evaluated at definition — installed on the
+        // constructor now that it exists, an accessor through the computed accessor operation and a
+        // method through the computed store (D-270).
+        for (key, kind, closure) in static_computed {
+            let key = self.fetch(key);
+            // `static ['prototype']() {}`: the constructor's `prototype` is non-configurable from
+            // the moment the class exists, so defining over it is a `TypeError` (D-423). Crisol
+            // locks it only once the members are in place, so the refusal is checked here.
+            let prototype = self.emit(
+                Type::String,
+                Op::Const(Constant::String("prototype".to_owned())),
+            );
+            let is_prototype = self.emit(
+                Type::Bool,
+                Op::Compare {
+                    op: CompareOp::StrictEqual,
+                    left: key,
+                    right: prototype,
+                },
+            );
+            let fail = self.new_block();
+            let ok = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: is_prototype,
+                then_block: fail,
+                then_args: Vec::new(),
+                else_block: ok,
+                else_args: Vec::new(),
+            });
+            self.switch_to(fail);
+            self.throw_type_error("Classes may not have a static property named 'prototype'");
+            self.terminate(Terminator::Jump {
+                target: ok,
+                args: Vec::new(),
+            });
+            self.switch_to(ok);
+            let closure = self.fetch(closure);
+            let absent = self.placeholder();
+            match kind {
+                oxc_ast::ast::MethodDefinitionKind::Get => {
+                    self.emit_effect(Op::ComputedDefineAccessor {
+                        object: constructor,
+                        key,
+                        getter: closure,
+                        setter: absent,
+                    });
+                }
+                oxc_ast::ast::MethodDefinitionKind::Set => {
+                    self.emit_effect(Op::ComputedDefineAccessor {
+                        object: constructor,
+                        key,
+                        getter: absent,
+                        setter: closure,
+                    });
+                }
+                _ => {
+                    self.emit_effect(Op::ComputedDefine {
+                        object: constructor,
+                        key,
+                        value: closure,
+                    });
+                }
+            }
+        }
+        // **Every method is defined before any static field runs**, and a class's members are
+        // non-enumerable (unlike an object literal's) with `C.prototype` locked — done here, after
+        // the last method and before the first static field, which stays an ordinary enumerable
+        // property (D-377).
+        self.emit_effect(Op::HideMembers {
+            object: prototype,
+            lock_prototype: false,
+        });
+        self.emit_effect(Op::HideMembers {
+            object: constructor,
+            lock_prototype: true,
+        });
+        // The inner name now has its value: written through the cell the methods captured, so a
+        // method reading the class name sees the finished constructor (D-271) — and before the
+        // static elements run, which may name it (`static y = C.#x`), as the specification
+        // initialises the binding (D-417).
+        if let Some(slot) = name_slot {
+            self.write(slot, constructor);
+        }
+        // The static brand, then the static fields and blocks in source order, run by a static
+        // initialiser called with the constructor as `this` — what a static initialiser's `this`
+        // and an arrow inside one see (D-417).
+        if static_brand.is_some() || !static_fields.is_empty() {
+            let (id, captures) = self.static_initializer(
+                name,
+                static_brand.as_ref(),
+                &static_fields,
+                parent.is_some(),
+            );
+            let initialiser = self.close_over(id, &captures);
+            let ran = self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: initialiser,
+                    this_value: constructor,
+                    args: Vec::new(),
+                },
+            );
+            self.propagate(ran);
+        }
+        self.private_scopes.pop();
+        // An expression's inner name was scoped to the body: put the enclosing meaning back, so
+        // `var C = 1; (class C {}); C` is still `1` and the name does not escape (D-273). The slot
+        // and its cell live on, reachable only through the methods that captured them.
+        if let Some(previous) = shadowed {
+            match previous {
+                Some(slot) => {
+                    self.scope_mut().slots.insert(name.to_owned(), slot);
+                }
+                None => {
+                    self.scope_mut().slots.remove(name);
+                }
+            }
+        }
         constructor
     }
 
-    /// The empty constructor a class without one still has.
-    fn implicit_constructor(&mut self, name: &str) -> (FunctionId, Vec<String>) {
+    /// Keeps `value` for use later in the same class definition: as itself, or — when something in
+    /// between may suspend a generator — in a generator local (D-423).
+    fn hold(&mut self, value: ValueId, suspends: bool) -> Held {
+        if suspends {
+            Held::Slot(self.spill(value))
+        } else {
+            Held::Value(value)
+        }
+    }
+
+    /// The value [`Self::hold`] kept, read back where it is used.
+    /// A static method's home object is the constructor, so its `super` is the constructor's
+    /// `[[Prototype]]` — the parent itself, not the parent's `prototype` an instance method sees
+    /// (D-423). While a static method of a derived class that names `super` is lowered and closed
+    /// over, ` superproto` here means a slot holding the parent; [`Self::leave_static_home`] puts
+    /// the class's own binding back.
+    fn enter_static_home(
+        &mut self,
+        method: &oxc_ast::ast::MethodDefinition<'_>,
+        derived: bool,
+    ) -> Option<Option<u32>> {
+        if !(method.r#static && derived && function_uses_super(&method.value)) {
+            return None;
+        }
+        let parent_slot = self.slot(" super");
+        let parent = self.read(parent_slot);
+        let slot = self.declare(" superstatic");
+        if self.shared.contains(" superproto") {
+            self.make_cell(slot);
+        }
+        self.write(slot, parent);
+        Some(
+            self.scope_mut()
+                .slots
+                .insert(" superproto".to_owned(), slot),
+        )
+    }
+
+    /// Undoes [`Self::enter_static_home`].
+    fn leave_static_home(&mut self, saved: Option<Option<u32>>) {
+        match saved {
+            Some(Some(previous)) => {
+                self.scope_mut()
+                    .slots
+                    .insert(" superproto".to_owned(), previous);
+            }
+            Some(None) => {
+                self.scope_mut().slots.remove(" superproto");
+            }
+            None => {}
+        }
+    }
+
+    fn fetch(&mut self, held: Held) -> ValueId {
+        match held {
+            Held::Value(value) => value,
+            Held::Slot(slot) => self.reload(slot),
+        }
+    }
+
+    /// A class member's computed key — which inside a generator may suspend, since the class holds
+    /// its live values in generator locals there (D-423).
+    ///
+    /// Coerced with `ToPropertyKey` here, where the class is defined, so a key whose conversion
+    /// throws throws now and in source order — not when a field is first initialised.
+    fn class_key_value(&mut self, key: &Key<'_>) -> Option<ValueId> {
+        let value = match key.as_expression() {
+            Some(expression) if self.scope().generator.is_some() => {
+                self.value_expression(expression)
+            }
+            _ => self.property_key_value(key)?,
+        };
+        if matches!(key, Key::NumericLiteral(_) | Key::StringLiteral(_)) {
+            return Some(value);
+        }
+        Some(self.property_key_of(value))
+    }
+
+    /// `ToPropertyKey(value)`: `ToPrimitive` with the string hint, then a symbol as it is and
+    /// anything else converted to a string (D-423).
+    fn property_key_of(&mut self, value: ValueId) -> ValueId {
+        let key = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ToPropertyKey,
+                operand: value,
+            },
+        );
+        self.propagate(key)
+    }
+
+    // ---- Private names (D-417) -----------------------------------------------------------------
+
+    /// Makes the private names a class declares, before any of its members is lowered, and answers
+    /// what each private identifier binds to: a field gets a fresh private name in a hidden slot; a
+    /// method or accessor gets a cell for its closure (written when the member is lowered — a cell,
+    /// because a sibling method lowered earlier captures it) and is reached through the class's
+    /// instance or static **brand**, one private name per class per placement. Also answers the
+    /// brand slots, instance then static, when the class has any.
+    fn declare_private_names(
+        &mut self,
+        class: &oxc_ast::ast::Class<'_>,
+    ) -> (
+        HashMap<String, PrivateBinding>,
+        Option<PrivateKey>,
+        Option<PrivateKey>,
+    ) {
+        let id = self.private_counter;
+        self.private_counter += 1;
+        // No `#`: every `" #…"` hidden name is a private method or accessor cell, so a member
+        // named `#names` must not be able to spell the table's slot.
+        let table = format!(" private-names@{id}");
+        let mut count = 0u32;
+        let mut fresh = || {
+            let key = PrivateKey {
+                table: table.clone(),
+                index: count,
+            };
+            count += 1;
+            key
+        };
+        let mut names: HashMap<String, PrivateBinding> = HashMap::new();
+        let mut instance_brand: Option<PrivateKey> = None;
+        let mut static_brand: Option<PrivateKey> = None;
+        for element in &class.body.body {
+            match element {
+                oxc_ast::ast::ClassElement::PropertyDefinition(property) => {
+                    let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &property.key else {
+                        continue;
+                    };
+                    names.insert(
+                        field.name.to_string(),
+                        PrivateBinding {
+                            key: fresh(),
+                            field: true,
+                            method: None,
+                            getter: None,
+                            setter: None,
+                        },
+                    );
+                }
+                oxc_ast::ast::ClassElement::MethodDefinition(method) => {
+                    let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &method.key else {
+                        continue;
+                    };
+                    let brand = if method.r#static {
+                        &mut static_brand
+                    } else {
+                        &mut instance_brand
+                    };
+                    let brand = brand.get_or_insert_with(&mut fresh).clone();
+                    let suffix = match method.kind {
+                        oxc_ast::ast::MethodDefinitionKind::Get => " get",
+                        oxc_ast::ast::MethodDefinitionKind::Set => " set",
+                        _ => "",
+                    };
+                    let cell_name = format!(" #{}@{id}{suffix}", field.name);
+                    self.shared.insert(cell_name.clone());
+                    let slot = self.declare(&cell_name);
+                    self.make_cell(slot);
+                    let binding =
+                        names
+                            .entry(field.name.to_string())
+                            .or_insert_with(|| PrivateBinding {
+                                key: brand,
+                                field: false,
+                                method: None,
+                                getter: None,
+                                setter: None,
+                            });
+                    match method.kind {
+                        oxc_ast::ast::MethodDefinitionKind::Get => binding.getter = Some(cell_name),
+                        oxc_ast::ast::MethodDefinitionKind::Set => binding.setter = Some(cell_name),
+                        _ => binding.method = Some(cell_name),
+                    }
+                }
+                _ => {}
+            }
+        }
+        if count > 0 {
+            // All of this evaluation's private names, made in one call (D-423).
+            let count = self.emit(Type::Number, Op::Const(Constant::Number(f64::from(count))));
+            let table_value = self.emit(
+                Type::Unknown,
+                Op::Unary {
+                    op: UnaryOp::PrivateNames,
+                    operand: count,
+                },
+            );
+            let slot = self.declare(&table);
+            self.write(slot, table_value);
+        }
+        (names, instance_brand, static_brand)
+    }
+
+    /// The private name `key` locates: its table read (captured as any outer name is) and indexed.
+    fn private_name(&mut self, key: &PrivateKey) -> ValueId {
+        let table = self.read_hidden(&key.table);
+        let index = self.emit(
+            Type::Number,
+            Op::Const(Constant::Number(f64::from(key.index))),
+        );
+        self.emit(
+            Type::Unknown,
+            Op::ComputedLoad {
+                object: table,
+                key: index,
+            },
+        )
+    }
+
+    /// `PrivateFieldAdd(object, name, value)` for the private name `key` — a field's initial value,
+    /// or (with `None`) the brand, whose value is never read.
+    fn private_add(&mut self, object: ValueId, key: &PrivateKey, value: Option<ValueId>) {
+        let name = self.private_name(key);
+        let added = self.emit(
+            Type::Unknown,
+            Op::PrivateStore {
+                object,
+                name,
+                value: value.unwrap_or(name),
+                add: true,
+            },
+        );
+        self.propagate(added);
+    }
+
+    /// The binding `#name` resolves to — the nearest enclosing class that declares it.
+    fn private_binding(&self, name: &str) -> Option<PrivateBinding> {
+        self.private_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .cloned()
+    }
+
+    /// Reads a hidden class-scope binding, capturing it as any outer name is.
+    fn read_hidden(&mut self, name: &str) -> ValueId {
+        let slot = self.slot(name);
+        self.read(slot)
+    }
+
+    /// Throws a `TypeError` carrying `message`, as the next step of the current block.
+    fn throw_type_error(&mut self, message: &str) -> ValueId {
+        let text = self.emit(
+            Type::String,
+            Op::Const(Constant::String(message.to_owned())),
+        );
+        let thrown = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ThrowTypeError,
+                operand: text,
+            },
+        );
+        self.propagate(thrown)
+    }
+
+    /// The private name `#name` is checked against, or a `TypeError` when no enclosing class
+    /// declares it — which only a standalone lowering of `eval` code can reach; the early errors
+    /// refuse it everywhere else, and the eval is lowered again inline, inside its class.
+    fn private_key_value(&mut self, name: &str) -> Result<(PrivateBinding, ValueId), ValueId> {
+        let Some(binding) = self.private_binding(name) else {
+            return Err(self.throw_type_error(&format!("#{name} is not declared by a class")));
+        };
+        let key = self.private_name(&binding.key);
+        Ok((binding, key))
+    }
+
+    /// `object.#name` — `PrivateGet`: a field's value; a method's closure, or an accessor's getter
+    /// called on `object`, once `object` has passed the class's brand check (D-417).
+    fn private_get(
+        &mut self,
+        object: ValueId,
+        field: &oxc_ast::ast::PrivateIdentifier<'_>,
+    ) -> ValueId {
+        let name = field.name.as_str();
+        let (binding, key) = match self.private_key_value(name) {
+            Ok(found) => found,
+            Err(thrown) => return thrown,
+        };
+        let found = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op: BinaryOp::PrivateGet,
+                left: object,
+                right: key,
+            },
+        );
+        let found = self.propagate(found);
+        if binding.field {
+            return found;
+        }
+        if let Some(method) = &binding.method {
+            return self.read_hidden(method);
+        }
+        match &binding.getter {
+            Some(getter) => {
+                let getter = self.read_hidden(getter);
+                let result = self.emit(
+                    Type::Unknown,
+                    Op::Call {
+                        callee: getter,
+                        this_value: object,
+                        args: Vec::new(),
+                    },
+                );
+                self.propagate(result)
+            }
+            None => self.throw_type_error(&format!("#{name} was defined without a getter")),
+        }
+    }
+
+    /// `object.#name = value` — `PrivateSet`: a field written; an accessor's setter called on
+    /// `object` once it has passed the brand check; a method, or an accessor without a setter, a
+    /// `TypeError` (D-417).
+    fn private_set(
+        &mut self,
+        object: ValueId,
+        field: &oxc_ast::ast::PrivateIdentifier<'_>,
+        value: ValueId,
+    ) {
+        let name = field.name.as_str();
+        let Ok((binding, key)) = self.private_key_value(name) else {
+            return;
+        };
+        if binding.field {
+            let stored = self.emit(
+                Type::Unknown,
+                Op::PrivateStore {
+                    object,
+                    name: key,
+                    value,
+                    add: false,
+                },
+            );
+            self.propagate(stored);
+            return;
+        }
+        let found = self.emit(
+            Type::Unknown,
+            Op::Binary {
+                op: BinaryOp::PrivateGet,
+                left: object,
+                right: key,
+            },
+        );
+        self.propagate(found);
+        match &binding.setter {
+            Some(setter) => {
+                let setter = self.read_hidden(setter);
+                let result = self.emit(
+                    Type::Unknown,
+                    Op::Call {
+                        callee: setter,
+                        this_value: object,
+                        args: vec![value],
+                    },
+                );
+                self.propagate(result);
+            }
+            None if binding.method.is_some() => {
+                self.throw_type_error(&format!("#{name} is a private method, not writable"));
+            }
+            None => {
+                self.throw_type_error(&format!("#{name} was defined without a setter"));
+            }
+        }
+    }
+
+    /// `#name in object` — whether `object` has the field, or the brand of the class that declares
+    /// the method or accessor; a `TypeError` for a non-object (D-417).
+    fn private_in(
+        &mut self,
+        field: &oxc_ast::ast::PrivateIdentifier<'_>,
+        object: ValueId,
+    ) -> ValueId {
+        let key = match self.private_key_value(field.name.as_str()) {
+            Ok((_, key)) => key,
+            Err(thrown) => return thrown,
+        };
+        let result = self.emit(
+            Type::Bool,
+            Op::Binary {
+                op: BinaryOp::PrivateIn,
+                left: key,
+                right: object,
+            },
+        );
+        self.propagate(result)
+    }
+
+    /// A class's static initialiser (D-417): a method-like function, called once with the constructor
+    /// as `this`, that adds the static brand and then runs the static fields and `static {}` blocks in
+    /// source order. A function rather than code inline in the class's scope because each of those is,
+    /// in the specification, evaluated as a method of the class: `this` is the constructor, and an
+    /// arrow or a direct `eval` inside sees that `this` too.
+    fn static_initializer(
+        &mut self,
+        name: &str,
+        brand: Option<&PrivateKey>,
+        elements: &[StaticElement<'_, '_>],
+        derived: bool,
+    ) -> (FunctionId, Vec<String>) {
         let index = self.functions.len();
-        let mut function = Function::new(&format!("{name}.constructor"));
+        let mut function = Function::new(&format!("{name}.<static>"));
+        function.id = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
         let entry = function.entry;
-        function.captures = Vec::new();
         self.functions.push(function);
         self.scopes.push(Scope {
             function: index,
@@ -1025,13 +11529,292 @@ impl Lowering {
             slots: HashMap::new(),
             next_slot: 0,
             captures: Vec::new(),
+            cells: std::collections::HashSet::new(),
+            breaks: Vec::new(),
+            handlers: Vec::new(),
+            continues: Vec::new(),
+            generator: None,
+            value_types: Vec::new(),
+            finalizers: Vec::new(),
+            labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
+            returns_this: false,
         });
-        self.declare("this");
-        self.terminate(Terminator::Return(None));
-        self.scopes.pop();
+        let this_slot = self.declare("this");
+        self.functions[index].this_slot = Some(this_slot);
+        // A static element's home object is the constructor, so its `super` is the constructor's
+        // `[[Prototype]]` — the parent itself, not the parent's `prototype` the instance side sees
+        // (D-423). Bound only when an element names `super`.
+        if derived && static_elements_use_super(elements) {
+            let parent_slot = self.slot(" super");
+            let parent = self.read(parent_slot);
+            let proto_slot = self.declare(" superproto");
+            self.bind(" superproto", proto_slot, parent);
+        }
+        let permits = std::mem::take(&mut self.eval_permits);
+        if let Some(brand) = brand {
+            let this = self.read(this_slot);
+            self.private_add(this, brand, None);
+        }
+        for element in elements {
+            match element {
+                StaticElement::Field(key, initialiser) => {
+                    self.emit_field_init(this_slot, key, *initialiser);
+                }
+                StaticElement::Block(block) => {
+                    // A `static {}` block is a var scope of its own (`ClassStaticBlockBody`'s
+                    // `VarScopedDeclarations`): its `var`s are gone when it ends, so the next block
+                    // sees the outer binding again (D-423).
+                    let mut names = lexical_names(&block.body);
+                    collect_var_names(&block.body, &mut names);
+                    let saved = self.enter_lexical(names);
+                    self.scoped_statements(&block.body);
+                    self.leave_lexical(saved);
+                }
+            }
+            if self.scope().terminated {
+                break;
+            }
+        }
+        self.eval_permits = permits;
+        if !self.scope().terminated {
+            self.terminate(Terminator::Return(None));
+        }
+        let scope = self.scopes.pop().expect("just pushed");
+        let names: Vec<String> = scope
+            .captures
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let slots: Vec<u32> = scope.captures.iter().map(|(_, slot)| *slot).collect();
+        self.functions[index].captures = slots;
         (
             FunctionId(u32::try_from(index).expect("functions fit in u32")),
-            Vec::new(),
+            names,
+        )
+    }
+
+    /// The empty constructor a class without one still has.
+    fn implicit_constructor(
+        &mut self,
+        name: &str,
+        fields: &[(FieldKey, Option<&Expression<'_>>)],
+    ) -> (FunctionId, Vec<String>) {
+        let index = self.functions.len();
+        let mut function = Function::new(&format!("{name}.constructor"));
+        function.id = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
+        // An implicit constructor's `.name` is the class name and its `.length` is zero (D-298).
+        function.js_name = name.to_owned();
+        let entry = function.entry;
+        self.functions.push(function);
+        self.scopes.push(Scope {
+            function: index,
+            current: entry,
+            terminated: false,
+            slots: HashMap::new(),
+            next_slot: 0,
+            captures: Vec::new(),
+            cells: std::collections::HashSet::new(),
+            breaks: Vec::new(),
+            handlers: Vec::new(),
+            continues: Vec::new(),
+            generator: None,
+            value_types: Vec::new(),
+            finalizers: Vec::new(),
+            labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
+            returns_this: false,
+        });
+        // `this_slot` recorded so the backend binds the incoming receiver — the base constructor did
+        // not need it while its body was empty, but a field store writes through `this`.
+        let this_slot = self.declare("this");
+        self.functions[index].this_slot = Some(this_slot);
+        self.emit_field_inits(this_slot, fields);
+        self.terminate(Terminator::Return(None));
+        // A field initialiser can read an enclosing variable — the class name, a captured local —
+        // so the constructor's real captures are returned, not an empty list.
+        let scope = self.scopes.pop().expect("just pushed");
+        let names: Vec<String> = scope
+            .captures
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let slots: Vec<u32> = scope.captures.iter().map(|(_, slot)| *slot).collect();
+        self.functions[index].captures = slots;
+        (
+            FunctionId(u32::try_from(index).expect("functions fit in u32")),
+            names,
+        )
+    }
+
+    /// Emits `this.field = <initialiser>` for each instance field, `undefined` when a field has no
+    /// initialiser. Run at the top of a class's constructor (D-252).
+    fn emit_field_inits(&mut self, this_slot: u32, fields: &[(FieldKey, Option<&Expression<'_>>)]) {
+        for (field_name, initialiser) in fields {
+            self.emit_field_init(this_slot, field_name, *initialiser);
+        }
+    }
+
+    /// One field of [`Lowering::emit_field_inits`] — an instance field in the constructor, or a static
+    /// one in the static initialiser (D-417), `this` being the object either way.
+    fn emit_field_init(
+        &mut self,
+        this_slot: u32,
+        field_name: &FieldKey,
+        initialiser: Option<&Expression<'_>>,
+    ) {
+        // The brand goes on first — `PrivateMethodOrAccessorAdd` for the class's private methods and
+        // accessors, ahead of every field (D-417).
+        if let FieldKey::Brand(slot_name) = field_name {
+            let this = self.read(this_slot);
+            self.private_add(this, slot_name, None);
+            return;
+        }
+        let permits = std::mem::replace(
+            &mut self.eval_permits,
+            EvalPermits {
+                super_call: false,
+                in_field: true,
+            },
+        );
+        let value = match (initialiser, field_name) {
+            (Some(expression), FieldKey::Named(name) | FieldKey::Private(_, name))
+                if is_anonymous_definition(expression) =>
+            {
+                self.named_value(expression, name)
+            }
+            (Some(expression), _) => self.expression(expression),
+            (None, _) => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+        };
+        self.eval_permits = permits;
+        let this = self.read(this_slot);
+        match field_name {
+            FieldKey::Private(slot_name, _) => {
+                self.private_add(this, slot_name, Some(value));
+            }
+            FieldKey::Brand(_) => {}
+            // `CreateDataPropertyOrThrow`: a refusal — a frozen receiver, a non-configurable
+            // `prototype` under a static field, a proxy's `defineProperty` trap — throws (D-423).
+            FieldKey::Named(name) => {
+                let defined = self.emit(
+                    Type::Unknown,
+                    Op::PropertyDefine {
+                        object: this,
+                        key: PropertyKey::new(name),
+                        value,
+                    },
+                );
+                self.propagate(defined);
+            }
+            // The key was computed once at definition and left in this slot; the constructor
+            // captures it by reading it here (D-270).
+            FieldKey::Computed(slot_name) => {
+                let slot = self.slot(slot_name);
+                let key = self.read(slot);
+                let defined = self.emit(
+                    Type::Unknown,
+                    Op::ComputedDefine {
+                        object: this,
+                        key,
+                        value,
+                    },
+                );
+                self.propagate(defined);
+            }
+        }
+    }
+
+    /// The constructor a *derived* class without an explicit one still gets: `constructor(...args) {
+    /// super(...args); }`. **It forwards every argument** through its own `arguments` array and a
+    /// [`Op::SuperCallSpread`] — `new B(x)` used to drop `x` (D-243, from before spread existed),
+    /// which made `class R extends RegExp {}; new R("a")` an empty pattern and
+    /// `class B extends A {}; new B(5)` run `A` with nothing. The forwarding reads the array's
+    /// elements directly, not through `%Array.prototype%[@@iterator]`, as the specification's
+    /// default constructor does. It captures ` super` the same way any method that writes `super`
+    /// does.
+    fn implicit_derived_constructor(
+        &mut self,
+        name: &str,
+        fields: &[(FieldKey, Option<&Expression<'_>>)],
+    ) -> (FunctionId, Vec<String>) {
+        let index = self.functions.len();
+        let mut function = Function::new(&format!("{name}.constructor"));
+        function.id = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
+        // An implicit constructor's `.name` is the class name and its `.length` is zero (D-298).
+        function.js_name = name.to_owned();
+        let entry = function.entry;
+        self.functions.push(function);
+        self.scopes.push(Scope {
+            function: index,
+            current: entry,
+            terminated: false,
+            slots: HashMap::new(),
+            next_slot: 0,
+            captures: Vec::new(),
+            cells: std::collections::HashSet::new(),
+            breaks: Vec::new(),
+            handlers: Vec::new(),
+            continues: Vec::new(),
+            generator: None,
+            value_types: Vec::new(),
+            finalizers: Vec::new(),
+            labels: Vec::new(),
+            predeclared: std::collections::HashSet::new(),
+            returns_this: false,
+        });
+        // **Recorded on the function**, exactly as `lower_function` does, so the backend binds the
+        // incoming receiver to this slot — without it `this` reads `undefined` and `super()`
+        // initialises nothing.
+        let this_slot = self.declare("this");
+        self.functions[index].this_slot = Some(this_slot);
+        // `new.target` arrives the same way `this` does (incoming[2]); recorded so the backend
+        // binds it, and forwarded to the parent through `super` so a base constructor sees the
+        // derived class that was `new`ed (D-284).
+        let new_target_slot = self.declare(" newtarget");
+        self.functions[index].new_target_slot = Some(new_target_slot);
+        // The incoming arguments, as the array the prologue builds for any function that names
+        // `arguments` — this one does, implicitly.
+        // Gathered by the prologue into a plain internal `Array` — not the `arguments` object,
+        // which the program could observe — exactly as a rest parameter from index 0 would be.
+        let arguments_slot = self.declare(" arguments");
+        self.functions[index].rest = Some(RestParameter {
+            slot: arguments_slot,
+            start: 0,
+        });
+        // `super(...arguments)`: call the captured parent constructor with the `this` being built,
+        // passing on this frame's `new.target` and every argument.
+        let super_slot = self.slot(" super");
+        let super_ctor = self.read(super_slot);
+        let this_value = self.read(this_slot);
+        let new_target = self.read(new_target_slot);
+        let arguments = self.read(arguments_slot);
+        let call = self.emit(
+            Type::Unknown,
+            Op::SuperCallSpread {
+                callee: super_ctor,
+                this_value,
+                new_target,
+                arguments,
+            },
+        );
+        let bound = self.propagate(call);
+        // `super(...)` binds `this` — the receiver, or the object the parent returned (D-375).
+        self.write(this_slot, bound);
+        // Fields initialise **after** `super()` returns, when `this` exists (D-252).
+        self.emit_field_inits(this_slot, fields);
+        let this = self.read(this_slot);
+        self.terminate(Terminator::Return(Some(this)));
+        let scope = self.scopes.pop().expect("just pushed");
+        let names: Vec<String> = scope
+            .captures
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect();
+        let slots: Vec<u32> = scope.captures.iter().map(|(_, slot)| *slot).collect();
+        self.functions[index].captures = slots;
+        (
+            FunctionId(u32::try_from(index).expect("functions fit in u32")),
+            names,
         )
     }
 
@@ -1044,7 +11827,177 @@ impl Lowering {
         self.declare(&name)
     }
 
+    /// A template literal: `` `a${b}c` ``.
+    ///
+    /// Lowered as concatenation, which is what it is. **The first piece is always a string**,
+    /// even when the template starts with a substitution — `` `${1}${2}` `` is `"12"` and not
+    /// `3`, and starting from the empty string rather than the first substitution is the whole
+    /// of why.
+    ///
+    /// A template with no substitutions is a single constant, so `` `abc` `` costs nothing that
+    /// `"abc"` does not.
+    fn template(&mut self, template: &oxc_ast::ast::TemplateLiteral<'_>) -> ValueId {
+        let piece = |quasi: &oxc_ast::ast::TemplateElement<'_>| {
+            quasi.value.cooked.as_ref().map_or_else(
+                || Constant::String(quasi.value.raw.to_string()),
+                |cooked| string_constant(cooked, quasi.lone_surrogates),
+            )
+        };
+        let mut quasis = template.quasis.iter();
+        let first = quasis
+            .next()
+            .map_or_else(|| Constant::String(String::new()), piece);
+        let mut result = self.emit(Type::String, Op::Const(first));
+
+        for (expression, quasi) in template.expressions.iter().zip(quasis) {
+            let value = self.expression(expression);
+            // `ToString` of the substitution (D-398): an object is asked `toString` first, and a
+            // symbol or a throwing coercion raises — so anything not already a string is checked.
+            let proven_string = self.type_of(value) == Type::String;
+            result = self.emit(
+                Type::String,
+                Op::Binary {
+                    op: BinaryOp::Concat,
+                    left: result,
+                    right: value,
+                },
+            );
+            if !proven_string {
+                result = self.propagate(result);
+            }
+            let text = piece(quasi);
+            // An empty trailing piece adds nothing, so it is not emitted — `` `${a}${b}` ``
+            // should not cost two concatenations with `""`.
+            if !matches!(&text, Constant::String(text) if text.is_empty()) {
+                let tail = self.emit(Type::String, Op::Const(text));
+                result = self.emit(
+                    Type::String,
+                    Op::Binary {
+                        op: BinaryOp::Add,
+                        left: result,
+                        right: tail,
+                    },
+                );
+            }
+        }
+        result
+    }
+
+    /// `` tag`a${x}b` `` — calls `tag(strings, x, …)` where `strings` is the array of cooked pieces
+    /// carrying a `raw` array of the uncooked ones (D-268). The template object is not frozen or
+    /// cached across evaluations — a recorded shortcut with no effect on a tag that only reads it.
+    fn tagged_template(&mut self, tagged: &oxc_ast::ast::TaggedTemplateExpression<'_>) -> ValueId {
+        // The tag is called like any other callee: a member tag passes its object as `this`.
+        let (callee, this_value) = match &tagged.tag {
+            Expression::StaticMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let callee = self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object,
+                        key: PropertyKey::new(member.property.name.as_str()),
+                    },
+                );
+                (self.propagate(callee), object)
+            }
+            Expression::ComputedMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let key = self.expression(&member.expression);
+                let callee = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
+                (self.propagate(callee), object)
+            }
+            // A tag named inside a `with` body that its object has is called with the object as
+            // `this`, as a call through the same reference is (D-405).
+            Expression::Identifier(identifier) if !self.with_scopes.is_empty() => {
+                let name = identifier.name.as_str();
+                let target = self.with_reference(name);
+                let callee = self.name_get(name, target);
+                let this_value = match target {
+                    Some(target) => self.read(target),
+                    None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+                };
+                (callee, this_value)
+            }
+            other => {
+                let callee = self.expression(other);
+                let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+                (callee, undefined)
+            }
+        };
+        // The cooked pieces — `undefined` where an escape is invalid, which a tag is allowed to see
+        // — and the raw pieces.
+        let cooked: Vec<ValueId> = tagged
+            .quasi
+            .quasis
+            .iter()
+            .map(|quasi| match &quasi.value.cooked {
+                Some(text) => self.emit(
+                    Type::String,
+                    Op::Const(string_constant(text, quasi.lone_surrogates)),
+                ),
+                None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+            })
+            .collect();
+        let raw: Vec<ValueId> = tagged
+            .quasi
+            .quasis
+            .iter()
+            .map(|quasi| {
+                self.emit(
+                    Type::String,
+                    Op::Const(Constant::String(quasi.value.raw.to_string())),
+                )
+            })
+            .collect();
+        let strings = self.emit(Type::Object(None), Op::CreateArray { elements: cooked });
+        let raw_array = self.emit(Type::Object(None), Op::CreateArray { elements: raw });
+        self.emit_effect(Op::PropertyStore {
+            object: strings,
+            key: PropertyKey::new("raw"),
+            value: raw_array,
+            strict: false,
+        });
+        let mut args = Vec::with_capacity(tagged.quasi.expressions.len() + 1);
+        args.push(strings);
+        for expression in &tagged.quasi.expressions {
+            args.push(self.expression(expression));
+        }
+        let result = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee,
+                this_value,
+                args,
+            },
+        );
+        self.propagate(result)
+    }
+
+    /// A property key that has to be evaluated: `{[expr]: v}` or `{1: v}`.
+    ///
+    /// `None` for a key this cannot evaluate, which the caller reports.
+    fn property_key_value(&mut self, key: &Key<'_>) -> Option<ValueId> {
+        match key {
+            Key::NumericLiteral(literal) => {
+                Some(self.emit(Type::Number, Op::Const(Constant::Number(literal.value))))
+            }
+            other => other
+                .as_expression()
+                .map(|expression| self.expression(expression)),
+        }
+    }
+
     fn object(&mut self, object: &oxc_ast::ast::ObjectExpression<'_>) -> ValueId {
+        // Its methods and accessors are not constructors; their function expressions are lowered
+        // through the ordinary path, which reads this (D-428).
+        for property in &object.properties {
+            if let ObjectPropertyKind::ObjectProperty(property) = property
+                && (property.method || property.kind != oxc_ast::ast::PropertyKind::Init)
+                && let Expression::FunctionExpression(function) = &property.value
+            {
+                self.method_functions.insert(function.span.start);
+            }
+        }
         // The allocation starts from the empty shape, which is true: an object literal *is*
         // empty until its first property is stored.
         //
@@ -1060,26 +12013,317 @@ impl Lowering {
         // both are better than guessing now.
         let shape = crisol_value::Shapes::new().root();
         let result = self.emit(Type::Object(None), Op::CreateObject { shape });
+        // A `yield` in a value, a computed key, or a spread source leaves the half-built object live
+        // across the suspension, so it is kept in a generator-local slot and each property added
+        // after reloading it (D-281). A computed key is spilled too, so a value that yields does not
+        // lose it; the value just stored is used before the next property runs, so it never crosses a
+        // later suspension.
+        if self.scope().generator.is_some() && self.object_may_yield(object) {
+            let object_slot = self.spill(result);
+            for property in &object.properties {
+                match property {
+                    ObjectPropertyKind::ObjectProperty(property) => {
+                        let name = match &property.key {
+                            Key::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
+                            Key::StringLiteral(literal) if !needs_computed_key(literal) => {
+                                Some(literal.value.to_string())
+                            }
+                            _ => None,
+                        };
+                        match name {
+                            Some(name) => {
+                                let value = if property.kind == oxc_ast::ast::PropertyKind::Init
+                                    && !(name == "__proto__" && !property.shorthand)
+                                {
+                                    self.named_value(&property.value, &name)
+                                } else {
+                                    self.value_expression(&property.value)
+                                };
+                                let result = self.reload(object_slot);
+                                let absent = self.placeholder();
+                                match property.kind {
+                                    oxc_ast::ast::PropertyKind::Init => {
+                                        // A method shorthand or an anonymous function/arrow value takes
+                                        // the property name as its `.name` — NamedEvaluation (D-298).
+                                        if let Some(arity) =
+                                            anonymous_function_arity(&property.value)
+                                        {
+                                            let name_value = self.emit(
+                                                Type::String,
+                                                Op::Const(Constant::String(name.clone())),
+                                            );
+                                            let length = self.emit(
+                                                Type::Number,
+                                                Op::Const(Constant::Number(f64::from(arity))),
+                                            );
+                                            self.emit_effect(Op::NameClosure {
+                                                closure: value,
+                                                name: name_value,
+                                                length,
+                                            });
+                                        }
+                                        // `__proto__: v` sets the prototype (Annex B); every other
+                                        // literal property is defined, not assigned (D-379).
+                                        if name == "__proto__"
+                                            && !property.shorthand
+                                            && !property.computed
+                                        {
+                                            self.emit_effect(Op::PropertyStore {
+                                                object: result,
+                                                key: PropertyKey::new(&name),
+                                                value,
+                                                strict: false,
+                                            });
+                                        } else {
+                                            self.emit_effect(Op::PropertyDefine {
+                                                object: result,
+                                                key: PropertyKey::new(&name),
+                                                value,
+                                            });
+                                        }
+                                    }
+                                    oxc_ast::ast::PropertyKind::Get => {
+                                        self.emit_effect(Op::DefineAccessor {
+                                            object: result,
+                                            key: PropertyKey::new(&name),
+                                            getter: value,
+                                            setter: absent,
+                                        });
+                                    }
+                                    oxc_ast::ast::PropertyKind::Set => {
+                                        self.emit_effect(Op::DefineAccessor {
+                                            object: result,
+                                            key: PropertyKey::new(&name),
+                                            getter: absent,
+                                            setter: value,
+                                        });
+                                    }
+                                }
+                            }
+                            None => {
+                                // Through `value_expression`, not `property_key_value`, so a `yield`
+                                // in the key itself (`{ [yield k]: v }`) lowers rather than refuses.
+                                let key = match &property.key {
+                                    Key::NumericLiteral(literal) => self.emit(
+                                        Type::Number,
+                                        Op::Const(Constant::Number(literal.value)),
+                                    ),
+                                    other => match other.as_expression() {
+                                        Some(expression) => self.value_expression(expression),
+                                        None => {
+                                            self.note("property key", property.span.start);
+                                            continue;
+                                        }
+                                    },
+                                };
+                                let key_slot = self.spill(key);
+                                let value = self.value_expression(&property.value);
+                                let key = self.reload(key_slot);
+                                let result = self.reload(object_slot);
+                                let absent = self.placeholder();
+                                match property.kind {
+                                    oxc_ast::ast::PropertyKind::Init => {
+                                        // A computed method shorthand or an anonymous function value
+                                        // is named from the key — `NamedEvaluation` at run time (D-324).
+                                        if anonymous_function_arity(&property.value).is_some() {
+                                            self.emit_effect(Op::NameComputed {
+                                                closure: value,
+                                                key,
+                                            });
+                                        }
+                                        self.emit_effect(Op::ComputedDefine {
+                                            object: result,
+                                            key,
+                                            value,
+                                        });
+                                    }
+                                    oxc_ast::ast::PropertyKind::Get => {
+                                        self.emit_effect(Op::ComputedDefineAccessor {
+                                            object: result,
+                                            key,
+                                            getter: value,
+                                            setter: absent,
+                                        });
+                                    }
+                                    oxc_ast::ast::PropertyKind::Set => {
+                                        self.emit_effect(Op::ComputedDefineAccessor {
+                                            object: result,
+                                            key,
+                                            getter: absent,
+                                            setter: value,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ObjectPropertyKind::SpreadProperty(spread) => {
+                        let source = self.value_expression(&spread.argument);
+                        let result = self.reload(object_slot);
+                        let extended = self.emit(
+                            Type::Undefined,
+                            Op::ObjectExtend {
+                                object: result,
+                                source,
+                            },
+                        );
+                        self.propagate(extended);
+                    }
+                }
+            }
+            return self.reload(object_slot);
+        }
         for property in &object.properties {
             match property {
                 ObjectPropertyKind::ObjectProperty(property) => {
                     let name = match &property.key {
-                        Key::StaticIdentifier(identifier) => identifier.name.to_string(),
-                        Key::StringLiteral(literal) => literal.value.to_string(),
-                        _ => {
-                            self.note("computed property key", property.span.start);
-                            continue;
+                        Key::StaticIdentifier(identifier) => Some(identifier.name.to_string()),
+                        // A key with a lone surrogate has no `String` spelling (D-395), so it
+                        // takes the computed path, which evaluates it as a value.
+                        Key::StringLiteral(literal) if !needs_computed_key(literal) => {
+                            Some(literal.value.to_string())
                         }
+                        // A computed or numeric key is not known here, so it is stored through
+                        // the computed path — which is also where the number-to-name rule
+                        // lives, so `{1: x}` and `o[1] = x` cannot disagree about the name.
+                        _ => None,
                     };
-                    let value = self.expression(&property.value);
-                    self.emit_effect(Op::PropertyStore {
-                        object: result,
-                        key: PropertyKey::new(&name),
-                        value,
-                    });
+                    match name {
+                        Some(name) => {
+                            // An anonymous function or class value takes the key as its name
+                            // (NamedEvaluation, D-407) — not under the `__proto__:` setter form.
+                            let value = if property.kind == oxc_ast::ast::PropertyKind::Init
+                                && !(name == "__proto__" && !property.shorthand)
+                                && is_anonymous_definition(&property.value)
+                            {
+                                self.named_value(&property.value, &name)
+                            } else {
+                                self.expression(&property.value)
+                            };
+                            // **A getter is called on read and a data property is not**, so
+                            // storing the function would be a wrong answer rather than a
+                            // missing feature — `({get x() { return 1; }}).x` was the
+                            // function, and nothing said so (D-213).
+                            match property.kind {
+                                oxc_ast::ast::PropertyKind::Init => {
+                                    // A method shorthand or an anonymous function/arrow value takes the
+                                    // property name as its `.name` — NamedEvaluation (D-298).
+                                    if let Some(arity) = anonymous_function_arity(&property.value) {
+                                        let name_value = self.emit(
+                                            Type::String,
+                                            Op::Const(Constant::String(name.clone())),
+                                        );
+                                        let length = self.emit(
+                                            Type::Number,
+                                            Op::Const(Constant::Number(f64::from(arity))),
+                                        );
+                                        self.emit_effect(Op::NameClosure {
+                                            closure: value,
+                                            name: name_value,
+                                            length,
+                                        });
+                                    }
+                                    // `__proto__: v` sets the prototype (Annex B); every other
+                                    // literal property is defined, not assigned (D-379).
+                                    if name == "__proto__"
+                                        && !property.shorthand
+                                        && !property.computed
+                                    {
+                                        self.emit_effect(Op::PropertyStore {
+                                            object: result,
+                                            key: PropertyKey::new(&name),
+                                            value,
+                                            strict: false,
+                                        });
+                                    } else {
+                                        self.emit_effect(Op::PropertyDefine {
+                                            object: result,
+                                            key: PropertyKey::new(&name),
+                                            value,
+                                        });
+                                    }
+                                }
+                                oxc_ast::ast::PropertyKind::Get => {
+                                    let absent = self.placeholder();
+                                    self.emit_effect(Op::DefineAccessor {
+                                        object: result,
+                                        key: PropertyKey::new(&name),
+                                        getter: value,
+                                        setter: absent,
+                                    });
+                                }
+                                oxc_ast::ast::PropertyKind::Set => {
+                                    let absent = self.placeholder();
+                                    self.emit_effect(Op::DefineAccessor {
+                                        object: result,
+                                        key: PropertyKey::new(&name),
+                                        getter: absent,
+                                        setter: value,
+                                    });
+                                }
+                            }
+                        }
+                        None => {
+                            let Some(key) = self.property_key_value(&property.key) else {
+                                self.note("property key", property.span.start);
+                                continue;
+                            };
+                            // **The key is evaluated before the value**, which is the order the
+                            // specification gives and is observable whenever either has an
+                            // effect.
+                            let value = self.expression(&property.value);
+                            match property.kind {
+                                oxc_ast::ast::PropertyKind::Init => {
+                                    // A computed method shorthand or an anonymous function value is
+                                    // named from the key — `NamedEvaluation` at run time (D-324).
+                                    if anonymous_function_arity(&property.value).is_some() {
+                                        self.emit_effect(Op::NameComputed {
+                                            closure: value,
+                                            key,
+                                        });
+                                    }
+                                    self.emit_effect(Op::ComputedDefine {
+                                        object: result,
+                                        key,
+                                        value,
+                                    });
+                                }
+                                // `{ get [k]() {…} }` / `{ set [k]() {…} }` — the key is a value, so
+                                // it goes through the computed accessor operation (D-270).
+                                oxc_ast::ast::PropertyKind::Get => {
+                                    let absent = self.placeholder();
+                                    self.emit_effect(Op::ComputedDefineAccessor {
+                                        object: result,
+                                        key,
+                                        getter: value,
+                                        setter: absent,
+                                    });
+                                }
+                                oxc_ast::ast::PropertyKind::Set => {
+                                    let absent = self.placeholder();
+                                    self.emit_effect(Op::ComputedDefineAccessor {
+                                        object: result,
+                                        key,
+                                        getter: absent,
+                                        setter: value,
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
                 ObjectPropertyKind::SpreadProperty(spread) => {
-                    self.note("object spread", spread.span.start);
+                    // `{ ...src }`: copy src's own enumerable properties onto the literal. A getter
+                    // on src can throw, so the copy's result is propagated.
+                    let source = self.expression(&spread.argument);
+                    let extended = self.emit(
+                        Type::Undefined,
+                        Op::ObjectExtend {
+                            object: result,
+                            source,
+                        },
+                    );
+                    self.propagate(extended);
                 }
             }
         }
@@ -1087,18 +12331,47 @@ impl Lowering {
     }
 }
 
+/// A private identifier's source spelling, `#` included — the name a field initialiser's anonymous
+/// function takes, and a private name's diagnostic text. Not a key: a private element is keyed by its
+/// class evaluation's private name (D-417).
+fn private_key(field: &oxc_ast::ast::PrivateIdentifier<'_>) -> String {
+    format!("#{}", field.name)
+}
+
+/// The binary operator a compound assignment applies, or `None` for plain `=` and the logical
+/// forms (`&&=`/`||=`/`??=`, which short-circuit and are handled separately). D-254.
+fn compound_binop(operator: oxc_ast::ast::AssignmentOperator) -> Option<BinaryOp> {
+    use oxc_ast::ast::AssignmentOperator as A;
+    Some(match operator {
+        A::Addition => BinaryOp::Add,
+        A::Subtraction => BinaryOp::Subtract,
+        A::Multiplication => BinaryOp::Multiply,
+        A::Division => BinaryOp::Divide,
+        A::Remainder => BinaryOp::Remainder,
+        A::Exponential => BinaryOp::Exponent,
+        A::ShiftLeft => BinaryOp::ShiftLeft,
+        A::ShiftRight => BinaryOp::ShiftRight,
+        A::ShiftRightZeroFill => BinaryOp::UnsignedShiftRight,
+        A::BitwiseOR => BinaryOp::BitOr,
+        A::BitwiseXOR => BinaryOp::BitXor,
+        A::BitwiseAnd => BinaryOp::BitAnd,
+        A::Assign | A::LogicalAnd | A::LogicalOr | A::LogicalNullish => return None,
+    })
+}
+
+/// Whether a statement is a bare `super(...)` call — where a derived class's field initialisers run
+/// right after it returns (D-266).
+fn is_super_call_statement(statement: &Statement<'_>) -> bool {
+    matches!(statement, Statement::ExpressionStatement(expression)
+        if matches!(&expression.expression, Expression::CallExpression(call)
+            if matches!(call.callee, Expression::Super(_))))
+}
+
 /// A statement's kind, for the unsupported list.
 fn kind_of(statement: &Statement<'_>) -> &'static str {
     match statement {
-        Statement::ForStatement(_) => "for statement",
-        Statement::ForInStatement(_) => "for-in statement",
-        Statement::ForOfStatement(_) => "for-of statement",
         Statement::FunctionDeclaration(_) => "function declaration",
         Statement::ClassDeclaration(_) => "class declaration",
-        Statement::TryStatement(_) => "try statement",
-        Statement::SwitchStatement(_) => "switch statement",
-        Statement::BreakStatement(_) => "break statement",
-        Statement::ContinueStatement(_) => "continue statement",
         Statement::ImportDeclaration(_) => "import declaration",
         _ => "statement",
     }
@@ -1110,13 +12383,277 @@ fn expression_kind(expression: &Expression<'_>) -> &'static str {
         Expression::ArrowFunctionExpression(_) => "arrow function",
         Expression::FunctionExpression(_) => "function expression",
         Expression::ArrayExpression(_) => "array literal",
-        Expression::ComputedMemberExpression(_) => "computed member access",
         Expression::UnaryExpression(_) => "unary expression",
+        Expression::UpdateExpression(_) => "update expression",
         Expression::LogicalExpression(_) => "logical expression",
         Expression::ConditionalExpression(_) => "conditional expression",
-        Expression::TemplateLiteral(_) => "template literal",
         Expression::AwaitExpression(_) => "await expression",
         Expression::NewExpression(_) => "new expression",
-        _ => "expression",
+        Expression::StringLiteral(_) => "string literal",
+        Expression::BigIntLiteral(_) => "bigint literal",
+        Expression::SequenceExpression(_) => "comma expression",
+        Expression::TaggedTemplateExpression(_) => "tagged template",
+        Expression::PrivateFieldExpression(_) => "private field",
+        Expression::Super(_) => "super",
+        Expression::YieldExpression(_) => "yield expression",
+        Expression::ChainExpression(_) => "optional chain",
+        // A name rather than "expression": the unsupported list is read to decide what to
+        // implement next, and a bucket everything unrecognised falls into says nothing.
+        _ => "an expression this compiler does not name yet",
+    }
+}
+
+/// Every name a `var` declares in `statements`, including inside nested blocks and loops.
+///
+/// **Through blocks but not through functions.** A `var` is scoped to the nearest enclosing
+/// *function*, so one inside an `if` belongs to the function around it — and one inside a nested
+/// function belongs to that function, not this one. Walking into a function body would hoist its
+/// locals into the wrong scope, which is worse than not hoisting at all.
+pub(crate) fn collect_var_names(statements: &[Statement<'_>], into: &mut Vec<String>) {
+    for statement in statements {
+        collect_var_names_of(statement, into);
+    }
+}
+
+/// The names a `for (let/const x of/in …)` head binds — the loop's own lexical environment.
+fn loop_head_names(left: &oxc_ast::ast::ForStatementLeft<'_>) -> Vec<String> {
+    let mut names = Vec::new();
+    if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) = left
+        && !declaration.kind.is_var()
+    {
+        for declarator in &declaration.declarations {
+            collect_binding_names(&declarator.id, &mut names);
+        }
+    }
+    names
+}
+
+/// One element of an array destructuring (D-393): an elision, a binding pattern, or an assignment
+/// target with its default.
+enum ArrayElement<'p, 'a> {
+    Hole,
+    Binding(&'p oxc_ast::ast::BindingPattern<'a>),
+    Assign(&'p oxc_ast::ast::AssignmentTargetMaybeDefault<'a>),
+}
+
+/// The rest element of an array destructuring (D-393).
+#[derive(Clone, Copy)]
+enum ArrayRest<'p, 'a> {
+    Binding(&'p oxc_ast::ast::BindingPattern<'a>),
+    Assign(&'p oxc_ast::ast::AssignmentTarget<'a>),
+}
+
+/// The names a `catch (…)` parameter binds — a block-scoped binding of the catch clause.
+fn catch_parameter_names(catch: &oxc_ast::ast::CatchClause<'_>) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Some(parameter) = &catch.param {
+        collect_binding_names(&parameter.pattern, &mut names);
+    }
+    names
+}
+
+/// The `let`/`const`/`class` names a statement list declares directly — its lexical declarations.
+/// Whether a function names `super` anywhere in its parameters or body (D-423) — nested functions
+/// included, which over-approximates harmlessly.
+fn function_uses_super(function: &oxc_ast::ast::Function<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+
+    struct UsesSuper(bool);
+
+    impl<'a> Visit<'a> for UsesSuper {
+        fn visit_super(&mut self, _super: &oxc_ast::ast::Super) {
+            self.0 = true;
+        }
+    }
+
+    let mut visitor = UsesSuper(false);
+    visitor.visit_function(function, oxc_syntax::scope::ScopeFlags::empty());
+    visitor.0
+}
+
+/// Whether a static field initialiser or `static {}` block names `super` (D-423).
+fn static_elements_use_super(elements: &[StaticElement<'_, '_>]) -> bool {
+    use oxc_ast_visit::Visit;
+
+    struct UsesSuper(bool);
+
+    impl<'a> Visit<'a> for UsesSuper {
+        fn visit_super(&mut self, _super: &oxc_ast::ast::Super) {
+            self.0 = true;
+        }
+    }
+
+    let mut visitor = UsesSuper(false);
+    for element in elements {
+        match element {
+            StaticElement::Field(_, Some(initialiser)) => visitor.visit_expression(initialiser),
+            StaticElement::Field(_, None) => {}
+            StaticElement::Block(block) => visitor.visit_static_block(block),
+        }
+    }
+    visitor.0
+}
+
+fn lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
+    let mut names = Vec::new();
+    for statement in statements {
+        match statement {
+            Statement::VariableDeclaration(declaration) if !declaration.kind.is_var() => {
+                for declarator in &declaration.declarations {
+                    collect_binding_names(&declarator.id, &mut names);
+                }
+            }
+            Statement::ClassDeclaration(class) => {
+                if let Some(id) = &class.id {
+                    names.push(id.name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Whether `statements` declare a `using` directly — `Some(true)` when any of them is an
+/// `await using` — which makes their scope a disposal scope (D-419). `None` keeps the scope's
+/// lowering exactly what it was.
+fn using_declarations(statements: &[Statement<'_>]) -> Option<bool> {
+    statements
+        .iter()
+        .filter_map(|statement| match statement {
+            Statement::VariableDeclaration(declaration) if declaration.kind.is_using() => {
+                Some(declaration.kind.is_await())
+            }
+            _ => None,
+        })
+        .reduce(|first, second| first || second)
+}
+
+/// A block's lexically declared names (§14.2.2): [`lexical_names`] plus its function declarations,
+/// which are block-scoped — so a block's function has its own binding, distinct from any
+/// function-level `var` of the same name (Annex B.3.3, D-418) or an outer binding it shadows.
+fn block_lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
+    let mut names = lexical_names(statements);
+    for statement in statements {
+        if let Statement::FunctionDeclaration(function) = statement
+            && let Some(id) = &function.id
+        {
+            names.push(id.name.to_string());
+        }
+    }
+    names
+}
+
+/// Whether a directive prologue contains `"use strict"`.
+fn has_use_strict(directives: &[oxc_ast::ast::Directive<'_>]) -> bool {
+    directives
+        .iter()
+        .any(|directive| directive.directive.as_str() == "use strict")
+}
+
+/// Every name a binding pattern binds — `x`, `{a, b: [c]}`, `[d = 1, ...e]`.
+pub(crate) fn collect_binding_names(
+    pattern: &oxc_ast::ast::BindingPattern<'_>,
+    into: &mut Vec<String>,
+) {
+    use oxc_ast::ast::BindingPattern;
+    match pattern {
+        BindingPattern::BindingIdentifier(identifier) => into.push(identifier.name.to_string()),
+        BindingPattern::AssignmentPattern(assignment) => {
+            collect_binding_names(&assignment.left, into);
+        }
+        BindingPattern::ObjectPattern(object) => {
+            for property in &object.properties {
+                collect_binding_names(&property.value, into);
+            }
+            if let Some(rest) = &object.rest {
+                collect_binding_names(&rest.argument, into);
+            }
+        }
+        BindingPattern::ArrayPattern(array) => {
+            for element in array.elements.iter().flatten() {
+                collect_binding_names(element, into);
+            }
+            if let Some(rest) = &array.rest {
+                collect_binding_names(&rest.argument, into);
+            }
+        }
+    }
+}
+
+/// One statement's `var` names.
+fn collect_var_names_of(statement: &Statement<'_>, into: &mut Vec<String>) {
+    use oxc_ast::ast::ForStatementInit;
+
+    match statement {
+        // Every name a `var` binds — destructured ones too, which were left unhoisted and so got
+        // a cell-less slot on first write while a closure expected the shared cell.
+        Statement::VariableDeclaration(declaration) if declaration.kind.is_var() => {
+            for declarator in &declaration.declarations {
+                collect_binding_names(&declarator.id, into);
+            }
+        }
+        Statement::BlockStatement(block) => collect_var_names(&block.body, into),
+        Statement::IfStatement(statement) => {
+            collect_var_names_of(&statement.consequent, into);
+            if let Some(alternate) = &statement.alternate {
+                collect_var_names_of(alternate, into);
+            }
+        }
+        Statement::ForStatement(statement) => {
+            if let Some(ForStatementInit::VariableDeclaration(declaration)) = &statement.init
+                && declaration.kind.is_var()
+            {
+                for declarator in &declaration.declarations {
+                    collect_binding_names(&declarator.id, into);
+                }
+            }
+            collect_var_names_of(&statement.body, into);
+        }
+        // A `var` in a `for-in`/`for-of` head is the function's too, and `undefined` until the
+        // first iteration writes it — a loop that never runs leaves it so.
+        Statement::ForInStatement(statement) => {
+            if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) =
+                &statement.left
+                && declaration.kind.is_var()
+            {
+                for declarator in &declaration.declarations {
+                    collect_binding_names(&declarator.id, into);
+                }
+            }
+            collect_var_names_of(&statement.body, into);
+        }
+        Statement::ForOfStatement(statement) => {
+            if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) =
+                &statement.left
+                && declaration.kind.is_var()
+            {
+                for declarator in &declaration.declarations {
+                    collect_binding_names(&declarator.id, into);
+                }
+            }
+            collect_var_names_of(&statement.body, into);
+        }
+        Statement::WhileStatement(statement) => collect_var_names_of(&statement.body, into),
+        Statement::DoWhileStatement(statement) => collect_var_names_of(&statement.body, into),
+        Statement::LabeledStatement(statement) => collect_var_names_of(&statement.body, into),
+        // A `var` in a `with` body is the function's (D-405).
+        Statement::WithStatement(statement) => collect_var_names_of(&statement.body, into),
+        Statement::TryStatement(statement) => {
+            collect_var_names(&statement.block.body, into);
+            if let Some(handler) = &statement.handler {
+                collect_var_names(&handler.body.body, into);
+            }
+            if let Some(finalizer) = &statement.finalizer {
+                collect_var_names(&finalizer.body, into);
+            }
+        }
+        Statement::SwitchStatement(statement) => {
+            for case in &statement.cases {
+                collect_var_names(&case.consequent, into);
+            }
+        }
+        // A function's own `var`s belong to it, so the walk stops here.
+        _ => {}
     }
 }

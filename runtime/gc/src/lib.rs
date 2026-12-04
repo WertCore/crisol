@@ -9,6 +9,8 @@
 
 mod handle;
 mod heap;
+mod shared;
 
 pub use handle::GcRef;
 pub use heap::{Collected, Heap, Rooted, Scope, Stats};
+pub use shared::SharedBytes;
