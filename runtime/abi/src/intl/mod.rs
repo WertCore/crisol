@@ -148,6 +148,7 @@ pub(super) fn hooks() -> IntlHooks {
         natives: TABLE,
         constructors: CONSTRUCTORS,
         install,
+        temporal_to_locale: datetime::temporal_to_locale,
     }
 }
 

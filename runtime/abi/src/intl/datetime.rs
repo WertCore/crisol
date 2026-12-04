@@ -57,6 +57,12 @@ pub(in crate::intl) struct DateTimeFormatRecord {
     pub fractional_second_digits: Option<u32>,
     pub date_style: Option<String>,
     pub time_style: Option<String>,
+    /// Whether any component option was given — a `Temporal` value keeps the ones relevant to it,
+    /// and takes its own defaults when there were none (D-425).
+    explicit: bool,
+    /// The hour cycle a format showing the hour uses, for a `Temporal` value that shows one where
+    /// the format itself did not.
+    shown_hour_cycle: Option<String>,
 }
 
 /// Builds `Intl.DateTimeFormat`.
@@ -287,7 +293,7 @@ fn create_date_time_format(
             }
         }
         let shows_hour = fields[HOUR].is_some() || time_style.is_some();
-        let resolved_cycle = if shows_hour {
+        let shown_cycle = {
             let region = icu::likely_region(&resolved.data_locale).unwrap_or_default();
             let default = resolved.keywords[1]
                 .clone()
@@ -303,9 +309,8 @@ fn create_date_time_format(
                 Some(false) => "h23".to_owned(),
                 None => hour_cycle.unwrap_or(default),
             })
-        } else {
-            None
         };
+        let resolved_cycle = shows_hour.then(|| shown_cycle.clone()).flatten();
         Ok(DateTimeFormatRecord {
             locale,
             calendar,
@@ -317,7 +322,196 @@ fn create_date_time_format(
             fractional_second_digits: fractional.and_then(|f| u32::try_from(f).ok()),
             date_style,
             time_style,
+            explicit: has_explicit,
+            shown_hour_cycle: shown_cycle,
         })
+    })
+}
+
+/// The format `record` applies to a `Temporal` value, and the time value it formats — or `None`
+/// when `value` is not one (D-425). The value's type picks the components that apply to it (a
+/// `PlainDate` shows no time, a `PlainTime` no date) and its own defaults when the format named
+/// none; a plain type is wall-clock time, formatted as UTC; a calendar other than the format's (or
+/// ISO, for the types with a full date) is a `RangeError`. A `ZonedDateTime` is a `TypeError`
+/// unless `zoned` (its own `toLocaleString`).
+fn temporal_format(
+    record: &DateTimeFormatRecord,
+    value: u64,
+    zoned: bool,
+) -> Option<Result<(DateTimeFormatRecord, f64), u64>> {
+    let hooks = TEMPORAL_HOOKS.get()?;
+    let formattable = match (hooks.formattable)(value)? {
+        Ok(formattable) => formattable,
+        Err(thrown) => return Some(Err(thrown)),
+    };
+    Some(temporal_record(record, formattable, zoned))
+}
+
+/// [`temporal_format`] for a value already known to be a `Temporal` one.
+fn temporal_record(
+    record: &DateTimeFormatRecord,
+    value: TemporalFormattable,
+    zoned: bool,
+) -> Result<(DateTimeFormatRecord, f64), u64> {
+    // The `temporal` module's kinds.
+    const INSTANT: u8 = 1;
+    const PLAIN_DATE: u8 = 2;
+    const PLAIN_TIME: u8 = 3;
+    const PLAIN_DATE_TIME: u8 = 4;
+    const PLAIN_YEAR_MONTH: u8 = 5;
+    const PLAIN_MONTH_DAY: u8 = 6;
+    const ZONED: u8 = 7;
+    if value.kind == ZONED && !zoned {
+        return Err(type_error(
+            "Intl.DateTimeFormat cannot format a Temporal.ZonedDateTime; use toLocaleString",
+        ));
+    }
+    // A full date in ISO formats in any calendar; a year-month or month-day only in its own.
+    let calendar = calendar_alias(value.calendar);
+    let calendar_fits = match value.kind {
+        INSTANT | PLAIN_TIME => true,
+        PLAIN_YEAR_MONTH | PLAIN_MONTH_DAY => calendar == record.calendar,
+        _ => calendar == "iso8601" || calendar == record.calendar,
+    };
+    if !calendar_fits {
+        return Err(range_error(
+            "the Temporal value's calendar differs from the format's",
+        ));
+    }
+    let all_time = [DAY_PERIOD, HOUR, MINUTE, SECOND];
+    let (relevant, defaults, dates, times): (Vec<usize>, Vec<usize>, bool, bool) = match value.kind
+    {
+        PLAIN_DATE => (
+            vec![WEEKDAY, ERA, YEAR, MONTH, DAY],
+            vec![YEAR, MONTH, DAY],
+            true,
+            false,
+        ),
+        PLAIN_YEAR_MONTH => (vec![ERA, YEAR, MONTH], vec![YEAR, MONTH], true, false),
+        PLAIN_MONTH_DAY => (vec![MONTH, DAY], vec![MONTH, DAY], true, false),
+        PLAIN_TIME => (all_time.to_vec(), vec![HOUR, MINUTE, SECOND], false, true),
+        PLAIN_DATE_TIME => (
+            vec![
+                WEEKDAY, ERA, YEAR, MONTH, DAY, DAY_PERIOD, HOUR, MINUTE, SECOND,
+            ],
+            vec![YEAR, MONTH, DAY, HOUR, MINUTE, SECOND],
+            true,
+            true,
+        ),
+        _ => (
+            (0..COMPONENTS.len()).collect(),
+            vec![YEAR, MONTH, DAY, HOUR, MINUTE, SECOND],
+            true,
+            true,
+        ),
+    };
+    let mut out = record.clone();
+    out.calendar = record.calendar.clone();
+    if record.date_style.is_some() || record.time_style.is_some() {
+        if !dates {
+            out.date_style = None;
+        }
+        if !times {
+            out.time_style = None;
+        }
+        if out.date_style.is_none() && out.time_style.is_none() {
+            return Err(type_error(
+                "the format's dateStyle/timeStyle does not apply to this Temporal value",
+            ));
+        }
+    } else if record.explicit {
+        for (index, field) in out.fields.iter_mut().enumerate() {
+            if !relevant.contains(&index) {
+                *field = None;
+            }
+        }
+        if !times {
+            out.fractional_second_digits = None;
+        }
+        if out.fields.iter().all(Option::is_none) && out.fractional_second_digits.is_none() {
+            return Err(type_error(
+                "none of the format's components apply to this Temporal value",
+            ));
+        }
+    } else {
+        out.fields = Default::default();
+        for index in defaults {
+            out.fields[index] = Some("numeric".to_owned());
+        }
+        if value.kind == ZONED {
+            out.fields[TIME_ZONE_NAME] = Some("short".to_owned());
+        }
+    }
+    let shows_hour = out.fields[HOUR].is_some() || out.time_style.is_some();
+    out.hour_cycle = if shows_hour {
+        record
+            .hour_cycle
+            .clone()
+            .or_else(|| record.shown_hour_cycle.clone())
+    } else {
+        None
+    };
+    match (value.kind, value.zone) {
+        (INSTANT, _) => {}
+        (_, Some((zone, offset))) => {
+            out.time_zone = zone;
+            out.offset_minutes = offset;
+        }
+        _ => {
+            out.time_zone = "UTC".to_owned();
+            out.offset_minutes = 0;
+            out.fields[TIME_ZONE_NAME] = None;
+            if out
+                .time_style
+                .as_deref()
+                .is_some_and(|s| s == "full" || s == "long")
+            {
+                out.time_style = Some("medium".to_owned());
+            }
+        }
+    }
+    Ok((out, value.epoch_milliseconds))
+}
+
+/// The record and time value a `format` argument formats: a `Temporal` value's own, or the
+/// format's with `ToNumber` of a date.
+fn formattable(
+    record: &Rc<DateTimeFormatRecord>,
+    value: u64,
+) -> Result<(Rc<DateTimeFormatRecord>, f64), u64> {
+    match temporal_format(record, value, false) {
+        Some(result) => result.map(|(out, time)| (Rc::new(out), time)),
+        None => time_value(value).map(|time| (Rc::clone(record), time)),
+    }
+}
+
+/// A `Temporal` value's `toLocaleString(locales, options)` (D-425): the format made from
+/// `locales` and `options` as `Date.prototype.toLocaleString` makes it, applied to the value. A
+/// `ZonedDateTime` formats in its own zone, and refuses a `timeZone` option.
+pub(super) fn temporal_to_locale(value: u64, locales: u64, options: u64) -> u64 {
+    with_rooted(&[value, locales, options], || {
+        let Some(hooks) = TEMPORAL_HOOKS.get() else {
+            return type_error("not a Temporal value");
+        };
+        let formattable = match (hooks.formattable)(value) {
+            Some(Ok(formattable)) => formattable,
+            Some(Err(thrown)) => return thrown,
+            None => return type_error("not a Temporal value"),
+        };
+        if formattable.zone.is_some() && is_object(options) {
+            match get(options, "timeZone") {
+                Ok(zone) if !is_undefined(zone) => {
+                    return type_error("a ZonedDateTime formats in its own time zone");
+                }
+                Err(thrown) => return thrown,
+                _ => {}
+            }
+        }
+        done(
+            create_date_time_format(locales, options, Which::Any, Which::All)
+                .and_then(|record| temporal_record(&record, formattable, true))
+                .map(|(record, time)| string(&join_parts(&partition(&record, time)))),
+        )
     })
 }
 
@@ -777,7 +971,10 @@ pub(super) extern "C" fn bound_format(
     let Some(record) = date_time_format_of(bound_target(closure)) else {
         return type_error("not an Intl.DateTimeFormat");
     };
-    done(time_value(value).map(|time| string(&join_parts(&partition(&record, time)))))
+    done(
+        formattable(&record, value)
+            .map(|(record, time)| string(&join_parts(&partition(&record, time)))),
+    )
 }
 
 /// `Intl.DateTimeFormat.prototype.formatToParts(date)`.
@@ -793,7 +990,10 @@ pub(super) extern "C" fn format_to_parts(
         Ok(record) => record,
         Err(thrown) => return thrown,
     };
-    done(time_value(value).map(|time| parts_array(&partition(&record, time), None)))
+    done(
+        formattable(&record, value)
+            .map(|(record, time)| parts_array(&partition(&record, time), None)),
+    )
 }
 
 /// `PartitionDateTimeRangePattern(dtf, x, y)` with each part's source.
@@ -806,10 +1006,34 @@ fn range_parts(
     if is_undefined(start) || is_undefined(end) {
         return Err(type_error("formatRange needs a start and an end"));
     }
-    let x = time_value(start)?;
-    let y = time_value(end)?;
-    let x_parts = partition(&record, x);
-    let y_parts = partition(&record, y);
+    let x_temporal = TEMPORAL_HOOKS
+        .get()
+        .and_then(|hooks| (hooks.formattable)(start))
+        .transpose()?;
+    let y_temporal = TEMPORAL_HOOKS
+        .get()
+        .and_then(|hooks| (hooks.formattable)(end))
+        .transpose()?;
+    let (x_record, x, y_record, y) = match (x_temporal, y_temporal) {
+        (None, None) => (
+            Rc::clone(&record),
+            time_value(start)?,
+            Rc::clone(&record),
+            time_value(end)?,
+        ),
+        (Some(a), Some(b)) if a.kind == b.kind => {
+            let (ra, x) = temporal_record(&record, a, false)?;
+            let (rb, y) = temporal_record(&record, b, false)?;
+            (Rc::new(ra), x, Rc::new(rb), y)
+        }
+        _ => {
+            return Err(type_error(
+                "formatRange needs two dates or two Temporal values of one type",
+            ));
+        }
+    };
+    let x_parts = partition(&x_record, x);
+    let y_parts = partition(&y_record, y);
     if join_parts(&x_parts) == join_parts(&y_parts) {
         let sources = vec!["shared"; x_parts.len()];
         return Ok((x_parts, sources));

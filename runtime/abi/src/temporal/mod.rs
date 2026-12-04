@@ -717,6 +717,104 @@ fn date_to_temporal_instant_body(this: u64, _: u64, _: &[u64]) -> JsResult<u64> 
     Ok(instant::to_js(&value))
 }
 
+/// `toLocaleString(locales, options)`: `Intl.DateTimeFormat`'s formatting when `Intl` is installed
+/// (D-426), `fallback` (the value's `toString()`) when it is not.
+fn to_locale(
+    this: u64,
+    kind: Kind,
+    arguments: &[u64],
+    fallback: impl FnOnce() -> JsResult<u64>,
+) -> JsResult<u64> {
+    receiver(this, kind)?;
+    match INTL_HOOKS.get() {
+        Some(hooks) => {
+            let result = (hooks.temporal_to_locale)(this, arg(arguments, 0), arg(arguments, 1));
+            if Value::from_bits(result).is_exception() {
+                Err(result)
+            } else {
+                Ok(result)
+            }
+        }
+        None => fallback(),
+    }
+}
+
+/// What `Intl.DateTimeFormat` formats for `value` when it is a `Temporal` date or time (D-426):
+/// `None` for anything else, including a `Duration`.
+pub(super) fn formattable(value: u64) -> Option<Result<TemporalFormattable, u64>> {
+    let (kind, data) = load(value)?;
+    if kind == Kind::Duration {
+        return None;
+    }
+    Some(formattable_of(kind, &data).or_throw())
+}
+
+/// [`formattable`] of a decoded object.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a time value is within ±8.64e15"
+)]
+fn formattable_of(kind: Kind, data: &[f64]) -> backend::TemporalResult<TemporalFormattable> {
+    let milliseconds = |nanoseconds: i128| nanoseconds.div_euclid(1_000_000) as f64;
+    let (epoch, calendar, zone) = match kind {
+        Kind::PlainDate => {
+            let value = backend::decode_date(data)?;
+            (
+                value.epoch_ns_for_utc().as_i128(),
+                value.calendar().identifier(),
+                None,
+            )
+        }
+        Kind::PlainTime => (
+            backend::decode_time(data)?.epoch_ns_for_utc().as_i128(),
+            "iso8601",
+            None,
+        ),
+        Kind::PlainDateTime => {
+            let value = backend::decode_date_time(data)?;
+            (
+                value.epoch_ns_for_utc().as_i128(),
+                value.calendar().identifier(),
+                None,
+            )
+        }
+        Kind::PlainYearMonth => {
+            let value = backend::decode_year_month(data)?;
+            (
+                value.epoch_ns_for_utc().as_i128(),
+                value.calendar().identifier(),
+                None,
+            )
+        }
+        Kind::PlainMonthDay => {
+            let value = backend::decode_month_day(data)?;
+            (
+                value.epoch_ns_for_utc().as_i128(),
+                value.calendar().identifier(),
+                None,
+            )
+        }
+        Kind::Instant => (backend::decode_instant(data)?.as_i128(), "iso8601", None),
+        Kind::ZonedDateTime => {
+            let value = backend::decode_zoned(data)?;
+            let offset = i32::try_from(value.offset_nanoseconds() / 60_000_000_000).unwrap_or(0);
+            let zone = backend::time_zone_identifier(value.time_zone())?;
+            (
+                value.epoch_nanoseconds().as_i128(),
+                value.calendar().identifier(),
+                Some((zone, offset)),
+            )
+        }
+        Kind::Duration => return Err(backend::TemporalError::range()),
+    };
+    Ok(TemporalFormattable {
+        kind: kind as u8,
+        epoch_milliseconds: milliseconds(epoch),
+        calendar,
+        zone,
+    })
+}
+
 /// The class name `Temporal.<name>` for a kind.
 const fn class_name(kind: Kind) -> &'static str {
     match kind {

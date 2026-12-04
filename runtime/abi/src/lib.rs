@@ -1636,6 +1636,18 @@ struct TemporalHooks {
     is_constructor: fn(usize) -> bool,
     /// Builds `Temporal` into the realm being built.
     install: fn(&Runtime),
+    /// What `Intl.DateTimeFormat` formats for a `Temporal` value, or `None` for anything else.
+    formattable: fn(u64) -> Option<Result<TemporalFormattable, u64>>,
+}
+
+/// A `Temporal` value as `Intl.DateTimeFormat` formats it (D-425, D-426): its kind (the `temporal`
+/// module's `Kind` number), a time value — for the plain types their wall-clock read as UTC — its
+/// calendar, and for a `ZonedDateTime` its zone and offset.
+struct TemporalFormattable {
+    kind: u8,
+    epoch_milliseconds: f64,
+    calendar: &'static str,
+    zone: Option<(String, i32)>,
 }
 
 static TEMPORAL_HOOKS: std::sync::OnceLock<TemporalHooks> = std::sync::OnceLock::new();
@@ -1651,6 +1663,7 @@ pub extern "C" fn crisol_enable_temporal() {
         natives: temporal::NATIVES,
         is_constructor: temporal::is_constructor,
         install: temporal::install,
+        formattable: temporal::formattable,
     });
 }
 
@@ -1750,6 +1763,8 @@ struct IntlHooks {
     /// Builds `Intl` into the realm being built, and the locale-sensitive methods onto its
     /// prototypes.
     install: fn(&Runtime),
+    /// A `Temporal` value's `toLocaleString(locales, options)` (D-425): `(value, locales, options)`.
+    temporal_to_locale: fn(u64, u64, u64) -> u64,
 }
 
 static INTL_HOOKS: std::sync::OnceLock<IntlHooks> = std::sync::OnceLock::new();

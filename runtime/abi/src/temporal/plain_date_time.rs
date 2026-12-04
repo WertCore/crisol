@@ -237,8 +237,10 @@ fn to_string_body(this: u64, _: u64, arguments: &[u64]) -> JsResult<u64> {
     render(this, arg(arguments, 0))
 }
 
-fn to_locale_string_body(this: u64, _: u64, _: &[u64]) -> JsResult<u64> {
-    render(this, Value::UNDEFINED.to_bits())
+fn to_locale_string_body(this: u64, _: u64, arguments: &[u64]) -> JsResult<u64> {
+    to_locale(this, Kind::PlainDateTime, arguments, || {
+        render(this, Value::UNDEFINED.to_bits())
+    })
 }
 
 fn to_json_body(this: u64, _: u64, _: &[u64]) -> JsResult<u64> {
