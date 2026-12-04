@@ -11489,6 +11489,20 @@ or a top-level function) is a `SyntaxError` when the call runs, if the function 
 every ordinary function, or an arrow with a parameter of that name. The lowering knows it is in a parameter list
 (`in_parameters`, the function index and those two facts).
 
+*Smaller pieces.* `Function.prototype[Symbol.hasInstance]` exists (`OrdinaryHasInstance`: a bound function asks its
+target, a non-object `prototype` is a `TypeError`, proxies answer their `getPrototypeOf` trap); the `instanceof`
+operator itself is unchanged here. A direct `eval` whose argument is a `+` of string literals (`eval('a' + 'b')`) is
+folded and lowered inline like a single literal — escape analysis folds it the same way — instead of falling to the
+run-time compiler, which treats every eval as indirect. A simple catch parameter no longer stops Annex B hoisting of
+a function declared in the catch block (B.3.5); a destructuring one still does.
+
+*Not done: the `caller` extension.* A sloppy function has no own `caller`/`arguments`, so it inherits the poisoned
+accessors and `sloppyFn.caller` throws. That is conformant (the own properties are an optional legacy extension), but
+the twenty test262 cases tagged `features: [caller]` that read a sloppy function's `caller` from strict code
+(`built-ins/Function/15.3.5.4_2-{12,14,75…93}gs`) used to pass on `undefined` and now fail. Supporting the extension
+needs the closure's strictness at run time, which is not recorded; it was not worth a per-closure cost.
+
 Remaining in this area: a sloppy direct eval's `var` that would hoist over a `let` (or a script's `let`) is not yet a
 `SyntaxError` — the lowering does not record which slots are lexical; an arrow body's `var` that shadows an
-eval-in-parameters `var` shares its slot.
+eval-in-parameters `var` shares its slot; a global binding an eval made is a cell behind an accessor, so deleting the
+property and re-defining it (as `verifyProperty(…, { restore: true })` does) detaches the eval's code from it.

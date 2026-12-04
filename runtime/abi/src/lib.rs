@@ -10422,11 +10422,87 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     global_binding_set,
     typed_array_abstract,
     function_prototype_call,
+    function_has_instance,
 ];
 
 /// The index within [`ANONYMOUS_NATIVES`] of `%Function.prototype%`'s own behaviour (D-431): it is
 /// itself a function, which accepts any arguments and returns `undefined`.
-const FUNCTION_PROTOTYPE_CALL: usize = ANONYMOUS_NATIVES.len() - 1;
+const FUNCTION_PROTOTYPE_CALL: usize = ANONYMOUS_NATIVES.len() - 2;
+/// The index within [`ANONYMOUS_NATIVES`] of `Function.prototype[Symbol.hasInstance]` (D-431).
+const FUNCTION_HAS_INSTANCE: usize = ANONYMOUS_NATIVES.len() - 1;
+
+/// `Function.prototype[Symbol.hasInstance](V)` — `OrdinaryHasInstance(this, V)` (§20.2.3.6): a
+/// non-callable receiver answers `false`; a bound function asks its target; a non-object `V`
+/// answers `false`; otherwise `this.prototype` (read with its getter, which may throw) must be an
+/// object, and `V`'s prototype chain is walked through each `[[GetPrototypeOf]]`.
+extern "C" fn function_has_instance(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let value = unsafe { argument(argc, argv, 0) };
+    with_rooted(&[this_value, value], || {
+        ordinary_has_instance(this_value, value)
+    })
+}
+
+/// `OrdinaryHasInstance(C, O)` (§7.3.21), bounded like every other chain walk.
+fn ordinary_has_instance(constructor: u64, value: u64) -> u64 {
+    if !is_callable(constructor) {
+        return Value::FALSE.to_bits();
+    }
+    if is_bound_function(constructor) {
+        let target = property_of(constructor, BOUND_TARGET);
+        return with_rooted(&[target], || crisol_instanceof(value, target));
+    }
+    if Value::from_bits(value).kind() != crisol_value::Kind::Object {
+        return Value::FALSE.to_bits();
+    }
+    let key = "prototype".to_owned();
+    // SAFETY: `key` is a live Rust string and `constructor` is rooted by the caller.
+    let prototype = unsafe { crisol_property_load(constructor, key.as_ptr(), key.len() as u64) };
+    if Value::from_bits(prototype).is_exception() {
+        return prototype;
+    }
+    let Some(target) = handle_of(prototype)
+        .filter(|_| Value::from_bits(prototype).kind() == crisol_value::Kind::Object)
+    else {
+        return raise(
+            "Function has non-object prototype in instanceof check",
+            "TypeError",
+        );
+    };
+    with_rooted(&[prototype], || {
+        with_holder(|holder| {
+            let mut current = value;
+            for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+                let parent = if proxy_parts(current).is_some() {
+                    let arguments = [current];
+                    let parent = object_get_prototype(0, 0, 0, 1, arguments.as_ptr());
+                    if Value::from_bits(parent).is_exception() {
+                        return parent;
+                    }
+                    hold(holder, Value::from_bits(parent));
+                    handle_of(parent)
+                } else {
+                    handle_of(current)
+                        .and_then(|link| with_runtime(|runtime| runtime.heap.prototype_of(link)))
+                };
+                let Some(link) = parent else {
+                    return Value::FALSE.to_bits();
+                };
+                if link == target {
+                    return Value::TRUE.to_bits();
+                }
+                current = link.to_value().to_bits();
+            }
+            Value::FALSE.to_bits()
+        })
+    })
+}
 
 /// What calling `Function.prototype` itself does (§20.2.3): nothing.
 extern "C" fn function_prototype_call(
@@ -25296,6 +25372,44 @@ impl Runtime {
         if let Some(functions) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) {
             for name in ["caller", "arguments"] {
                 self.install_accessor_pair(functions, name, thrower, Some(thrower));
+            }
+            // `Function.prototype[Symbol.hasInstance]`: not writable, enumerable or configurable.
+            let has_instance = self.global_object(globals, "Symbol").and_then(|symbol| {
+                let named = PropertyKey::new("hasInstance");
+                self.heap
+                    .shape_of(symbol)
+                    .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
+                    .and_then(|slot| self.heap.get(symbol, slot.index()))
+                    .and_then(|value| value.as_address())
+            });
+            if let Some(symbol) = has_instance {
+                KEY_SYMBOLS.with(|symbols| {
+                    if let Ok(mut entries) = symbols.try_borrow_mut() {
+                        entries.insert(Value::symbol(symbol).to_bits());
+                    }
+                });
+                let key = PropertyKey::symbol(symbol, "Symbol.hasInstance");
+                let function = self.native_function(base + FUNCTION_HAS_INSTANCE);
+                self.define_keyed(functions, &key, function.to_value());
+                self.define_named(function, "length", Value::number(1.0));
+                let text = self.string("[Symbol.hasInstance]");
+                self.define_named(function, "name", text);
+                let slot = self
+                    .heap
+                    .shape_of(functions)
+                    .and_then(|shape| self.shapes.borrow().lookup(shape, &key));
+                if let Some(slot) = slot {
+                    self.heap.set_attributes(
+                        functions,
+                        slot.index(),
+                        crisol_value::Attributes {
+                            writable: false,
+                            enumerable: false,
+                            configurable: false,
+                            accessor: false,
+                        },
+                    );
+                }
             }
         }
         if let Some(prototype) = SYMBOL_PROTOTYPE.with(std::cell::Cell::get) {
