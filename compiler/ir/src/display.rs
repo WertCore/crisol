@@ -212,6 +212,22 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             value,
             strict,
         } => write!(f, "set{} {object}[{key}] = {value}", strict_mark(*strict)),
+        Op::SuperLoad {
+            base,
+            key,
+            receiver,
+        } => write!(f, "super-get {base}[{key}] this={receiver}"),
+        Op::SuperStore {
+            base,
+            key,
+            value,
+            receiver,
+            strict,
+        } => write!(
+            f,
+            "super-set{} {base}[{key}] = {value} this={receiver}",
+            strict_mark(*strict)
+        ),
         Op::SetPrototype { object, prototype } => {
             write!(f, "set-prototype {object} <- {prototype}")
         }

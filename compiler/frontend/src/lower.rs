@@ -40,8 +40,11 @@ use oxc_ast::ast::{
 use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
 
+mod classes;
 mod dynamic;
 mod suspend;
+
+use classes::{ACTIVE_CLASS, DERIVED_THIS, HOME, SuperKey};
 
 pub use dynamic::{lower_script_graph, uses_dynamic_import};
 
@@ -900,7 +903,8 @@ fn is_anonymous_definition(expression: &Expression<'_>) -> bool {
 /// from the binding or property they are assigned to — its `.length`, so the inferred name can be
 /// stamped onto it (D-298). A *named* function expression keeps its own name, so it is not one.
 fn anonymous_function_arity(expression: &Expression<'_>) -> Option<u32> {
-    match expression {
+    // Through parentheses: `{ id: (function () {}) }` is still an anonymous definition (D-430).
+    match expression.without_parentheses() {
         Expression::FunctionExpression(function) if function.id.is_none() => {
             Some(arity_of(&function.params))
         }
@@ -1031,6 +1035,8 @@ enum LogicalTarget {
     /// `o.#x &&= v` — the private name is resolved from the assignment's own target at each use
     /// (D-423).
     Private(ValueId),
+    /// `super.x ||= v` (D-430).
+    Super(classes::SuperRef),
 }
 
 /// The name of a class field as the constructor needs to see it.
@@ -1126,6 +1132,12 @@ struct EvalPermits {
     in_field: bool,
 }
 
+/// A static member's key: a name, or a computed key evaluated at definition (D-270).
+enum StaticKey {
+    Named(String),
+    Computed(Held),
+}
+
 /// A value a class definition keeps live across its members (D-423): the value itself, or the
 /// generator local it was spilled to when a member may suspend in between.
 #[derive(Clone, Copy)]
@@ -1195,6 +1207,9 @@ struct Lowering {
     unsupported: Vec<Unsupported>,
     /// Names a closure must share rather than copy, from [`crate::escape`].
     shared: std::collections::HashSet<String>,
+    /// The computed key an anonymous class about to be lowered is named from (`{ [k]: class {} }`,
+    /// NamedEvaluation at run time, D-430) — taken by the class, so a nested one never sees it.
+    class_name_key: Option<ValueId>,
     /// The functions that are generators (1), async (2) or async generators (3), by id — stamped
     /// with their `[[Prototype]]` when their closure is made (D-401).
     function_kinds: HashMap<u32, u8>,
@@ -1211,6 +1226,9 @@ struct Lowering {
     strict: bool,
     /// Set just before a derived class's explicit constructor is lowered, and taken by it.
     derived_constructor_pending: bool,
+    /// The next function `lower_function` lowers is a class constructor, which `[[Call]]` refuses
+    /// (D-430).
+    class_constructor_pending: bool,
     /// What a direct `eval` here may contain (D-423): `super()` only in a derived constructor's own
     /// body, and neither `super()` nor `arguments` in a class field initialiser. Arrows inherit both;
     /// every other function resets them.
@@ -1403,11 +1421,13 @@ impl Lowering {
         let mut lowering = Self {
             functions: vec![function],
             shared: std::collections::HashSet::new(),
+            class_name_key: None,
             function_kinds: HashMap::new(),
             non_constructors: std::collections::HashSet::new(),
             method_functions: std::collections::HashSet::new(),
             strict: false,
             derived_constructor_pending: false,
+            class_constructor_pending: false,
             eval_permits: EvalPermits::default(),
             completion: None,
             completion_depth: 1,
@@ -2299,6 +2319,38 @@ impl Lowering {
         while let Expression::ParenthesizedExpression(inner) = argument {
             argument = &inner.expression;
         }
+        // `delete super.x`: the reference is made — `this`, the key, the base — and then refused
+        // with a `ReferenceError` (D-430).
+        let super_key = match argument {
+            Expression::StaticMemberExpression(member)
+                if matches!(member.object, Expression::Super(_)) =>
+            {
+                Some(SuperKey::Named(member.property.name.as_str()))
+            }
+            Expression::ComputedMemberExpression(member)
+                if matches!(member.object, Expression::Super(_)) =>
+            {
+                Some(SuperKey::Computed(&member.expression))
+            }
+            _ => None,
+        };
+        if let Some(key) = super_key {
+            self.super_reference(&key);
+            let text = self.emit(
+                Type::String,
+                Op::Const(Constant::String(
+                    "Unsupported reference to 'super'".to_owned(),
+                )),
+            );
+            let thrown = self.emit(
+                Type::Unknown,
+                Op::Unary {
+                    op: UnaryOp::ThrowUninitialized,
+                    operand: text,
+                },
+            );
+            return self.propagate(thrown);
+        }
         let (object, key) = match argument {
             Expression::StaticMemberExpression(member) => {
                 let object = self.expression(&member.object);
@@ -2464,6 +2516,27 @@ impl Lowering {
                 if !self.assignment_refused(name) {
                     self.write(slot, after);
                 }
+                answer
+            }
+            // `super.x++` / `super[k]++` (D-430).
+            Target::StaticMemberExpression(member)
+                if matches!(member.object, Expression::Super(_)) =>
+            {
+                let reference = self
+                    .super_reference_for_update(&SuperKey::Named(member.property.name.as_str()));
+                let before = self.super_get(reference);
+                let (answer, after) = step(self, before);
+                self.super_put(reference, after);
+                answer
+            }
+            Target::ComputedMemberExpression(member)
+                if matches!(member.object, Expression::Super(_)) =>
+            {
+                let reference =
+                    self.super_reference_for_update(&SuperKey::Computed(&member.expression));
+                let before = self.super_get(reference);
+                let (answer, after) = step(self, before);
+                self.super_put(reference, after);
                 answer
             }
             Target::StaticMemberExpression(member) => {
@@ -3211,6 +3284,11 @@ impl Lowering {
     ) {
         use oxc_ast::ast::AssignmentTarget as Target;
         use oxc_ast::ast::AssignmentTargetProperty as Property;
+        if let Some(key) = super_target(target) {
+            let reference = self.super_reference(&key);
+            self.super_put(reference, value);
+            return;
+        }
         match target {
             Target::AssignmentTargetIdentifier(identifier) => {
                 self.assign_name(identifier.name.as_str(), value);
@@ -4906,11 +4984,11 @@ impl Lowering {
     /// `return value` — routing through any active finally first, then finishing a generator with
     /// the value or returning it plainly (D-253).
     fn emit_return(&mut self, value: Option<ValueId>) {
-        // A derived constructor's bare `return;` answers its `this` binding (D-375).
+        // A derived constructor's bare `return;` answers its `this` binding (D-375) — decided once
+        // every `finally` has run, by `derived_return`, which is where an unbound one throws (D-430).
         let value = match value {
             None if self.scope().returns_this => {
-                let this_slot = self.slot("this");
-                Some(self.read(this_slot))
+                Some(self.emit(Type::Undefined, Op::Const(Constant::Undefined)))
             }
             other => other,
         };
@@ -4955,6 +5033,8 @@ impl Lowering {
     /// What a derived constructor's `return value` answers (D-423): `value` when it is an object,
     /// the `this` binding when it is `undefined`, and otherwise a `TypeError`.
     fn derived_return(&mut self, value: ValueId) -> ValueId {
+        // Both failures are the construction's, not the body's: no `catch` in it sees them.
+        let handlers = std::mem::take(&mut self.scope_mut().handlers);
         let out = self.temporary();
         self.write(out, value);
         let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
@@ -4977,8 +5057,7 @@ impl Lowering {
             else_args: Vec::new(),
         });
         self.switch_to(use_this);
-        let this_slot = self.slot("this");
-        let this = self.read(this_slot);
+        let this = self.this_value();
         self.write(out, this);
         self.terminate(Terminator::Jump {
             target: join,
@@ -4986,18 +5065,18 @@ impl Lowering {
         });
         self.switch_to(check);
         // `require_object`'s test, but the failure leaves the function directly.
-        let handlers = std::mem::take(&mut self.scope_mut().handlers);
         self.require_object(
             value,
             "a derived constructor may only return an object or undefined",
         );
-        self.scope_mut().handlers = handlers;
         self.terminate(Terminator::Jump {
             target: join,
             args: Vec::new(),
         });
         self.switch_to(join);
-        self.read(out)
+        let result = self.read(out);
+        self.scope_mut().handlers = handlers;
+        result
     }
 
     /// `break`/`continue` to `target`, running any finallys the jump crosses first (D-253). A jump
@@ -6064,7 +6143,9 @@ impl Lowering {
                 generator.locals.remove(&slot);
             }
             self.scope_mut().captures.push((name.to_owned(), slot));
-            if self.shared.contains(name) {
+            // A home object and an active class are always cells (D-430), whatever the escape
+            // analysis — which never sees these hidden names — said.
+            if self.shared.contains(name) || name == HOME || name == ACTIVE_CLASS {
                 // The value arriving is the *cell* the enclosing scope made, not a copy of
                 // what was in it — which is what makes a write here visible out there.
                 self.scope_mut().cells.insert(slot);
@@ -7153,6 +7234,21 @@ impl Lowering {
                     self.name_put(identifier.name.as_str(), Some(target), value);
                     return value;
                 }
+                // `super.x = v` / `super[k] = v`: the reference — `this`, the key, the home object's
+                // prototype — is made before the right side runs; the key is converted after (D-430).
+                if let Some(key) = super_target(&assignment.left) {
+                    let reference = self.super_reference(&key);
+                    let spilled = (self.scope().generator.is_some()
+                        && self.expression_may_yield(&assignment.right))
+                    .then(|| self.spill_super(reference));
+                    let value = self.value_expression(&assignment.right);
+                    let reference = match spilled {
+                        Some(slots) => self.reload_super(slots),
+                        None => reference,
+                    };
+                    self.super_put(reference, value);
+                    return value;
+                }
                 // Plain `=`. The right side is evaluated first, so a `yield` there is safe: the
                 // target is resolved afterwards, with nothing live across the suspension. An
                 // identifier target names an anonymous function or class on the right (D-407).
@@ -7181,15 +7277,15 @@ impl Lowering {
                 value
             }
             Expression::StaticMemberExpression(member) => {
-                // `super.x` reads from the parent prototype; every other object reads from itself.
-                let object = if matches!(member.object, Expression::Super(_)) {
-                    let proto_slot = self.slot(" superproto");
-                    self.read(proto_slot)
-                } else {
-                    // The object is evaluated first, so nothing is live if it suspends:
-                    // `(await p).value` (D-420).
-                    self.value_expression(&member.object)
-                };
+                // `super.x` reads the home object's prototype for the current `this` (D-430).
+                if matches!(member.object, Expression::Super(_)) {
+                    let reference =
+                        self.super_reference(&SuperKey::Named(member.property.name.as_str()));
+                    return self.super_get(reference);
+                }
+                // The object is evaluated first, so nothing is live if it suspends:
+                // `(await p).value` (D-420).
+                let object = self.value_expression(&member.object);
                 let value = self.emit(
                     Type::Unknown,
                     Op::PropertyLoad {
@@ -7218,40 +7314,30 @@ impl Lowering {
                     // which its body then initialises (crisol allocates `this` up front, so
                     // `super` initialises rather than allocates — the this-before-super TDZ is not
                     // enforced, D-243).
+                    // `super(...)`: the active class's parent *now* (`GetSuperConstructor`, D-430),
+                    // called with the receiver crisol allocated up front (D-243), which its body
+                    // initialises. Whether it is a constructor is checked once the arguments ran.
                     Expression::Super(_) => {
-                        let super_slot = self.slot(" super");
-                        let super_ctor = self.read(super_slot);
+                        let super_ctor = self.super_constructor();
                         let this_slot = self.slot("this");
                         let this_value = self.read(this_slot);
                         (super_ctor, this_value)
                     }
-                    // `super.m(...)`: the method comes from the parent prototype, but the receiver
-                    // is the current `this`, not the prototype.
+                    // `super.m(...)`: the method comes from the home object's prototype, but the
+                    // receiver is the current `this` (D-430).
                     Expression::StaticMemberExpression(member)
                         if matches!(member.object, Expression::Super(_)) =>
                     {
-                        let proto_slot = self.slot(" superproto");
-                        let proto = self.read(proto_slot);
-                        let method = self.emit(
-                            Type::Unknown,
-                            Op::PropertyLoad {
-                                object: proto,
-                                key: PropertyKey::new(member.property.name.as_str()),
-                            },
-                        );
-                        let this_slot = self.slot("this");
-                        (method, self.read(this_slot))
+                        let reference =
+                            self.super_reference(&SuperKey::Named(member.property.name.as_str()));
+                        (self.super_get(reference), reference.this)
                     }
                     Expression::ComputedMemberExpression(member)
                         if matches!(member.object, Expression::Super(_)) =>
                     {
-                        let proto_slot = self.slot(" superproto");
-                        let proto = self.read(proto_slot);
-                        let key = self.expression(&member.expression);
-                        let method =
-                            self.emit(Type::Unknown, Op::ComputedLoad { object: proto, key });
-                        let this_slot = self.slot("this");
-                        (method, self.read(this_slot))
+                        let reference =
+                            self.super_reference(&SuperKey::Computed(&member.expression));
+                        (self.super_get(reference), reference.this)
                     }
                     Expression::StaticMemberExpression(member) => {
                         let object = self.value_expression(&member.object);
@@ -7448,6 +7534,7 @@ impl Lowering {
                             Some(slot) => self.read(slot),
                             None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
                         };
+                        let callee = self.require_super_constructor(callee);
                         self.emit(
                             Type::Unknown,
                             Op::SuperCallSpread {
@@ -7482,6 +7569,7 @@ impl Lowering {
                             Some(slot) => self.read(slot),
                             None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
                         };
+                        let callee = self.require_super_constructor(callee);
                         self.emit(
                             Type::Unknown,
                             Op::SuperCall {
@@ -7506,6 +7594,8 @@ impl Lowering {
                 // **`super(...)` binds `this`** to what it evaluates to — the receiver, or the object
                 // the parent constructor returned instead (D-375).
                 if matches!(call.callee, Expression::Super(_)) {
+                    // A second `super()` is a `ReferenceError`, once the parent has run (D-430).
+                    self.bind_derived_this(value);
                     let this_slot = self.slot("this");
                     self.write(this_slot, value);
                 }
@@ -7709,22 +7799,9 @@ impl Lowering {
                 // surrounding scope already holds — a fresh one, always (D-273).
                 self.class(class, &name, None, true)
             }
-            Expression::ThisExpression(_) => {
-                let slot = self.slot("this");
-                let this = self.read(slot);
-                // In a generator body the `this` slot is the generator object; the caller's `this`
-                // is kept on it under `GEN_THIS_KEY`.
-                if self.scope().generator.is_some() {
-                    return self.emit(
-                        Type::Unknown,
-                        Op::PropertyLoad {
-                            object: this,
-                            key: PropertyKey::new(GEN_THIS_KEY),
-                        },
-                    );
-                }
-                this
-            }
+            // In a generator body the `this` slot is the generator object, and in a derived
+            // constructor `this` is unbound until `super()` (D-430) — `this_value` knows both.
+            Expression::ThisExpression(_) => self.this_value(),
             // A `yield` (or `await`) anywhere in an expression: whatever the surrounding expression
             // computed before it and still needs after is an SSA value the resume no longer
             // dominates, and `suspend::spill_across_suspensions` parks exactly those on the
@@ -7887,12 +7964,11 @@ impl Lowering {
                     .unwrap_or_else(|| self.emit(Type::Object(None), Op::CreateArray { elements }))
             }
             Expression::ComputedMemberExpression(member) => {
-                let object = if matches!(member.object, Expression::Super(_)) {
-                    let proto_slot = self.slot(" superproto");
-                    self.read(proto_slot)
-                } else {
-                    self.expression(&member.object)
-                };
+                if matches!(member.object, Expression::Super(_)) {
+                    let reference = self.super_reference(&SuperKey::Computed(&member.expression));
+                    return self.super_get(reference);
+                }
+                let object = self.expression(&member.object);
                 let (object, key) = self.computed_key_after(object, &member.expression);
                 let value = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 self.propagate(value)
@@ -8282,6 +8358,30 @@ impl Lowering {
         assignment: &oxc_ast::ast::AssignmentExpression<'_>,
         binop: BinaryOp,
     ) -> ValueId {
+        // `super.x += v`: one reference, read and then written for the same `this` (D-430).
+        if let Some(key) = super_target(&assignment.left) {
+            let reference = self.super_reference_for_update(&key);
+            let current = self.super_get(reference);
+            let spills = (self.scope().generator.is_some()
+                && self.expression_may_yield(&assignment.right))
+            .then(|| (self.spill_super(reference), self.spill(current)));
+            let rhs = self.value_expression(&assignment.right);
+            let (reference, current) = match spills {
+                Some((reference, current)) => (self.reload_super(reference), self.reload(current)),
+                None => (reference, current),
+            };
+            let combined = self.emit(
+                Type::Unknown,
+                Op::Binary {
+                    op: binop,
+                    left: current,
+                    right: rhs,
+                },
+            );
+            let combined = self.propagate(combined);
+            self.super_put(reference, combined);
+            return combined;
+        }
         match &assignment.left {
             oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
                 let name = identifier.name.as_str();
@@ -8472,6 +8572,9 @@ impl Lowering {
         // The target is resolved once — the object and any computed key are evaluated a single time,
         // before the branch — so `o[k()] ||= v` runs `k` once whether or not it assigns (D-264).
         let target = match &assignment.left {
+            left if let Some(key) = super_target(left) => {
+                LogicalTarget::Super(self.super_reference_for_update(&key))
+            }
             oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
                 let name = identifier.name.as_str();
                 if let Some(target) = self.with_reference(name) {
@@ -8539,6 +8642,7 @@ impl Lowering {
                 );
                 self.propagate(read)
             }
+            LogicalTarget::Super(reference) => self.super_get(*reference),
             LogicalTarget::Private(object) => match &assignment.left {
                 oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) => {
                     self.private_get(*object, &member.field)
@@ -8582,6 +8686,16 @@ impl Lowering {
             }
         }
         self.switch_to(assign);
+        // `super.x ??= yield v`: the reference survives the suspension (D-430).
+        let super_spill = match &target {
+            LogicalTarget::Super(reference)
+                if self.scope().generator.is_some()
+                    && self.expression_may_yield(&assignment.right) =>
+            {
+                Some(self.spill_super(*reference))
+            }
+            _ => None,
+        };
         // `o.#x ??= yield v`: a member target's receiver and key survive the suspension (D-289,
         // D-423).
         let spills = (self.scope().generator.is_some()
@@ -8617,6 +8731,12 @@ impl Lowering {
                     object: self.reload(object),
                     key: self.reload(key),
                 }
+            }
+            (_, target) => target,
+        };
+        let target = match (super_spill, target) {
+            (Some(slots), LogicalTarget::Super(_)) => {
+                LogicalTarget::Super(self.reload_super(slots))
             }
             (_, target) => target,
         };
@@ -8664,6 +8784,7 @@ impl Lowering {
                     self.private_set(*object, &member.field, rhs);
                 }
             }
+            LogicalTarget::Super(reference) => self.super_put(*reference, rhs),
         }
         self.terminate(Terminator::Jump {
             target: join,
@@ -8763,6 +8884,11 @@ impl Lowering {
         member: &oxc_ast::ast::StaticMemberExpression<'_>,
         short: BlockId,
     ) -> ValueId {
+        // `super.x?.y` — the `super` reference itself is never optional (D-430).
+        if matches!(member.object, Expression::Super(_)) {
+            let reference = self.super_reference(&SuperKey::Named(member.property.name.as_str()));
+            return self.super_get(reference);
+        }
         let object = self.chain_expr(&member.object, short);
         if member.optional {
             self.short_circuit_if_nullish(object, short);
@@ -8782,6 +8908,10 @@ impl Lowering {
         member: &oxc_ast::ast::ComputedMemberExpression<'_>,
         short: BlockId,
     ) -> ValueId {
+        if matches!(member.object, Expression::Super(_)) {
+            let reference = self.super_reference(&SuperKey::Computed(&member.expression));
+            return self.super_get(reference);
+        }
         let object = self.chain_expr(&member.object, short);
         if member.optional {
             self.short_circuit_if_nullish(object, short);
@@ -8871,6 +9001,20 @@ impl Lowering {
         // path handles, but with each member's `?.` short-circuiting the chain. Parentheses keep
         // the reference: `(a.b)?.()` passes `a` (D-432).
         let (callee, this_value) = match unparenthesized_reference(&call.callee) {
+            // `super.m?.()` — called with the current `this` (D-430).
+            Expression::StaticMemberExpression(member)
+                if matches!(member.object, Expression::Super(_)) =>
+            {
+                let reference =
+                    self.super_reference(&SuperKey::Named(member.property.name.as_str()));
+                (self.super_get(reference), reference.this)
+            }
+            Expression::ComputedMemberExpression(member)
+                if matches!(member.object, Expression::Super(_)) =>
+            {
+                let reference = self.super_reference(&SuperKey::Computed(&member.expression));
+                (self.super_get(reference), reference.this)
+            }
             Expression::StaticMemberExpression(member) => {
                 let object = self.chain_expr(&member.object, short);
                 if member.optional {
@@ -10716,6 +10860,7 @@ impl Lowering {
         constructor_fields: &[(FieldKey, Option<&Expression<'_>>)],
     ) -> (FunctionId, Vec<String>) {
         let returns_this = std::mem::take(&mut self.derived_constructor_pending);
+        let class_constructor = std::mem::take(&mut self.class_constructor_pending);
         let index = self.functions.len();
         let mut function = Function::new(name);
         // Stamped here rather than left at zero: `verify_module` checks it against the
@@ -10777,6 +10922,23 @@ impl Lowering {
             // Same ownership for `new.target`: this non-arrow function is where one reached from
             // here binds, and an arrow lowered inside it walks out to this (D-279).
             self.binds_new_target.push(index);
+        }
+        // A class constructor called rather than constructed is a `TypeError`, before anything
+        // else — its fields, its parameters (D-430).
+        if class_constructor {
+            self.require_new();
+        }
+        // A derived constructor's `this` is unbound until `super()` (D-430) — a cell only when an
+        // arrow inside may read or bind it, the only way another function reaches it.
+        let derived_this_was_shared = self.shared.contains(DERIVED_THIS);
+        if returns_this && binds_this {
+            let shared = function_has_arrow(params, body);
+            if shared {
+                self.shared.insert(DERIVED_THIS.to_owned());
+            } else {
+                self.shared.remove(DERIVED_THIS);
+            }
+            self.declare_derived_this(shared);
         }
 
         // Whether this function gets the **mapped** `arguments` object (D-399): a sloppy plain
@@ -10902,6 +11064,23 @@ impl Lowering {
                 collect_binding_names(&rest.rest.argument, &mut parameters);
             }
             let parameters: std::collections::HashSet<String> = parameters.into_iter().collect();
+            // A body `var` that is not a parameter is a binding of the body's own environment,
+            // never the outer one a parameter default captured under the same name (D-430): the
+            // capture keeps its slot for the closure that holds it, and the name is declared
+            // afresh here — `m(f = () => x) { var x; }` leaves `f` reading the outer `x`.
+            let mut body_vars = Vec::new();
+            collect_var_names(&body.statements, &mut body_vars);
+            for name in body_vars {
+                if !parameters.contains(&name)
+                    && self
+                        .scope()
+                        .captures
+                        .iter()
+                        .any(|(captured, _)| *captured == name)
+                {
+                    self.scope_mut().slots.remove(&name);
+                }
+            }
             self.hoist_annexb(&body.statements, &parameters);
             self.hoist(&body.statements);
             let mut fields_injected = !fields_after_super;
@@ -10927,9 +11106,10 @@ impl Lowering {
         }
         if !self.scope().terminated {
             if self.scope().returns_this {
-                // A derived constructor that runs off the end answers its `this` binding (D-375).
-                let this_slot = self.slot("this");
-                let this = self.read(this_slot);
+                // A derived constructor that runs off the end answers its `this` binding (D-375) —
+                // a `ReferenceError` if `super()` never bound it (D-430).
+                let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+                let this = self.derived_return(undefined);
                 self.terminate(Terminator::Return(Some(this)));
             } else {
                 // A function that runs off the end returns `undefined`.
@@ -10942,6 +11122,13 @@ impl Lowering {
             // would look up `arguments` in a function that had already finished.
             self.binds_arguments.pop();
             self.binds_new_target.pop();
+        }
+        if returns_this && binds_this {
+            if derived_this_was_shared {
+                self.shared.insert(DERIVED_THIS.to_owned());
+            } else {
+                self.shared.remove(DERIVED_THIS);
+            }
         }
         let scope = self.scopes.pop().expect("just pushed");
         let names: Vec<String> = scope
@@ -11061,42 +11248,43 @@ impl Lowering {
         reuse_slot: Option<u32>,
         is_expression: bool,
     ) -> ValueId {
+        let name_key = self.class_name_key.take();
         // A named class binds its own name for its methods to see — `class C { m() { return C; }
         // }`. The binding is made here, before any method is lowered, so a method captures it; a
         // cell when the name is shared, exactly as a named function's own name is (see `hoist`),
         // because the value it will hold — the constructor — does not exist until the bottom of
-        // this function, where it is written back (D-271). For a class *declaration* this is also
-        // the outer binding, so its statement does not bind the name again.
+        // this function, where it is written back (D-271).
         //
-        // A declaration's slot was already made by `hoist`, so a sibling could capture it — that
-        // slot is reused here rather than shadowed, so the write-back lands in the cell the
-        // sibling holds (D-273). An expression makes a fresh one, and its name is scoped to the
-        // body: what the name meant outside is remembered and restored below, so the expression
-        // does not leak or clobber an enclosing binding of the same name (D-273).
-        let shadowed = if is_expression && class.id.is_some() {
-            Some(self.scope().slots.get(name).copied())
-        } else {
-            None
-        };
+        // **It is the class scope's own binding, not the outer one** (D-430): immutable (`C = 1`
+        // inside the class is a `TypeError`), in its dead zone through the heritage and the
+        // computed keys (`class C extends C {}` is a `ReferenceError`), and independent of a
+        // declaration's outer binding, which code outside may reassign. Its name is scoped to the
+        // body: what the name meant outside is remembered and restored below, so the class does
+        // not leak or clobber an enclosing binding (D-273); a declaration then writes its outer
+        // binding — the slot `hoist` made, which a sibling may have captured.
+        let shadowed = class
+            .id
+            .as_ref()
+            .map(|_| self.scope().slots.get(name).copied());
         let name_slot = class.id.as_ref().map(|_| {
-            if let Some(slot) = reuse_slot {
-                return slot;
-            }
-            // A *fresh* slot, not `declare`'s — which reuses the slot a same-named outer binding
-            // already holds, so the inner name would alias and overwrite it (`var C = 1; class C
-            // {}`). Allocated directly and pointed at, then restored below (D-273).
-            let slot = {
-                let scope = self.scope_mut();
-                let fresh = scope.next_slot;
-                scope.next_slot += 1;
-                scope.slots.insert(name.to_owned(), fresh);
-                fresh
-            };
+            // A slot of its own under a hidden name — `declare`d, so a generator keeps it across a
+            // suspension — that the class's name then points at.
+            let hidden = format!(" classname{}", self.scope().next_slot);
+            let slot = self.declare(&hidden);
+            self.scope_mut().slots.insert(name.to_owned(), slot);
             if self.shared.contains(name) {
                 self.make_cell(slot);
             }
+            let hole = self.emit(Type::Unknown, Op::Const(Constant::Empty));
+            self.write(slot, hole);
+            let function = self.scope().function;
+            self.tdz.insert((function, slot), false);
+            self.mark_immutable(name, Immutable::Const);
             slot
         });
+        // While a member's function is lowered the name counts as initialised: no member can run
+        // before the class exists, so it needs no dead-zone check (D-430).
+        let inner = name_slot.map(|slot| (self.scope().function, slot));
         // `extends`: evaluate the parent once and expose it to the methods as the grammar-illegal
         // names ` super` (the parent constructor) and ` superproto` (its prototype), which a
         // method or the constructor captures exactly when it writes `super`.
@@ -11117,10 +11305,6 @@ impl Lowering {
                 },
             );
             let proto = self.propagate(proto);
-            let super_slot = self.declare(" super");
-            self.bind(" super", super_slot, parent);
-            let proto_slot = self.declare(" superproto");
-            self.bind(" superproto", proto_slot, proto);
             parent_prototype = Some(proto);
         }
         // The class's private names, made fresh for this evaluation — so a class expression evaluated
@@ -11145,27 +11329,184 @@ impl Lowering {
             });
         }
         let prototype = self.hold(prototype, suspends);
-        // The explicit constructor's definition, stashed rather than lowered in the loop: its field
-        // initialisers are not all collected until the loop finishes, and a base class injects them
-        // into its body (D-263).
+        // The home objects (D-430): the prototype for an instance member, and the constructor —
+        // written once it exists — for a static one, which is also what `super(...)` asks for its
+        // parent. Made only when a member can name `super` (a derived class's constructor always
+        // does, if only implicitly).
+        let uses_super = class_uses_super(class);
+        let home_slot = uses_super.then(|| {
+            let prototype = self.fetch(prototype);
+            self.home_cell(prototype)
+        });
+        let class_slot = (uses_super || parent.is_some()).then(|| {
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            self.home_cell(undefined)
+        });
+        // **The constructor is made before any member is evaluated**, as the specification makes it
+        // (D-430): `C.prototype.constructor` is the prototype's first property — which a computed
+        // `['constructor']()` method then replaces — and `length`, `name` and `prototype` lead the
+        // constructor's own. Its instance fields are known from the source alone; a computed key,
+        // evaluated in source order in the loop below, reaches it through a cell made here.
         let mut constructor_method: Option<&oxc_ast::ast::MethodDefinition<'_>> = None;
-        // Instance fields, in source order, each with its initialiser. They are run in the
-        // constructor on every instance (D-252); collected here and injected below.
         let mut fields: Vec<(FieldKey, Option<&Expression<'_>>)> = Vec::new();
-        // Static methods and fields go on the constructor, which does not exist until after this
-        // loop — so they are collected (the methods already lowered to closures) and installed once
-        // it does (D-261).
-        let mut static_methods: Vec<(String, oxc_ast::ast::MethodDefinitionKind, Held)> =
-            Vec::new();
+        // Every instance gains the brand before its first field (D-417).
+        if let Some(brand) = instance_brand {
+            fields.push((FieldKey::Brand(brand), None));
+        }
+        let mut instance_key_cells: Vec<u32> = Vec::new();
+        for element in &class.body.body {
+            match element {
+                oxc_ast::ast::ClassElement::MethodDefinition(method)
+                    if !method.r#static
+                        && !method.computed
+                        && method.key.static_name().as_deref() == Some("constructor")
+                        && !matches!(method.key, Key::NumericLiteral(_)) =>
+                {
+                    constructor_method = Some(method);
+                }
+                oxc_ast::ast::ClassElement::PropertyDefinition(property) if !property.r#static => {
+                    if let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &property.key {
+                        if let Some(binding) = self.private_binding(field.name.as_str()) {
+                            fields.push((
+                                FieldKey::Private(binding.key, private_key(field)),
+                                property.value.as_ref(),
+                            ));
+                        }
+                        continue;
+                    }
+                    let named = property
+                        .key
+                        .static_name()
+                        .filter(|_| !matches!(property.key, Key::NumericLiteral(_)))
+                        .map(|key| key.to_string());
+                    match named {
+                        Some(name) => fields.push((FieldKey::Named(name), property.value.as_ref())),
+                        None => {
+                            // A cell, since the constructor captures it before the loop writes it.
+                            let slot_name = format!(" fieldkey{}", self.scope().next_slot);
+                            let slot = self.declare(&slot_name);
+                            self.make_cell(slot);
+                            self.shared.insert(slot_name.clone());
+                            instance_key_cells.push(slot);
+                            fields.push((FieldKey::Computed(slot_name), property.value.as_ref()));
+                        }
+                    }
+                }
+                // An auto-accessor's storage is an instance field, in source order (D-430).
+                oxc_ast::ast::ClassElement::AccessorProperty(accessor) if !accessor.r#static => {
+                    if let Some(storage) = self.private_binding(&accessor_storage_name(accessor)) {
+                        fields.push((
+                            FieldKey::Private(storage.key, accessor_label(accessor)),
+                            accessor.value.as_ref(),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let has_parent = parent.is_some();
+        let home = self.enter_constructor_home(home_slot, class_slot);
+        self.set_initialised(inner, true);
+        let constructor = match constructor_method {
+            Some(method) => {
+                // The fields are injected into the constructor body — at the top for a base class,
+                // after `super()` for a derived one, which `lower_function` tells apart by whether
+                // the body calls `super` (D-263/D-266).
+                self.derived_constructor_pending = has_parent;
+                self.class_constructor_pending = true;
+                let (id, captures) = self.lower_function(
+                    &format!("{name}.constructor"),
+                    &method.value.params,
+                    method.value.body.as_deref(),
+                    None,
+                    true,
+                    &fields,
+                );
+                self.close_over(id, &captures)
+            }
+            None => {
+                // No explicit constructor: the class still needs one, because `new` has to call
+                // something. A base class's runs the field initialisers; a derived class's calls
+                // `super()` first so the parent runs before the fields (D-252).
+                let (id, captures) = if has_parent {
+                    self.implicit_derived_constructor(name, &fields)
+                } else {
+                    self.implicit_constructor(name, &fields)
+                };
+                self.close_over(id, &captures)
+            }
+        };
+        self.leave_names(home);
+        self.set_initialised(inner, false);
+        // `{ [k]: class {} }` names the class from the key, before any static member (D-430).
+        if let Some(key) = name_key {
+            self.emit_effect(Op::NameComputed {
+                closure: constructor,
+                key,
+            });
+        }
+        // The static home object and `super(...)`'s active function (D-430).
+        if let Some(slot) = class_slot {
+            self.write(slot, constructor);
+        }
+        {
+            let prototype = self.fetch(prototype);
+            self.emit_effect(Op::PropertyStore {
+                object: constructor,
+                key: PropertyKey::new("prototype"),
+                value: prototype,
+                strict: false,
+            });
+            // `C.prototype.constructor === C` (made non-enumerable with the methods below).
+            self.emit_effect(Op::PropertyStore {
+                object: prototype,
+                key: PropertyKey::new("constructor"),
+                value: constructor,
+                strict: false,
+            });
+        }
+        // A static call reaches the parent's statics through the constructor's own chain:
+        // `B.[[Prototype]] = A` — but `class extends null` keeps `Function.prototype` (D-430).
+        if let Some(parent) = parent {
+            let parent = self.fetch(parent);
+            let null = self.emit(Type::Null, Op::Const(Constant::Null));
+            let is_null = self.emit(
+                Type::Bool,
+                Op::Compare {
+                    op: CompareOp::StrictEqual,
+                    left: parent,
+                    right: null,
+                },
+            );
+            let link = self.new_block();
+            let after = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: is_null,
+                then_block: after,
+                then_args: Vec::new(),
+                else_block: link,
+                else_args: Vec::new(),
+            });
+            self.switch_to(link);
+            self.emit_effect(Op::SetPrototype {
+                object: constructor,
+                prototype: parent,
+            });
+            self.terminate(Terminator::Jump {
+                target: after,
+                args: Vec::new(),
+            });
+            self.switch_to(after);
+        }
+        let constructor = self.hold(constructor, suspends);
+        // Static methods, accessors and computed members, in source order, installed on the
+        // constructor once every member is evaluated (D-261, D-270).
+        let mut statics: Vec<(StaticKey, oxc_ast::ast::MethodDefinitionKind, Held)> = Vec::new();
         // Static fields and `static {}` blocks, in source order, for the static initialiser (D-417).
         let mut static_fields: Vec<StaticElement<'_, '_>> = Vec::new();
-        // Static *computed* members — `static [k]() {}`, `static get [k]() {}`. The key is a value
-        // evaluated at definition (above), paired with its kind and closure, and installed on the
-        // constructor once it exists (D-270), the same deferral the named statics use.
-        let mut static_computed: Vec<(Held, oxc_ast::ast::MethodDefinitionKind, Held)> = Vec::new();
-
-        // One synthetic slot per computed field key, named apart from any identifier by its space.
-        let mut computed_field_slots = 0usize;
+        // One synthetic slot per static computed field key, named apart from any identifier by its
+        // space; the instance ones are the cells made above, filled in the same order.
+        let mut instance_key_cells = instance_key_cells.into_iter();
         for element in &class.body.body {
             let method = match element {
                 oxc_ast::ast::ClassElement::MethodDefinition(method) => method,
@@ -11178,11 +11519,9 @@ impl Lowering {
                         let Some(binding) = self.private_binding(field.name.as_str()) else {
                             continue;
                         };
-                        let key = FieldKey::Private(binding.key, private_key(field));
                         if property.r#static {
+                            let key = FieldKey::Private(binding.key, private_key(field));
                             static_fields.push(StaticElement::Field(key, property.value.as_ref()));
-                        } else {
-                            fields.push((key, property.value.as_ref()));
                         }
                         continue;
                     }
@@ -11200,9 +11539,7 @@ impl Lowering {
                                 property.value.as_ref(),
                             ));
                         }
-                        Some(name) => {
-                            fields.push((FieldKey::Named(name), property.value.as_ref()));
-                        }
+                        Some(_) => {}
                         // `[k] = v` / `static [k] = v` (and a numeric key, which is a name not
                         // known until coerced). The key is evaluated here, in source order, and
                         // parked in a slot the constructor reads so it is computed once rather than
@@ -11212,15 +11549,16 @@ impl Lowering {
                                 self.note("computed class field", property.span.start);
                                 continue;
                             };
-                            let slot_name = format!(" fieldkey{computed_field_slots}");
-                            computed_field_slots += 1;
-                            let slot = self.declare(&slot_name);
-                            self.bind(&slot_name, slot, key_value);
-                            let field = (FieldKey::Computed(slot_name), property.value.as_ref());
                             if property.r#static {
-                                static_fields.push(StaticElement::Field(field.0, field.1));
-                            } else {
-                                fields.push(field);
+                                let slot_name = format!(" sfieldkey{}", self.scope().next_slot);
+                                let slot = self.declare(&slot_name);
+                                self.bind(&slot_name, slot, key_value);
+                                static_fields.push(StaticElement::Field(
+                                    FieldKey::Computed(slot_name),
+                                    property.value.as_ref(),
+                                ));
+                            } else if let Some(slot) = instance_key_cells.next() {
+                                self.write(slot, key_value);
                             }
                         }
                     }
@@ -11229,6 +11567,86 @@ impl Lowering {
                 // `static { … }` — run with the static fields, in source order (D-417).
                 oxc_ast::ast::ClassElement::StaticBlock(block) => {
                     static_fields.push(StaticElement::Block(block));
+                    continue;
+                }
+                // `accessor x = v` / `static accessor [k]` / `accessor #x` (D-430).
+                oxc_ast::ast::ClassElement::AccessorProperty(accessor) => {
+                    let Some(storage) = self.private_binding(&accessor_storage_name(accessor))
+                    else {
+                        continue;
+                    };
+                    let storage = storage.key;
+                    let label = accessor_label(accessor);
+                    if let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &accessor.key {
+                        let getter =
+                            self.auto_accessor(&format!("get #{}", field.name), &storage, false);
+                        let setter =
+                            self.auto_accessor(&format!("set #{}", field.name), &storage, true);
+                        if let Some(binding) = self.private_binding(field.name.as_str()) {
+                            for (cell, closure) in
+                                [(binding.getter, getter), (binding.setter, setter)]
+                            {
+                                if let Some(cell) = cell {
+                                    let slot = self.slot(&cell);
+                                    self.write(slot, closure);
+                                }
+                            }
+                        }
+                    } else {
+                        let named = accessor
+                            .key
+                            .static_name()
+                            .filter(|_| !matches!(accessor.key, Key::NumericLiteral(_)))
+                            .map(|key| key.to_string());
+                        let key = match named {
+                            Some(_) => None,
+                            None => {
+                                let Some(key) = self.class_key_value(&accessor.key) else {
+                                    self.note("computed accessor name", accessor.span.start);
+                                    continue;
+                                };
+                                Some(key)
+                            }
+                        };
+                        let getter = self.auto_accessor(&label, &storage, false);
+                        let setter = self.auto_accessor(&label, &storage, true);
+                        if accessor.r#static {
+                            let static_key = |me: &mut Self| match (&named, key) {
+                                (Some(name), _) => StaticKey::Named(name.clone()),
+                                (None, Some(key)) => StaticKey::Computed(me.hold(key, suspends)),
+                                (None, None) => unreachable!("a computed key was evaluated"),
+                            };
+                            let first = static_key(self);
+                            let getter = self.hold(getter, suspends);
+                            statics.push((first, oxc_ast::ast::MethodDefinitionKind::Get, getter));
+                            let second = static_key(self);
+                            let setter = self.hold(setter, suspends);
+                            statics.push((second, oxc_ast::ast::MethodDefinitionKind::Set, setter));
+                        } else {
+                            let prototype = self.fetch(prototype);
+                            match (&named, key) {
+                                (Some(name), _) => self.emit_effect(Op::DefineAccessor {
+                                    object: prototype,
+                                    key: PropertyKey::new(name),
+                                    getter,
+                                    setter,
+                                }),
+                                (None, Some(key)) => self.emit_effect(Op::ComputedDefineAccessor {
+                                    object: prototype,
+                                    key,
+                                    getter,
+                                    setter,
+                                }),
+                                (None, None) => {}
+                            }
+                        }
+                    }
+                    if accessor.r#static {
+                        static_fields.push(StaticElement::Field(
+                            FieldKey::Private(storage, label),
+                            accessor.value.as_ref(),
+                        ));
+                    }
                     continue;
                 }
                 _ => {
@@ -11256,11 +11674,13 @@ impl Lowering {
                     ),
                 };
                 self.next_js_name = Some(label);
-                let home = self.enter_static_home(method, parent.is_some());
+                let home = self.enter_member_home(method.r#static, home_slot, class_slot);
+                self.set_initialised(inner, true);
                 let (id, captures) =
                     self.lower_method(&format!("{name}.#{}", field.name), &method.value);
                 let closure = self.close_over(id, &captures);
-                self.leave_static_home(home);
+                self.leave_names(home);
+                self.set_initialised(inner, false);
                 if let Some(cell) = cell {
                     let slot = self.slot(&cell);
                     self.write(slot, closure);
@@ -11285,11 +11705,13 @@ impl Lowering {
                     self.note("computed method name", method.span.start);
                     continue;
                 };
-                let home = self.enter_static_home(method, parent.is_some());
+                let home = self.enter_member_home(method.r#static, home_slot, class_slot);
+                self.set_initialised(inner, true);
                 let (id, captures) =
                     self.lower_method(&format!("{name}.<computed>"), &method.value);
                 let closure = self.close_over(id, &captures);
-                self.leave_static_home(home);
+                self.leave_names(home);
+                self.set_initialised(inner, false);
                 // A computed *method* is named from its key at run time (D-324) — a computed accessor
                 // is named by the runtime define-accessor op instead (D-323), so this is only the
                 // plain-method case. Named here, before a `static` one is parked, so the stamp travels
@@ -11303,7 +11725,7 @@ impl Lowering {
                 if method.r#static {
                     let key = self.hold(computed_key, suspends);
                     let closure = self.hold(closure, suspends);
-                    static_computed.push((key, method.kind, closure));
+                    statics.push((StaticKey::Computed(key), method.kind, closure));
                     continue;
                 }
                 let prototype = self.fetch(prototype);
@@ -11335,21 +11757,21 @@ impl Lowering {
                 }
                 continue;
             };
-            if method_name == "constructor" && !method.r#static {
-                // Stashed, not lowered here: the fields it must run first are still being
-                // collected. Lowered once the loop finishes (D-263).
-                constructor_method = Some(method);
+            if method_name == "constructor" && !method.r#static && !method.computed {
+                // Already lowered, ahead of every member (D-430).
                 continue;
             }
-            let home = self.enter_static_home(method, parent.is_some());
+            let home = self.enter_member_home(method.r#static, home_slot, class_slot);
+            self.set_initialised(inner, true);
             let (id, captures) = self.lower_method(&format!("{name}.{method_name}"), &method.value);
             let closure = self.close_over(id, &captures);
-            self.leave_static_home(home);
+            self.leave_names(home);
+            self.set_initialised(inner, false);
             // A static method goes on the constructor, which is not built yet — collected and
             // installed below (D-261).
             if method.r#static {
                 let closure = self.hold(closure, suspends);
-                static_methods.push((method_name, method.kind, closure));
+                statics.push((StaticKey::Named(method_name), method.kind, closure));
                 continue;
             }
             let prototype = self.fetch(prototype);
@@ -11385,68 +11807,21 @@ impl Lowering {
             }
         }
 
-        // Every instance gains the brand before its first field (D-417).
-        if let Some(brand) = instance_brand {
-            fields.insert(0, (FieldKey::Brand(brand), None));
-        }
-        let has_parent = parent.is_some();
-        let constructor = match constructor_method {
-            Some(method) => {
-                // The fields are injected into the constructor body — at the top for a base class,
-                // after `super()` for a derived one, which `lower_function` tells apart by whether
-                // the body calls `super` (D-263/D-266).
-                self.derived_constructor_pending = has_parent;
-                let (id, captures) = self.lower_function(
-                    &format!("{name}.constructor"),
-                    &method.value.params,
-                    method.value.body.as_deref(),
-                    None,
-                    true,
-                    &fields,
-                );
-                self.close_over(id, &captures)
-            }
-            None => {
-                // No explicit constructor: the class still needs one, because `new` has to call
-                // something. A base class's runs the field initialisers; a derived class's calls
-                // `super()` first so the parent runs before the fields (D-252).
-                let (id, captures) = if has_parent {
-                    self.implicit_derived_constructor(name, &fields)
-                } else {
-                    self.implicit_constructor(name, &fields)
-                };
-                self.close_over(id, &captures)
-            }
-        };
+        let constructor = self.fetch(constructor);
         let prototype = self.fetch(prototype);
-        self.emit_effect(Op::PropertyStore {
-            object: constructor,
-            key: PropertyKey::new("prototype"),
-            value: prototype,
-            strict: false,
-        });
-        // `C.prototype.constructor === C` (made non-enumerable with the methods below).
-        self.emit_effect(Op::PropertyStore {
-            object: prototype,
-            key: PropertyKey::new("constructor"),
-            value: constructor,
-            strict: false,
-        });
-        // A static call reaches the parent's statics through the constructor's own chain:
-        // `B.[[Prototype]] = A`.
-        if let Some(parent) = parent {
-            let parent = self.fetch(parent);
-            self.emit_effect(Op::SetPrototype {
-                object: constructor,
-                prototype: parent,
-            });
-        }
         // Static members live on the constructor (D-261). The parent-chain link above already lets a
         // static method reach an inherited one. A static field's initialiser runs here, at class
         // definition — in the class scope, so `this` is the enclosing one rather than the
         // constructor, which is right for the `static x = 5` and `static y = Name.other` that make up
         // nearly all of them and recorded as a gap for the rest.
-        for (method_name, kind, closure) in static_methods {
+        for (key, kind, closure) in statics {
+            let method_name = match key {
+                StaticKey::Named(method_name) => method_name,
+                StaticKey::Computed(key) => {
+                    self.define_static_computed(constructor, key, kind, closure);
+                    continue;
+                }
+            };
             // `static ['prototype']() {}` — a computed key spelled as a string, which the early
             // errors let through: defining over the non-configurable `prototype` is a `TypeError`
             // (D-423).
@@ -11483,10 +11858,85 @@ impl Lowering {
                 }
             }
         }
-        // Static computed members, their keys already evaluated at definition — installed on the
-        // constructor now that it exists, an accessor through the computed accessor operation and a
-        // method through the computed store (D-270).
-        for (key, kind, closure) in static_computed {
+        // **Every method is defined before any static field runs**, and a class's members are
+        // non-enumerable (unlike an object literal's) with `C.prototype` locked — done here, after
+        // the last method and before the first static field, which stays an ordinary enumerable
+        // property (D-377).
+        self.emit_effect(Op::HideMembers {
+            object: prototype,
+            lock_prototype: false,
+        });
+        self.emit_effect(Op::HideMembers {
+            object: constructor,
+            lock_prototype: true,
+        });
+        // The inner name now has its value: written through the cell the methods captured, so a
+        // method reading the class name sees the finished constructor (D-271) — and before the
+        // static elements run, which may name it (`static y = C.#x`), as the specification
+        // initialises the binding (D-417).
+        if let Some(slot) = name_slot {
+            self.write(slot, constructor);
+        }
+        self.set_initialised(inner, true);
+        // The static brand, then the static fields and blocks in source order, run by a static
+        // initialiser called with the constructor as `this` — what a static initialiser's `this`
+        // and an arrow inside one see (D-417).
+        if static_brand.is_some() || !static_fields.is_empty() {
+            // A static element's home object is the constructor (D-430).
+            let home = match class_slot {
+                Some(slot) => self.enter_names(&[(HOME, slot)]),
+                None => Vec::new(),
+            };
+            let (id, captures) =
+                self.static_initializer(name, static_brand.as_ref(), &static_fields);
+            let initialiser = self.close_over(id, &captures);
+            self.leave_names(home);
+            let ran = self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: initialiser,
+                    this_value: constructor,
+                    args: Vec::new(),
+                },
+            );
+            self.propagate(ran);
+        }
+        self.private_scopes.pop();
+        // The inner name was scoped to the body: put the enclosing meaning back, so `var C = 1;
+        // (class C {}); C` is still `1` and the name does not escape (D-273). The slot and its cell
+        // live on, reachable only through the methods that captured them. A declaration's outer
+        // binding then gets the class.
+        if let Some(previous) = shadowed {
+            match previous {
+                Some(slot) => {
+                    self.scope_mut().slots.insert(name.to_owned(), slot);
+                }
+                None => {
+                    self.scope_mut().slots.remove(name);
+                }
+            }
+            if !is_expression {
+                let outer = match reuse_slot {
+                    Some(slot) => slot,
+                    None => self.declare(name),
+                };
+                self.write(outer, constructor);
+            }
+        }
+        constructor
+    }
+
+    /// Static computed members, their keys already evaluated at definition — installed on the
+    /// constructor now that it exists, an accessor through the computed accessor operation and a
+    /// method through the computed store (D-270).
+    fn define_static_computed(
+        &mut self,
+        constructor: ValueId,
+        key: Held,
+        kind: oxc_ast::ast::MethodDefinitionKind,
+        closure: Held,
+    ) {
+        {
             let key = self.fetch(key);
             // `static ['prototype']() {}`: the constructor's `prototype` is non-configurable from
             // the moment the class exists, so defining over it is a `TypeError` (D-423). Crisol
@@ -11547,61 +11997,13 @@ impl Lowering {
                 }
             }
         }
-        // **Every method is defined before any static field runs**, and a class's members are
-        // non-enumerable (unlike an object literal's) with `C.prototype` locked — done here, after
-        // the last method and before the first static field, which stays an ordinary enumerable
-        // property (D-377).
-        self.emit_effect(Op::HideMembers {
-            object: prototype,
-            lock_prototype: false,
-        });
-        self.emit_effect(Op::HideMembers {
-            object: constructor,
-            lock_prototype: true,
-        });
-        // The inner name now has its value: written through the cell the methods captured, so a
-        // method reading the class name sees the finished constructor (D-271) — and before the
-        // static elements run, which may name it (`static y = C.#x`), as the specification
-        // initialises the binding (D-417).
-        if let Some(slot) = name_slot {
-            self.write(slot, constructor);
+    }
+
+    /// Marks a class's inner name binding initialised or not for the code lowered next (D-430).
+    fn set_initialised(&mut self, binding: Option<(usize, u32)>, initialised: bool) {
+        if let Some(binding) = binding {
+            self.tdz.insert(binding, initialised);
         }
-        // The static brand, then the static fields and blocks in source order, run by a static
-        // initialiser called with the constructor as `this` — what a static initialiser's `this`
-        // and an arrow inside one see (D-417).
-        if static_brand.is_some() || !static_fields.is_empty() {
-            let (id, captures) = self.static_initializer(
-                name,
-                static_brand.as_ref(),
-                &static_fields,
-                parent.is_some(),
-            );
-            let initialiser = self.close_over(id, &captures);
-            let ran = self.emit(
-                Type::Unknown,
-                Op::Call {
-                    callee: initialiser,
-                    this_value: constructor,
-                    args: Vec::new(),
-                },
-            );
-            self.propagate(ran);
-        }
-        self.private_scopes.pop();
-        // An expression's inner name was scoped to the body: put the enclosing meaning back, so
-        // `var C = 1; (class C {}); C` is still `1` and the name does not escape (D-273). The slot
-        // and its cell live on, reachable only through the methods that captured them.
-        if let Some(previous) = shadowed {
-            match previous {
-                Some(slot) => {
-                    self.scope_mut().slots.insert(name.to_owned(), slot);
-                }
-                None => {
-                    self.scope_mut().slots.remove(name);
-                }
-            }
-        }
-        constructor
     }
 
     /// Keeps `value` for use later in the same class definition: as itself, or — when something in
@@ -11615,46 +12017,36 @@ impl Lowering {
     }
 
     /// The value [`Self::hold`] kept, read back where it is used.
-    /// A static method's home object is the constructor, so its `super` is the constructor's
-    /// `[[Prototype]]` — the parent itself, not the parent's `prototype` an instance method sees
-    /// (D-423). While a static method of a derived class that names `super` is lowered and closed
-    /// over, ` superproto` here means a slot holding the parent; [`Self::leave_static_home`] puts
-    /// the class's own binding back.
-    fn enter_static_home(
+    /// Points [`HOME`] at a class member's home object while it is lowered and closed over (D-430):
+    /// the prototype for an instance member, the constructor for a static one. Answers what to
+    /// restore with [`Self::leave_names`].
+    fn enter_member_home(
         &mut self,
-        method: &oxc_ast::ast::MethodDefinition<'_>,
-        derived: bool,
-    ) -> Option<Option<u32>> {
-        if !(method.r#static && derived && function_uses_super(&method.value)) {
-            return None;
+        is_static: bool,
+        home_slot: Option<u32>,
+        class_slot: Option<u32>,
+    ) -> Vec<(String, Option<u32>)> {
+        match if is_static { class_slot } else { home_slot } {
+            Some(slot) => self.enter_names(&[(HOME, slot)]),
+            None => Vec::new(),
         }
-        let parent_slot = self.slot(" super");
-        let parent = self.read(parent_slot);
-        let slot = self.declare(" superstatic");
-        if self.shared.contains(" superproto") {
-            self.make_cell(slot);
-        }
-        self.write(slot, parent);
-        Some(
-            self.scope_mut()
-                .slots
-                .insert(" superproto".to_owned(), slot),
-        )
     }
 
-    /// Undoes [`Self::enter_static_home`].
-    fn leave_static_home(&mut self, saved: Option<Option<u32>>) {
-        match saved {
-            Some(Some(previous)) => {
-                self.scope_mut()
-                    .slots
-                    .insert(" superproto".to_owned(), previous);
-            }
-            Some(None) => {
-                self.scope_mut().slots.remove(" superproto");
-            }
-            None => {}
+    /// [`Self::enter_member_home`] for the constructor, which also reaches the class itself — what
+    /// `super(...)` asks for its parent (D-430).
+    fn enter_constructor_home(
+        &mut self,
+        home_slot: Option<u32>,
+        class_slot: Option<u32>,
+    ) -> Vec<(String, Option<u32>)> {
+        let mut names = Vec::new();
+        if let Some(slot) = home_slot {
+            names.push((HOME, slot));
         }
+        if let Some(slot) = class_slot {
+            names.push((ACTIVE_CLASS, slot));
+        }
+        self.enter_names(&names)
     }
 
     fn fetch(&mut self, held: Held) -> ValueId {
@@ -11799,6 +12191,46 @@ impl Lowering {
                         oxc_ast::ast::MethodDefinitionKind::Set => binding.setter = Some(cell_name),
                         _ => binding.method = Some(cell_name),
                     }
+                }
+                // `accessor x = v` (D-430): a private storage field under a name no source spells,
+                // and — for `accessor #x` — the getter and setter cells of the private accessor.
+                oxc_ast::ast::ClassElement::AccessorProperty(accessor) => {
+                    names.insert(
+                        accessor_storage_name(accessor),
+                        PrivateBinding {
+                            key: fresh(),
+                            field: true,
+                            method: None,
+                            getter: None,
+                            setter: None,
+                        },
+                    );
+                    let oxc_ast::ast::PropertyKey::PrivateIdentifier(field) = &accessor.key else {
+                        continue;
+                    };
+                    let brand = if accessor.r#static {
+                        &mut static_brand
+                    } else {
+                        &mut instance_brand
+                    };
+                    let brand = brand.get_or_insert_with(&mut fresh).clone();
+                    let getter = format!(" #{}@{id} get", field.name);
+                    let setter = format!(" #{}@{id} set", field.name);
+                    for cell in [&getter, &setter] {
+                        self.shared.insert(cell.clone());
+                        let slot = self.declare(cell);
+                        self.make_cell(slot);
+                    }
+                    names.insert(
+                        field.name.to_string(),
+                        PrivateBinding {
+                            key: brand,
+                            field: false,
+                            method: None,
+                            getter: Some(getter),
+                            setter: Some(setter),
+                        },
+                    );
                 }
                 _ => {}
             }
@@ -12026,7 +12458,6 @@ impl Lowering {
         name: &str,
         brand: Option<&PrivateKey>,
         elements: &[StaticElement<'_, '_>],
-        derived: bool,
     ) -> (FunctionId, Vec<String>) {
         let index = self.functions.len();
         let mut function = Function::new(&format!("{name}.<static>"));
@@ -12053,15 +12484,6 @@ impl Lowering {
         });
         let this_slot = self.declare("this");
         self.functions[index].this_slot = Some(this_slot);
-        // A static element's home object is the constructor, so its `super` is the constructor's
-        // `[[Prototype]]` — the parent itself, not the parent's `prototype` the instance side sees
-        // (D-423). Bound only when an element names `super`.
-        if derived && static_elements_use_super(elements) {
-            let parent_slot = self.slot(" super");
-            let parent = self.read(parent_slot);
-            let proto_slot = self.declare(" superproto");
-            self.bind(" superproto", proto_slot, parent);
-        }
         let permits = std::mem::take(&mut self.eval_permits);
         if let Some(brand) = brand {
             let this = self.read(this_slot);
@@ -12140,6 +12562,9 @@ impl Lowering {
         // not need it while its body was empty, but a field store writes through `this`.
         let this_slot = self.declare("this");
         self.functions[index].this_slot = Some(this_slot);
+        let new_target_slot = self.declare(" newtarget");
+        self.functions[index].new_target_slot = Some(new_target_slot);
+        self.require_new();
         self.emit_field_inits(this_slot, fields);
         self.terminate(Terminator::Return(None));
         // A field initialiser can read an enclosing variable — the class name, a captured local —
@@ -12292,10 +12717,11 @@ impl Lowering {
             slot: arguments_slot,
             start: 0,
         });
+        self.require_new();
         // `super(...arguments)`: call the captured parent constructor with the `this` being built,
         // passing on this frame's `new.target` and every argument.
-        let super_slot = self.slot(" super");
-        let super_ctor = self.read(super_slot);
+        let super_ctor = self.super_constructor();
+        let super_ctor = self.require_super_constructor(super_ctor);
         let this_value = self.read(this_slot);
         let new_target = self.read(new_target_slot);
         let arguments = self.read(arguments_slot);
@@ -12550,6 +12976,55 @@ impl Lowering {
         }
     }
 
+    /// Points [`HOME`] at an object literal while one of its methods or accessors is lowered
+    /// (D-430) — not while a plain property's value is, whose arrows see the enclosing method's.
+    fn literal_home(
+        &mut self,
+        property: &oxc_ast::ast::ObjectProperty<'_>,
+        home_slot: Option<u32>,
+    ) -> Vec<(String, Option<u32>)> {
+        match home_slot {
+            Some(slot) if is_literal_method(property) => self.enter_names(&[(HOME, slot)]),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A literal's computed key, converted with `ToPropertyKey` where it is evaluated — before the
+    /// property's value, as the specification orders it (D-430). A literal key needs no conversion.
+    fn literal_key(
+        &mut self,
+        property: &oxc_ast::ast::ObjectProperty<'_>,
+        key: ValueId,
+    ) -> ValueId {
+        let literal = matches!(
+            property
+                .key
+                .as_expression()
+                .map(Expression::without_parentheses),
+            Some(Expression::StringLiteral(_) | Expression::NumericLiteral(_)) | None
+        );
+        if literal {
+            return key;
+        }
+        let converted = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ToPropertyKey,
+                operand: key,
+            },
+        );
+        self.propagate(converted)
+    }
+
+    /// When `value` is an anonymous class, has it named from the computed `key` (D-430).
+    fn name_class_from(&mut self, value: &Expression<'_>, key: ValueId) {
+        if let Expression::ClassExpression(class) = value.without_parentheses()
+            && class.id.is_none()
+        {
+            self.class_name_key = Some(key);
+        }
+    }
+
     fn object(&mut self, object: &oxc_ast::ast::ObjectExpression<'_>) -> ValueId {
         // Its methods and accessors are not constructors; their function expressions are lowered
         // through the ordinary path, which reads this (D-428).
@@ -12576,6 +13051,17 @@ impl Lowering {
         // both are better than guessing now.
         let shape = crisol_value::Shapes::new().root();
         let result = self.emit(Type::Object(None), Op::CreateObject { shape });
+        // The literal is its methods' home object, so their `super` is its prototype (D-430).
+        let home_slot = object
+            .properties
+            .iter()
+            .any(|property| {
+                matches!(property, ObjectPropertyKind::ObjectProperty(property)
+                    if is_literal_method(property)
+                        && matches!(&property.value, Expression::FunctionExpression(function)
+                            if function_uses_super(function)))
+            })
+            .then(|| self.home_cell(result));
         // A `yield` in a value, a computed key, or a spread source leaves the half-built object live
         // across the suspension, so it is kept in a generator-local slot and each property added
         // after reloading it (D-281). A computed key is spilled too, so a value that yields does not
@@ -12595,6 +13081,7 @@ impl Lowering {
                         };
                         match name {
                             Some(name) => {
+                                let home = self.literal_home(property, home_slot);
                                 let value = if property.kind == oxc_ast::ast::PropertyKind::Init
                                     && !(name == "__proto__" && !property.shorthand)
                                 {
@@ -12602,6 +13089,7 @@ impl Lowering {
                                 } else {
                                     self.value_expression(&property.value)
                                 };
+                                self.leave_names(home);
                                 let result = self.reload(object_slot);
                                 let absent = self.placeholder();
                                 match property.kind {
@@ -12609,7 +13097,11 @@ impl Lowering {
                                         // A method shorthand or an anonymous function/arrow value takes
                                         // the property name as its `.name` — NamedEvaluation (D-298).
                                         if let Some(arity) =
-                                            anonymous_function_arity(&property.value)
+                                            anonymous_function_arity(&property.value).filter(|_| {
+                                                !(name == "__proto__"
+                                                    && !property.shorthand
+                                                    && !property.method)
+                                            })
                                         {
                                             let name_value = self.emit(
                                                 Type::String,
@@ -12630,12 +13122,13 @@ impl Lowering {
                                         if name == "__proto__"
                                             && !property.shorthand
                                             && !property.computed
+                                            && !property.method
                                         {
-                                            self.emit_effect(Op::PropertyStore {
+                                            // `[[SetPrototypeOf]]` itself, not the inherited `__proto__` setter — and a
+                                            // primitive is ignored (D-430).
+                                            self.emit_effect(Op::SetPrototype {
                                                 object: result,
-                                                key: PropertyKey::new(&name),
-                                                value,
-                                                strict: false,
+                                                prototype: value,
                                             });
                                         } else {
                                             self.emit_effect(Op::PropertyDefine {
@@ -12679,8 +13172,11 @@ impl Lowering {
                                         }
                                     },
                                 };
+                                let key = self.literal_key(property, key);
                                 let key_slot = self.spill(key);
+                                let home = self.literal_home(property, home_slot);
                                 let value = self.value_expression(&property.value);
+                                self.leave_names(home);
                                 let key = self.reload(key_slot);
                                 let result = self.reload(object_slot);
                                 let absent = self.placeholder();
@@ -12755,6 +13251,7 @@ impl Lowering {
                         Some(name) => {
                             // An anonymous function or class value takes the key as its name
                             // (NamedEvaluation, D-407) — not under the `__proto__:` setter form.
+                            let home = self.literal_home(property, home_slot);
                             let value = if property.kind == oxc_ast::ast::PropertyKind::Init
                                 && !(name == "__proto__" && !property.shorthand)
                                 && is_anonymous_definition(&property.value)
@@ -12763,6 +13260,7 @@ impl Lowering {
                             } else {
                                 self.expression(&property.value)
                             };
+                            self.leave_names(home);
                             // **A getter is called on read and a data property is not**, so
                             // storing the function would be a wrong answer rather than a
                             // missing feature — `({get x() { return 1; }}).x` was the
@@ -12771,7 +13269,13 @@ impl Lowering {
                                 oxc_ast::ast::PropertyKind::Init => {
                                     // A method shorthand or an anonymous function/arrow value takes the
                                     // property name as its `.name` — NamedEvaluation (D-298).
-                                    if let Some(arity) = anonymous_function_arity(&property.value) {
+                                    if let Some(arity) = anonymous_function_arity(&property.value)
+                                        .filter(|_| {
+                                            !(name == "__proto__"
+                                                && !property.shorthand
+                                                && !property.method)
+                                        })
+                                    {
                                         let name_value = self.emit(
                                             Type::String,
                                             Op::Const(Constant::String(name.clone())),
@@ -12791,12 +13295,13 @@ impl Lowering {
                                     if name == "__proto__"
                                         && !property.shorthand
                                         && !property.computed
+                                        && !property.method
                                     {
-                                        self.emit_effect(Op::PropertyStore {
+                                        // `[[SetPrototypeOf]]` itself, not the inherited `__proto__` setter — and a
+                                        // primitive is ignored (D-430).
+                                        self.emit_effect(Op::SetPrototype {
                                             object: result,
-                                            key: PropertyKey::new(&name),
-                                            value,
-                                            strict: false,
+                                            prototype: value,
                                         });
                                     } else {
                                         self.emit_effect(Op::PropertyDefine {
@@ -12834,7 +13339,12 @@ impl Lowering {
                             // **The key is evaluated before the value**, which is the order the
                             // specification gives and is observable whenever either has an
                             // effect.
+                            // `ToPropertyKey` too, before the value runs (D-430).
+                            let key = self.literal_key(property, key);
+                            let home = self.literal_home(property, home_slot);
+                            self.name_class_from(&property.value, key);
                             let value = self.expression(&property.value);
+                            self.leave_names(home);
                             match property.kind {
                                 oxc_ast::ast::PropertyKind::Init => {
                                     // A computed method shorthand or an anonymous function value is
@@ -12920,6 +13430,33 @@ fn compound_binop(operator: oxc_ast::ast::AssignmentOperator) -> Option<BinaryOp
         A::BitwiseAnd => BinaryOp::BitAnd,
         A::Assign | A::LogicalAnd | A::LogicalOr | A::LogicalNullish => return None,
     })
+}
+
+/// Whether a function's parameters or body hold an arrow — which, in a derived constructor, may read
+/// or bind its `this` (D-430), so the binding has to be a cell.
+fn function_has_arrow(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    body: Option<&oxc_ast::ast::FunctionBody<'_>>,
+) -> bool {
+    use oxc_ast_visit::Visit;
+
+    struct HasArrow(bool);
+
+    impl<'a> Visit<'a> for HasArrow {
+        fn visit_arrow_function_expression(
+            &mut self,
+            _arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            self.0 = true;
+        }
+    }
+
+    let mut visitor = HasArrow(false);
+    visitor.visit_formal_parameters(params);
+    if let Some(body) = body {
+        visitor.visit_function_body(body);
+    }
+    visitor.0
 }
 
 /// Whether a statement is a bare `super(...)` call — where a derived class's field initialisers run
@@ -13081,45 +13618,79 @@ fn catch_parameter_names(catch: &oxc_ast::ast::CatchClause<'_>) -> Vec<String> {
     names
 }
 
-/// The `let`/`const`/`class` names a statement list declares directly — its lexical declarations.
-/// Whether a function names `super` anywhere in its parameters or body (D-423) — nested functions
-/// included, which over-approximates harmlessly.
+/// The property a `super.x` or `super[k]` assignment target names; `None` for any other target.
+fn super_target<'e, 'a>(
+    target: &'e oxc_ast::ast::AssignmentTarget<'a>,
+) -> Option<SuperKey<'e, 'a>> {
+    match target {
+        oxc_ast::ast::AssignmentTarget::StaticMemberExpression(member)
+            if matches!(member.object, Expression::Super(_)) =>
+        {
+            Some(SuperKey::Named(member.property.name.as_str()))
+        }
+        oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(member)
+            if matches!(member.object, Expression::Super(_)) =>
+        {
+            Some(SuperKey::Computed(&member.expression))
+        }
+        _ => None,
+    }
+}
+
+/// The hidden private name an auto-accessor's storage field is declared under (D-430).
+fn accessor_storage_name(accessor: &oxc_ast::ast::AccessorProperty<'_>) -> String {
+    format!(" accessor@{}", accessor.span.start)
+}
+
+/// The name an auto-accessor's getter, setter and initialiser take: the property name, `#x` for a
+/// private one, and empty for a computed one, which the runtime names (D-430).
+fn accessor_label(accessor: &oxc_ast::ast::AccessorProperty<'_>) -> String {
+    match &accessor.key {
+        oxc_ast::ast::PropertyKey::PrivateIdentifier(field) => format!("#{}", field.name),
+        key if accessor.computed || matches!(key, Key::NumericLiteral(_)) => String::new(),
+        key => key
+            .static_name()
+            .map(|name| name.to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// Whether an object literal's property is a method or an accessor — a function with a home object.
+fn is_literal_method(property: &oxc_ast::ast::ObjectProperty<'_>) -> bool {
+    (property.method || property.kind != oxc_ast::ast::PropertyKind::Init)
+        && matches!(property.value, Expression::FunctionExpression(_))
+}
+
+/// Whether a method can name `super` — directly, or through a direct `eval` (D-430).
 fn function_uses_super(function: &oxc_ast::ast::Function<'_>) -> bool {
     use oxc_ast_visit::Visit;
-
-    struct UsesSuper(bool);
-
-    impl<'a> Visit<'a> for UsesSuper {
-        fn visit_super(&mut self, _super: &oxc_ast::ast::Super) {
-            self.0 = true;
-        }
-    }
-
     let mut visitor = UsesSuper(false);
     visitor.visit_function(function, oxc_syntax::scope::ScopeFlags::empty());
     visitor.0
 }
 
-/// Whether a static field initialiser or `static {}` block names `super` (D-423).
-fn static_elements_use_super(elements: &[StaticElement<'_, '_>]) -> bool {
-    use oxc_ast_visit::Visit;
+/// Finds a `super`, or a direct `eval` that may spell one.
+struct UsesSuper(bool);
 
-    struct UsesSuper(bool);
+impl<'a> oxc_ast_visit::Visit<'a> for UsesSuper {
+    fn visit_super(&mut self, _super: &oxc_ast::ast::Super) {
+        self.0 = true;
+    }
 
-    impl<'a> Visit<'a> for UsesSuper {
-        fn visit_super(&mut self, _super: &oxc_ast::ast::Super) {
+    fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+        if matches!(&call.callee, Expression::Identifier(callee) if callee.name == "eval") {
             self.0 = true;
         }
+        oxc_ast_visit::walk::walk_call_expression(self, call);
     }
+}
 
+/// Whether a class's body can name `super` — directly, or through a direct `eval` whose source the
+/// lowering may inline (D-430). Not its heritage, which is evaluated outside the class.
+fn class_uses_super(class: &oxc_ast::ast::Class<'_>) -> bool {
+    use oxc_ast_visit::Visit;
     let mut visitor = UsesSuper(false);
-    for element in elements {
-        match element {
-            StaticElement::Field(_, Some(initialiser)) => visitor.visit_expression(initialiser),
-            StaticElement::Field(_, None) => {}
-            StaticElement::Block(block) => visitor.visit_static_block(block),
-        }
-    }
+    visitor.visit_class_body(&class.body);
     visitor.0
 }
 

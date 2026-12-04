@@ -11289,3 +11289,64 @@ object. A `for-in` head's expression sees its lexical names in their dead zone.
 `BinaryOp::TemplateObject`; a runtime registry rooted for the collector), with `raw` non-enumerable, non-writable and
 non-configurable. Only the first evaluation builds the arrays. Sites are numbered process-wide; code compiled at run
 time numbers from 2^30 (`begin_run_time_compilation`), so an `eval` site never meets one of the program's.
+
+## D-430
+
+**Derived constructors bind `this` through `super()`; `super` references go through `[[HomeObject]]`; the class's
+inner name is its own immutable binding; auto-accessors; the constructor is made before the members.**
+
+Status: Accepted
+
+*The derived `this` (supersedes D-243's simplification).* Crisol still allocates the receiver from
+`new.target.prototype` before a constructor runs and keeps it in the ordinary `this` slot, which is what `super(...)`
+hands the parent. What the program sees as `this` in a derived constructor is a second hidden binding (` dthis`) that
+holds the hole marker until `super(...)` returns: a read before then, `super.x` before then, a `return` (or running off
+the end) without it and a non-object non-`undefined` return each throw as `[[Construct]]` would — the return checks with
+the handlers cleared, after every `finally`, so no `catch` in the body sees them — and a second `super()` is a
+`ReferenceError` once the parent has run. The binding is a cell only when the constructor holds an arrow (the one way
+another function reaches it), so a plain derived constructor pays a slot and a compare. `crisol_throw_uninitialized`
+takes a whole message when its operand holds a space, which no binding name can.
+
+*`super` through the home object.* ` super`/` superproto` (fixed values captured at definition) are gone. A method
+that can name `super` (or holds a direct `eval`, which might) captures ` home` — the prototype for an instance member
+and the constructor, the constructor for a static member or static initialiser, the literal for an object literal's
+methods and accessors — always a cell, pointed at per member so computed keys still see the enclosing method's. Each
+reference asks `UnaryOp::SuperBase` (`[[GetPrototypeOf]]` of the home object) when it is made, in the specification's
+order (`this`, key expression, base, then `ToPropertyKey` inside the access), and reads or writes with
+`Op::SuperLoad`/`Op::SuperStore` (`crisol_super_load`/`_store`/`_store_strict`): `[[Get]]`/`[[Set]]` on the base with
+the current `this` as receiver, so a parent getter sees the instance and `super.x = v` lands on `this`. Every form
+lowers: reads, calls, `=`, compound and logical assignment, `++`/`--` (key converted once), destructuring and
+`for-in/of` targets, optional chains, and `delete super.x` (the reference is made, then a `ReferenceError`).
+`super(...)` asks the constructor's *current* `[[Prototype]]` (` class`, the constructor cell) before its arguments and
+checks it is a constructor after them (`UnaryOp::SuperConstructor`). `class extends null` leaves the constructor
+inheriting `Function.prototype`. A class constructor called without `new` is a `TypeError` (explicit and implicit
+constructors check `new.target` first).
+
+*Class scope.* A named class's own name is a fresh immutable binding of the class scope — in its dead zone through the
+heritage and computed keys (marked initialised while member bodies are lowered, which cannot run before the class
+exists, so they pay no check), a `TypeError` to assign, and independent of a declaration's outer binding, which is
+written separately once the class exists.
+
+*Definition order.* The constructor closure is made before any member is evaluated, as `ClassDefinitionEvaluation`
+makes it: its instance fields are collected from the source first (a computed field key reaches it through a cell the
+member loop fills in source order). So `C.prototype.constructor` is the prototype's first property (a computed
+`['constructor']()` then replaces it), and static methods, accessors and computed members are installed in source
+order. A constructor closure's own `prototype` object is made by `crisol_name_closure`, after `length` and `name`,
+rather than eagerly in `crisol_create_closure` — the `length, name, prototype` key order of every function.
+
+*Auto-accessors.* `accessor x = v` (named, computed, private, static) lowers to a hidden private storage field
+initialised among the fields, plus a synthesised getter/setter pair (`PrivateGet`/`PrivateSet` on `this`) defined on
+the prototype or the constructor; `accessor #x` fills the private accessor's cells. Decorators stay refused (D-428):
+their semantics (context objects, `addInitializer`, metadata) are not implemented.
+
+*Smaller.* Object literals: a computed key is `ToPropertyKey`ed before its value runs; `__proto__: v` is
+`[[SetPrototypeOf]]` (not the inherited setter) and names nothing; two of them are an early `SyntaxError`; an anonymous
+class under a computed key is named from it; `(function () {})` is still an anonymous definition. Object spread is
+`CopyDataProperties` (own keys in `[[OwnPropertyKeys]]` order, symbols included, enumerability from
+`[[GetOwnProperty]]`, defined not assigned). A body `var` that is not a parameter is a fresh binding even when a
+parameter default captured an outer one of the same name. A throwing `@@iterator` getter propagates its own error from
+spread.
+
+Remaining: decorators; `Function.prototype.caller`/`arguments` poison accessors (`restricted-properties`); class
+`toString` source text; object rest's excluded keys still go through `[[GetOwnProperty]]`; sloppy direct `eval`'s
+var-scope conflicts; async-arrow `this` captured before `super()`.

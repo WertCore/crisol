@@ -170,6 +170,11 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_await_using_add,
         crisol_dispose,
         crisol_dispose_async,
+        crisol_super_base,
+        crisol_super_constructor,
+        crisol_super_load,
+        crisol_super_store,
+        crisol_super_store_strict,
     ]
 }
 

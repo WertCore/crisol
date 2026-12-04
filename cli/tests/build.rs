@@ -1298,6 +1298,56 @@ fn regexp_subclass_instances_are_regexps() {
     );
 }
 
+/// A derived constructor's `this` is unbound until `super()` (D-430): reading it, returning without
+/// calling `super`, and a second `super()` are `ReferenceError`s, the last once the parent has run;
+/// an arrow sees the binding `super()` makes; calling a class without `new` is a `TypeError`.
+#[test]
+fn a_derived_constructor_binds_this_only_through_super() {
+    check(
+        "derived-this-tdz",
+        "class A { constructor() { A.runs = (A.runs || 0) + 1; } } \
+         function kind(f) { try { f(); return 'ok'; } catch (e) { return e.constructor.name; } } \
+         class Early extends A { constructor() { this.x = 1; super(); } } \
+         class Missing extends A { constructor() {} } \
+         class Twice extends A { constructor() { super(); super(); } } \
+         class Arrow extends A { constructor() { let f = () => this; let g = () => super(); \
+           let before = kind(f); g(); Arrow.seen = before + ',' + (f() === this); } } \
+         new Arrow(); \
+         return [kind(() => new Early()), kind(() => new Missing()), kind(() => new Twice()), \
+           A.runs, Arrow.seen, kind(() => A())].join();",
+        "ReferenceError,ReferenceError,ReferenceError,3,ReferenceError,true,TypeError",
+    );
+}
+
+/// `super.x` goes through the method's home object (D-430): an object literal's methods reach its
+/// prototype, read with the current `this` as receiver, and assign through `super`.
+#[test]
+fn super_property_references_use_the_home_object() {
+    check(
+        "super-home-object",
+        "var proto = { get who() { return this.name; }, m() { return 'p'; } }; \
+         var o = { __proto__: proto, name: 'o', m() { return super.m() + super.who; }, \
+           set(v) { super.x = v; return this.hasOwnProperty('x'); } }; \
+         class B { static s() { return 'S'; } } \
+         class C extends B { static s() { return super.s() + 'c'; } } \
+         return o.m() + ',' + o.set(3) + ',' + o.x + ',' + C.s();",
+        "po,true,3,Sc",
+    );
+}
+
+/// `accessor x = v` (D-430): a getter and setter on the prototype over a private storage field.
+#[test]
+fn an_auto_accessor_is_a_getter_and_setter_over_private_storage() {
+    check(
+        "auto-accessor",
+        "class C { accessor x = 1; static accessor y = 2; accessor #z = 3; \
+           z() { return this.#z++; } } \
+         var c = new C(); c.x += 5; var d = Object.getOwnPropertyDescriptor(C.prototype, 'x'); \
+         return [c.x, C.y, c.z(), c.z(), typeof d.get, typeof d.set, Object.keys(c).length].join();",
+        "6,2,3,4,function,function,0",
+    );
+}
+
 /// Keyed and weak collections initialize the `new`/`super()` receiver too, so subclass instances
 /// carry the brand every method checks and keep the subclass prototype.
 #[test]
@@ -3526,9 +3576,9 @@ fn a_construct_the_compiler_cannot_handle_is_refused_rather_than_miscompiled() {
     // This case has to be replaced whenever the construct it names becomes supported — which is
     // the point: the test is about *refusing*, so it must always name something actually refused.
     // It has named `for-of`, a regular expression literal, `class extends`, and an array hole, and
-    // been rewritten each time one landed, then a class `static` block (D-423). An `accessor`
-    // field (the decorators proposal's auto-accessor) is not lowered.
-    std::fs::write(&file, "class C { accessor x = 1; }").expect("write");
+    // been rewritten each time one landed, then a class `static` block (D-423), then an `accessor`
+    // field (D-430). A decorator is not lowered (D-428).
+    std::fs::write(&file, "function d() {} class C { @d m() {} }").expect("write");
 
     let error =
         crisol::build::build(&file, &directory.join("main"), &runtime).expect_err("should refuse");

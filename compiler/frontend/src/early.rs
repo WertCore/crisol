@@ -1051,6 +1051,31 @@ impl<'a> Visit<'a> for Checker {
         self.class(class);
     }
 
+    /// An object literal may set its prototype once: two `__proto__: v` properties (not
+    /// shorthand, computed or a method) are an early `SyntaxError` (§13.2.5.1, D-430). A
+    /// destructuring pattern, where they are allowed, is never an `ObjectExpression` here.
+    fn visit_object_expression(&mut self, object: &oxc_ast::ast::ObjectExpression<'a>) {
+        let setters = object
+            .properties
+            .iter()
+            .filter(|property| {
+                matches!(property, oxc_ast::ast::ObjectPropertyKind::ObjectProperty(property)
+                    if !property.computed
+                        && !property.shorthand
+                        && !property.method
+                        && property.kind == oxc_ast::ast::PropertyKind::Init
+                        && property.key.static_name().as_deref() == Some("__proto__"))
+            })
+            .count();
+        if setters > 1 {
+            self.error(format!(
+                "duplicate __proto__ in an object literal (byte {})",
+                object.span.start
+            ));
+        }
+        walk::walk_object_expression(self, object);
+    }
+
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
         if property.computed {
             self.visit_property_key(&property.key);

@@ -250,6 +250,10 @@ const WITH_HAS_SYMBOL: &str = "crisol_with_has";
 // A private element's `PrivateSet` and `PrivateFieldAdd` (D-417).
 const PRIVATE_SET_SYMBOL: &str = "crisol_private_set";
 const PRIVATE_ADD_SYMBOL: &str = "crisol_private_add";
+// A `super` property read and write (D-430).
+const SUPER_LOAD_SYMBOL: &str = "crisol_super_load";
+const SUPER_STORE_SYMBOL: &str = "crisol_super_store";
+const SUPER_STORE_STRICT_SYMBOL: &str = "crisol_super_store_strict";
 
 /// The runtime symbol each unary operator calls when its operand's type is not known.
 ///
@@ -283,6 +287,11 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
     (
         crisol_ir::UnaryOp::ThrowReferenceError,
         "crisol_throw_reference_error",
+    ),
+    (crisol_ir::UnaryOp::SuperBase, "crisol_super_base"),
+    (
+        crisol_ir::UnaryOp::SuperConstructor,
+        "crisol_super_constructor",
     ),
     (
         crisol_ir::UnaryOp::ThrowTypeError,
@@ -396,6 +405,12 @@ struct ObjectHelpers<T> {
     private_set: T,
     /// `crisol_private_add(object, name, value)` — `PrivateFieldAdd` (D-417)
     private_add: T,
+    /// `crisol_super_load(base, key, receiver)` — a `super` property read (D-430)
+    super_load: T,
+    /// `crisol_super_store(base, key, value, receiver)` — a sloppy `super` property write (D-430)
+    super_store: T,
+    /// `crisol_super_store_strict(base, key, value, receiver)` — a strict one
+    super_store_strict: T,
     /// `crisol_create_arguments(argc, argv, callee, mode) -> arguments object` — `mode` 0 sloppy
     /// unmapped, 1 strict (throwing `callee`), `2 + n` mapped over `n` parameters (D-399)
     create_arguments: T,
@@ -752,6 +767,9 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         computed_define: declare(COMPUTED_DEFINE_SYMBOL, &computed_store)?,
         private_set: declare(PRIVATE_SET_SYMBOL, &computed_store)?,
         private_add: declare(PRIVATE_ADD_SYMBOL, &computed_store)?,
+        super_load: declare(SUPER_LOAD_SYMBOL, &computed_store)?,
+        super_store: declare(SUPER_STORE_SYMBOL, &computed_define_accessor)?,
+        super_store_strict: declare(SUPER_STORE_STRICT_SYMBOL, &computed_define_accessor)?,
         create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
         // (arguments, index) -> value and (arguments, index, value): the computed load/store shapes.
         param_get: declare(PARAM_GET_SYMBOL, &computed_load)?,
@@ -1044,6 +1062,9 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         WITH_HAS_SYMBOL,
         PRIVATE_SET_SYMBOL,
         PRIVATE_ADD_SYMBOL,
+        SUPER_LOAD_SYMBOL,
+        SUPER_STORE_SYMBOL,
+        SUPER_STORE_STRICT_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -1480,6 +1501,15 @@ impl Backend for Cranelift {
             private_add: self
                 .module
                 .declare_func_in_func(self.objects.private_add, &mut context.func),
+            super_load: self
+                .module
+                .declare_func_in_func(self.objects.super_load, &mut context.func),
+            super_store: self
+                .module
+                .declare_func_in_func(self.objects.super_store, &mut context.func),
+            super_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.super_store_strict, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),
@@ -2596,6 +2626,42 @@ impl Lowering<'_> {
                 let call = self.builder.ins().call(helper, &[object, key, value]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::SuperLoad {
+                base,
+                key,
+                receiver,
+            } => {
+                let base = self.value(*base);
+                let key = self.value(*key);
+                let receiver = self.value(*receiver);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.super_load, &[base, key, receiver]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::SuperStore {
+                base,
+                key,
+                value,
+                receiver,
+                strict,
+            } => {
+                let base = self.value(*base);
+                let key = self.value(*key);
+                let value = self.value(*value);
+                let receiver = self.value(*receiver);
+                let helper = if *strict {
+                    self.objects.super_store_strict
+                } else {
+                    self.objects.super_store
+                };
+                let call = self
+                    .builder
+                    .ins()
+                    .call(helper, &[base, key, value, receiver]);
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::GlobalLoad { name } => {
                 let (pointer, length) = self.key_operands(name)?;
                 let call = self
@@ -3331,6 +3397,15 @@ impl Jit {
             private_add: self
                 .module
                 .declare_func_in_func(self.objects.private_add, &mut context.func),
+            super_load: self
+                .module
+                .declare_func_in_func(self.objects.super_load, &mut context.func),
+            super_store: self
+                .module
+                .declare_func_in_func(self.objects.super_store, &mut context.func),
+            super_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.super_store_strict, &mut context.func),
             create_arguments: self
                 .module
                 .declare_func_in_func(self.objects.create_arguments, &mut context.func),

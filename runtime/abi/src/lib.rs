@@ -27816,12 +27816,41 @@ pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
                 .set_prototype(closure.handle(), Some(prototype));
         }
 
-        // **A non-constructor has no `prototype`** (D-428): an arrow, a method, an accessor or an
-        // async function never gets one, which also saves the allocation for every arrow
-        // closure. A generator's is made by its kind stamp ([`crisol_function_kind`]).
-        if !constructor {
-            return closure.to_value().to_bits();
+        // A constructor's own `prototype` is made once it is named ([`crisol_name_closure`]), so it
+        // follows `length` and `name` in the own-key order, as `OrdinaryFunctionCreate`,
+        // `SetFunctionName` and `MakeConstructor` order them (D-430).
+        closure.to_value().to_bits()
+    })
+}
+
+/// Gives a freshly named constructor closure its own `prototype` object (D-430) — after `length`
+/// and `name`, as `MakeConstructor` follows `SetFunctionName`. A non-constructor (D-428), or a
+/// closure that already has one, is left alone.
+fn give_function_prototype(closure_bits: u64) {
+    let Some(handle) = handle_of(closure_bits) else {
+        return;
+    };
+    with_runtime(|runtime| {
+        let constructor = runtime
+            .heap
+            .internal(handle, CLOSURE_KIND_AT)
+            .and_then(Value::as_number)
+            != Some(1.0);
+        let has = {
+            let shapes = runtime.shapes.borrow();
+            runtime
+                .heap
+                .shape_of(handle)
+                .and_then(|current| shapes.lookup(current, &PropertyKey::new("prototype")))
+                .is_some()
+        };
+        if !constructor || has {
+            return;
         }
+        let shape = runtime.shapes.borrow().root();
+        let scope = runtime.heap.scope();
+        let closure = handle;
+        let closure_value = closure_bits;
         // **Every function gets a `prototype` object.** `new f()` links an instance to it and
         // `x instanceof f` looks for it, so a function without one makes both silently wrong —
         // `instanceof` answers `false` for an object the constructor just made. The class
@@ -27839,23 +27868,23 @@ pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
             let mut shapes = runtime.shapes.borrow_mut();
             let current = runtime
                 .heap
-                .shape_of(closure.handle())
+                .shape_of(closure)
                 .unwrap_or_else(|| shapes.root());
             let target = shapes.add(current, &key);
             match shapes.lookup(target, &key) {
                 Some(slot) => (target, slot, shapes.len(target) as usize),
-                None => return closure.to_value().to_bits(),
+                None => return,
             }
         };
-        runtime.heap.transition(closure.handle(), target, width);
+        runtime.heap.transition(closure, target, width);
         runtime
             .heap
-            .set(closure.handle(), slot.index(), prototype.to_value());
+            .set(closure, slot.index(), prototype.to_value());
         // **A function's `prototype` is not enumerable.** Left as an ordinary property it
         // turned up in `Object.keys(f)` and in `for (k in f)` — for every function a program
         // can see, which is most of the objects it has.
         runtime.heap.set_attributes(
-            closure.handle(),
+            closure,
             slot.index(),
             crisol_value::Attributes {
                 writable: true,
@@ -27865,9 +27894,12 @@ pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
             },
         );
         // The link back, which is what `new f().constructor === f` reads.
-        runtime.define_linking(prototype.handle(), "constructor", closure.to_value());
-        closure.to_value().to_bits()
-    })
+        runtime.define_linking(
+            prototype.handle(),
+            "constructor",
+            Value::from_bits(closure_value),
+        );
+    });
 }
 
 /// Stamps a freshly made closure with its `.length` and `.name` (D-298) — each a non-enumerable,
@@ -27927,6 +27959,7 @@ pub extern "C" fn crisol_name_closure(closure: u64, name: u64, length: u64) {
                 );
             }
         });
+        give_function_prototype(closure);
     });
 }
 
@@ -34306,6 +34339,10 @@ fn well_known_symbol(name: &str) -> Option<u64> {
 fn iterate_by_protocol(value: u64) -> Option<u64> {
     let key = iterator_key()?;
     let method = symbol_property_load(value, &key);
+    // A throwing `@@iterator` getter propagates its own error, not "not iterable" (D-430).
+    if Value::from_bits(method).is_exception() {
+        return Some(method);
+    }
     if !is_callable(method) {
         return None;
     }
@@ -38719,6 +38756,89 @@ pub extern "C" fn crisol_class_heritage(superclass: u64) -> u64 {
     )
 }
 
+/// `GetSuperBase` (D-430): the `[[Prototype]]` of a method's `[[HomeObject]]`, read when the `super`
+/// reference is made. A home object is always ordinary (a prototype, a constructor or a literal), so
+/// this never runs a trap; anything else answers `undefined`, which the access then refuses.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_super_base(home: u64) -> u64 {
+    if Value::from_bits(home).kind() != crisol_value::Kind::Object {
+        return Value::UNDEFINED.to_bits();
+    }
+    get_prototype_checked(home).unwrap_or_else(|thrown| thrown)
+}
+
+/// The `IsConstructor` test `super(...)` makes, once its arguments are evaluated, of what
+/// `GetSuperConstructor` found — the active class's `[[Prototype]]`, which `Object.setPrototypeOf`
+/// may have replaced since the class was defined (D-430).
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_super_constructor(parent: u64) -> u64 {
+    if is_constructor(parent) {
+        return parent;
+    }
+    raise("Super constructor is not a constructor", "TypeError")
+}
+
+/// The base and key of a `super` property reference, made usable (D-430): `ToObject` of the base —
+/// `null` (a home object whose prototype is `null`) is a `TypeError` — then `ToPropertyKey`.
+fn super_reference(base: u64, key: u64) -> Result<Option<PropertyKey>, u64> {
+    if Value::from_bits(base).kind() != crisol_value::Kind::Object {
+        return Err(raise(
+            "Cannot access a super property: the home object has no prototype",
+            "TypeError",
+        ));
+    }
+    with_rooted(&[base], || to_property_key(key))
+}
+
+/// `super[key]` (D-430): `base.[[Get]](key, receiver)`, so an accessor on the parent prototype runs
+/// with the current `this`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_super_load(base: u64, key: u64, receiver: u64) -> u64 {
+    with_rooted(&[base, key, receiver], || {
+        match super_reference(base, key) {
+            Ok(Some(property)) => get_with_receiver(base, &property, receiver),
+            Ok(None) => Value::UNDEFINED.to_bits(),
+            Err(thrown) => thrown,
+        }
+    })
+}
+
+/// `super[key] = value` in sloppy code (D-430): `base.[[Set]](key, value, receiver)`, a refusal
+/// ignored. Answers `undefined` or the exception signal.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_super_store(base: u64, key: u64, value: u64, receiver: u64) -> u64 {
+    super_store(base, key, value, receiver, false)
+}
+
+/// `super[key] = value` in strict code (D-430): as [`crisol_super_store`], a refusal a `TypeError`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_super_store_strict(base: u64, key: u64, value: u64, receiver: u64) -> u64 {
+    super_store(base, key, value, receiver, true)
+}
+
+fn super_store(base: u64, key: u64, value: u64, receiver: u64, strict: bool) -> u64 {
+    with_rooted(&[base, key, value, receiver], || {
+        let property = match super_reference(base, key) {
+            Ok(Some(property)) => property,
+            Ok(None) => return Value::UNDEFINED.to_bits(),
+            Err(thrown) => return thrown,
+        };
+        match set_with_receiver(base, &property, value, receiver) {
+            Ok(false) if strict => raise(
+                "Cannot assign to a super property that refuses the write",
+                "TypeError",
+            ),
+            Ok(_) => Value::UNDEFINED.to_bits(),
+            Err(thrown) => thrown,
+        }
+    })
+}
+
 /// A named property of `object`, read as a value.
 fn property_of(object: u64, name: &str) -> u64 {
     let key = name.to_owned();
@@ -40126,10 +40246,15 @@ pub extern "C" fn crisol_throw_const_assign(name: u64) -> u64 {
 }
 
 /// A `let`, `const` or `class` binding used in its temporal dead zone (D-409): a `ReferenceError`.
+/// The operand is the binding's name — or, holding a space no name can, the whole message: a
+/// derived constructor's unbound `this` or second `super()` (D-430).
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_throw_uninitialized(name: u64) -> u64 {
     let text = text_of(name).unwrap_or_default();
+    if text.contains(' ') {
+        return raise(&text, "ReferenceError");
+    }
     raise(
         &format!("Cannot access '{text}' before initialization"),
         "ReferenceError",

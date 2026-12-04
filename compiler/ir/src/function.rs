@@ -381,6 +381,14 @@ pub enum UnaryOp {
     /// The object the realm's template registry holds for the tagged template site the operand
     /// numbers, or `undefined` before the site's first evaluation (D-432). A lookup; never fails.
     TemplateCached,
+    /// `GetSuperBase` (D-430): the operand is a method's `[[HomeObject]]`; the result is its
+    /// `[[Prototype]]` — read when the `super` reference is made, so a prototype changed since the
+    /// method was defined is the one used. Never fails.
+    SuperBase,
+    /// `super(...)`'s `IsConstructor` test (D-430): the operand — what [`UnaryOp::SuperBase`] found
+    /// as the active class's `[[Prototype]]` — unchanged when it is a constructor, otherwise a
+    /// `TypeError`.
+    SuperConstructor,
 }
 
 impl UnaryOp {
@@ -412,6 +420,8 @@ impl UnaryOp {
             Self::ToKey => "to-key",
             Self::ThrowReferenceError => "throw-reference-error",
             Self::TemplateCached => "template-cached",
+            Self::SuperBase => "super-base",
+            Self::SuperConstructor => "super-constructor",
         }
     }
 }
@@ -687,6 +697,31 @@ pub enum Op {
         /// What to store.
         value: ValueId,
         /// Whether the store is strict code — see [`Op::PropertyStore`]'s `strict`.
+        strict: bool,
+    },
+    /// A `super` property read (D-430): `base.[[Get]](ToPropertyKey(key), receiver)`, `base` being
+    /// what [`UnaryOp::SuperBase`] answered and `receiver` the current `this` — so a getter on the
+    /// parent prototype sees the instance. A `null` base is a `TypeError`.
+    SuperLoad {
+        /// The home object's prototype.
+        base: ValueId,
+        /// The key, as a value (a string constant for `super.x`).
+        key: ValueId,
+        /// The `this` the property is read for.
+        receiver: ValueId,
+    },
+    /// A `super` property write (D-430): `base.[[Set]](ToPropertyKey(key), value, receiver)`. A
+    /// refused write is a `TypeError` in strict code and ignored in sloppy code.
+    SuperStore {
+        /// The home object's prototype.
+        base: ValueId,
+        /// The key, as a value.
+        key: ValueId,
+        /// What to write.
+        value: ValueId,
+        /// The `this` the property is written for.
+        receiver: ValueId,
+        /// Whether the write is strict code.
         strict: bool,
     },
     /// Writes a property.
@@ -966,7 +1001,8 @@ impl Op {
                         | UnaryOp::Decrement
                         | UnaryOp::ClassHeritage
                         | UnaryOp::ToKey
-                        | UnaryOp::ThrowReferenceError,
+                        | UnaryOp::ThrowReferenceError
+                        | UnaryOp::SuperConstructor,
                     ..
                 }
                 // Adding an element can grow the object; a refusal allocates its `TypeError`.
@@ -994,6 +1030,8 @@ impl Op {
                 | Self::ComputedDefineAccessor { .. }
                 | Self::ComputedLoad { .. }
                 | Self::ComputedStore { .. }
+                | Self::SuperLoad { .. }
+                | Self::SuperStore { .. }
                 | Self::Delete { .. }
                 | Self::GlobalStore { .. }
                 | Self::BindGlobal { .. }
@@ -1116,6 +1154,18 @@ impl Op {
             Self::ComputedStore {
                 object, key, value, ..
             } => vec![*object, *key, *value],
+            Self::SuperLoad {
+                base,
+                key,
+                receiver,
+            } => vec![*base, *key, *receiver],
+            Self::SuperStore {
+                base,
+                key,
+                value,
+                receiver,
+                ..
+            } => vec![*base, *key, *value, *receiver],
             Self::CreateArray { elements } => elements.clone(),
             Self::Construct { callee, args } => {
                 let mut all = vec![*callee];
