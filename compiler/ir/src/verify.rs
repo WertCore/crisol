@@ -402,7 +402,10 @@ fn dominators(function: &Function) -> Vec<HashSet<u32>> {
     while changed {
         changed = false;
         for raw in 0..count {
-            if raw == entry {
+            // A block nothing jumps to is unreachable, and keeps the full set it started with:
+            // giving it only itself would make a reachable join it jumps into lose every
+            // dominator its real predecessors share — a `catch` whose `try` cannot throw.
+            if raw == entry || predecessors[raw].is_empty() {
                 continue;
             }
             let mut next: Option<HashSet<u32>> = None;

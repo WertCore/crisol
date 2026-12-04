@@ -41,6 +41,7 @@ use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
 
 mod dynamic;
+mod suspend;
 
 pub use dynamic::{lower_script_graph, uses_dynamic_import};
 
@@ -210,6 +211,13 @@ fn parse_eval_with_new_target<'a>(
         });
     }
     Ok(parsed)
+}
+
+/// Marks this process as compiling code at **run time** — the program's own tagged template
+/// sites were numbered by the compiler from zero, so run-time units number theirs from `2^30` on,
+/// and the realm's template registry never confuses the two (D-432). Idempotent.
+pub fn begin_run_time_compilation() {
+    TEMPLATE_SITES.fetch_max(1 << 30, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Lowers source text handed to an **indirect `eval`** at run time (D-381).
@@ -1293,6 +1301,9 @@ struct Lowering {
     /// be dropped at the end when no dead-zone check ever reads it (D-409) — the common case, which
     /// then costs nothing.
     hole_stores: HashMap<(usize, u32), (usize, BlockId, usize, usize)>,
+    /// Every generator (and async) body function, with its `this` slot — rewritten at the end so
+    /// the values live across a suspension survive it (D-432).
+    generator_bodies: Vec<(usize, u32)>,
     /// Bindings some dead-zone check reads, whose hole store must stay.
     needs_hole: std::collections::HashSet<(usize, u32)>,
     /// Hands out the distinct hidden slot names the `with` objects live under.
@@ -1376,6 +1387,11 @@ const GEN_AWAITING_KEY: &str = "__genAwaiting";
 /// The body's return value tells the runtime what it did: `0` yielded, `1` finished.
 const GEN_YIELD_SIGNAL: f64 = 0.0;
 const GEN_DONE_SIGNAL: f64 = 1.0;
+/// Numbers tagged template sites, across every unit this process lowers (D-432).
+static TEMPLATE_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// A sync `yield*` suspending on the inner iterator's result object itself, which `next` hands
+/// to the caller as it is — `GeneratorYield(innerResult)`, never re-wrapped (D-432).
+const GEN_YIELD_RAW_SIGNAL: f64 = 2.0;
 
 impl Lowering {
     fn new(name: &str) -> Self {
@@ -1435,6 +1451,7 @@ impl Lowering {
             annexb_slots: HashMap::new(),
             dynamic_function: false,
             hole_stores: HashMap::new(),
+            generator_bodies: Vec::new(),
             needs_hole: std::collections::HashSet::new(),
             with_counter: 0,
             script_importer: None,
@@ -1482,6 +1499,9 @@ impl Lowering {
             {
                 block.instructions.remove(index);
             }
+        }
+        for (index, this_slot) in std::mem::take(&mut self.generator_bodies) {
+            suspend::spill_across_suspensions(&mut self.functions[index], this_slot);
         }
         Lowered {
             functions: self.functions,
@@ -2274,7 +2294,12 @@ impl Lowering {
     /// `delete 1` and `delete someVariable` are not errors outside strict mode, and answering
     /// `false` for them would be as wrong as refusing to compile.
     fn delete(&mut self, unary: &UnaryExpression<'_>) -> ValueId {
-        let (object, key) = match &unary.argument {
+        // `delete (o.x)` and `delete (x)` delete what they would without the parentheses.
+        let mut argument = &unary.argument;
+        while let Expression::ParenthesizedExpression(inner) = argument {
+            argument = &inner.expression;
+        }
+        let (object, key) = match argument {
             Expression::StaticMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 // The static name becomes a string constant, so one IR operation covers both
@@ -2295,8 +2320,7 @@ impl Lowering {
             Expression::Identifier(identifier) if !self.with_scopes.is_empty() => {
                 let name = identifier.name.as_str();
                 let Some(target) = self.with_reference(name) else {
-                    self.identifier_value(name);
-                    return self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+                    return self.delete_name(name);
                 };
                 return self.with_split(
                     target,
@@ -2313,11 +2337,11 @@ impl Lowering {
                         );
                         me.propagate(removed)
                     },
-                    |me| {
-                        me.identifier_value(name);
-                        me.emit(Type::Bool, Op::Const(Constant::Bool(true)))
-                    },
+                    |me| me.delete_name(name),
                 );
+            }
+            Expression::Identifier(identifier) => {
+                return self.delete_name(identifier.name.as_str());
             }
             other => {
                 self.expression(other);
@@ -2330,6 +2354,34 @@ impl Lowering {
                 object,
                 key,
                 strict: self.strict,
+            },
+        );
+        self.propagate(removed)
+    }
+
+    /// `delete name` in sloppy code (strict code cannot say it): a declared binding — a local, a
+    /// parameter, a script's `var` or function, `arguments` — is not deletable, so `false`, and the
+    /// name is not even read; an unresolvable one is the global object's property, deleted as
+    /// `delete globalThis.name` would — `true` when it is gone (an implicit global, or nothing at
+    /// all), `false` for a non-configurable one like `NaN` (§13.5.1.2, D-432).
+    fn delete_name(&mut self, name: &str) -> ValueId {
+        if !self.strict_unresolved(name) {
+            return self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        }
+        let global = self.emit(
+            Type::Unknown,
+            Op::GlobalLoad {
+                name: PropertyKey::new("globalThis"),
+            },
+        );
+        let global = self.propagate(global);
+        let key = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+        let removed = self.emit(
+            Type::Bool,
+            Op::Delete {
+                object: global,
+                key,
+                strict: false,
             },
         );
         self.propagate(removed)
@@ -2407,6 +2459,7 @@ impl Lowering {
                 }
                 let slot = self.slot(name);
                 let before = self.read(slot);
+                self.check_tdz(name, before);
                 let (answer, after) = step(self, before);
                 if !self.assignment_refused(name) {
                     self.write(slot, after);
@@ -2440,6 +2493,7 @@ impl Lowering {
             Target::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
+                let key = self.key_once(key);
                 let before = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 let before = self.propagate(before);
                 let (answer, after) = step(self, before);
@@ -2602,10 +2656,40 @@ impl Lowering {
                     && self.pattern_may_suspend(pattern))
                 .then(|| self.spill(value));
                 let source = |me: &mut Self| parked.map_or(value, |slot| me.reload(slot));
+                // The keys taken, for a rest element to leave out — a computed one evaluated (and
+                // converted) once, where its property is (D-432).
+                let mut taken: Vec<ValueId> = Vec::new();
                 for property in &object.properties {
+                    let computed = property
+                        .computed
+                        .then(|| property.key.as_expression())
+                        .flatten()
+                        .map(|key| {
+                            let key = self.expression(key);
+                            self.property_key_of(key)
+                        });
                     let object_value = source(self);
-                    let read =
-                        self.read_binding_key(object_value, &property.key, property.computed, span);
+                    let read = match computed {
+                        Some(key) => {
+                            if object.rest.is_some() {
+                                taken.push(key);
+                            }
+                            let read = self.emit(
+                                Type::Unknown,
+                                Op::ComputedLoad {
+                                    object: object_value,
+                                    key,
+                                },
+                            );
+                            self.propagate(read)
+                        }
+                        None => {
+                            if object.rest.is_some() {
+                                taken.extend(self.binding_key_value(&property.key, false, span));
+                            }
+                            self.read_binding_key(object_value, &property.key, false, span)
+                        }
+                    };
                     self.bind_pattern(&property.value, read, hoisted, span);
                 }
                 let value = source(self);
@@ -2623,16 +2707,12 @@ impl Lowering {
                         },
                     );
                     self.propagate(extended);
-                    for property in &object.properties {
-                        if let Some(key) =
-                            self.binding_key_value(&property.key, property.computed, span)
-                        {
-                            self.emit_effect(Op::Delete {
-                                object: remainder,
-                                key,
-                                strict: false,
-                            });
-                        }
+                    for key in taken {
+                        self.emit_effect(Op::Delete {
+                            object: remainder,
+                            key,
+                            strict: false,
+                        });
                     }
                     self.bind_pattern(&rest.argument, remainder, hoisted, span);
                 }
@@ -2681,19 +2761,55 @@ impl Lowering {
         self.write(done, no);
         let land = self.new_block();
         self.scope_mut().handlers.push(land);
+        // **A `yield` inside the pattern can be resumed as a `return`** (`[x = yield] = it` and then
+        // `generator.return()`): the iterator is closed on the way out, its `return()` error or
+        // non-object result reported, exactly as a `finally` would — so the destructuring routes a
+        // return through a finalizer of its own while any element may suspend (D-432).
+        let guard = (self.scope().generator.is_some()
+            && destructuring_may_suspend(elements, rest.as_ref()))
+        .then(|| {
+            let completion = self.temporary();
+            let value = self.temporary();
+            let entry = self.new_block();
+            let breaks_len = self.scope().breaks.len();
+            let continues_len = self.scope().continues.len();
+            self.scope_mut().finalizers.push(Finalizer {
+                entry,
+                completion,
+                value,
+                breaks_len,
+                continues_len,
+                pending: Vec::new(),
+                next_code: 3.0,
+            });
+            entry
+        });
 
         for (index, element) in elements.iter().enumerate() {
             #[expect(clippy::cast_precision_loss, reason = "a destructuring arity")]
             let position = index as f64;
+            // A member target's reference is evaluated before the step (§13.15.5.5).
+            let reference = match element {
+                ArrayElement::Assign(target) => {
+                    Self::maybe_default_target(target).and_then(|t| self.target_reference(t))
+                }
+                _ => None,
+            };
             let position = self.emit(Type::Number, Op::Const(Constant::Number(position)));
             let read = self.destructure_step(record, done, position);
             match element {
                 ArrayElement::Hole => {}
                 ArrayElement::Binding(pattern) => self.bind_pattern(pattern, read, hoisted, span),
-                ArrayElement::Assign(target) => self.assign_maybe_default(target, read, span),
+                ArrayElement::Assign(target) => {
+                    self.assign_maybe_default_to(target, reference, read, span);
+                }
             }
         }
         if let Some(rest) = rest {
+            let reference = match rest {
+                ArrayRest::Assign(target) => self.target_reference(target),
+                ArrayRest::Binding(_) => None,
+            };
             let gathered = self.emit(
                 Type::Object(None),
                 Op::CreateArray {
@@ -2792,12 +2908,23 @@ impl Lowering {
             });
             self.switch_to(exit);
             let gathered = self.read(gathered_slot);
-            match rest {
-                ArrayRest::Binding(pattern) => self.bind_pattern(pattern, gathered, hoisted, span),
-                ArrayRest::Assign(target) => self.assign_to(target, gathered, span),
+            match (rest, reference) {
+                (ArrayRest::Binding(pattern), _) => {
+                    self.bind_pattern(pattern, gathered, hoisted, span);
+                }
+                (ArrayRest::Assign(target), Some(reference)) => {
+                    self.put_reference(target, reference, gathered);
+                }
+                (ArrayRest::Assign(target), None) => self.assign_to(target, gathered, span),
             }
         }
         self.scope_mut().handlers.pop();
+        let guard = guard.map(|entry| {
+            (
+                entry,
+                self.scope_mut().finalizers.pop().expect("pushed above"),
+            )
+        });
 
         // Finished normally: close an iterator that still has values, reporting its error.
         let after = self.new_block();
@@ -2871,6 +2998,46 @@ impl Lowering {
             self.terminate(Terminator::Return(Some(signal)));
         }
         self.switch_to(after);
+
+        // A `return` that left through the pattern: close the iterator unless it is done, then go
+        // on returning.
+        if let Some((entry, finalizer)) = guard {
+            let resume = self.new_block();
+            self.terminate(Terminator::Jump {
+                target: resume,
+                args: Vec::new(),
+            });
+            self.switch_to(entry);
+            let close = self.new_block();
+            let dispatch = self.new_block();
+            let finished = self.read(done);
+            self.terminate(Terminator::Branch {
+                condition: finished,
+                then_block: dispatch,
+                then_args: Vec::new(),
+                else_block: close,
+                else_args: Vec::new(),
+            });
+            self.switch_to(close);
+            let held = self.read(record);
+            let closed = self.emit(
+                Type::Unknown,
+                Op::IterateClose {
+                    record: held,
+                    suppress: false,
+                },
+            );
+            self.propagate(closed);
+            if !self.scope().terminated {
+                self.terminate(Terminator::Jump {
+                    target: dispatch,
+                    args: Vec::new(),
+                });
+            }
+            self.switch_to(dispatch);
+            self.emit_finally_dispatch(&finalizer, resume);
+            self.switch_to(resume);
+        }
     }
 
     /// One destructuring step: the next value, or `undefined` once the iterator is done (and every
@@ -3048,37 +3215,12 @@ impl Lowering {
             Target::AssignmentTargetIdentifier(identifier) => {
                 self.assign_name(identifier.name.as_str(), value);
             }
-            Target::StaticMemberExpression(member) => {
-                let object = self.expression(&member.object);
-                let outcome = self.emit(
-                    Type::Unknown,
-                    Op::PropertyStore {
-                        object,
-                        key: PropertyKey::new(member.property.name.as_str()),
-                        value,
-                        strict: self.strict,
-                    },
-                );
-                self.propagate(outcome);
-            }
-            Target::ComputedMemberExpression(member) => {
-                let object = self.expression(&member.object);
-                let key = self.expression(&member.expression);
-                let outcome = self.emit(
-                    Type::Unknown,
-                    Op::ComputedStore {
-                        object,
-                        key,
-                        value,
-                        strict: self.strict,
-                    },
-                );
-                self.propagate(outcome);
-            }
-            // `this.#x = v`, or `[this.#x] = v` — `PrivateSet` (D-417).
-            Target::PrivateFieldExpression(member) => {
-                let object = self.expression(&member.object);
-                self.private_set(object, &member.field, value);
+            Target::StaticMemberExpression(_)
+            | Target::ComputedMemberExpression(_)
+            | Target::PrivateFieldExpression(_) => {
+                if let Some(reference) = self.target_reference(target) {
+                    self.put_reference(target, reference, value);
+                }
             }
             Target::ArrayAssignmentTarget(array) => {
                 let elements: Vec<ArrayElement<'_, '_>> = array
@@ -3100,9 +3242,18 @@ impl Lowering {
                 if object.properties.is_empty() {
                     self.require_coercible(value);
                 }
+                // The keys already taken, for the rest copy to leave out — each computed key
+                // evaluated once, where its property is (§13.15.5.3).
+                let mut taken: Vec<ValueId> = Vec::new();
                 for property in &object.properties {
                     match property {
                         Property::AssignmentTargetPropertyIdentifier(shorthand) => {
+                            if object.rest.is_some() {
+                                taken.push(self.emit(
+                                    Type::String,
+                                    Op::Const(Constant::String(shorthand.binding.name.to_string())),
+                                ));
+                            }
                             // `{ a }` or `{ a = 1 }`: read `value.a`, apply the default, write `a`.
                             let read = self.emit(
                                 Type::Unknown,
@@ -3123,14 +3274,43 @@ impl Lowering {
                             self.assign_name(shorthand.binding.name.as_str(), resolved);
                         }
                         Property::AssignmentTargetPropertyProperty(renamed) => {
-                            // `{ key: target }` or `{ key: target = default }`.
-                            let read =
-                                self.read_binding_key(value, &renamed.name, renamed.computed, span);
-                            self.assign_maybe_default(&renamed.binding, read, span);
+                            // `{ key: target }` or `{ key: target = default }`: the key (converted
+                            // with `ToPropertyKey`), then a member target's reference, then the
+                            // read, the default and the store (§13.15.5.6).
+                            let computed = renamed
+                                .computed
+                                .then(|| renamed.name.as_expression())
+                                .flatten()
+                                .map(|key| {
+                                    let key = self.expression(key);
+                                    self.property_key_of(key)
+                                });
+                            if object.rest.is_some() {
+                                let key = match computed {
+                                    Some(key) => Some(key),
+                                    None => self.binding_key_value(&renamed.name, false, span),
+                                };
+                                taken.extend(key);
+                            }
+                            let reference = Self::maybe_default_target(&renamed.binding)
+                                .and_then(|target| self.target_reference(target));
+                            let read = match computed {
+                                Some(key) => {
+                                    let read = self.emit(
+                                        Type::Unknown,
+                                        Op::ComputedLoad { object: value, key },
+                                    );
+                                    self.propagate(read)
+                                }
+                                None => self.read_binding_key(value, &renamed.name, false, span),
+                            };
+                            self.assign_maybe_default_to(&renamed.binding, reference, read, span);
                         }
                     }
                 }
                 if let Some(rest) = &object.rest {
+                    // A member rest target's reference comes before the copy (§13.15.5.4).
+                    let reference = self.target_reference(&rest.target);
                     let shape = crisol_value::Shapes::new().root();
                     let remainder = self.emit(Type::Object(None), Op::CreateObject { shape });
                     let extended = self.emit(
@@ -3141,40 +3321,119 @@ impl Lowering {
                         },
                     );
                     self.propagate(extended);
-                    for property in &object.properties {
-                        let key = match property {
-                            Property::AssignmentTargetPropertyIdentifier(shorthand) => {
-                                Some(self.emit(
-                                    Type::String,
-                                    Op::Const(Constant::String(shorthand.binding.name.to_string())),
-                                ))
-                            }
-                            Property::AssignmentTargetPropertyProperty(renamed) => {
-                                self.binding_key_value(&renamed.name, renamed.computed, span)
-                            }
-                        };
-                        if let Some(key) = key {
-                            self.emit_effect(Op::Delete {
-                                object: remainder,
-                                key,
-                                strict: false,
-                            });
-                        }
+                    for key in taken {
+                        self.emit_effect(Op::Delete {
+                            object: remainder,
+                            key,
+                            strict: false,
+                        });
                     }
-                    self.assign_to(&rest.target, remainder, span);
+                    match reference {
+                        Some(reference) => self.put_reference(&rest.target, reference, remainder),
+                        None => self.assign_to(&rest.target, remainder, span),
+                    }
                 }
             }
             _ => self.note("assignment target", span),
         }
     }
 
-    /// An array element or renamed property target, which may carry its own default.
-    fn assign_maybe_default(
+    /// A member target's reference — its object, and a computed key's value (not yet converted:
+    /// `ToPropertyKey` is part of the store) — evaluated **before** the value it receives, as the
+    /// specification orders `a()[b()] = c()` and `[a()[b()]] = it` (§13.15.2, §13.15.5.5). `None`
+    /// for an identifier or a pattern, which have no operands to evaluate first.
+    fn target_reference(
+        &mut self,
+        target: &oxc_ast::ast::AssignmentTarget<'_>,
+    ) -> Option<(ValueId, Option<ValueId>)> {
+        use oxc_ast::ast::AssignmentTarget as Target;
+        match target {
+            Target::StaticMemberExpression(member) => {
+                Some((self.expression(&member.object), None))
+            }
+            Target::ComputedMemberExpression(member) => {
+                let object = self.expression(&member.object);
+                let key = self.expression(&member.expression);
+                Some((object, Some(key)))
+            }
+            Target::PrivateFieldExpression(member) => {
+                Some((self.expression(&member.object), None))
+            }
+            _ => None,
+        }
+    }
+
+    /// `PutValue` on a reference [`Self::target_reference`] evaluated.
+    fn put_reference(
+        &mut self,
+        target: &oxc_ast::ast::AssignmentTarget<'_>,
+        (object, key): (ValueId, Option<ValueId>),
+        value: ValueId,
+    ) {
+        use oxc_ast::ast::AssignmentTarget as Target;
+        let outcome = match (target, key) {
+            (Target::StaticMemberExpression(member), _) => self.emit(
+                Type::Unknown,
+                Op::PropertyStore {
+                    object,
+                    key: PropertyKey::new(member.property.name.as_str()),
+                    value,
+                    strict: self.strict,
+                },
+            ),
+            (Target::ComputedMemberExpression(_), Some(key)) => self.emit(
+                Type::Unknown,
+                Op::ComputedStore {
+                    object,
+                    key,
+                    value,
+                    strict: self.strict,
+                },
+            ),
+            // `this.#x = v`, or `[this.#x] = v` — `PrivateSet` (D-417).
+            (Target::PrivateFieldExpression(member), _) => {
+                self.private_set(object, &member.field, value);
+                return;
+            }
+            _ => return,
+        };
+        self.propagate(outcome);
+    }
+
+    /// The target inside an element that may carry a default.
+    fn maybe_default_target<'b, 'a>(
+        maybe: &'b oxc_ast::ast::AssignmentTargetMaybeDefault<'a>,
+    ) -> Option<&'b oxc_ast::ast::AssignmentTarget<'a>> {
+        match maybe {
+            oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
+                with_default,
+            ) => Some(&with_default.binding),
+            other => other.as_assignment_target(),
+        }
+    }
+
+    /// An array element or renamed property target, which may carry its own default — with the
+    /// target's reference already evaluated when it is a member: `reference` from
+    /// [`Self::target_reference`], taken before the value was read.
+    fn assign_maybe_default_to(
         &mut self,
         maybe: &oxc_ast::ast::AssignmentTargetMaybeDefault<'_>,
+        reference: Option<(ValueId, Option<ValueId>)>,
         value: ValueId,
         span: u32,
     ) {
+        if let Some(reference) = reference
+            && let Some(target) = Self::maybe_default_target(maybe)
+        {
+            let resolved = match maybe {
+                oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
+                    with_default,
+                ) => self.default_if_undefined_suspending(value, &with_default.init, None, true),
+                _ => value,
+            };
+            self.put_reference(target, reference, resolved);
+            return;
+        }
         match maybe {
             oxc_ast::ast::AssignmentTargetMaybeDefault::AssignmentTargetWithDefault(
                 with_default,
@@ -3185,7 +3444,8 @@ impl Lowering {
                     }
                     _ => None,
                 };
-                let resolved = self.default_if_undefined_named(value, &with_default.init, name);
+                let resolved =
+                    self.default_if_undefined_suspending(value, &with_default.init, name, true);
                 self.assign_to(&with_default.binding, resolved, span);
             }
             other => {
@@ -3346,7 +3606,10 @@ impl Lowering {
     }
 
     fn for_in_statement(&mut self, statement: &oxc_ast::ast::ForInStatement<'_>) {
-        let subject = self.expression(&statement.right);
+        self.reset_completion();
+        // The object is evaluated with the head's lexical names in their dead zone, as `for-of`'s
+        // is: `for (let x in x)` is a `ReferenceError`.
+        let subject = self.loop_head_subject(&statement.left, &statement.right);
         let names = self.emit(Type::Object(None), Op::Enumerate { object: subject });
         // A proxy's trap may throw while the names are gathered (D-420).
         let names = self.propagate(names);
@@ -3368,11 +3631,12 @@ impl Lowering {
     /// `for (const x of a) a.push(x)` does not terminate here any more than it does in a real
     /// engine.
     fn for_of_statement(&mut self, statement: &oxc_ast::ast::ForOfStatement<'_>) {
+        self.reset_completion();
         if statement.r#await {
             self.lower_for_await_of(statement);
             return;
         }
-        let subject = self.loop_head_subject(statement);
+        let subject = self.loop_head_subject(&statement.left, &statement.right);
         // `GetIterator` — raises on a non-iterable, so the signal is honoured before the loop.
         let record = self.emit(Type::Unknown, Op::IterateOpen { object: subject });
         let record = self.propagate(record);
@@ -3391,13 +3655,17 @@ impl Lowering {
     /// A `for-of` (or `for await`) loop's iterated expression. It is evaluated with the head's
     /// lexical names in their dead zone (§14.7.5.6 `TDZnames`), so `for (let x of [x])` is a
     /// `ReferenceError`; a subject that names none of them lowers as a plain expression.
-    fn loop_head_subject(&mut self, statement: &oxc_ast::ast::ForOfStatement<'_>) -> ValueId {
-        let names: Vec<String> = loop_head_names(&statement.left)
+    fn loop_head_subject(
+        &mut self,
+        left: &oxc_ast::ast::ForStatementLeft<'_>,
+        right: &Expression<'_>,
+    ) -> ValueId {
+        let names: Vec<String> = loop_head_names(left)
             .into_iter()
-            .filter(|name| expression_mentions(&statement.right, name))
+            .filter(|name| expression_mentions(right, name))
             .collect();
         if names.is_empty() {
-            return self.expression(&statement.right);
+            return self.expression(right);
         }
         let saved = self.enter_lexical(names.clone());
         for name in &names {
@@ -3406,7 +3674,7 @@ impl Lowering {
             }
             self.enter_tdz(name);
         }
-        let subject = self.expression(&statement.right);
+        let subject = self.expression(right);
         self.leave_lexical(saved);
         subject
     }
@@ -3646,6 +3914,7 @@ impl Lowering {
     /// answers a promise) and a sync one (whose result `await` passes straight through), because
     /// `await` of a non-promise is the value itself.
     fn lower_for_await_of(&mut self, statement: &oxc_ast::ast::ForOfStatement<'_>) {
+        self.reset_completion();
         // `await` reuses the generator suspension, so this only lowers inside an async body.
         if self.scope().generator.is_none() {
             self.note(
@@ -3658,7 +3927,7 @@ impl Lowering {
         // result have to survive the `await` in the loop header, so inside the generator they live on
         // the generator object. With raw slots the iterator was lost at the first `await` and the loop
         // ran zero turns (D-292).
-        let iterable = self.loop_head_subject(statement);
+        let iterable = self.loop_head_subject(&statement.left, &statement.right);
         let iterable_slot = self.temporary();
         self.write(iterable_slot, iterable);
         // `iterator = (iterable[Symbol.asyncIterator] ?? iterable[Symbol.iterator]).call(iterable)`.
@@ -4027,6 +4296,7 @@ impl Lowering {
     ///
     /// An absent test means `true`: `for (;;)` is an infinite loop, not one that never runs.
     fn for_statement(&mut self, statement: &oxc_ast::ast::ForStatement<'_>) {
+        self.reset_completion();
         // A `let`/`const` head is the loop's own lexical environment (D-384).
         let mut names = Vec::new();
         if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration)) =
@@ -4191,6 +4461,7 @@ impl Lowering {
 
     /// `try { … } catch (e) { … }`.
     fn try_statement(&mut self, statement: &oxc_ast::ast::TryStatement<'_>) {
+        self.reset_completion();
         if statement.finalizer.is_some() {
             self.try_finally(statement);
             return;
@@ -4217,6 +4488,7 @@ impl Lowering {
         self.switch_to(handler);
         let caught_names = self.enter_lexical(catch_parameter_names(catch));
         self.bind_caught(catch);
+        self.reset_completion();
         let saved = self.enter_lexical(block_lexical_names(&catch.body.body));
         self.scoped_statements(&catch.body.body);
         self.leave_lexical(saved);
@@ -4296,6 +4568,7 @@ impl Lowering {
             self.switch_to(catch_entry);
             let caught_names = self.enter_lexical(catch_parameter_names(catch));
             self.bind_caught(catch);
+            self.reset_completion();
             self.scope_mut().handlers.push(throw_land);
             let saved = self.enter_lexical(block_lexical_names(&catch.body.body));
             self.scoped_statements(&catch.body.body);
@@ -4329,10 +4602,25 @@ impl Lowering {
 
         // The finally block: run the body, then replay whatever completion brought us here.
         self.switch_to(finally_entry);
+        // A finally that completes normally leaves the completion value the `try` (or `catch`)
+        // produced, so it is kept aside while the finally body runs and put back after; an abrupt
+        // one keeps its own (§14.15.3).
+        let kept = self.completion_tracked().map(|slot| {
+            let value = self.read(slot);
+            let kept = self.temporary();
+            self.write(kept, value);
+            (slot, kept)
+        });
+        // An abrupt finally with no value of its own completes with `undefined`.
+        self.reset_completion();
         let saved = self.enter_lexical(block_lexical_names(&finally_body.body));
         self.scoped_statements(&finally_body.body);
         self.leave_lexical(saved);
         if !self.scope().terminated {
+            if let Some((slot, kept)) = kept {
+                let value = self.read(kept);
+                self.write(slot, value);
+            }
             self.emit_finally_dispatch(&finalizer, after);
         }
 
@@ -4496,6 +4784,26 @@ impl Lowering {
         );
         let added = self.propagate(added);
         self.write(stack, added);
+    }
+
+    /// The slot holding the completion value of the code being lowered, when that value is tracked
+    /// (run-time code, D-381) and this is its own body rather than a nested function's.
+    fn completion_tracked(&self) -> Option<u32> {
+        self.completion
+            .filter(|_| self.scopes.len() == self.completion_depth)
+    }
+
+    /// The statements whose completion is `UpdateEmpty(C, undefined)` — `if`, the loops, `switch`,
+    /// `try` and its `catch`, `with` — never leave the value of a statement *before* them as their
+    /// own: one whose body produces no value completes with `undefined` (§14.6.2, §14.7.1.1). So
+    /// the tracked completion is reset to `undefined` as each starts, and whatever its body's
+    /// expression statements write wins; a `break`/`continue` out of it then carries that value,
+    /// exactly as `UpdateEmpty` would (D-432). Code whose completion nobody reads pays nothing.
+    fn reset_completion(&mut self) {
+        if let Some(slot) = self.completion_tracked() {
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            self.write(slot, undefined);
+        }
     }
 
     /// Stores a completion code in `slot`.
@@ -4793,6 +5101,10 @@ impl Lowering {
     /// The discriminant is evaluated **once**, into a temporary, because the comparisons read
     /// it repeatedly and `switch (f())` must not call `f` per case.
     fn switch_statement(&mut self, statement: &oxc_ast::ast::SwitchStatement<'_>) {
+        self.reset_completion();
+        // The discriminant is evaluated outside the case block's scope (§14.12.4): a closure in
+        // it sees the outer bindings, not the block's.
+        let discriminant = self.expression(&statement.discriminant);
         // The case block is one lexical environment (D-384).
         let names: Vec<String> = statement
             .cases
@@ -4808,20 +5120,22 @@ impl Lowering {
             .reduce(|first, second| first || second);
         match using {
             Some(is_async) => self.disposal_scope(is_async, &mut |this| {
-                this.switch_statement_body(statement);
+                this.switch_statement_body(statement, discriminant);
             }),
-            None => self.switch_statement_body(statement),
+            None => self.switch_statement_body(statement, discriminant),
         }
         self.leave_lexical(saved);
     }
 
-    fn switch_statement_body(&mut self, statement: &oxc_ast::ast::SwitchStatement<'_>) {
+    fn switch_statement_body(
+        &mut self,
+        statement: &oxc_ast::ast::SwitchStatement<'_>,
+        discriminant: ValueId,
+    ) {
         let slot = self.temporary();
-        let discriminant = self.expression(&statement.discriminant);
-        self.emit_effect(Op::Store {
-            slot,
-            value: discriminant,
-        });
+        // `write`/`read`, not a bare slot: a case test may suspend (`case (yield):`), and in a
+        // generator the discriminant must outlive that on the generator object.
+        self.write(slot, discriminant);
 
         // The cases share one block scope, so their declarations are hoisted before any test runs.
         for case in &statement.cases {
@@ -4842,7 +5156,7 @@ impl Lowering {
                 continue;
             };
             let next = self.new_block();
-            let left = self.emit(Type::Unknown, Op::Load { slot });
+            let left = self.read(slot);
             let right = self.expression(test);
             let matched = self.emit(
                 Type::Bool,
@@ -5769,6 +6083,7 @@ impl Lowering {
     /// for the body's identifiers to ask first. A function nested in the body captures the slot
     /// like any other outer name, so its free identifiers ask the same object at call time.
     fn with_statement(&mut self, statement: &oxc_ast::ast::WithStatement<'_>) {
+        self.reset_completion();
         // An early error in strict code, which the parser leaves to semantic analysis: the unit is
         // a `SyntaxError`, as a parse error makes it.
         if self.strict {
@@ -5945,6 +6260,7 @@ impl Lowering {
         self.with_split(
             target,
             |me, object| {
+                me.require_binding_still_exists(object, name);
                 let value = me.emit(
                     Type::Unknown,
                     Op::PropertyLoad {
@@ -5958,6 +6274,54 @@ impl Lowering {
         )
     }
 
+    /// In strict code, an object environment's `GetBindingValue`/`SetMutableBinding` first asks
+    /// `HasProperty` again — the binding resolved when the reference was evaluated may have been
+    /// deleted since (by a getter, an `@@unscopables` lookup) — and a vanished one is a
+    /// `ReferenceError` (§9.1.1.2.5–6, D-432). Sloppy code reads `undefined` or recreates the
+    /// property instead, which the plain access already does.
+    fn require_binding_still_exists(&mut self, object: ValueId, name: &str) {
+        if !self.strict {
+            return;
+        }
+        let key = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+        let exists = self.emit(
+            Type::Bool,
+            Op::Binary {
+                op: BinaryOp::In,
+                left: key,
+                right: object,
+            },
+        );
+        let exists = self.propagate(exists);
+        let missing = self.new_block();
+        let present = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: exists,
+            then_block: present,
+            then_args: Vec::new(),
+            else_block: missing,
+            else_args: Vec::new(),
+        });
+        self.switch_to(missing);
+        let text = self.emit(
+            Type::String,
+            Op::Const(Constant::String(format!("{name} is not defined"))),
+        );
+        let thrown = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ThrowReferenceError,
+                operand: text,
+            },
+        );
+        self.propagate(thrown);
+        self.terminate(Terminator::Jump {
+            target: present,
+            args: Vec::new(),
+        });
+        self.switch_to(present);
+    }
+
     /// Writes `value` to the identifier `name`: `Set` on the `with` object `target` resolved (its
     /// proxy `set` trap, its setter), or the binding when none did.
     fn name_put(&mut self, name: &str, target: Option<u32>, value: ValueId) {
@@ -5968,6 +6332,7 @@ impl Lowering {
         self.with_split(
             target,
             |me, object| {
+                me.require_binding_still_exists(object, name);
                 let stored = me.emit(
                     Type::Unknown,
                     Op::PropertyStore {
@@ -6485,6 +6850,7 @@ impl Lowering {
                 self.emit_return(value);
             }
             Statement::IfStatement(statement) => {
+                self.reset_completion();
                 let condition = self.value_expression(&statement.test);
                 let then_block = self.new_block();
                 let else_block = self.new_block();
@@ -6516,6 +6882,7 @@ impl Lowering {
                 self.switch_to(join);
             }
             Statement::WhileStatement(statement) => {
+                self.reset_completion();
                 let header = self.new_block();
                 let body = self.new_block();
                 let exit = self.new_block();
@@ -6551,6 +6918,7 @@ impl Lowering {
             Statement::ForInStatement(statement) => self.for_in_statement(statement),
             Statement::ForOfStatement(statement) => self.for_of_statement(statement),
             Statement::DoWhileStatement(statement) => {
+                self.reset_completion();
                 let body = self.new_block();
                 let header = self.new_block();
                 let exit = self.new_block();
@@ -6789,6 +7157,13 @@ impl Lowering {
                 // identifier target names an anonymous function or class on the right (D-407).
                 // A parenthesized target (`(fn) = function () {}`) is not an identifier reference
                 // for NamedEvaluation; the parentheses are gone from the AST but not from the span.
+                // A member target's object and key are evaluated before the right side
+                // (§13.15.2); `PutValue` — with the key's `ToPropertyKey` — comes after it.
+                if let Some(reference) = self.target_reference(&assignment.left) {
+                    let value = self.value_expression(&assignment.right);
+                    self.put_reference(&assignment.left, reference, value);
+                    return value;
+                }
                 let value = match &assignment.left {
                     oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier)
                         if identifier.span.start == assignment.span.start =>
@@ -6836,8 +7211,8 @@ impl Lowering {
                 // something, it is only `this` that is wrong.
                 //
                 // The object is evaluated once and reused, because `f().m()` must not call
-                // `f` twice.
-                let (callee, this_value) = match &call.callee {
+                // `f` twice. Parentheses keep the reference: `(o.m)()` passes `o` (D-432).
+                let (callee, this_value) = match unparenthesized_reference(&call.callee) {
                     // `super(...)`: call the captured parent constructor with the current `this`,
                     // which its body then initialises (crisol allocates `this` up front, so
                     // `super` initialises rather than allocates — the this-before-super TDZ is not
@@ -6887,6 +7262,11 @@ impl Lowering {
                             },
                         );
                         (method, object)
+                    }
+                    // `(a?.b)()`: the chain's last member keeps its receiver — `undefined`, like
+                    // the method, when the chain short-circuits (D-432).
+                    Expression::ChainExpression(chain) if chain.expression.is_member_expression() => {
+                        self.chain_reference(chain)
                     }
                     // **`o[k]()` is a method call too.** Only the dotted form passed a
                     // receiver, so `a["push"](1)` and `it[Symbol.iterator]()` ran with `this`
@@ -7342,16 +7722,19 @@ impl Lowering {
                 }
                 this
             }
+            // A `yield` (or `await`) anywhere in an expression: whatever the surrounding expression
+            // computed before it and still needs after is an SSA value the resume no longer
+            // dominates, and `suspend::spill_across_suspensions` parks exactly those on the
+            // generator object once the body is lowered (D-432).
+            Expression::YieldExpression(_) | Expression::AwaitExpression(_)
+                if self.scope().generator.is_some()
+                    && (matches!(expression, Expression::YieldExpression(_))
+                        || self.is_plain_await(expression)) =>
+            {
+                self.value_expression(expression)
+            }
             Expression::YieldExpression(yield_expression) => {
-                // A `yield` handled in a safe position (a statement, or the right of an initialiser
-                // or simple assignment) never reaches here. Anywhere else it could leave a compiler
-                // temporary live across the suspension, which this lowering cannot spill yet, so it
-                // is refused rather than miscompiled.
-                if self.scope().generator.is_none() {
-                    self.note("yield outside a generator", yield_expression.span.start);
-                } else {
-                    self.note("yield in expression position", yield_expression.span.start);
-                }
+                self.note("yield outside a generator", yield_expression.span.start);
                 self.placeholder()
             }
             Expression::UnaryExpression(unary) => self.unary(unary),
@@ -7746,9 +8129,14 @@ impl Lowering {
             // ordinary global load, which raises, so `typeof nothing` was a `ReferenceError`
             // instead of the string `"undefined"`.
             UnaryOperator::Typeof => {
+                // `typeof (x)` asks about the reference `x` just as `typeof x` does (D-432).
+                let mut bare = &unary.argument;
+                while let Expression::ParenthesizedExpression(inner) = bare {
+                    bare = &inner.expression;
+                }
                 // `typeof x` inside a `with` body: the object's property when it has the name, and
                 // otherwise the ordinary answer — `"undefined"` for a missing global (D-405).
-                if let Expression::Identifier(identifier) = &unary.argument
+                if let Expression::Identifier(identifier) = bare
                     && let Some(target) = self.with_reference(identifier.name.as_str())
                 {
                     let name = identifier.name.as_str();
@@ -7785,7 +8173,7 @@ impl Lowering {
                         },
                     );
                 }
-                if let Expression::Identifier(identifier) = &unary.argument
+                if let Expression::Identifier(identifier) = bare
                     && !self.resolves(identifier.name.as_str())
                     && !self.imported(identifier.name.as_str())
                 {
@@ -7915,8 +8303,13 @@ impl Lowering {
                 }
                 // A strict assignment to an unbound name reads and writes the global (D-385).
                 let slot = (!self.strict_unresolved(name)).then(|| self.slot(name));
+                // A read in the dead zone throws, as any read of the binding does (D-432).
                 let current = match slot {
-                    Some(slot) => self.read(slot),
+                    Some(slot) => {
+                        let current = self.read(slot);
+                        self.check_tdz(name, current);
+                        current
+                    }
                     None => self.global_read(name),
                 };
                 // `s += await x` / `s += yield x`: the current value is live across the suspension
@@ -7992,6 +8385,7 @@ impl Lowering {
             oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
+                let key = self.key_once(key);
                 let current = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 let current = self.propagate(current);
                 // `o[k] += await v`: receiver, key, and loaded value all survive the suspension on
@@ -8098,6 +8492,7 @@ impl Lowering {
             oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
+                let key = self.key_once(key);
                 LogicalTarget::Computed { object, key }
             }
             oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) => {
@@ -8110,7 +8505,15 @@ impl Lowering {
         };
         // The current value, through the ordinary read for the kind of target.
         let current = match &target {
-            LogicalTarget::Slot(slot) => self.read(*slot),
+            LogicalTarget::Slot(slot) => {
+                let current = self.read(*slot);
+                if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) =
+                    &assignment.left
+                {
+                    self.check_tdz(identifier.name.as_str(), current);
+                }
+                current
+            }
             LogicalTarget::Global(name) => self.global_read(name),
             LogicalTarget::With { name, target } => self.name_get(name, Some(*target)),
             LogicalTarget::Static { object, name } => {
@@ -8398,10 +8801,73 @@ impl Lowering {
         self.private_get(object, &member.field)
     }
 
+    /// An optional chain ending in a member access, as a call's callee — `(a?.b)()`: the value and
+    /// the receiver it was read from, both `undefined` when the chain short-circuits.
+    fn chain_reference(&mut self, chain: &oxc_ast::ast::ChainExpression<'_>) -> (ValueId, ValueId) {
+        let result = self.temporary();
+        let receiver = self.temporary();
+        let short = self.new_block();
+        let end = self.new_block();
+        let (value, object) = match chain.expression.as_member_expression() {
+            Some(oxc_ast::ast::MemberExpression::StaticMemberExpression(member)) => {
+                let object = self.chain_expr(&member.object, short);
+                if member.optional {
+                    self.short_circuit_if_nullish(object, short);
+                }
+                let value = self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object,
+                        key: PropertyKey::new(member.property.name.as_str()),
+                    },
+                );
+                (self.propagate(value), object)
+            }
+            Some(oxc_ast::ast::MemberExpression::ComputedMemberExpression(member)) => {
+                let object = self.chain_expr(&member.object, short);
+                if member.optional {
+                    self.short_circuit_if_nullish(object, short);
+                }
+                let key = self.expression(&member.expression);
+                let value = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
+                (self.propagate(value), object)
+            }
+            Some(oxc_ast::ast::MemberExpression::PrivateFieldExpression(member)) => {
+                let object = self.chain_expr(&member.object, short);
+                if member.optional {
+                    self.short_circuit_if_nullish(object, short);
+                }
+                (self.private_get(object, &member.field), object)
+            }
+            None => {
+                let value = self.chain(chain);
+                let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+                (value, undefined)
+            }
+        };
+        self.write(result, value);
+        self.write(receiver, object);
+        self.terminate(Terminator::Jump {
+            target: end,
+            args: Vec::new(),
+        });
+        self.switch_to(short);
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.write(result, undefined);
+        self.write(receiver, undefined);
+        self.terminate(Terminator::Jump {
+            target: end,
+            args: Vec::new(),
+        });
+        self.switch_to(end);
+        (self.read(result), self.read(receiver))
+    }
+
     fn chain_call(&mut self, call: &oxc_ast::ast::CallExpression<'_>, short: BlockId) -> ValueId {
         // The callee, and the receiver a method call must pass — the same shapes the plain call
-        // path handles, but with each member's `?.` short-circuiting the chain.
-        let (callee, this_value) = match &call.callee {
+        // path handles, but with each member's `?.` short-circuiting the chain. Parentheses keep
+        // the reference: `(a.b)?.()` passes `a` (D-432).
+        let (callee, this_value) = match unparenthesized_reference(&call.callee) {
             Expression::StaticMemberExpression(member) => {
                 let object = self.chain_expr(&member.object, short);
                 if member.optional {
@@ -8424,6 +8890,10 @@ impl Lowering {
                 let key = self.expression(&member.expression);
                 let method = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 (self.propagate(method), object)
+            }
+            // `(a?.b)?.()` — the inner chain's receiver (D-432).
+            Expression::ChainExpression(chain) if chain.expression.is_member_expression() => {
+                self.chain_reference(chain)
             }
             // `o?.#m()` / `o.#m?.()` — a private method called on its receiver (D-417).
             Expression::PrivateFieldExpression(member) => {
@@ -8950,6 +9420,7 @@ impl Lowering {
         // locals.
         let this_slot = self.declare("this");
         self.functions[index].this_slot = Some(this_slot);
+        self.generator_bodies.push((index, this_slot));
         // Declare every name the parameters introduce as a generator local (`declare` marks them,
         // so reads redirect to the generator object). The outer stub stores each incoming value
         // under the matching key, so the body sees them and they survive suspension. Destructuring
@@ -9577,10 +10048,16 @@ impl Lowering {
         }
 
         // Not done: yield the value — not awaited again in an async generator — and loop with what
-        // the generator is resumed with.
+        // the generator is resumed with. A sync generator hands the inner result object through
+        // untouched (its `value` is not read), as `GeneratorYield(innerResult)` does (D-432).
         self.switch_to(more);
-        let value = self.delegate_value(inner_slot, wrapped_slot);
-        self.delegate_suspend(value, received_slot, mode_slot);
+        if is_async {
+            let value = self.delegate_value(inner_slot, wrapped_slot);
+            self.delegate_suspend(value, received_slot, mode_slot, GEN_YIELD_SIGNAL);
+        } else {
+            let inner = self.read(inner_slot);
+            self.delegate_suspend(inner, received_slot, mode_slot, GEN_YIELD_RAW_SIGNAL);
+        }
         self.terminate(Terminator::Jump {
             target: head,
             args: Vec::new(),
@@ -9736,7 +10213,13 @@ impl Lowering {
     /// Suspends a `yield*` on `value` — a `yield` the delegation loop resumes itself: what the
     /// generator was resumed with goes to `received_slot` and how (0 `next`, 1 `throw`, 2 `return`)
     /// to `mode_slot`, where [`Self::yield_value`] would raise or return on the spot.
-    fn delegate_suspend(&mut self, value: ValueId, received_slot: u32, mode_slot: u32) {
+    fn delegate_suspend(
+        &mut self,
+        value: ValueId,
+        received_slot: u32,
+        mode_slot: u32,
+        signal: f64,
+    ) {
         let this_slot = self.slot("this");
         let this = self.read(this_slot);
         self.emit_effect(Op::PropertyStore {
@@ -9778,7 +10261,7 @@ impl Lowering {
             value: state_const,
             strict: false,
         });
-        let signal = self.emit(Type::Number, Op::Const(Constant::Number(GEN_YIELD_SIGNAL)));
+        let signal = self.emit(Type::Number, Op::Const(Constant::Number(signal)));
         self.terminate(Terminator::Return(Some(signal)));
 
         let resume = self.new_block();
@@ -11191,6 +11674,23 @@ impl Lowering {
         Some(self.property_key_of(value))
     }
 
+    /// A computed key that is read and then written through (`o[k] += v`, `o[k]++`, `o[k] ??= v`):
+    /// converted **once**, before the read, so an object key's `toString` runs a single time
+    /// (D-432). A key the IR knows is a number or a string is already as good as converted.
+    fn key_once(&mut self, key: ValueId) -> ValueId {
+        if matches!(self.type_of(key), Type::Number | Type::String) {
+            return key;
+        }
+        let converted = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ToKey,
+                operand: key,
+            },
+        );
+        self.propagate(converted)
+    }
+
     /// `ToPropertyKey(value)`: `ToPrimitive` with the string hint, then a symbol as it is and
     /// anything else converted to a string (D-423).
     fn property_key_of(&mut self, value: ValueId) -> ValueId {
@@ -11924,6 +12424,43 @@ impl Lowering {
                 (callee, undefined)
             }
         };
+        // **One template object per site** (`GetTemplateObject`, D-432): the realm's registry
+        // answers it after the site's first evaluation, frozen, with a non-enumerable `raw` — so
+        // only that first evaluation builds the arrays. Sites are numbered across the process;
+        // code compiled at run time numbers from a range of its own (see
+        // [`begin_run_time_compilation`]), so no `eval` site meets one of the program's.
+        let site_number = f64::from(
+            TEMPLATE_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        let site = self.emit(Type::Number, Op::Const(Constant::Number(site_number)));
+        let cached = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::TemplateCached,
+                operand: site,
+            },
+        );
+        let template_slot = self.temporary();
+        self.write(template_slot, cached);
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let missing = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: cached,
+                right: undefined,
+            },
+        );
+        let create = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: missing,
+            then_block: create,
+            then_args: Vec::new(),
+            else_block: join,
+            else_args: Vec::new(),
+        });
+        self.switch_to(create);
         // The cooked pieces — `undefined` where an escape is invalid, which a tag is allowed to see
         // — and the raw pieces.
         let cooked: Vec<ValueId> = tagged
@@ -11957,6 +12494,22 @@ impl Lowering {
             value: raw_array,
             strict: false,
         });
+        let sealed = self.emit(
+            Type::Object(None),
+            Op::Binary {
+                op: BinaryOp::TemplateObject,
+                left: site,
+                right: strings,
+            },
+        );
+        let sealed = self.propagate(sealed);
+        self.write(template_slot, sealed);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        let strings = self.read(template_slot);
         let mut args = Vec::with_capacity(tagged.quasi.expressions.len() + 1);
         args.push(strings);
         for expression in &tagged.quasi.expressions {
@@ -12367,6 +12920,26 @@ fn is_super_call_statement(statement: &Statement<'_>) -> bool {
             if matches!(call.callee, Expression::Super(_))))
 }
 
+/// A callee seen through the parentheses that keep its reference — `(o.m)()` and `((o.m))()` are
+/// method calls, `(a?.b)()` too — but not through a comma or anything else that takes its value.
+fn unparenthesized_reference<'b, 'a>(expression: &'b Expression<'a>) -> &'b Expression<'a> {
+    let mut at = expression;
+    while let Expression::ParenthesizedExpression(inner) = at {
+        match &inner.expression {
+            Expression::ParenthesizedExpression(_)
+            | Expression::StaticMemberExpression(_)
+            | Expression::ComputedMemberExpression(_)
+            | Expression::PrivateFieldExpression(_)
+            | Expression::Identifier(_) => at = &inner.expression,
+            Expression::ChainExpression(chain) if chain.expression.is_member_expression() => {
+                at = &inner.expression;
+            }
+            _ => break,
+        }
+    }
+    at
+}
+
 /// A statement's kind, for the unsupported list.
 fn kind_of(statement: &Statement<'_>) -> &'static str {
     match statement {
@@ -12434,6 +13007,49 @@ enum ArrayElement<'p, 'a> {
     Hole,
     Binding(&'p oxc_ast::ast::BindingPattern<'a>),
     Assign(&'p oxc_ast::ast::AssignmentTargetMaybeDefault<'a>),
+}
+
+/// Whether any element of an array destructuring — a target, a default, a nested pattern — may
+/// `yield` or `await` (not counting a nested function's own), so a `return` can leave through it.
+fn destructuring_may_suspend(elements: &[ArrayElement<'_, '_>], rest: Option<&ArrayRest<'_, '_>>) -> bool {
+    use oxc_ast_visit::Visit;
+
+    struct Suspends(bool);
+
+    impl<'a> Visit<'a> for Suspends {
+        fn visit_yield_expression(&mut self, _expression: &oxc_ast::ast::YieldExpression<'a>) {
+            self.0 = true;
+        }
+        fn visit_await_expression(&mut self, _expression: &oxc_ast::ast::AwaitExpression<'a>) {
+            self.0 = true;
+        }
+        fn visit_function(
+            &mut self,
+            _function: &oxc_ast::ast::Function<'a>,
+            _flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+        }
+    }
+
+    let mut finder = Suspends(false);
+    for element in elements {
+        match element {
+            ArrayElement::Hole => {}
+            ArrayElement::Binding(pattern) => finder.visit_binding_pattern(pattern),
+            ArrayElement::Assign(target) => finder.visit_assignment_target_maybe_default(target),
+        }
+    }
+    match rest {
+        Some(ArrayRest::Binding(pattern)) => finder.visit_binding_pattern(pattern),
+        Some(ArrayRest::Assign(target)) => finder.visit_assignment_target(target),
+        None => {}
+    }
+    finder.0
 }
 
 /// The rest element of an array destructuring (D-393).

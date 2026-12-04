@@ -121,6 +121,11 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_private_names",
     "crisol_to_property_key",
     "crisol_throw_type_error",
+    // A computed key converted once; a vanished `with` binding (D-432).
+    "crisol_to_key",
+    "crisol_template_cached",
+    "crisol_template_object",
+    "crisol_throw_reference_error",
     // Resource management (D-419).
     "crisol_using_add",
     "crisol_await_using_add",
@@ -1292,6 +1297,17 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
                 );
             }
         });
+        // Every tagged template's site object (D-432).
+        TEMPLATE_OBJECTS.with(|templates| {
+            if let Ok(entries) = templates.try_borrow() {
+                roots.extend(
+                    entries
+                        .values()
+                        .filter_map(|value| Value::from_bits(*value).as_address())
+                        .map(GcRef::from_address),
+                );
+            }
+        });
         // Every registered symbol. `try_borrow` because this runs *during* a collection, which
         // may have been triggered from inside `Symbol.for` while the registry was borrowed —
         // and failing to root is better than panicking in the collector.
@@ -1310,6 +1326,10 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
 }
 
 thread_local! {
+    /// The realm's template registry (§13.2.8.4 `GetTemplateObject`, D-432): each tagged template
+    /// site's object, by realm and site number, made on the site's first evaluation.
+    static TEMPLATE_OBJECTS: RefCell<std::collections::HashMap<(u32, u64), u64>> =
+        RefCell::new(std::collections::HashMap::new());
     /// The prototype every array inherits from, once it has been built.
     static ARRAY_PROTOTYPE: std::cell::Cell<Option<GcRef>> = const { std::cell::Cell::new(None) };
     /// The object holding every global binding.
@@ -7791,6 +7811,8 @@ const GEN_BUSY: &str = "__genBusy";
 /// What the body returns to report what it did: `1` for a return or fall-off, anything else for a
 /// `yield` (the frontend uses `0`). A thrown exception is the exception signal, handled first.
 const GEN_SIGNAL_DONE: f64 = 1.0;
+/// The body suspended in a sync `yield*` on the inner result object itself (D-432).
+const GEN_SIGNAL_YIELD_RAW: f64 = 2.0;
 
 /// Whether `value` is a generator object.
 fn is_generator(value: u64) -> bool {
@@ -7991,6 +8013,10 @@ fn generator_resume(generator: u64) -> u64 {
         return iterator_result(returned, true);
     }
     let yielded = property_of(generator, GEN_YIELDED);
+    // A sync `yield*` passes the inner iterator's result object through as it is (D-432).
+    if Value::from_bits(signal).as_number() == Some(GEN_SIGNAL_YIELD_RAW) {
+        return yielded;
+    }
     iterator_result(yielded, false)
 }
 
@@ -19385,21 +19411,39 @@ pub extern "C" fn crisol_object_spread(object: u64, source: u64) -> u64 {
     if Value::from_bits(source).is_nullish() {
         return Value::UNDEFINED.to_bits();
     }
-    with_rooted(&[object, source], || {
-        for name in enumerable_keys(source) {
-            // SAFETY: `name` is a live Rust string.
-            let value = unsafe { crisol_property_load(source, name.as_ptr(), name.len() as u64) };
-            // A getter on the source may have thrown; stop and propagate rather than copying on.
-            if Value::from_bits(value).is_exception() {
-                return value;
+    // `CopyDataProperties` (§7.3.25, D-432): every own enumerable key in `[[OwnPropertyKeys]]`
+    // order — integer indices, strings, then symbols — read with `Get` and defined on the target.
+    let Some(from) = to_object(source) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let outcome = with_rooted(&[object, source, from], || {
+        with_holder(|holder| {
+            for key in &own_property_keys(from, holder)? {
+                match get_own_property(from, key, holder)? {
+                    Some(found) if found.enumerable() => {}
+                    _ => continue,
+                }
+                let value = load_with_key(from, key);
+                if Value::from_bits(value).is_exception() {
+                    return Err(value);
+                }
+                let descriptor = crisol_builtins::PartialDescriptor {
+                    value: Some(Value::from_bits(value)),
+                    get: None,
+                    set: None,
+                    writable: Some(true),
+                    enumerable: Some(true),
+                    configurable: Some(true),
+                };
+                with_rooted(&[value], || define_own_property(object, key, &descriptor, object))?;
             }
-            // SAFETY: as above.
-            unsafe {
-                crisol_property_store(object, name.as_ptr(), name.len() as u64, value);
-            }
-        }
-        Value::UNDEFINED.to_bits()
-    })
+            Ok(())
+        })
+    });
+    match outcome {
+        Ok(()) => Value::UNDEFINED.to_bits(),
+        Err(thrown) => thrown,
+    }
 }
 
 const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
@@ -31007,44 +31051,87 @@ pub extern "C" fn crisol_pending_exception() -> u64 {
     })
 }
 
-/// `left instanceof right`.
+/// `left instanceof right` — `InstanceofOperator` (§13.10.2, D-432).
 ///
-/// Walks `left`'s prototype chain looking for `right.prototype`. A non-object on the left is
-/// always `false` — `1 instanceof Object` is `false`, not an error — while a non-callable on
-/// the right is a `TypeError`, which needs a throw this cannot raise from here, so it answers
-/// `false` too and the difference is recorded rather than pretended away.
-///
-/// Bounded like every other chain walk: a cycle is illegal and an unbounded loop inside an
-/// operator is worse than a wrong answer.
+/// The right side must be an object; its `@@hasInstance` method, when it has one, decides (its
+/// answer converted with `ToBoolean`), and one that is not callable is a `TypeError`. Without one
+/// the right side must be callable and `OrdinaryHasInstance` walks the left side's chain.
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_instanceof(left: u64, right: u64) -> u64 {
-    let Some(object) = handle_of(left) else {
-        return Value::FALSE.to_bits();
+    if Value::from_bits(right).kind() != crisol_value::Kind::Object {
+        return raise(
+            "the right-hand side of 'instanceof' is not an object",
+            "TypeError",
+        );
+    }
+    let handler = match well_known_symbol("hasInstance") {
+        Some(symbol) => {
+            let handler = with_rooted(&[left, right], || crisol_computed_load(right, symbol));
+            if Value::from_bits(handler).is_exception() {
+                return handler;
+            }
+            handler
+        }
+        None => Value::UNDEFINED.to_bits(),
     };
-    let Some(constructor) = handle_of(right) else {
-        return Value::FALSE.to_bits();
-    };
+    if !Value::from_bits(handler).is_nullish() {
+        if !is_callable(handler) {
+            return raise("Symbol.hasInstance is not a function", "TypeError");
+        }
+        let answer = with_rooted(&[left, right, handler], || {
+            call_value(handler, right, &[left])
+        });
+        if Value::from_bits(answer).is_exception() {
+            return answer;
+        }
+        return Value::boolean(is_truthy(Value::from_bits(answer))).to_bits();
+    }
+    if !is_callable(right) {
+        return raise(
+            "the right-hand side of 'instanceof' is not callable",
+            "TypeError",
+        );
+    }
+    ordinary_has_instance(right, left)
+}
 
-    let key = PropertyKey::new("prototype");
-    let found = with_runtime(|runtime| {
-        let shape = runtime.heap.shape_of(constructor)?;
-        let slot = runtime.shapes.borrow().lookup(shape, &key)?;
-        runtime.heap.get(constructor, slot.index())
+/// `OrdinaryHasInstance(constructor, object)` (§7.3.21): a bound function defers to its target,
+/// a primitive is never an instance, and otherwise `constructor.prototype` — read with `Get`, so
+/// a getter runs and may throw, and a non-object one is a `TypeError` — is looked for up the
+/// object's chain. Bounded like every other chain walk.
+fn ordinary_has_instance(constructor: u64, object: u64) -> u64 {
+    if !is_callable(constructor) {
+        return Value::FALSE.to_bits();
+    }
+    if is_bound_function(constructor) {
+        let target = property_of(constructor, BOUND_TARGET);
+        return with_rooted(&[target], || crisol_instanceof(object, target));
+    }
+    if Value::from_bits(object).kind() != crisol_value::Kind::Object {
+        return Value::FALSE.to_bits();
+    }
+    let prototype = with_rooted(&[object, constructor], || {
+        property_of(constructor, "prototype")
     });
-    let Some(prototype) = found
-        .and_then(|value| value.as_address())
-        .map(GcRef::from_address)
-    else {
+    if Value::from_bits(prototype).is_exception() {
+        return prototype;
+    }
+    if Value::from_bits(prototype).kind() != crisol_value::Kind::Object {
+        return raise(
+            "the function's prototype is not an object in an 'instanceof' check",
+            "TypeError",
+        );
+    }
+    let Some(prototype) = handle_of(prototype) else {
         return Value::FALSE.to_bits();
     };
 
     // **A proxy on the chain answers its `getPrototypeOf` trap** — `OrdinaryHasInstance` asks
     // each object's `[[GetPrototypeOf]]` — so the walk steps through `object_get_prototype` there.
-    let _ = object;
-    with_rooted(&[left, right], || {
+    with_rooted(&[object, constructor, prototype.to_value().to_bits()], || {
         with_holder(|holder| {
-            let mut current = left;
+            let mut current = object;
             for _ in 0..PROTOTYPE_CHAIN_LIMIT {
                 let parent = if proxy_parts(current).is_some() {
                     let arguments = [current];
@@ -40043,6 +40130,16 @@ pub extern "C" fn crisol_throw_type_error(message: u64) -> u64 {
     raise(&text, "TypeError")
 }
 
+/// A strict-mode reference to a `with` object's binding that no longer exists when it is read or
+/// written (`SetMutableBinding`/`GetBindingValue` of an object environment, D-432): a
+/// `ReferenceError` carrying `message`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_throw_reference_error(message: u64) -> u64 {
+    let text = text_of(message).unwrap_or_default();
+    raise(&text, "ReferenceError")
+}
+
 // ---- Private names (D-417) ---------------------------------------------------------------------
 //
 // A private name is a cell made once per private identifier per class evaluation, kept in a hidden
@@ -40105,6 +40202,70 @@ pub extern "C" fn crisol_to_property_key(value: u64) -> u64 {
             with_rooted(&[empty], || crisol_add(empty, primitive))
         }),
     }
+}
+
+/// `UnaryOp::ToKey` (D-432): a computed member key converted once for a reference that is read and
+/// then written — `ToPropertyKey` for an object, whose conversion is observable; any other value as
+/// it is, which every keyed access turns into the same key unobservably.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_to_key(value: u64) -> u64 {
+    if Value::from_bits(value).kind() == crisol_value::Kind::Object {
+        crisol_to_property_key(value)
+    } else {
+        value
+    }
+}
+
+/// `UnaryOp::TemplateCached` (D-432): the site's template object in the current realm, or
+/// `undefined` before its first evaluation.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_template_cached(site: u64) -> u64 {
+    let realm = current_realm();
+    TEMPLATE_OBJECTS.with(|templates| {
+        templates
+            .borrow()
+            .get(&(realm, site))
+            .copied()
+            .unwrap_or(Value::UNDEFINED.to_bits())
+    })
+}
+
+/// `BinaryOp::TemplateObject` (D-432): finishes a tagged template's site object — its `raw` array
+/// made non-enumerable, non-writable and non-configurable, both arrays frozen — and records it in
+/// the realm's registry under `site`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_template_object(site: u64, cooked: u64) -> u64 {
+    with_rooted(&[cooked], || {
+        let raw = own_property(cooked, "raw").map_or(Value::UNDEFINED, |(_, value)| value);
+        with_rooted(&[raw.to_bits()], || {
+            let descriptor = crisol_builtins::PartialDescriptor {
+                value: Some(raw),
+                get: None,
+                set: None,
+                writable: Some(false),
+                enumerable: Some(false),
+                configurable: Some(false),
+            };
+            if let Err(thrown) =
+                define_own_property(cooked, &PropertyKey::new("raw"), &descriptor, cooked)
+            {
+                return thrown;
+            }
+            for array in [raw.to_bits(), cooked] {
+                if let Err(thrown) = set_integrity_level(array, true) {
+                    return thrown;
+                }
+            }
+            let realm = current_realm();
+            TEMPLATE_OBJECTS.with(|templates| {
+                templates.borrow_mut().insert((realm, site), cooked);
+            });
+            cooked
+        })
+    })
 }
 
 /// The key a private name's elements live under, when `name` is one.

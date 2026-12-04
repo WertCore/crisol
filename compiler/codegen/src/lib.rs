@@ -171,6 +171,7 @@ const HELPER_SYMBOLS: &[(BinaryOp, &str)] = &[
     // Private elements (D-417).
     (BinaryOp::PrivateGet, "crisol_private_get"),
     (BinaryOp::PrivateIn, "crisol_private_in"),
+    (BinaryOp::TemplateObject, "crisol_template_object"),
     // Explicit resource management (D-419).
     (BinaryOp::UsingAdd, "crisol_using_add"),
     (BinaryOp::AwaitUsingAdd, "crisol_await_using_add"),
@@ -277,6 +278,12 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
     (crisol_ir::UnaryOp::Increment, "crisol_increment"),
     (crisol_ir::UnaryOp::Decrement, "crisol_decrement"),
     (crisol_ir::UnaryOp::ClassHeritage, "crisol_class_heritage"),
+    (crisol_ir::UnaryOp::ToKey, "crisol_to_key"),
+    (crisol_ir::UnaryOp::TemplateCached, "crisol_template_cached"),
+    (
+        crisol_ir::UnaryOp::ThrowReferenceError,
+        "crisol_throw_reference_error",
+    ),
     (
         crisol_ir::UnaryOp::ThrowTypeError,
         "crisol_throw_type_error",
@@ -2027,6 +2034,8 @@ impl Lowering<'_> {
                         let negated = self.builder.ins().fneg(unpacked);
                         Some(self.box_f64(negated))
                     }
+                    // A key known to be a number is already what a keyed access wants (D-432).
+                    crisol_ir::UnaryOp::ToKey if self.is_number(*operand) => Some(value),
                     // `+x` on a number is the identity — `ToNumber` of a number is itself.
                     crisol_ir::UnaryOp::ToNumber if self.is_number(*operand) => Some(value),
                     // `ToNumeric` of a number is itself, and a number's `++`/`--` is one add (D-427).

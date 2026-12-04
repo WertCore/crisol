@@ -157,6 +157,10 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_with_has,
         crisol_private_names,
         crisol_to_property_key,
+        crisol_to_key,
+        crisol_template_cached,
+        crisol_template_object,
+        crisol_throw_reference_error,
         crisol_private_get,
         crisol_private_set,
         crisol_private_add,
@@ -294,6 +298,7 @@ fn syntax(failed: &crisol_frontend::ParseFailed) -> Refusal {
 ///
 /// [`Refusal`] when it does not parse or cannot be compiled; nothing has run then.
 pub fn eval(source: &str) -> Result<u64, Refusal> {
+    crisol_frontend::begin_run_time_compilation();
     let lowered = crisol_frontend::lower_eval("eval", source).map_err(|failed| syntax(&failed))?;
     run(&lowered)
 }
@@ -314,6 +319,7 @@ pub fn dynamic_function(kind: u8, parameters: &str, body: &str) -> Result<u64, R
         3 => crisol_frontend::DynamicFunctionKind::AsyncGenerator,
         _ => crisol_frontend::DynamicFunctionKind::Normal,
     };
+    crisol_frontend::begin_run_time_compilation();
     let lowered = crisol_frontend::lower_dynamic_function(kind, parameters, body)
         .map_err(|failed| syntax(&failed))?;
     run(&lowered)

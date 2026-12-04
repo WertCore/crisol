@@ -294,10 +294,10 @@ bb0:  ; entry
     v1: number = const 1.0
     v2: object = array [v1]  ; safepoint []
     store $1, v2
-    v3: number = const 2.0
-    v4: unknown = load $1
-    v5: number = const 0.0
-    v6: unknown = set v4[v5] = v3  ; safepoint []
+    v3: unknown = load $1
+    v4: number = const 0.0
+    v5: number = const 2.0
+    v6: unknown = set v3[v4] = v5  ; safepoint []
     v7: bool = is-exception v6
     branch v7 -> bb1, bb2
 bb1:
@@ -314,10 +314,10 @@ function computed-on-object {
 bb0:  ; entry
     v2: object = object #0  ; safepoint []
     store $1, v2
-    v3: number = const 5.0
-    v4: unknown = load $1
-    v5: number = const 1.0
-    v6: unknown = set v4[v5] = v3  ; safepoint []
+    v3: unknown = load $1
+    v4: number = const 1.0
+    v5: number = const 5.0
+    v6: unknown = set v3[v4] = v5  ; safepoint []
     v7: bool = is-exception v6
     branch v7 -> bb1, bb2
 bb1:
@@ -1821,9 +1821,9 @@ bb0:  ; entry
 }
 function C.constructor($1) {
 bb0:  ; entry
-    v0: unknown = load $1
-    v1: unknown = load $0
-    v2: unknown = set.strict v1."x" = v0  ; safepoint []
+    v0: unknown = load $0
+    v1: unknown = load $1
+    v2: unknown = set.strict v0."x" = v1  ; safepoint []
     v3: bool = is-exception v2
     branch v3 -> bb1, bb2
 bb1:
@@ -1901,9 +1901,9 @@ bb2:
 }
 function C.constructor($1) {
 bb0:  ; entry
-    v0: unknown = load $1
-    v1: unknown = load $0
-    v2: unknown = set.strict v1."x" = v0  ; safepoint []
+    v0: unknown = load $0
+    v1: unknown = load $1
+    v2: unknown = set.strict v0."x" = v1  ; safepoint []
     v3: bool = is-exception v2
     branch v3 -> bb1, bb2
 bb1:
@@ -1995,9 +1995,9 @@ bb2:
 }
 function C.constructor($1) {
 bb0:  ; entry
-    v0: unknown = load $1
-    v1: unknown = load $0
-    v2: unknown = set.strict v1."x" = v0  ; safepoint []
+    v0: unknown = load $0
+    v1: unknown = load $1
+    v2: unknown = set.strict v0."x" = v1  ; safepoint []
     v3: bool = is-exception v2
     branch v3 -> bb1, bb2
 bb1:

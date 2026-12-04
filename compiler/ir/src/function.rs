@@ -206,6 +206,11 @@ pub enum BinaryOp {
     /// `#x in obj` (D-417): whether `right` holds the private name `left` — a `TypeError` when
     /// `right` is not an object.
     PrivateIn,
+    /// A tagged template's site object (D-432): `left` is the site's number, `right` the cooked
+    /// strings array with its `raw` array already stored on it. Makes `raw` non-enumerable,
+    /// non-writable and non-configurable, freezes both arrays, records the result as the site's
+    /// object in the realm's template registry and answers it. Internal.
+    TemplateObject,
     /// A `using` declaration's `AddDisposableResource` (D-419): records `right` on the scope's
     /// resource stack `left` (`undefined` until the first resource) and answers the stack — or a
     /// `TypeError` when `right` is neither nullish nor an object with a callable
@@ -283,6 +288,7 @@ impl BinaryOp {
             Self::Concat => "concat",
             Self::PrivateGet => "private-get",
             Self::PrivateIn => "private-in",
+            Self::TemplateObject => "template-object",
             Self::UsingAdd => "using-add",
             Self::AwaitUsingAdd => "await-using-add",
             Self::Dispose => "dispose",
@@ -363,6 +369,18 @@ pub enum UnaryOp {
     /// `prototype`, which must be an object or `null`. A non-constructor or a bad `prototype` is
     /// a `TypeError`, and the `prototype` getter may throw.
     ClassHeritage,
+    /// A computed member key converted **once**, for a reference read and then written (`o[k] += v`,
+    /// `o[k]++`, D-432): an object goes through `ToPropertyKey` (`ToPrimitive` with the string
+    /// hint — observable, and may throw); any other value is kept as it is, since every keyed
+    /// access converts a primitive to the same key without anything observable — so a number
+    /// index stays a number and takes the indexed path.
+    ToKey,
+    /// A `ReferenceError` carrying the operand as its message — a strict-mode write or read of a
+    /// `with` object's binding that vanished after the reference was resolved (D-432).
+    ThrowReferenceError,
+    /// The object the realm's template registry holds for the tagged template site the operand
+    /// numbers, or `undefined` before the site's first evaluation (D-432). A lookup; never fails.
+    TemplateCached,
 }
 
 impl UnaryOp {
@@ -391,6 +409,9 @@ impl UnaryOp {
             Self::Decrement => "--",
             Self::IsNullish => "is-nullish",
             Self::ClassHeritage => "class-heritage",
+            Self::ToKey => "to-key",
+            Self::ThrowReferenceError => "throw-reference-error",
+            Self::TemplateCached => "template-cached",
         }
     }
 }
@@ -943,7 +964,9 @@ impl Op {
                         | UnaryOp::ToNumeric
                         | UnaryOp::Increment
                         | UnaryOp::Decrement
-                        | UnaryOp::ClassHeritage,
+                        | UnaryOp::ClassHeritage
+                        | UnaryOp::ToKey
+                        | UnaryOp::ThrowReferenceError,
                     ..
                 }
                 // Adding an element can grow the object; a refusal allocates its `TypeError`.
@@ -1106,6 +1129,120 @@ impl Op {
             Self::Unary { operand, .. } => vec![*operand],
         }
     }
+
+    /// Every value this operation reads, mutably — the same values, in the same order, as
+    /// [`Self::operands`], for a pass that renames a use.
+    pub fn operands_mut(&mut self) -> Vec<&mut ValueId> {
+        match self {
+            Self::Const(_)
+            | Self::Load { .. }
+            | Self::CreateObject { .. }
+            | Self::CreateRegExp { .. }
+            | Self::CaughtValue
+            | Self::GlobalLoad { .. }
+            | Self::GlobalLoadOptional { .. } => Vec::new(),
+            Self::Store { value, .. }
+            | Self::Await { value }
+            | Self::GlobalStore { value, .. }
+            | Self::BindGlobal { cell: value, .. } => {
+                vec![value]
+            }
+            Self::Call {
+                callee,
+                this_value,
+                args,
+            } => {
+                let mut all = vec![callee, this_value];
+                all.extend(args.iter_mut());
+                all
+            }
+            Self::SuperCall {
+                callee,
+                this_value,
+                new_target,
+                args,
+            } => {
+                let mut all = vec![callee, this_value, new_target];
+                all.extend(args.iter_mut());
+                all
+            }
+            Self::CallSpread {
+                callee,
+                this_value,
+                arguments,
+            } => vec![callee, this_value, arguments],
+            Self::SuperCallSpread {
+                callee,
+                this_value,
+                new_target,
+                arguments,
+            } => vec![callee, this_value, new_target, arguments],
+            Self::HideMembers { object, .. } => vec![object],
+            Self::PropertyLoad { object, .. }
+            | Self::WithHas { object, .. }
+            | Self::Enumerate { object }
+            | Self::Iterate { object }
+            | Self::IterateOpen { object } => vec![object],
+            Self::IterateStep { record, index } => vec![record, index],
+            Self::FunctionKind { closure, .. } => vec![closure],
+            Self::IterateClose { record, .. } => vec![record],
+            Self::PropertyStore { object, value, .. } => vec![object, value],
+            Self::PropertyDefine { object, value, .. } => vec![object, value],
+            Self::PrecompiledDynamic {
+                entry, arguments, ..
+            } => vec![entry, arguments],
+            Self::ComputedDefine { object, key, value } => vec![object, key, value],
+            Self::SetPrototype { object, prototype } => vec![object, prototype],
+            Self::PrivateStore {
+                object,
+                name,
+                value,
+                ..
+            } => vec![object, name, value],
+            Self::ParamGet { arguments, .. } => vec![arguments],
+            Self::ParamSet {
+                arguments, value, ..
+            } => vec![arguments, value],
+            Self::NameClosure {
+                closure,
+                name,
+                length,
+            } => vec![closure, name, length],
+            Self::NameComputed { closure, key } => vec![closure, key],
+            Self::MakeGenerator { body, this_value } => vec![body, this_value],
+            Self::DefineAccessor {
+                object,
+                getter,
+                setter,
+                ..
+            } => vec![object, getter, setter],
+            Self::ComputedDefineAccessor {
+                object,
+                key,
+                getter,
+                setter,
+            } => vec![object, key, getter, setter],
+            Self::ComputedLoad { object, key } | Self::Delete { object, key, .. } => {
+                vec![object, key]
+            }
+            Self::ArrayExtend { array, value, .. } => vec![array, value],
+            Self::ObjectExtend { object, source } => vec![object, source],
+            Self::ComputedStore {
+                object, key, value, ..
+            } => vec![object, key, value],
+            Self::CreateArray { elements } => elements.iter_mut().collect(),
+            Self::Construct { callee, args } => {
+                let mut all = vec![callee];
+                all.extend(args.iter_mut());
+                all
+            }
+            Self::Closure { captures, .. } => captures.iter_mut().collect(),
+            Self::Compare { left, right, .. } | Self::Binary { left, right, .. } => {
+                vec![left, right]
+            }
+            Self::Unary { operand, .. } => vec![operand],
+        }
+    }
 }
 
 /// The values that must stay reachable across an operation that can collect.
@@ -1190,6 +1327,26 @@ impl Terminator {
             }
             Self::Return(value) => value.iter().copied().collect(),
             Self::Throw(value) => vec![*value],
+        }
+    }
+
+    /// Every value this reads, mutably, in [`Self::operands`]' order.
+    pub fn operands_mut(&mut self) -> Vec<&mut ValueId> {
+        match self {
+            Self::Jump { args, .. } => args.iter_mut().collect(),
+            Self::Branch {
+                condition,
+                then_args,
+                else_args,
+                ..
+            } => {
+                let mut all = vec![condition];
+                all.extend(then_args.iter_mut());
+                all.extend(else_args.iter_mut());
+                all
+            }
+            Self::Return(value) => value.iter_mut().collect(),
+            Self::Throw(value) => vec![value],
         }
     }
 }
