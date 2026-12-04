@@ -1510,13 +1510,19 @@ thread_local! {
 /// An intrinsic cell: one of the thread-locals above holding a built-in object.
 type IntrinsicCell = std::thread::LocalKey<std::cell::Cell<Option<GcRef>>>;
 
+/// How many intrinsic cells a realm has — the length of [`REALM_CELLS`] *and* of
+/// [`RealmRecord::cells`]. One constant, because the two were sized separately and a merge left
+/// them 46 and 45: the record's `zip` then silently dropped the last cell, so
+/// `SharedArrayBuffer.prototype` was neither saved per realm nor kept alive (D-428).
+const REALM_CELL_COUNT: usize = 46;
+
 /// Every intrinsic cell that belongs to a realm (D-400), apart from the per-kind typed-array
 /// prototypes, which are an array of cells of their own.
 ///
 /// **The one list of what a realm is.** The collector roots each of these, and a realm's record
 /// is exactly their values: adding an intrinsic means adding it here, or a second realm would
 /// share it with the first and the collector would not see it.
-static REALM_CELLS: [&IntrinsicCell; 46] = [
+static REALM_CELLS: [&IntrinsicCell; REALM_CELL_COUNT] = [
     &ARRAY_PROTOTYPE,
     &GLOBALS,
     &FUNCTION_PROTOTYPE,
@@ -1569,7 +1575,7 @@ static REALM_CELLS: [&IntrinsicCell; 46] = [
 #[derive(Clone, Copy)]
 struct RealmRecord {
     /// [`REALM_CELLS`], in order.
-    cells: [Option<GcRef>; 45],
+    cells: [Option<GcRef>; REALM_CELL_COUNT],
     /// [`TYPED_ARRAY_PROTOTYPES`], in [`ELEMENT_KINDS`] order.
     typed: [Option<GcRef>; 11],
 }
@@ -1577,7 +1583,7 @@ struct RealmRecord {
 impl RealmRecord {
     /// A realm with nothing built yet.
     const EMPTY: Self = Self {
-        cells: [None; 45],
+        cells: [None; REALM_CELL_COUNT],
         typed: [None; 11],
     };
 

@@ -4584,8 +4584,9 @@ fn typed_arrays_have_their_producing_methods() {
     );
     check(
         "typed-from-non-iterable",
-        "try { Int8Array.from(5); return 1; } catch (e) { return e.name; }",
-        "TypeError",
+        // Not iterable, so an array-like: `ToObject(5)` has no `length`, giving an empty array.
+        "try { return Int8Array.from(5).length; } catch (e) { return e.name; }",
+        "0",
     );
     // A BigInt typed array sorts by value, and maps back to a BigInt array.
     check(
