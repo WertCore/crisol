@@ -18485,7 +18485,8 @@ fn with_statement_resolves_names_on_its_object() {
          r.push(asked.join('/')); \
          with ({ t: 1 }) { r.push(typeof t, typeof notDeclaredAnywhere); } \
          return r.join();",
-        "local,objshown,got-q,r/q,number,undefined",
+        // `q` is asked twice: `HasBinding`, then `GetBindingValue`'s own `HasProperty` (D-432).
+        "local,objshown,got-q,r/q/q,number,undefined",
     );
     check(
         "with-closure-let-var-null",
