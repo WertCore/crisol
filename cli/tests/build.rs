@@ -2046,7 +2046,7 @@ fn dates_convert_to_temporal_instants() {
          try { new Date(NaN).toTemporalInstant(); } catch (e) { r.push(e.constructor.name); } \
          try { Date.prototype.toTemporalInstant.call({}); } catch (e) { r.push(e.constructor.name); } \
          return r.join();",
-        "123456789000000,-8640000000000000000000,undefined,RangeError,TypeError",
+        "123456789000000,-8640000000000000000000,object,RangeError,TypeError",
     );
 }
 
