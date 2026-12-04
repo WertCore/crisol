@@ -704,15 +704,19 @@ pub(super) extern "C" fn get_hour_cycles(
     })
 }
 
-/// The hour cycle a locale prefers: its own time pattern's where it has a language (CLDR's
-/// language-and-region data, so `fr-CA` and `en-CA` differ), else its region's.
+/// The hour cycle a locale prefers. Its region — an `rg` override, its own, an `sd` subdivision's or
+/// the likely one — is paired with its language and read from that locale's own time pattern
+/// (CLDR's language-and-region data, so `fr-CA` and `en-CA` differ, and `en-US-u-rg-gbzzzz` reads
+/// as `en-GB`); a locale without a language (`und-CA`) or with a macro-region (`ko-001`) takes the
+/// region's preference.
 fn preferred_hour_cycle(record: &LocaleRecord) -> &'static str {
-    let base = icu::base_name(&record.tag);
-    let region = || preference_region(record).unwrap_or_default();
-    if icu::subtags(&base).0 == "und" {
-        return icu::hour_cycle_for_region(&region());
+    let region = preference_region(record).unwrap_or_default();
+    let language = icu::subtags(&record.tag).0;
+    if language == "und" || region.is_empty() || region.bytes().all(|b| b.is_ascii_digit()) {
+        return icu::hour_cycle_for_region(&region);
     }
-    icu::locale_hour_cycle(&base).unwrap_or_else(|| icu::hour_cycle_for_region(&region()))
+    icu::locale_hour_cycle(&format!("{language}-{region}"))
+        .unwrap_or_else(|| icu::hour_cycle_for_region(&region))
 }
 
 /// `Intl.Locale.prototype.getNumberingSystems()`: the locale's default system, then its script's
