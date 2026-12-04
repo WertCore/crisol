@@ -18815,3 +18815,75 @@ fn agents_share_memory_and_wake_each_other() {
         "$262.agent.sleep(1); return $262.agent.monotonicNow() >= 0;"
     ));
 }
+
+/// `ShadowRealm` (D-433): code crosses the boundary only as primitives and wrapped functions, a
+/// throw on the other side is the caller's `TypeError`, and the whole subsystem is linked only into
+/// a program that names it.
+#[test]
+fn shadow_realms_cross_only_primitives_and_wrapped_functions() {
+    check(
+        "shadow-realm-basic",
+        "var r = new ShadowRealm(); \
+         var add = r.evaluate('globalThis.n = 40; (function (a, b) { return a + b + n; })'); \
+         var out = [r.evaluate('1 + 2'), typeof add, add.length, add(1, 1), \
+                    r.evaluate('typeof Array') , typeof n]; \
+         try { r.evaluate('({})'); } catch (e) { out.push(e.constructor === TypeError); } \
+         try { r.evaluate('throw new RangeError()'); } catch (e) { out.push(e.constructor === TypeError); } \
+         try { r.evaluate('1 +'); } catch (e) { out.push(e.constructor === SyntaxError); } \
+         return out.join();",
+        "3,function,2,42,function,undefined,true,true,true",
+    );
+    let detect = |source: &str| {
+        let lowered = crisol_frontend::lower("t", source).expect("parses");
+        crisol::build::needs_shadow_realm(&lowered)
+    };
+    assert!(detect("return new ShadowRealm();"));
+    assert!(detect("return globalThis.ShadowRealm;"));
+    assert!(detect("return Reflect.get(globalThis, 'ShadowRealm');"));
+    assert!(!detect("return 1;"));
+}
+
+/// The weak collections are hash tables (D-433): many keys, deletions and re-insertions stay
+/// consistent, symbols that are not registered can be keys, and `getOrInsert*` work.
+#[test]
+fn weak_collections_hash_their_keys() {
+    check(
+        "weak-hash",
+        "var m = new WeakMap(), keys = []; \
+         for (var i = 0; i < 2000; i++) { var k = {}; keys.push(k); m.set(k, i); } \
+         for (var i = 0; i < 2000; i += 2) m.delete(keys[i]); \
+         for (var i = 0; i < 2000; i += 4) m.set(keys[i], -i); \
+         var sum = 0; for (var i = 0; i < 2000; i++) { var v = m.get(keys[i]); if (v !== undefined) sum += v; } \
+         var s = Symbol('s'); m.set(s, 7); \
+         var c = m.getOrInsertComputed({}, function () { return 5; }); \
+         return [sum, m.has(keys[2]), m.get(s), m.getOrInsert(s, 9), c].join();",
+        "501000,false,7,7,5",
+    );
+}
+
+/// The legacy `RegExp` statics and `RegExp.prototype.compile` (Annex B, D-433).
+#[test]
+fn legacy_regexp_statics_follow_the_last_match() {
+    check(
+        "legacy-regexp",
+        "/(a)(b)?c/.exec('xxacyy'); \
+         var out = [RegExp.$1, RegExp.$2, RegExp.lastMatch, RegExp['$`'], RegExp.rightContext, \
+                    RegExp.input, RegExp.lastParen]; \
+         var r = /x/g; r.lastIndex = 3; r.compile('b+', 'i'); out.push(r.source, r.flags, r.lastIndex); \
+         class R extends RegExp {} new R('q').exec('q'); \
+         try { RegExp.$1; } catch (e) { out.push(e.constructor === TypeError); } \
+         return out.join('|');",
+        "a||ac|xx|yy|xxacyy||b+|i|0|true",
+    );
+}
+
+/// `Math.sumPrecise` sums exactly (D-433).
+#[test]
+fn sum_precise_is_exact() {
+    check(
+        "sum-precise",
+        "return [Math.sumPrecise([1e308, 1e308, -1e308]), Math.sumPrecise([0.1, 0.2]), \
+                 Math.sumPrecise([1, 1e100, 1, -1e100]), Object.is(Math.sumPrecise([]), -0)].join();",
+        "1e+308,0.30000000000000004,2,true",
+    );
+}
