@@ -11350,3 +11350,64 @@ spread.
 Remaining: decorators; `Function.prototype.caller`/`arguments` poison accessors (`restricted-properties`); class
 `toString` source text; object rest's excluded keys still go through `[[GetOwnProperty]]`; sloppy direct `eval`'s
 var-scope conflicts; async-arrow `this` captured before `super()`.
+
+## D-433
+
+**Built-ins: ShadowRealm, legacy RegExp statics, hashed weak collections, `Math.sumPrecise`, straight-line eval.**
+
+*ShadowRealm* (`runtime/abi/src/shadow_realm.rs`). A shadow realm is the D-400 realm `$262.createRealm()` builds
+(`Runtime::build_realm_with` is the shared builder now), held by the `ShadowRealm` object as its realm number in a
+hidden internal slot. `evaluate` switches to that realm, compiles and runs the text through the run-time compiler, and
+switches back: a parse refusal is the caller's `SyntaxError`, a throw while it runs the caller's `TypeError`, and the
+completion crosses through `GetWrappedValue` — a primitive as it is, a callable as a fresh *wrapped function* (a
+native carrying `[[WrappedTargetFunction]]`, made in the caller's realm, `length`/`name` copied by
+`CopyNameAndLength`), any other object a `TypeError`. A wrapped function's call wraps its receiver and arguments into
+the target's realm and the result back into its own; a call switches realms by itself (D-400), so the wrapper runs in
+its own realm. **Linked on use:** the natives are reached only through `SHADOW_REALM_HOOKS`, installed by
+`crisol_enable_shadow_realm`, which the entry point calls only when the program names `ShadowRealm` (a global, a
+property or the string — `verifyProperty(this, "ShadowRealm")`) or can compile code at run time; naming it also
+turns on the realm machinery and the run-time compiler `evaluate` needs. A hello-world links none of it.
+`importValue` checks its arguments and returns a promise that rejects: a module graph is compiled and linked ahead of
+time against the program's realm, and loading one into another realm is not supported. A property read on a symbol
+primitive goes through the *current* realm's `Symbol.prototype` once a second realm exists (a symbol's cell links
+the prototype of the realm that made it).
+
+*Legacy RegExp features* (`legacy_regexp.rs`, Annex B / the legacy-regexp proposal). `RegExp.$1`–`$9`,
+`input`/`$_` (with setter), `lastMatch`/`$&`, `lastParen`/`$+`, `leftContext`/`` $` ``, `rightContext`/`$'` are
+accessors on `%RegExp%` whose `SameValue(%RegExp%, this)` check reads `%RegExp%` from a hidden slot on
+`%RegExp.prototype%`. **The state lives in Rust**, per realm: a successful `exec`/`test` (every RegExp method reaches
+matching through them) moves the subject text it already owns and the match offsets into the record, and a getter
+slices its string only when read — nothing to root, and a program that never reads the statics pays a move per match.
+A RegExp whose `new.target` was not `%RegExp%` (a subclass, `Reflect.construct`) carries
+`[[LegacyFeaturesDisabled]]`, and one outside the first realm its realm number; their matches invalidate the statics
+(getters then throw). `RegExp.prototype.compile` reinitializes the matcher slots in place and resets `lastIndex` with
+a throwing `Set`, refusing a cross-realm or legacy-disabled receiver.
+
+*Weak collections.* `WeakMap`/`WeakSet` were linear scans of their backing array, so 10⁵ entries took 10¹⁰ steps
+(`regress-1507322-deep-weakmap`). The backing array is now an open-addressing hash table — two header slots (live and
+occupied counts), then `key[, value]` buckets, `EMPTY` free and `undefined` a tombstone (no weak key can be either),
+hashed on the key's bits: the collector never moves a cell, so a value's bits are a stable identity hash. Kept at most
+¾ full, rebuilt from the live entries when it fills (larger when they fill half). Still a heap array, so still traced
+with no side registry. `WeakMap.prototype.getOrInsert`/`getOrInsertComputed`, the four constructors' `new` checks,
+arities and `@@toStringTag`s were added. `$262.gc()` forces a collection (a native call is a safepoint).
+
+*Numbers.* `isNaN`/`isFinite`/`parseInt`/`parseFloat` coerce through `ToPrimitive` and propagate throws;
+`parseFloat` scans a `StrDecimalLiteral` (only `Infinity` spelled so — Rust's `inf`/`nan` were accepted, and
+re-parsing shrinking prefixes cut multi-byte characters); `parseInt` takes `ToInt32(radix)` and rounds once (decimal
+through the float parser, long non-decimal runs through a big integer). Every `Math` function coerces its operands in
+order with throws propagated (numbers take a no-allocation fast path); `round` no longer adds `0.5` (which rounded
+`0.49999999999999994` and odd integers past 2⁵² wrongly); `pow`/`**` follow `Number::exponentiate` for `NaN`
+exponents and `±1 ** ±∞`; `hypot` coerces everything first, lets `∞` beat `NaN`, and rescales only on
+overflow/underflow. `Math.sumPrecise` sums **exactly**: every finite double is an integer multiple of 2⁻¹⁰⁷⁴, so the
+sum is a big integer of that unit rounded once (ties to even) — no compensated-summation error analysis, no
+intermediate overflow.
+
+*Straight-line eval.* A run-time program that is only literals, its completion slot and regular-expression literals
+(`eval("/*…*/")`, `eval("/x/")`) is walked directly instead of being compiled: a Cranelift module per eval dominated
+test262's per-code-point lexer loops (65 536 evals; 0.3–0.8 ms each → ~10 µs). It lives in the `jit` module, so it is
+linked only with the run-time compiler, and anything else in the IR goes to the compiler before anything has run.
+
+*Smaller.* A generator records its *executing* state, so a re-entrant `next`/`return`/`throw` is a `TypeError`;
+`%ArrayIteratorPrototype%.next` and `%RegExpStringIteratorPrototype%.next` require their own slots, and the latter's
+empty-match step uses a throwing `ToLength`/`Set`; `BigInt(x)` and `BigInt.prototype.toString(radix)` propagate
+coercion throws.

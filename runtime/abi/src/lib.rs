@@ -5378,12 +5378,10 @@ const WEAK_HEADER: usize = 2;
 /// The bucket `key` starts probing from in a table of `mask + 1` buckets. Keys are objects and
 /// symbols compared by identity, and the collector never moves a cell, so the value's bits are a
 /// stable identity hash (D-433).
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "the high half of the product is the hash"
-)]
-const fn weak_bucket(key: u64, mask: usize) -> usize {
-    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask
+fn weak_bucket(key: u64, mask: usize) -> usize {
+    // The high half of the product is the hash; it always fits.
+    u32::try_from(key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32).map_or(0, |hash| hash as usize)
+        & mask
 }
 
 /// Where `key` sits in a weak collection's hash table `elements` (the element index of its key
@@ -10422,6 +10420,8 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     global_binding_get,
     global_binding_set,
     typed_array_abstract,
+    abstract_module_source,
+    abstract_module_source_tag,
 ];
 
 /// The indices within [`ANONYMOUS_NATIVES`] of `%MapIteratorPrototype%.next` and
@@ -10443,6 +10443,10 @@ const GLOBAL_BINDING_GET: usize = 35;
 const GLOBAL_BINDING_SET: usize = 36;
 /// The index within [`ANONYMOUS_NATIVES`] of `%TypedArray%` itself (D-413).
 const TYPED_ARRAY_ABSTRACT: usize = 37;
+/// The indices within [`ANONYMOUS_NATIVES`] of `%AbstractModuleSource%` and its
+/// `@@toStringTag` getter (D-433).
+const ABSTRACT_MODULE_SOURCE: usize = 38;
+const ABSTRACT_MODULE_SOURCE_TAG: usize = 39;
 
 /// The index within [`ANONYMOUS_NATIVES`] of `get Symbol.prototype.description`.
 const SYMBOL_DESCRIPTION_GET: usize = 24;
@@ -15712,8 +15716,11 @@ fn with_pattern<T>(
     // The matcher compiles from the immutable originals, not the observable `source`/`flags` — a
     // program may shadow those, and the specification's `[[RegExpMatcher]]` is fixed at construction.
     // The fallback keeps a receiver built some other way working.
-    let source = original_source(this_value)?;
-    let flags_text = original_flags(this_value)?;
+    // `[[RegExpMatcher]]` is the receiver's own: an object merely inheriting from a RegExp, or one
+    // with `source`/`flags` properties, is not a pattern.
+    own_property(this_value, REGEXP_ORIGINAL_SOURCE)?;
+    let source = property_text(this_value, REGEXP_ORIGINAL_SOURCE)?;
+    let flags_text = property_text(this_value, REGEXP_ORIGINAL_FLAGS)?;
     // **Only a global or sticky match consults and updates `lastIndex`** (`RegExpBuiltinExec`): one
     // that is neither always starts at zero and leaves `lastIndex` untouched. `Some(Err)` is the
     // thrown value from a failing write-back, `Some(Ok)` the body's outcome, `None` a receiver that
@@ -15942,11 +15949,19 @@ extern "C" fn regexp_to_string(
     }
     // Observable `Get(R, "source")`/`Get(R, "flags")` per spec — for a genuine RegExp these are the
     // prototype accessors, which allocate, so `this_value` is rooted across them.
-    with_rooted(&[this_value], || {
-        let source = property_text(this_value, "source").unwrap_or_default();
-        let flags = property_text(this_value, "flags").unwrap_or_default();
-        new_string(&format!("/{source}/{flags}"))
-    })
+    // `ToString(? Get(R, "source"))` then the same for `flags`, each read and coerced in turn and
+    // able to throw — `undefined` spells itself (`/undefined/undefined` for a plain object).
+    settle(with_rooted(&[this_value], || {
+        let mut parts = Vec::with_capacity(2);
+        for name in ["source", "flags"] {
+            let value = property_of(this_value, name);
+            if Value::from_bits(value).is_exception() {
+                return Err(value);
+            }
+            parts.push(with_rooted(&[value], || string_argument(value))?);
+        }
+        Ok(new_string(&format!("/{}/{}", parts[0], parts[1])))
+    }))
 }
 
 /// Methods on `String.prototype`.
@@ -23263,11 +23278,7 @@ fn round_units(units: &BigInt) -> f64 {
     // normal range, so the only rounding is the one above.
     #[expect(clippy::cast_precision_loss, reason = "at most 53 bits, so exact")]
     let mut value = significand as f64;
-    #[expect(
-        clippy::cast_possible_wrap,
-        clippy::cast_possible_truncation,
-        reason = "a bit count of a sum of doubles"
-    )]
+    #[expect(clippy::cast_possible_wrap, reason = "a bit count of a sum of doubles")]
     let mut scale = exponent as i64 - 1074;
     while scale != 0 {
         let step = scale.clamp(-1022, 1023);
@@ -25215,8 +25226,50 @@ impl Runtime {
         }
     }
 
+    /// `$262.AbstractModuleSource` (D-433): `%AbstractModuleSource%`, its prototype and the
+    /// prototype's `@@toStringTag` getter.
+    fn install_abstract_module_source(&self, globals: GcRef) {
+        let Some(host) = self.global_object(globals, "$262") else {
+            return;
+        };
+        let base = NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len();
+        let constructor = self.native_function(base + ABSTRACT_MODULE_SOURCE);
+        // Stored first: `native_function` answers an unrooted handle.
+        self.define_linking(host, "AbstractModuleSource", constructor.to_value());
+        if let Some(functions) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) {
+            self.heap.set_prototype(constructor, Some(functions));
+        }
+        self.define_named(constructor, "length", Value::number(0.0));
+        let name = self.string("AbstractModuleSource");
+        self.define_named(constructor, "name", name);
+        let shape = self.shapes.borrow().root();
+        let scope = self.heap.scope();
+        let prototype = scope.alloc(shape, 0).handle();
+        self.inherit_from_object(prototype);
+        self.define_frozen(constructor, "prototype", prototype.to_value());
+        self.define_linking(prototype, "constructor", constructor.to_value());
+        let tag = self.global_object(globals, "Symbol").and_then(|symbol| {
+            let named = PropertyKey::new("toStringTag");
+            let shape = self.heap.shape_of(symbol)?;
+            let slot = self.shapes.borrow().lookup(shape, &named)?;
+            self.heap
+                .get(symbol, slot.index())
+                .filter(|value| value.kind() == crisol_value::Kind::Symbol)
+                .and_then(|value| value.as_address())
+        });
+        if let Some(address) = tag {
+            let key = PropertyKey::symbol(address, "Symbol.toStringTag");
+            let getter = self.native_function(base + ABSTRACT_MODULE_SOURCE_TAG);
+            self.install_accessor_keyed(prototype, &key, getter);
+            self.define_named(getter, "length", Value::number(0.0));
+            let name = self.string("get [Symbol.toStringTag]");
+            self.define_named(getter, "name", name);
+        }
+    }
+
     /// Installs `get Symbol.prototype.description` and the `Error.prototype.stack` accessor pair.
     fn install_late_accessors(&self, globals: GcRef) {
+        self.install_abstract_module_source(globals);
         // The legacy `RegExp` statics (Annex B, D-433), on `%RegExp%` itself.
         if let (Some(constructor), Some(prototype)) = (
             self.global_object(globals, "RegExp"),
@@ -37059,6 +37112,34 @@ fn setter_ignoring_prototype(this_value: u64, key: &PropertyKey, value: u64) -> 
     })
 }
 
+/// `%AbstractModuleSource%` (source-phase imports, D-433): an abstract constructor, so calling or
+/// constructing it is always a `TypeError`. Reached as `$262.AbstractModuleSource`.
+extern "C" fn abstract_module_source(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    raise(
+        "Abstract class AbstractModuleSource not directly constructable",
+        "TypeError",
+    )
+}
+
+/// `get %AbstractModuleSource%.prototype[@@toStringTag]` — a module source's
+/// `[[ModuleSourceClassName]]`. No object here has that slot (this engine has no module source
+/// kind a program can import), so the answer is always `undefined`.
+extern "C" fn abstract_module_source_tag(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    Value::UNDEFINED.to_bits()
+}
+
 /// `%TypedArray%` called or constructed directly (§23.2.1.1, D-413): it is abstract, so always a
 /// `TypeError`; a concrete constructor reaches the shared machinery through its own body.
 extern "C" fn typed_array_abstract(
@@ -39785,6 +39866,7 @@ fn is_constructor(value: u64) -> bool {
         || anonymous == CONSTRUCT_ARRAY
         // `%TypedArray%` is a constructor whose `[[Construct]]` throws (D-415).
         || anonymous == TYPED_ARRAY_ABSTRACT
+        || anonymous == ABSTRACT_MODULE_SOURCE
         || (GENERATOR_FUNCTION_CALL..=ASYNC_GENERATOR_FUNCTION_CALL).contains(&anonymous)
     {
         return true;
