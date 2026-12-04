@@ -31089,7 +31089,7 @@ pub extern "C" fn crisol_instanceof(left: u64, right: u64) -> u64 {
         }
         return Value::boolean(is_truthy(Value::from_bits(answer))).to_bits();
     }
-    if !is_callable(right) {
+    if !has_call(right) {
         return raise(
             "the right-hand side of 'instanceof' is not callable",
             "TypeError",
@@ -31102,8 +31102,17 @@ pub extern "C" fn crisol_instanceof(left: u64, right: u64) -> u64 {
 /// a primitive is never an instance, and otherwise `constructor.prototype` — read with `Get`, so
 /// a getter runs and may throw, and a non-object one is a `TypeError` — is looked for up the
 /// object's chain. Bounded like every other chain walk.
+/// Whether `value` has `[[Call]]` — every callable, and `%Function.prototype%`, which the
+/// specification makes a function (answering `undefined`) though this engine stores it as a plain
+/// object (D-432).
+fn has_call(value: u64) -> bool {
+    is_callable(value)
+        || handle_of(value)
+            .is_some_and(|handle| FUNCTION_PROTOTYPE.with(std::cell::Cell::get) == Some(handle))
+}
+
 fn ordinary_has_instance(constructor: u64, object: u64) -> u64 {
-    if !is_callable(constructor) {
+    if !has_call(constructor) {
         return Value::FALSE.to_bits();
     }
     if is_bound_function(constructor) {

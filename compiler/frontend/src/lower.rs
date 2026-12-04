@@ -2493,7 +2493,7 @@ impl Lowering {
             Target::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
-                let key = self.key_once(key);
+                let key = self.key_once(object, key);
                 let before = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 let before = self.propagate(before);
                 let (answer, after) = step(self, before);
@@ -6270,15 +6270,12 @@ impl Lowering {
         )
     }
 
-    /// In strict code, an object environment's `GetBindingValue`/`SetMutableBinding` first asks
-    /// `HasProperty` again — the binding resolved when the reference was evaluated may have been
-    /// deleted since (by a getter, an `@@unscopables` lookup) — and a vanished one is a
-    /// `ReferenceError` (§9.1.1.2.5–6, D-432). Sloppy code reads `undefined` or recreates the
-    /// property instead, which the plain access already does.
+    /// An object environment's `GetBindingValue`/`SetMutableBinding` first asks `HasProperty`
+    /// again (a proxy's `has` trap sees it) — the binding resolved when the reference was evaluated
+    /// may have been deleted since, by a getter or an `@@unscopables` lookup — and in strict code a
+    /// vanished one is a `ReferenceError` (§9.1.1.2.5–6, D-432). Sloppy code goes on to the plain
+    /// access, which reads `undefined` or recreates the property.
     fn require_binding_still_exists(&mut self, object: ValueId, name: &str) {
-        if !self.strict {
-            return;
-        }
         let key = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
         let exists = self.emit(
             Type::Bool,
@@ -6299,6 +6296,14 @@ impl Lowering {
             else_args: Vec::new(),
         });
         self.switch_to(missing);
+        if !self.strict {
+            self.terminate(Terminator::Jump {
+                target: present,
+                args: Vec::new(),
+            });
+            self.switch_to(present);
+            return;
+        }
         let text = self.emit(
             Type::String,
             Op::Const(Constant::String(format!("{name} is not defined"))),
@@ -8383,7 +8388,7 @@ impl Lowering {
             oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
-                let key = self.key_once(key);
+                let key = self.key_once(object, key);
                 let current = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
                 let current = self.propagate(current);
                 // `o[k] += await v`: receiver, key, and loaded value all survive the suspension on
@@ -8490,7 +8495,7 @@ impl Lowering {
             oxc_ast::ast::AssignmentTarget::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
-                let key = self.key_once(key);
+                let key = self.key_once(object, key);
                 LogicalTarget::Computed { object, key }
             }
             oxc_ast::ast::AssignmentTarget::PrivateFieldExpression(member) => {
@@ -10334,6 +10339,11 @@ impl Lowering {
 
     /// Throws a `TypeError` when `value` is `null` or `undefined` — `RequireObjectCoercible`.
     fn require_coercible(&mut self, value: ValueId) {
+        self.require_coercible_for(value, "cannot destructure null or undefined");
+    }
+
+    /// [`Self::require_coercible`] with the `TypeError`'s message.
+    fn require_coercible_for(&mut self, value: ValueId, message: &str) {
         let nullish = self.is_nullish(value);
         let fail = self.new_block();
         let ok = self.new_block();
@@ -10345,7 +10355,7 @@ impl Lowering {
             else_args: Vec::new(),
         });
         self.switch_to(fail);
-        self.throw_type_error("cannot destructure null or undefined");
+        self.throw_type_error(message);
         self.terminate(Terminator::Jump {
             target: ok,
             args: Vec::new(),
@@ -11675,10 +11685,13 @@ impl Lowering {
     /// A computed key that is read and then written through (`o[k] += v`, `o[k]++`, `o[k] ??= v`):
     /// converted **once**, before the read, so an object key's `toString` runs a single time
     /// (D-432). A key the IR knows is a number or a string is already as good as converted.
-    fn key_once(&mut self, key: ValueId) -> ValueId {
+    /// `object` is the reference's base: `GetValue`'s `ToObject` comes first, so a nullish one is
+    /// its `TypeError` before the key is converted.
+    fn key_once(&mut self, object: ValueId, key: ValueId) -> ValueId {
         if matches!(self.type_of(key), Type::Number | Type::String) {
             return key;
         }
+        self.require_coercible_for(object, "cannot read a property of null or undefined");
         let converted = self.emit(
             Type::Unknown,
             Op::Unary {
