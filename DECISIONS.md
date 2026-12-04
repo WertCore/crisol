@@ -11169,3 +11169,62 @@ runtime records it in the closure's second internal (captures now start at the t
 which `new`, `Reflect.construct`, `extends` and `bind` all consult. A non-constructor is made **without** a `prototype`
 object — the specification's shape, and one allocation fewer for every arrow closure; a generator's `prototype` is
 made by its kind stamp instead (inheriting `%GeneratorPrototype%`, no `constructor`).
+
+## D-434
+
+**`Intl` reads more of ICU4X's data: likely subtags, relative time, numbering systems, calendars and time zones.**
+
+Status: Accepted
+
+D-426 bound the narrow ICU4X backend and wrote by hand what ICU4X keeps elsewhere. This closes most of what
+`intl402` still failed on, each through ICU4X's data or the specification's algorithm on top of it, with no
+case-specific branches.
+
+- **Realms.** `Intl`'s prototypes are recorded per realm. A constructor whose `new.target.prototype` is not an
+  object takes `new.target`'s realm's prototype (`GetPrototypeFromConstructor`): `default_prototype_now`, the realm
+  hook that finds a built-in's counterpart among the other realm's globals, asks one more `IntlHooks` field,
+  `prototype_in_realm`, for the `Intl` constructors, which are not globals. It is read only on the realm path, so
+  a program without `createRealm` links nothing new. The legacy `[[FallbackSymbol]]` unwrap asks a proxy's
+  `getPrototypeOf` trap (`OrdinaryHasInstance`) and its `Get` goes through the proxy.
+- **`Intl.Locale`.** The tag is canonicalized before the options apply and again after (`und-Armn-SU` with
+  `language: "ru"` is `ru-Armn-AM`; `cel-gaulish` is `xtg` before `language: "fr"` replaces it). ICU4X's `Language`
+  holds two or three letters; a five-to-eight-letter language (`posix`, `abcdefgh`) stands in as the private-use
+  `qaa` while ICU4X handles the tag and is put back after — neither has alias or likely-subtags data. Add Likely
+  Subtags falls back to `und` → `en-Latn-US` for what is still missing when the language is `und` (`und-150` →
+  `en-Latn-150`), which ICU4X's expander leaves alone; Remove Likely Subtags is UTS #35's trial of language,
+  language-region, language-script against that maximization. `getTextInfo` reads CLDR's script metadata through
+  `LocaleDirectionality` (no `direction` for `Zyyy`, `Brai`, an unregistered code or a script likely subtags cannot
+  supply); `getNumberingSystems` is the locale's default system — the one ICU4X's decimal data writes zero in
+  (`ar` → `latn`, `ar-SA` → `arab`) — then its script's native one; `getHourCycles` reads the locale's own `hm` time
+  pattern, so `fr-CA` and `en-CA` differ, and the region table for an `und` locale.
+- **Numbers.** Every simple numbering system's digits (ECMA-402 Table 30) are mapped after ICU4X formats, whose
+  data carries only some; a Latin separator under `arab`/`arabext` becomes CLDR root's `٫`/`٬`. `formatRange`
+  collapses as ICU's `auto` does: shared affixes longer than one code point are shown once (`+$2.90–3.10`,
+  `3 - 5 €`), a one-code-point affix is repeated with spaces around the dash (`$3 – $5`). `PluralRules` with compact
+  notation chooses with CLDR's `c` operand (`1.5c6` is `many` in French). Indian English counts in lakhs and crores.
+- **Relative time** comes from ICU4X's CLDR patterns for every locale (`za 1000 sekund`); the number inside is still
+  `Intl.NumberFormat`'s, and `numeric: "auto"` words come from the same data.
+- **`Intl.DurationFormat`** sums the sub-second fields on their exact values (a double's binary expansion, not its
+  shortest digits), shows a zero minute between a shown hour and shown seconds, reads a `Temporal.Duration` from its
+  slots (one more `TemporalHooks` field) rather than its getters, and parses an ISO 8601 duration string with
+  `temporal_rs` when it is compiled in. `Temporal.Duration.prototype.toLocaleString` formats through it.
+- **`Intl.DateTimeFormat`.** A named zone's offset at each instant comes from the time-zone database `Temporal`
+  carries (`temporal_rs`, linked into a program that uses `Intl`; without the `temporal` feature named zones stay
+  UTC), and its `timeZoneName` from ICU4X's zone names (`Pacific Daylight Time`, `PDT`, `PT`, `India Standard
+  Time`). A calendar other than the Gregorian one writes its date fields through an ICU4X pattern in that calendar
+  (`intl/icu_date.rs`): era names (`AH`, `B.R.O.C.`, `Heisei`), month names (`Ramadan`, `Adar II`), leap months
+  (`4bis`), and for the lunisolar calendars the related Gregorian year and the cyclic year's name. The layout stays
+  the English one D-426 wrote — the era is added beside the year where CLDR's patterns for such a calendar show it,
+  and a Hebrew month is never numeric (CLDR-15510). `formatRange` shares what CLDR's English interval formats share:
+  a differing day repeats day and weekday (`Jan 3 – 5, 2019`), a differing month the month too, a differing year,
+  a numeric date or a date beside a time everything; a differing time repeats the time but not the date, a shared
+  day period or the zone. Both ends are converted (`ToDateTimeFormattable`) before their kinds are compared.
+
+*What it costs.* Nothing outside `Intl`: the new code is reached through the hook tables only, and the release
+hello world is the same size (measured below). A program using `Intl` grows by the ICU4X date-name, zone-name and
+relative-time data and `temporal_rs`'s zone database.
+
+*Not done.* Locale-specific date layouts — German `Sa., 24. Dezember`, Chinese `2019己亥年` — need CLDR's
+per-locale skeleton matching with field widths adjusted, which ICU4X 2.4's semantic field sets do not do (its field
+bag widens `EEE` to `Samstag`); `usage: "search"` collation (ICU4X's compiled data has no `search` tailorings); and
+`gv`'s plural rules (not in ICU4X's compiled plural data).
