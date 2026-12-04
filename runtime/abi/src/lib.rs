@@ -5046,7 +5046,7 @@ fn open_iterator(iterable: u64) -> Result<(u64, u64), u64> {
         if Value::from_bits(iterator).is_exception() {
             return Err(iterator);
         }
-        if handle_of(iterator).is_none() {
+        if !is_object(iterator) {
             return Err(raise("an iterator must be an object", "TypeError"));
         }
         let next = with_rooted(&[iterator], || property_of(iterator, "next"));
@@ -5054,6 +5054,27 @@ fn open_iterator(iterable: u64) -> Result<(u64, u64), u64> {
             return Err(next);
         }
         Ok((iterator, next))
+    })
+}
+
+/// `IterableToList(value)` as a fresh array — `GetIterator` and every step through the protocol,
+/// so a throwing `@@iterator` getter, `next` or `value` getter propagates (D-433).
+fn iterable_to_array(iterable: u64) -> Result<u64, u64> {
+    let (iterator, next) = open_iterator(iterable)?;
+    let array = with_rooted(&[iterator, next], || array_of_values(&[]));
+    with_rooted(&[iterator, next, array], || {
+        let mut length = 0;
+        while let Some(item) = step_cached_iterator(iterator, next)? {
+            if let Some(handle) = handle_of(array) {
+                with_runtime(|runtime| {
+                    runtime
+                        .heap
+                        .set_element(handle, length, Value::from_bits(item));
+                });
+            }
+            length += 1;
+        }
+        Ok(array)
     })
 }
 
@@ -5075,7 +5096,7 @@ fn step_cached_iterator(iterator: u64, next: u64) -> Result<Option<u64>, u64> {
         if Value::from_bits(outcome).is_exception() {
             return Err(outcome);
         }
-        if handle_of(outcome).is_none() {
+        if !is_object(outcome) {
             return Err(raise("an iterator step must be an object", "TypeError"));
         }
         with_rooted(&[outcome], || {
@@ -9385,10 +9406,10 @@ extern "C" fn make_aggregate_error(
             };
             // The iterable is drained to an array; a non-iterable (including `undefined`, which
             // `errors` defaults to) is the `TypeError` `crisol_iterate` answers.
-            let taken = if elements_of(errors).is_some() {
+            let taken = if elements_of(errors).is_some() && default_array_iteration(errors) {
                 errors
             } else {
-                crisol_iterate(errors)
+                settle(iterable_to_array(errors))
             };
             if Value::from_bits(taken).is_exception() {
                 return taken;
@@ -9636,6 +9657,10 @@ fn to_bigint(value: u64) -> u64 {
     }
 }
 
+/// The widest BigInt `asIntN`/`asUintN` will build, in bits — past it the answer is the
+/// `RangeError` an implementation may give rather than an allocation that cannot succeed.
+const BIGINT_BITS_LIMIT: usize = 1 << 30;
+
 /// `BigInt.asIntN(bits, x)` — `x` as a signed integer that fits in `bits` bits, wrapping.
 extern "C" fn bigint_as_int_n(
     _closure: u64,
@@ -9660,6 +9685,14 @@ extern "C" fn bigint_as_int_n(
         };
         if bits == 0 {
             return new_bigint(&BigInt::from(0));
+        }
+        // A value already inside the signed range is its own answer — no 2^bits to build, which
+        // for a `bits` near 2^53 would not fit in memory.
+        if (x.bits() as usize) < bits {
+            return new_bigint(&x);
+        }
+        if bits > BIGINT_BITS_LIMIT {
+            return raise("Maximum BigInt size exceeded", "RangeError");
         }
         let modulus = BigInt::from(1) << bits;
         let reduced = x % &modulus;
@@ -9703,6 +9736,13 @@ extern "C" fn bigint_as_uint_n(
         };
         if bits == 0 {
             return new_bigint(&BigInt::from(0));
+        }
+        // A non-negative value that fits is its own answer (see `bigint_as_int_n`).
+        if !x.is_negative() && x.bits() as usize <= bits {
+            return new_bigint(&x);
+        }
+        if bits > BIGINT_BITS_LIMIT {
+            return raise("Maximum BigInt size exceeded", "RangeError");
         }
         let modulus = BigInt::from(1) << bits;
         let reduced = x % &modulus;
@@ -10764,12 +10804,20 @@ const BOUND_ARGS: &str = "__boundArgs";
 
 /// What a namespace object does when called: give back an object.
 extern "C" fn construct_plain_object(
-    _closure: u64,
+    closure: u64,
     this_value: u64,
-    _new_target: u64,
+    new_target: u64,
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // **A subclass's `super(value)` ignores the value** (step 1): with a `new.target` other than
+    // `Object` itself, the answer is the receiver `OrdinaryCreateFromConstructor` already made.
+    if !Value::from_bits(new_target).is_undefined()
+        && new_target != closure
+        && handle_of(this_value).is_some()
+    {
+        return this_value;
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
     // **`Object(o) === o`.** Given something that is already an object, this is the identity —
@@ -13710,7 +13758,7 @@ fn set_record_keys(record: &SetRecord) -> Result<(u64, u64), u64> {
     if Value::from_bits(iterator).is_exception() {
         return Err(iterator);
     }
-    if handle_of(iterator).is_none() {
+    if !is_object(iterator) {
         return Err(raise(
             "a set-like `keys` must return an object",
             "TypeError",
@@ -35103,7 +35151,7 @@ fn drain_iterator(iterator: u64) -> u64 {
             if Value::from_bits(outcome).is_exception() {
                 return outcome;
             }
-            if handle_of(outcome).is_none() {
+            if !is_object(outcome) {
                 return raise("an iterator step must be an object", "TypeError");
             }
             // **A `done` getter can throw**, and the throw is the answer — propagated, not fed to
@@ -38687,7 +38735,7 @@ fn get_async_flattenable(value: u64) -> Result<u64, u64> {
     if Value::from_bits(iterator).is_exception() {
         return Err(crisol_pending_exception());
     }
-    if handle_of(iterator).is_none() {
+    if !is_object(iterator) {
         return Err(raise_value(
             "AsyncIterator.prototype.flatMap: the iterator is not an object",
             "TypeError",
@@ -38842,7 +38890,7 @@ fn async_from_iterator(source: u64) -> Result<u64, u64> {
     if Value::from_bits(iterator).is_exception() {
         return Err(iterator);
     }
-    if handle_of(iterator).is_none() {
+    if !is_object(iterator) {
         return Err(raise(
             "AsyncIterator.from: [Symbol.asyncIterator]() did not return an object",
             "TypeError",
