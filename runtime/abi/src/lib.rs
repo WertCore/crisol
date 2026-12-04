@@ -31492,14 +31492,14 @@ fn numeric_step(value: u64, delta: i8) -> u64 {
     from_number(to_number(value) + f64::from(delta))
 }
 
-/// `++` on any value — see [`numeric_step`].
+/// `++` on any value — see `numeric_step`.
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_increment(value: u64) -> u64 {
     numeric_step(value, 1)
 }
 
-/// `--` on any value — see [`numeric_step`].
+/// `--` on any value — see `numeric_step`.
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_decrement(value: u64) -> u64 {
