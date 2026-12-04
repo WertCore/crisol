@@ -11071,3 +11071,53 @@ non-Gregorian calendars/related years; named time zones format as UTC (no offset
 `formatRange`; locale data outside the hand-written tables (pl relative time, en-IN compact, `zh` NaN aside);
 `gv` plural categories through compact notation; `und-150` likely subtags.
 
+## D-425
+
+**`Temporal` binds `temporal_rs` behind a link-on-use gate (D-424 carried out).**
+
+Status: Accepted
+
+*The gate is D-382's.* `runtime/abi/src/temporal/` is compiled under the `temporal` cargo feature (on by default,
+like `jit`) and is named from exactly one place: `crisol_enable_temporal()` installs a `TemporalHooks` table — the
+natives, which of them are constructors, and the realm builder — into a `OnceLock`. The build calls it from the C entry point, before anything builds the runtime, only when
+`needs_temporal` finds a read of the global `Temporal`, a property of that name (`globalThis.Temporal`) or a
+`toTemporalInstant` property in the lowered IR — or when the program can compile source at run time. Every other
+program leaves `temporal_rs`, ICU4X's calendars and the time-zone database to `-dead_strip`/`--gc-sections`. The
+natives occupy the native index space after `DISPOSABLE_NATIVES`; `crisol_closure_code` and `is_constructor` consult
+the hook for that range, and `build_intrinsics` runs the builder last, so `createRealm` realms get their own
+`Temporal`. **The always-linked side is three hook reads and nothing else**: the eight prototypes (needed by every
+method that makes a result) are held in one cell's internal slots hung off the realm's global object under the hidden
+`[[TemporalData]]` name — rooted with the realm, with no realm cell, `RealmRecord` field or thread-local of their own —
+and `Date.prototype.toTemporalInstant` is not hooked in `Date`: the builder replaces the method with one answering a
+real `Temporal.Instant` (the build counts a `toTemporalInstant` read as reaching `Temporal`).
+
+*A narrow interface.* `temporal/backend.rs` is the only file that names the engine: it re-exports the value types and
+option enums the JavaScript layer uses and owns the encoding of each value as numbers. Everything else —
+`RequireInternalSlot`, property bags (`fields.rs`, `PrepareCalendarFields` reading fields alphabetically and
+converting each on read), options (`support.rs`, each `Get` in the order its operation performs it), the
+`ToTemporal*` conversions, constructors and prototypes — is crisol's. A from-scratch engine replaces `backend.rs`.
+
+*State is a cell of numbers.* A `Temporal` object is an ordinary object with one hidden property, `[[TemporalData]]`
+(listed in `INTERNAL_PROPERTIES`), holding a cell of internal slots: a `false` marker (never callable), the kind, and
+the kind's fields as doubles — ISO date fields and a calendar index; time fields; epoch nanoseconds and 128-bit
+duration fields split into two exact halves; a time zone as a tag and its provider ids or offset minutes. No strings
+and no heap references, so there is nothing to trace, and a subclass instance whose receiver `new` allocated carries
+the same cell. Each method decodes, calls the engine, and encodes the result.
+
+*Data.* `temporal_rs`'s `compiled_data` (no `sys`): the IANA database embedded through `jiff-tzdb`, ICU4X calendar
+data for the sixteen calendars. `Temporal.Now` reads `SystemTime` and takes the system time zone from `TZ`, else
+`UTC`. `Duration` fields stay float64-representable
+(`temporal_rs`'s `float64_representable_durations`), as the specification's `CreateTemporalDuration` makes them.
+
+Measured (release, macOS arm64, hello world against the base commit's runtime archive): 2,774,696 → 2,774,664 bytes
+— no growth; the code that differs is 164 bytes across `closure_code`, `is_constructor` and `build_intrinsics` (the
+three hook reads), absorbed by layout, and no `temporal_rs` symbol is linked. A program using `Temporal` is 3,795,920
+bytes: the whole of `Temporal` with its calendar and time-zone data costs about 1.0 MB, only in programs that use it
+(debug: about 2.4 MB). An earlier layout with eight realm cells and a `Date` hook grew debug hello world by 4.9 KB.
+
+test262 `built-ins/Temporal` (local, per type directory): Duration 540/540, Instant 467/467, Now 66/66, PlainDate
+652/652, PlainDateTime 773/773, PlainMonthDay 199/199, PlainTime 493/493, PlainYearMonth 509/509, ZonedDateTime 901/901,
+toStringTag and the namespace's own cases 5/5.
+
+*Out of scope:* `intl402/Temporal` (locale-aware formatting, non-ISO calendar edge cases) waits for Intl;
+`toLocaleString` answers `toString()`.

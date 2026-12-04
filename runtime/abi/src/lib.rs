@@ -94,6 +94,8 @@ mod base64;
 mod disposable;
 #[cfg(feature = "intl")]
 mod intl;
+#[cfg(feature = "temporal")]
+mod temporal;
 mod typed;
 use agents::*;
 use atomics::*;
@@ -1612,6 +1614,50 @@ impl RealmRecord {
             }
         });
     }
+}
+
+/// The hidden slot every `Temporal` object keeps its state in (D-425): a cell of internal slots
+/// the `temporal` module encodes and decodes. Named here, not in that module, so the list of
+/// internal properties holds it whether or not the feature is built.
+const TEMPORAL_DATA: &str = "[[TemporalData]]";
+
+/// What `crisol_enable_temporal` installs (D-425): the natives behind every `Temporal` function,
+/// which of them are constructors, and the builder that hangs `Temporal` off a realm's global
+/// object.
+///
+/// **Reached only through this table**, as the run-time compiler is reached only through
+/// [`DYNAMIC_CODE`] (D-382): nothing else in the runtime names the `temporal` module, so a program
+/// that never names `Temporal` leaves `temporal_rs`, its calendars and its time-zone database to
+/// the linker's dead stripping.
+struct TemporalHooks {
+    /// The natives, addressed from [`temporal_natives_base`].
+    natives: &'static [Native],
+    /// Whether the native at a table index is a constructor.
+    is_constructor: fn(usize) -> bool,
+    /// Builds `Temporal` into the realm being built.
+    install: fn(&Runtime),
+}
+
+static TEMPORAL_HOOKS: std::sync::OnceLock<TemporalHooks> = std::sync::OnceLock::new();
+
+/// Installs `Temporal` (D-425). Called from the entry point of a program that can reach it,
+/// before anything builds the runtime — the realm's global object gets `Temporal` as it is built;
+/// idempotent. A runtime built without the `temporal` feature installs nothing, and `Temporal`
+/// stays undefined.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_enable_temporal() {
+    #[cfg(feature = "temporal")]
+    let _ = TEMPORAL_HOOKS.set(TemporalHooks {
+        natives: temporal::NATIVES,
+        is_constructor: temporal::is_constructor,
+        install: temporal::install,
+    });
+}
+
+/// Where the `Temporal` natives begin in the built-in index space: past `Intl`'s range, so
+/// adding a built-in anywhere else never moves them.
+const fn temporal_natives_base() -> usize {
+    1 << 21
 }
 
 /// Whether any realm beyond a program's own has been made (D-400).
@@ -21697,6 +21743,8 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     // caches.
     INTL_TARGET,
     INTL_BOUND,
+    // A `Temporal` object's state (D-425).
+    TEMPORAL_DATA,
 ];
 
 /// The `Intl` object a bound `format`/`compare` function closes over (D-426).
@@ -23550,6 +23598,10 @@ impl Runtime {
         self.build_disposable_stacks();
         // `Intl` (D-426), only when the program's entry point asked for it.
         if let Some(hooks) = INTL_HOOKS.get() {
+            (hooks.install)(self);
+        }
+        // `Temporal` (D-425), only in a program that enabled it.
+        if let Some(hooks) = TEMPORAL_HOOKS.get() {
             (hooks.install)(self);
         }
     }
@@ -30177,6 +30229,13 @@ fn closure_code(closure: u64) -> *const u8 {
             reason = "checked negative, and the count of built-ins is tiny"
         )]
         let native = (-index - 1.0) as usize;
+        // `Temporal`'s natives (D-425), present only once a program enabled them.
+        if native >= temporal_natives_base() {
+            return TEMPORAL_HOOKS
+                .get()
+                .and_then(|hooks| hooks.natives.get(native - temporal_natives_base()))
+                .map_or(fallback, |function| *function as *const u8);
+        }
         if native >= INTL_NATIVES_BASE {
             return INTL_HOOKS
                 .get()
@@ -38595,6 +38654,12 @@ fn is_constructor(value: u64) -> bool {
         reason = "checked negative, and the count of built-ins is tiny"
     )]
     let native = (-index - 1.0) as usize;
+    // A `Temporal` constructor (D-425).
+    if native >= temporal_natives_base() {
+        return TEMPORAL_HOOKS
+            .get()
+            .is_some_and(|hooks| (hooks.is_constructor)(native - temporal_natives_base()));
+    }
     if native >= INTL_NATIVES_BASE {
         return INTL_HOOKS
             .get()

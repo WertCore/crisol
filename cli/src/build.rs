@@ -372,6 +372,33 @@ pub fn needs_intl(lowered: &crisol_frontend::Lowered) -> bool {
     })
 }
 
+/// Whether a lowered program can reach `Temporal` (D-425): it reads the global `Temporal`, or a
+/// property of that name (`globalThis.Temporal`). Only then does the entry point install it, so
+/// every other program leaves `temporal_rs` and its data to dead stripping. A program that can
+/// compile source at run time gets it too, since that source may name `Temporal` where this cannot
+/// see it.
+#[must_use]
+pub fn needs_temporal(lowered: &crisol_frontend::Lowered) -> bool {
+    use crisol_ir::Op;
+    lowered.functions.iter().any(|function| {
+        function.blocks.iter().any(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|instruction| match &instruction.op {
+                    Op::GlobalLoad { name } | Op::GlobalLoadOptional { name } => {
+                        name.as_str() == "Temporal"
+                    }
+                    // `Date.prototype.toTemporalInstant` answers a `Temporal.Instant`.
+                    Op::PropertyLoad { key, .. } => {
+                        matches!(key.as_str(), "Temporal" | "toTemporalInstant")
+                    }
+                    _ => false,
+                })
+        })
+    })
+}
+
 /// Verifies, generates code for, and links a lowered program — shared by the single-file and module
 /// paths, which differ only in how they produce the [`crisol_frontend::Lowered`] and whether the
 /// entry prints the program's result (a script's last value; a module has none).
@@ -419,11 +446,13 @@ fn compile_and_link(
 
     let realms = dynamic_code || needs_realms(lowered);
     let intl = dynamic_code || needs_intl(lowered);
+    let temporal = dynamic_code || needs_temporal(lowered);
     let entry = Entry {
         print_result,
         dynamic_code,
         realms,
         intl,
+        temporal,
         async_entry: lowered.async_entry,
     };
     link(&object, output, runtime, &entry)
@@ -439,6 +468,8 @@ struct Entry {
     realms: bool,
     /// Install `Intl` (D-426).
     intl: bool,
+    /// Install `Temporal` (D-425).
+    temporal: bool,
     /// The result may be the promise of an entry module that awaits at top level (D-411): once the
     /// microtask queue is drained, a rejection of it is an uncaught error.
     async_entry: bool,
@@ -464,6 +495,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
         dynamic_code,
         realms,
         intl,
+        temporal,
         async_entry,
     } = *entry;
     let directory = output.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -516,9 +548,11 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
              {settle_decl}\
              {realms_decl}\
              {intl_decl}\
+             {temporal_decl}\
              int main(void) {{\n\
                  unsigned long long argv[{slots}] = {{ {undefined}ULL }};\n\
                  {intl_call}\
+                 {temporal_call}\
                  crisol_register_stack_maps(&crisol_stack_maps[1], crisol_stack_maps[0]);\n\
                  crisol_register_functions(&crisol_functions[1], crisol_functions[0]);\n\
                  {dynamic_call}\
@@ -569,6 +603,18 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
             },
             intl_call = if intl {
                 "crisol_enable_intl();\n                 "
+            } else {
+                ""
+            },
+            // **`Temporal` likewise** (D-425): installed before anything builds the runtime, so
+            // the realm's global object is made with it — and only for a program that can reach it.
+            temporal_decl = if temporal {
+                "extern void crisol_enable_temporal(void);\n"
+            } else {
+                ""
+            },
+            temporal_call = if temporal {
+                "crisol_enable_temporal();\n                 "
             } else {
                 ""
             },

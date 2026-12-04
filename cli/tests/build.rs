@@ -7520,6 +7520,31 @@ fn the_realm_machinery_is_linked_only_when_needed() {
     assert!(!detect("var createRealm = 1; return createRealm;"));
 }
 
+/// `Temporal` is linked only into a program that names it (D-425): the build's detection reads the
+/// IR, and a program that does gets the whole of it.
+#[test]
+fn temporal_is_linked_only_when_named() {
+    check(
+        "temporal-basic",
+        "let d = new Temporal.PlainDate(2024, 2, 29); \
+         let z = Temporal.ZonedDateTime.from('2024-03-10T01:30[America/New_York]'); \
+         return [d.add({ months: 1 }).toString(), d.dayOfWeek, \
+                 Temporal.Duration.from({ hours: 25 }).round({ largestUnit: 'days' }).toString(), \
+                 z.add({ hours: 1 }).hour, z.hoursInDay, \
+                 Object.prototype.toString.call(Temporal)].join();",
+        "2024-03-29,4,P1DT1H,3,23,[object Temporal]",
+    );
+    let detect = |source: &str| {
+        let lowered = crisol_frontend::lower("t", source).expect("parses");
+        crisol::build::needs_temporal(&lowered)
+    };
+    assert!(detect("return Temporal.Now.instant();"));
+    assert!(detect("return globalThis.Temporal;"));
+    assert!(detect("return new Date(0).toTemporalInstant();"));
+    assert!(!detect("return Date.now();"));
+    assert!(!detect("var Temporal = 1; return Temporal;"));
+}
+
 /// What realms share and what they do not (D-400): the well-known symbols and the `Symbol.for`
 /// registry are one per program, every constructor and prototype one per realm — so `Array.isArray`
 /// holds across realms and `instanceof` does not.

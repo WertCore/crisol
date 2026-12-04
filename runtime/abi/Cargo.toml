@@ -18,7 +18,7 @@ crate-type = ["lib", "staticlib"]
 # `crisol_enable_dynamic_code`, which a program's entry point calls only when it uses `eval`/`Function`
 # (or is built with `--dynamic-code`), so every other program dead-strips it away (D-382). Without the
 # feature both answer an `EvalError`.
-default = ["jit", "intl"]
+default = ["jit", "intl", "temporal"]
 jit = ["dep:crisol-codegen", "dep:crisol-frontend", "dep:crisol-ir"]
 # `Intl` through ICU4X (D-426). Reached only through `crisol_enable_intl`, which a program's entry
 # point calls only when the program names `Intl` or a locale-sensitive method, so every other
@@ -40,6 +40,10 @@ intl = [
   "dep:fixed_decimal",
   "dep:writeable",
 ]
+# `Temporal` through `temporal_rs` (D-425). Reached only through `crisol_enable_temporal`, which a
+# program's entry point calls only when the program can reach `Temporal`, so every other program
+# dead-strips it. Without the feature `Temporal` is not defined.
+temporal = ["dep:temporal_rs"]
 
 [lints]
 workspace = true
@@ -72,3 +76,4 @@ icu_provider = { workspace = true, optional = true }
 icu_experimental = { workspace = true, optional = true }
 fixed_decimal = { workspace = true, optional = true }
 writeable = { workspace = true, optional = true }
+temporal_rs = { workspace = true, optional = true }
