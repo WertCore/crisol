@@ -263,9 +263,14 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             let elements: Vec<String> = elements.iter().map(ToString::to_string).collect();
             write!(f, "array [{}]", elements.join(", "))
         }
-        Op::Closure { function, captures } => {
+        Op::Closure {
+            function,
+            captures,
+            constructor,
+        } => {
             let captures: Vec<String> = captures.iter().map(ToString::to_string).collect();
-            write!(f, "closure @{} [{}]", function.0, captures.join(", "))
+            let kind = if *constructor { "" } else { " non-constructor" };
+            write!(f, "closure @{} [{}]{kind}", function.0, captures.join(", "))
         }
         Op::Await { value } => write!(f, "await {value}"),
         Op::Compare { op, left, right } => write!(f, "{} {left}, {right}", CompareName(*op)),

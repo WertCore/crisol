@@ -460,6 +460,7 @@ pub fn verify_module(functions: &[Function]) -> Result<(), Vec<VerifyError>> {
                 let crate::Op::Closure {
                     function: target,
                     captures,
+                    ..
                 } = &instruction.op
                 else {
                     continue;

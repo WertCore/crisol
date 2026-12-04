@@ -11136,3 +11136,36 @@ PlainYearMonth 326/327, ZonedDateTime 581/583. What remains is `Intl`'s: the Hij
 `Intl.DurationFormat`. `intl402/DateTimeFormat/prototype/{format,formatToParts,formatRange,formatRangeToParts}`:
 40/43, 28/38, 28/32, 29/36; the `Temporal` cases left there need named-zone offsets, range collapsing and non-Gregorian
 calendars in `DateTimeFormat` itself.
+
+## D-428
+
+**`$262.IsHTMLDDA` exists, and decorators are refused rather than dropped.**
+
+Status: Accepted
+
+*IsHTMLDDA.* Annex B's [[IsHTMLDDA]] object (`document.all`'s legacy behaviour) is `$262.IsHTMLDDA`: a native
+function answering `null`, whose bits the runtime records in a thread-local when `$262` is built (the heap does not
+move objects and `$262` keeps it alive). Three operations consult it, each only on the path that already reached an
+object, so no number, string or boolean pays: `typeof` answers `"undefined"`, `ToBoolean` answers `false`, and `==`
+equates it with `null` and `undefined`. `??` and `?.` must *not* treat it as nullish, and they tested with `== null`;
+they now use `UnaryOp::IsNullish`, which code generation inlines as two bit compares — cheaper than the
+`crisol_loose_equal` call it replaces. Only the main realm's object is marked; a `createRealm` realm's `IsHTMLDDA` is an
+ordinary function.
+
+*Decorators.* `@dec` on a class or one of its elements compiled with the decorator silently ignored — a different class
+than the program asked for. The class lowering now notes it as unsupported, so the build refuses. The refusal
+acceptance case, whose `static {}` block is supported since D-423, names an `accessor` field instead.
+
+*Class heritage.* `class C extends X` never checked `X`: `extends 5`, `extends {}`, a non-constructor function and a
+superclass whose `prototype` is a primitive all built a class. `UnaryOp::ClassHeritage` (`crisol_class_heritage`) now
+runs `ClassDefinitionEvaluation`'s step before any member: `null` gives a `null` prototype parent, a non-constructor is
+a `TypeError`, and otherwise `superclass.prototype` is read (its getter may throw) and must be an object or `null`.
+
+*Non-constructors.* Every compiled closure was constructible and every one got an eager `prototype` object, so `new`
+on an arrow, a method, an accessor, a generator or an async function built an object. `Op::Closure` now carries
+`constructor`; the frontend clears it for arrows, class and object-literal methods and accessors, generators and async
+functions, and the flag rides in `crisol_create_closure`'s capture count (bit 32), so marking costs no call. The
+runtime records it in the closure's second internal (captures now start at the third) and `is_constructor` reads it,
+which `new`, `Reflect.construct`, `extends` and `bind` all consult. A non-constructor is made **without** a `prototype`
+object — the specification's shape, and one allocation fewer for every arrow closure; a generator's `prototype` is
+made by its kind stamp instead (inheriting `%GeneratorPrototype%`, no `constructor`).

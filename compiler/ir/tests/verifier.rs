@@ -425,6 +425,7 @@ fn caller(count: usize) -> Function {
             op: Op::Closure {
                 function: FunctionId(1),
                 captures,
+                constructor: true,
             },
             safepoint: Some(Safepoint::default()),
         });

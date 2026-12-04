@@ -1397,16 +1397,15 @@ bb0:  ; entry
     store $1, v2
     v3: unknown = load $1
     store $3, v3
-    v4: null = const null
-    v5: bool = == v3, v4  ; safepoint []
-    branch v5 -> bb1, bb2
+    v4: bool = is-nullish v3
+    branch v4 -> bb1, bb2
 bb1:
-    v6: number = const 1.0
-    store $3, v6
+    v5: number = const 1.0
+    store $3, v5
     jump bb2
 bb2:
-    v7: unknown = load $3
-    store $2, v7
+    v6: unknown = load $3
+    store $2, v6
     return
 }
 
@@ -1483,7 +1482,7 @@ let f = (x) => x;
 --- ir
 function arrow-concise-body {
 bb0:  ; entry
-    v1: object = closure @1 []  ; safepoint []
+    v1: object = closure @1 [] non-constructor  ; safepoint []
     v2: string = const "f"
     v3: number = const 1.0
     name-closure v1 name=v2 length=v3  ; safepoint []
@@ -1502,7 +1501,7 @@ let f = (x) => { return x; };
 --- ir
 function arrow-block-body {
 bb0:  ; entry
-    v1: object = closure @1 []  ; safepoint []
+    v1: object = closure @1 [] non-constructor  ; safepoint []
     v2: string = const "f"
     v3: number = const 1.0
     name-closure v1 name=v2 length=v3  ; safepoint []
@@ -1521,7 +1520,7 @@ let f = () => 1;
 --- ir
 function arrow-no-parameters {
 bb0:  ; entry
-    v1: object = closure @1 []  ; safepoint []
+    v1: object = closure @1 [] non-constructor  ; safepoint []
     v2: string = const "f"
     v3: number = const 0.0
     name-closure v1 name=v2 length=v3  ; safepoint []
@@ -1562,7 +1561,7 @@ bb0:  ; entry
     v2: number = const 1.0
     store $1, v2
     v3: unknown = load $1
-    v4: object = closure @1 [v3]  ; safepoint []
+    v4: object = closure @1 [v3] non-constructor  ; safepoint []
     v5: string = const "f"
     v6: number = const 0.0
     name-closure v4 name=v5 length=v6  ; safepoint []
@@ -1583,7 +1582,7 @@ function a-parameter-shadows-rather-than-captures {
 bb0:  ; entry
     v2: number = const 1.0
     store $1, v2
-    v3: object = closure @1 []  ; safepoint []
+    v3: object = closure @1 [] non-constructor  ; safepoint []
     v4: string = const "f"
     v5: number = const 1.0
     name-closure v3 name=v4 length=v5  ; safepoint []
@@ -1604,7 +1603,7 @@ function a-local-shadows-rather-than-captures {
 bb0:  ; entry
     v2: number = const 1.0
     store $1, v2
-    v3: object = closure @1 []  ; safepoint []
+    v3: object = closure @1 [] non-constructor  ; safepoint []
     v4: string = const "f"
     v5: number = const 0.0
     name-closure v3 name=v4 length=v5  ; safepoint []
@@ -1631,7 +1630,7 @@ bb0:  ; entry
     store $2, v4
     v5: unknown = load $1
     v6: unknown = load $2
-    v7: object = closure @1 [v5, v6]  ; safepoint []
+    v7: object = closure @1 [v5, v6] non-constructor  ; safepoint []
     v8: string = const "f"
     v9: number = const 0.0
     name-closure v7 name=v8 length=v9  ; safepoint []
@@ -1660,7 +1659,7 @@ bb0:  ; entry
     v2: number = const 1.0
     store $1, v2
     v3: unknown = load $1
-    v4: object = closure @1 [v3]  ; safepoint []
+    v4: object = closure @1 [v3] non-constructor  ; safepoint []
     v5: string = const "f"
     v6: number = const 0.0
     name-closure v4 name=v5 length=v6  ; safepoint []
@@ -1670,7 +1669,7 @@ bb0:  ; entry
 function arrow captures [$0] {
 bb0:  ; entry
     v0: unknown = load $0
-    v1: object = closure @2 [v0]  ; safepoint []
+    v1: object = closure @2 [v0] non-constructor  ; safepoint []
     v2: string = const ""
     v3: number = const 0.0
     name-closure v1 name=v2 length=v3  ; safepoint []
@@ -1688,7 +1687,7 @@ let f = () => { let a = 1; };
 --- ir
 function a-function-that-runs-off-the-end-returns-undefined {
 bb0:  ; entry
-    v1: object = closure @1 []  ; safepoint []
+    v1: object = closure @1 [] non-constructor  ; safepoint []
     v2: string = const "f"
     v3: number = const 0.0
     name-closure v1 name=v2 length=v3  ; safepoint []
@@ -1760,7 +1759,7 @@ bb0:  ; entry
 function anonymous {
 bb0:  ; entry
     v0: unknown = load $0
-    v1: object = closure @2 [v0]  ; safepoint []
+    v1: object = closure @2 [v0] non-constructor  ; safepoint []
     v2: string = const ""
     v3: number = const 0.0
     name-closure v1 name=v2 length=v3  ; safepoint []
@@ -1840,7 +1839,7 @@ class C { m() { return 1; } }
 function class-with-a-method {
 bb0:  ; entry
     v1: object = object #0  ; safepoint []
-    v2: object = closure @1 []  ; safepoint []
+    v2: object = closure @1 [] non-constructor  ; safepoint []
     v3: string = const "m"
     v4: number = const 0.0
     name-closure v2 name=v3 length=v4  ; safepoint []
@@ -1873,7 +1872,7 @@ class C { constructor(x) { this.x = x; } m() { return this.x; } }
 function class-with-both {
 bb0:  ; entry
     v1: object = object #0  ; safepoint []
-    v2: object = closure @1 []  ; safepoint []
+    v2: object = closure @1 [] non-constructor  ; safepoint []
     v3: string = const "m"
     v4: number = const 0.0
     name-closure v2 name=v3 length=v4  ; safepoint []

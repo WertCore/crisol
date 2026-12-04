@@ -276,6 +276,7 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
     (crisol_ir::UnaryOp::ToNumeric, "crisol_to_numeric"),
     (crisol_ir::UnaryOp::Increment, "crisol_increment"),
     (crisol_ir::UnaryOp::Decrement, "crisol_decrement"),
+    (crisol_ir::UnaryOp::ClassHeritage, "crisol_class_heritage"),
     (
         crisol_ir::UnaryOp::ThrowTypeError,
         "crisol_throw_type_error",
@@ -284,6 +285,10 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
 
 /// The symbol holding the addresses of the program's compiled functions.
 pub const FUNCTION_TABLE_SYMBOL: &str = "crisol_functions";
+
+/// Set in `crisol_create_closure`'s capture count for a closure without `[[Construct]]` (D-428);
+/// the runtime's `CLOSURE_NON_CONSTRUCTOR` is the same bit.
+const NON_CONSTRUCTOR_FLAG: i64 = 1 << 32;
 
 /// The runtime entry points objects and closures need, as declared in a module.
 #[derive(Clone, Debug)]
@@ -2048,6 +2053,29 @@ impl Lowering<'_> {
                     // A plain bit comparison, and correct because the signal is a singleton —
                     // none of `===`'s difficulties apply, since it is not a number and there
                     // is exactly one of it.
+                    // `??`/`?.`: exactly `null` or `undefined`, two compares and no call (D-428).
+                    crisol_ir::UnaryOp::IsNullish => {
+                        let null = self
+                            .builder
+                            .ins()
+                            .iconst(types::I64, crisol_value::Value::NULL.to_bits() as i64);
+                        let undefined = self
+                            .builder
+                            .ins()
+                            .iconst(types::I64, crisol_value::Value::UNDEFINED.to_bits() as i64);
+                        let is_null = self.builder.ins().icmp(
+                            cranelift_codegen::ir::condcodes::IntCC::Equal,
+                            value,
+                            null,
+                        );
+                        let is_undefined = self.builder.ins().icmp(
+                            cranelift_codegen::ir::condcodes::IntCC::Equal,
+                            value,
+                            undefined,
+                        );
+                        let either = self.builder.ins().bor(is_null, is_undefined);
+                        Some(self.box_condition(either))
+                    }
                     crisol_ir::UnaryOp::IsException => {
                         let sentinel = self
                             .builder
@@ -2193,12 +2221,23 @@ impl Lowering<'_> {
                     Some(self.box_condition(condition))
                 }
             }
-            Op::Closure { function, captures } => {
+            Op::Closure {
+                function,
+                captures,
+                constructor,
+            } => {
                 // The captures are written one at a time rather than passed to the allocation.
                 // A variadic C call would need the backend and the runtime to agree on how the
                 // arguments were laid out, and those two only meet at link time — where a
                 // disagreement is silent.
                 let count = i64::try_from(captures.len()).unwrap_or(i64::MAX);
+                // A non-constructor travels in the count's high bits (D-428): the runtime makes
+                // it without `[[Construct]]` (or a `prototype` object), at no extra call.
+                let count = if *constructor {
+                    count
+                } else {
+                    count | NON_CONSTRUCTOR_FLAG
+                };
                 let index = self.builder.ins().iconst(
                     types::I64,
                     i64::from(function.index()) + i64::from(self.function_base),

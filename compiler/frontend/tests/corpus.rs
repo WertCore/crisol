@@ -414,15 +414,15 @@ fn nullish_coalescing_tests_for_null_not_for_falsiness() {
     let nullish = lower("nullish", "let a = 0; let b = a ?? 1;").expect("parses");
     let dump = nullish.program().to_string();
     assert!(
-        dump.contains("const null") && dump.contains("== "),
-        "`??` should test nullishness with `== null`, which covers null and undefined and \
-         answers a real boolean:\n{dump}"
+        dump.contains("is-nullish"),
+        "`??` should test nullishness with `is-nullish` — exactly null or undefined, not `== null`, \
+         which the IsHTMLDDA object also satisfies (D-428):\n{dump}"
     );
 
     let or = lower("or", "let a = 0; let b = a || 1;").expect("parses");
     let or_dump = or.program().to_string();
     assert!(
-        !or_dump.contains("const null"),
+        !or_dump.contains("is-nullish"),
         "`||` branches on truthiness and needs no null comparison:\n{or_dump}"
     );
 }

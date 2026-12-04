@@ -6577,6 +6577,32 @@ extern "C" fn host_detach_array_buffer(
     Value::NULL.to_bits()
 }
 
+thread_local! {
+    /// The bits of this thread's `$262.IsHTMLDDA` — the one object with an `[[IsHTMLDDA]]` slot
+    /// (Annex B §B.3.6), or zero. The heap never moves an object and `$262` keeps it alive, so
+    /// the bits stay valid; checking them is one compare on paths that already reached an object
+    /// (D-428).
+    static HTML_DDA: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `bits` is the `[[IsHTMLDDA]]` object: `typeof` answers `"undefined"`, `ToBoolean` false,
+/// and `==` equates it with `null` and `undefined` (D-428).
+fn is_html_dda(bits: u64) -> bool {
+    let marked = HTML_DDA.with(std::cell::Cell::get);
+    marked != 0 && marked == bits
+}
+
+/// Calling `$262.IsHTMLDDA` — with no argument or `""`, as test262 requires — answers `null`.
+extern "C" fn host_is_htmldda(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    Value::NULL.to_bits()
+}
+
 /// `$262.createRealm()` — the test262 host hook that makes a new realm: a fresh set of intrinsics
 /// and a global object of their own, answered as that realm's `$262` with `global` (its global
 /// object) and `evalScript` (its indirect `eval`) on it (D-400).
@@ -7755,6 +7781,47 @@ fn iterator_result(value: u64, done: bool) -> u64 {
     })
 }
 
+/// Defines a generator function's own `prototype` — writable, not enumerable, not configurable —
+/// as a fresh object inheriting `inherited` (D-428).
+fn give_generator_prototype(closure: u64, inherited: Option<GcRef>) {
+    let Some(handle) = handle_of(closure) else {
+        return;
+    };
+    with_rooted(&[closure], || {
+        with_runtime(|runtime| {
+            let shape = runtime.shapes.borrow().root();
+            let scope = runtime.heap.scope();
+            let instances = scope.alloc(shape, 0);
+            runtime.heap.set_prototype(instances.handle(), inherited);
+            let key = PropertyKey::new("prototype");
+            let (target, slot, width) = {
+                let mut shapes = runtime.shapes.borrow_mut();
+                let current = runtime
+                    .heap
+                    .shape_of(handle)
+                    .unwrap_or_else(|| shapes.root());
+                let target = shapes.add(current, &key);
+                match shapes.lookup(target, &key) {
+                    Some(slot) => (target, slot, shapes.len(target) as usize),
+                    None => return,
+                }
+            };
+            runtime.heap.transition(handle, target, width);
+            runtime.heap.set(handle, slot.index(), instances.to_value());
+            runtime.heap.set_attributes(
+                handle,
+                slot.index(),
+                crisol_value::Attributes {
+                    writable: true,
+                    enumerable: false,
+                    configurable: false,
+                    accessor: false,
+                },
+            );
+        });
+    });
+}
+
 /// `crisol_function_kind(closure, kind)` — gives a generator (1), async (2) or async generator (3)
 /// function its `[[Prototype]]`: `%GeneratorFunction.prototype%` and its siblings, instead of the
 /// `%Function.prototype%` every closure starts with (D-401). Emitted once, right after the closure
@@ -7790,6 +7857,17 @@ pub extern "C" fn crisol_function_kind(closure: u64, kind: u64) -> u64 {
                     }
                 });
             }
+        }
+        // A generator method or a generator marked non-constructor was made without one (D-428):
+        // its `prototype` is a fresh object inheriting `%GeneratorPrototype%` (or the async one),
+        // with no `constructor`.
+        (1 | 3, None) => {
+            let inherited = if kind == 1 {
+                GENERATOR_PROTOTYPE.with(std::cell::Cell::get)
+            } else {
+                ASYNC_GENERATOR_PROTOTYPE.with(std::cell::Cell::get)
+            };
+            give_generator_prototype(closure, inherited);
         }
         (_, Some(instances)) => {
             let inherited = if kind == 1 {
@@ -19407,6 +19485,8 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Error", "isError", error_is_error),
     ("$262", "detachArrayBuffer", host_detach_array_buffer),
     ("$262", "createRealm", host_create_realm),
+    // `$262.IsHTMLDDA` — the `document.all`-like object (Annex B [[IsHTMLDDA]], D-428).
+    ("$262", "IsHTMLDDA", host_is_htmldda),
     // `Atomics` (D-415).
     ("Atomics", "add", atomics_add),
     ("Atomics", "and", atomics_and),
@@ -24712,6 +24792,9 @@ impl Runtime {
                 None => self.ensure_global_object(globals.handle(), namespace),
             };
             let function = self.native_function(NATIVES.len() + GLOBAL_NATIVES.len() + index);
+            if *method == "IsHTMLDDA" && HTML_DDA.with(std::cell::Cell::get) == 0 {
+                HTML_DDA.with(|marked| marked.set(function.to_value().to_bits()));
+            }
             self.define_method(owner, namespace, method, function.to_value());
         }
         // **An error's kind lives on its prototype.** `new TypeError("x").name` is `"TypeError"`
@@ -27573,7 +27656,16 @@ pub extern "C" fn crisol_closure_capture(closure: u64, index: u64) -> u64 {
 /// closure keeping its function index in property slot zero lost it as soon as anything stored
 /// a property on the function — and `class C {}` stores `prototype` on its constructor, which
 /// made every class constructor silently uncallable.
-const CLOSURE_CAPTURES_AT: u32 = 1;
+const CLOSURE_CAPTURES_AT: u32 = 2;
+
+/// A closure's second internal: `1` for a function without `[[Construct]]` — an arrow, a method,
+/// an accessor, a generator or an async function — so `new` and `extends` refuse it (D-428).
+/// Unset (and so not `1`) for every other closure.
+const CLOSURE_KIND_AT: u32 = 1;
+
+/// The bit in [`crisol_create_closure`]'s capture count that asks for a non-constructor; the
+/// code generator's `NON_CONSTRUCTOR_FLAG`.
+const CLOSURE_NON_CONSTRUCTOR: u64 = 1 << 32;
 
 /// Every compiled function's entry point, indexed by `FunctionId`.
 ///
@@ -27613,7 +27705,8 @@ pub unsafe extern "C" fn crisol_register_functions(table: *const *const u8, coun
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
-    let captures = usize::try_from(captures).unwrap_or(0);
+    let constructor = captures & CLOSURE_NON_CONSTRUCTOR == 0;
+    let captures = usize::try_from(captures & (CLOSURE_NON_CONSTRUCTOR - 1)).unwrap_or(0);
     with_runtime(|runtime| {
         let shape = runtime.shapes.borrow().root();
         let scope = runtime.heap.scope();
@@ -27626,6 +27719,11 @@ pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
         )]
         let index = Value::number(function as f64);
         runtime.heap.set_internal(closure.handle(), 0, index);
+        if !constructor {
+            runtime
+                .heap
+                .set_internal(closure.handle(), CLOSURE_KIND_AT, Value::number(1.0));
+        }
         // Inherits from `Function.prototype`, which is what makes `f.call` and `f.apply` reach
         // anything at all.
         if let Some(prototype) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) {
@@ -27634,6 +27732,12 @@ pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
                 .set_prototype(closure.handle(), Some(prototype));
         }
 
+        // **A non-constructor has no `prototype`** (D-428): an arrow, a method, an accessor or an
+        // async function never gets one, which also saves the allocation for every arrow
+        // closure. A generator's is made by its kind stamp ([`crisol_function_kind`]).
+        if !constructor {
+            return closure.to_value().to_bits();
+        }
         // **Every function gets a `prototype` object.** `new f()` links an instance to it and
         // `x instanceof f` looks for it, so a function without one makes both silently wrong —
         // `instanceof` answers `false` for an object the constructor just made. The class
@@ -30188,8 +30292,9 @@ fn is_truthy(value: Value) -> bool {
         crisol_value::Kind::String => text_of(value.to_bits()).is_some_and(|text| !text.is_empty()),
         // **`0n` is the only falsy BigInt**, the mirror of `0` among numbers.
         crisol_value::Kind::BigInt => bigint_of(value.to_bits()).is_some_and(|v| !v.is_zero()),
-        // An object is always truthy, including `new Boolean(false)`.
-        _ => true,
+        // An object is always truthy, including `new Boolean(false)` — all but the [[IsHTMLDDA]]
+        // one (D-428).
+        _ => !is_html_dda(value.to_bits()),
     }
 }
 
@@ -31575,7 +31680,9 @@ pub extern "C" fn crisol_typeof(value: u64) -> u64 {
         crisol_value::Kind::Symbol => "symbol",
         crisol_value::Kind::BigInt => "bigint",
         crisol_value::Kind::Object => {
-            if is_callable(value.to_bits()) {
+            if is_html_dda(value.to_bits()) {
+                "undefined"
+            } else if is_callable(value.to_bits()) {
                 "function"
             } else {
                 "object"
@@ -38440,6 +38547,38 @@ extern "C" fn make_async_iterator(
     )
 }
 
+/// `ClassDefinitionEvaluation`'s heritage step (§15.7.14, D-428): the prototype a derived class's
+/// `prototype` inherits from. `null` answers `null`; anything that is not a constructor is a
+/// `TypeError` (so is the `[[IsHTMLDDA]]` object, a plain function); otherwise the superclass's
+/// `prototype` is read — its getter may throw — and must be an object or `null`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_class_heritage(superclass: u64) -> u64 {
+    if Value::from_bits(superclass).kind() == crisol_value::Kind::Null {
+        return superclass;
+    }
+    if !is_constructor(superclass) {
+        return raise(
+            "Class extends value is not a constructor or null",
+            "TypeError",
+        );
+    }
+    let prototype = with_rooted(&[superclass], || property_of(superclass, "prototype"));
+    let held = Value::from_bits(prototype);
+    if held.is_exception()
+        || matches!(
+            held.kind(),
+            crisol_value::Kind::Object | crisol_value::Kind::Null
+        )
+    {
+        return prototype;
+    }
+    raise(
+        "Class extends value does not have a valid prototype property",
+        "TypeError",
+    )
+}
+
 /// A named property of `object`, read as a value.
 fn property_of(object: u64, name: &str) -> u64 {
     let key = name.to_owned();
@@ -38661,7 +38800,11 @@ fn is_constructor(value: u64) -> bool {
         return false;
     };
     if index >= 0.0 {
-        return true;
+        // A compiled closure: a constructor unless it was made as an arrow, a method, an
+        // accessor, a generator or an async function (D-428).
+        return with_runtime(|runtime| runtime.heap.internal(handle, CLOSURE_KIND_AT))
+            .and_then(|kind| kind.as_number())
+            .is_none_or(|kind| kind != 1.0);
     }
     #[expect(
         clippy::cast_possible_truncation,
@@ -39438,7 +39581,8 @@ fn loosely_equal(left: u64, right: u64, round: u32) -> Result<bool, u64> {
     // **`null` and `undefined` equal each other and nothing else**, so this is checked before
     // any coercion — `null == 0` must not become `0 == 0`.
     if nullish(a) || nullish(b) {
-        return Ok(nullish(a) && nullish(b));
+        // The [[IsHTMLDDA]] object is `==` both (Annex B §B.3.6.2, D-428).
+        return Ok((nullish(a) || is_html_dda(left)) && (nullish(b) || is_html_dda(right)));
     }
 
     // Same type is `===`, which already knows about `NaN` and the two zeroes.

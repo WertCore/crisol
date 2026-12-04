@@ -3526,9 +3526,9 @@ fn a_construct_the_compiler_cannot_handle_is_refused_rather_than_miscompiled() {
     // This case has to be replaced whenever the construct it names becomes supported — which is
     // the point: the test is about *refusing*, so it must always name something actually refused.
     // It has named `for-of`, a regular expression literal, `class extends`, and an array hole, and
-    // been rewritten each time one landed. A class `static` block is refused because it runs
-    // arbitrary statements at class definition, which the class lowering does not synthesise.
-    std::fs::write(&file, "class C { static { } }").expect("write");
+    // been rewritten each time one landed, then a class `static` block (D-423). An `accessor`
+    // field (the decorators proposal's auto-accessor) is not lowered.
+    std::fs::write(&file, "class C { accessor x = 1; }").expect("write");
 
     let error =
         crisol::build::build(&file, &directory.join("main"), &runtime).expect_err("should refuse");

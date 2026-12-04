@@ -355,6 +355,14 @@ pub enum UnaryOp {
     Increment,
     /// `--`'s step, as [`UnaryOp::Increment`] (D-427).
     Decrement,
+    /// Whether the operand is exactly `null` or `undefined` — what `??` and `?.` test. Not `==
+    /// null`, which the `[[IsHTMLDDA]]` object also satisfies (D-428). Two bit compares; never fails.
+    IsNullish,
+    /// A derived class's heritage (D-428): the operand is the `extends` value; the result is the
+    /// prototype its `prototype` inherits from — `null` for `extends null`, else the superclass's
+    /// `prototype`, which must be an object or `null`. A non-constructor or a bad `prototype` is
+    /// a `TypeError`, and the `prototype` getter may throw.
+    ClassHeritage,
 }
 
 impl UnaryOp {
@@ -381,6 +389,8 @@ impl UnaryOp {
             Self::ToNumeric => "to-numeric",
             Self::Increment => "++",
             Self::Decrement => "--",
+            Self::IsNullish => "is-nullish",
+            Self::ClassHeritage => "class-heritage",
         }
     }
 }
@@ -842,6 +852,9 @@ pub enum Op {
         function: FunctionId,
         /// The values it captures.
         captures: Vec<ValueId>,
+        /// Whether the closure has `[[Construct]]` — false for an arrow, a method, an accessor, a
+        /// generator or an async function, which `new` and `extends` refuse (D-428).
+        constructor: bool,
     },
     /// `new callee(args)`.
     ///
@@ -929,7 +942,8 @@ impl Op {
                         | UnaryOp::ToPropertyKey
                         | UnaryOp::ToNumeric
                         | UnaryOp::Increment
-                        | UnaryOp::Decrement,
+                        | UnaryOp::Decrement
+                        | UnaryOp::ClassHeritage,
                     ..
                 }
                 // Adding an element can grow the object; a refusal allocates its `TypeError`.

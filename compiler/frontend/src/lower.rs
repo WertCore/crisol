@@ -1190,6 +1190,13 @@ struct Lowering {
     /// The functions that are generators (1), async (2) or async generators (3), by id — stamped
     /// with their `[[Prototype]]` when their closure is made (D-401).
     function_kinds: HashMap<u32, u8>,
+    /// Functions without `[[Construct]]`: arrows, methods, accessors, generators and async
+    /// functions (D-428). Their closures are made without a `prototype` object (a generator's is
+    /// made by its kind stamp) and `new`/`extends` refuse them.
+    non_constructors: std::collections::HashSet<u32>,
+    /// Source offsets of the function expressions that are an object literal's methods or
+    /// accessors — not constructors (D-428).
+    method_functions: std::collections::HashSet<u32>,
     /// Whether the code being lowered is strict — a module, a class body, or under a `"use strict"`
     /// directive. Lexical: a nested function inherits it. A non-strict function that binds its own
     /// `this` is marked `sloppy_this`, so its incoming `this` is coerced on entry.
@@ -1381,6 +1388,8 @@ impl Lowering {
             functions: vec![function],
             shared: std::collections::HashSet::new(),
             function_kinds: HashMap::new(),
+            non_constructors: std::collections::HashSet::new(),
+            method_functions: std::collections::HashSet::new(),
             strict: false,
             derived_constructor_pending: false,
             eval_permits: EvalPermits::default(),
@@ -2046,6 +2055,10 @@ impl Lowering {
                 &[],
             )
         };
+        // An object literal's method or accessor has no `[[Construct]]` (D-428).
+        if self.method_functions.contains(&function.span.start) {
+            self.non_constructors.insert(id.0);
+        }
         self.close_over(id, &names)
     }
 
@@ -5421,6 +5434,8 @@ impl Lowering {
             Op::Closure {
                 function: FunctionId(base),
                 captures: Vec::new(),
+                // `Function(...)` makes an ordinary, constructible function.
+                constructor: true,
             },
         );
         let elements: Vec<ValueId> = texts
@@ -7196,6 +7211,8 @@ impl Lowering {
                 } else {
                     self.lower_function("arrow", &arrow.params, block, expression, false, &[])
                 };
+                // An arrow has no `[[Construct]]` (D-428); an async one is marked as async.
+                self.non_constructors.insert(id.0);
                 self.close_over(id, &names)
             }
             Expression::NewExpression(new) => {
@@ -7853,21 +7870,15 @@ impl Lowering {
         self.emit(Type::Unknown, Op::Load { slot })
     }
 
-    /// `a === null || a === undefined`, as `??` and `?.` need it.
+    /// `a === null || a === undefined`, as `??` and `?.` need it — two bit compares in the
+    /// generated code. Not `a == null`: the `[[IsHTMLDDA]]` object is loosely equal to `null` but is
+    /// not nullish, so `document.all ?? x` keeps it (D-428).
     fn is_nullish(&mut self, value: ValueId) -> ValueId {
-        // **`value == null` (loose), not `=== null | === undefined`.** Loose equality against
-        // `null` is true for exactly `null` and `undefined` and answers a real boolean. The
-        // earlier form OR-ed two `===` results with `|` — but `|` is `crisol_bit_or`, which
-        // returns a *number* (`1`/`0`) while the value was typed `Bool`, so the branch that
-        // consumes it bit-compared a number to boxed `true` and took the wrong edge for a nullish
-        // operand. That silently mis-drove both `??` and `?.`.
-        let null = self.emit(Type::Null, Op::Const(Constant::Null));
         self.emit(
             Type::Bool,
-            Op::Binary {
-                op: BinaryOp::LooseEqual,
-                left: value,
-                right: null,
+            Op::Unary {
+                op: UnaryOp::IsNullish,
+                operand: value,
             },
         )
     }
@@ -8599,6 +8610,7 @@ impl Lowering {
             1
         };
         self.function_kinds.insert(lowered.0.0, kind);
+        self.non_constructors.insert(lowered.0.0);
         // The outer stub binds the caller's `this`; the body's `this` is the generator object.
         if binds_this && !strict {
             self.functions[lowered.0.0 as usize].sloppy_this = true;
@@ -10138,26 +10150,31 @@ impl Lowering {
         name: &str,
         function: &oxc_ast::ast::Function<'_>,
     ) -> (FunctionId, Vec<String>) {
-        if function.generator || function.r#async {
-            self.lower_generator(
-                name,
-                &function.params,
-                function.body.as_deref(),
-                None,
-                function.r#async,
-                function.r#async && function.generator,
-                true,
-            )
-        } else {
-            self.lower_function(
-                name,
-                &function.params,
-                function.body.as_deref(),
-                None,
-                true,
-                &[],
-            )
-        }
+        // A class method or accessor has no `[[Construct]]` (D-428).
+        let lowered = {
+            if function.generator || function.r#async {
+                self.lower_generator(
+                    name,
+                    &function.params,
+                    function.body.as_deref(),
+                    None,
+                    function.r#async,
+                    function.r#async && function.generator,
+                    true,
+                )
+            } else {
+                self.lower_function(
+                    name,
+                    &function.params,
+                    function.body.as_deref(),
+                    None,
+                    true,
+                    &[],
+                )
+            }
+        };
+        self.non_constructors.insert(lowered.0.0);
+        lowered
     }
 
     fn lower_function(
@@ -10479,7 +10496,17 @@ impl Lowering {
                 }
             })
             .collect();
-        let closure = self.emit(Type::Object(None), Op::Closure { function, captures });
+        // An arrow, a method, an accessor, a generator or an async function has no
+        // `[[Construct]]` (D-428).
+        let constructor = !self.non_constructors.contains(&function.0);
+        let closure = self.emit(
+            Type::Object(None),
+            Op::Closure {
+                function,
+                captures,
+                constructor,
+            },
+        );
         // Stamp the closure with its `.length` and `.name` (D-298). Read from the function the frontend
         // just lowered; a user function had neither property before this.
         let js_name = self.functions[function.index() as usize].js_name.clone();
@@ -10512,6 +10539,22 @@ impl Lowering {
         reuse_slot: Option<u32>,
         is_expression: bool,
     ) -> ValueId {
+        // **Decorators are refused, not dropped** (D-428): lowering the class without them would
+        // build a different class than the program asked for — a silent miscompile.
+        let decorated = !class.decorators.is_empty()
+            || class.body.body.iter().any(|element| match element {
+                oxc_ast::ast::ClassElement::MethodDefinition(method) => {
+                    !method.decorators.is_empty()
+                }
+                oxc_ast::ast::ClassElement::PropertyDefinition(field) => {
+                    !field.decorators.is_empty()
+                }
+                oxc_ast::ast::ClassElement::AccessorProperty(field) => !field.decorators.is_empty(),
+                _ => false,
+            });
+        if decorated {
+            self.note("decorator", class.span.start);
+        }
         // **All parts of a class are strict code**, whatever surrounds it.
         let was = std::mem::replace(&mut self.strict, true);
         let value = self.class_body(class, name, reuse_slot, is_expression);
@@ -10573,13 +10616,16 @@ impl Lowering {
             .map(|heritage| self.value_expression(&heritage.expression));
         let mut parent_prototype = None;
         if let Some(parent) = parent {
+            // `null`, or a constructor whose `prototype` is an object or `null`; anything else is
+            // a `TypeError` before any member is defined (D-428).
             let proto = self.emit(
                 Type::Unknown,
-                Op::PropertyLoad {
-                    object: parent,
-                    key: PropertyKey::new("prototype"),
+                Op::Unary {
+                    op: UnaryOp::ClassHeritage,
+                    operand: parent,
                 },
             );
+            let proto = self.propagate(proto);
             let super_slot = self.declare(" super");
             self.bind(" super", super_slot, parent);
             let proto_slot = self.declare(" superproto");
@@ -11942,6 +11988,16 @@ impl Lowering {
     }
 
     fn object(&mut self, object: &oxc_ast::ast::ObjectExpression<'_>) -> ValueId {
+        // Its methods and accessors are not constructors; their function expressions are lowered
+        // through the ordinary path, which reads this (D-428).
+        for property in &object.properties {
+            if let ObjectPropertyKind::ObjectProperty(property) = property
+                && (property.method || property.kind != oxc_ast::ast::PropertyKind::Init)
+                && let Expression::FunctionExpression(function) = &property.value
+            {
+                self.method_functions.insert(function.span.start);
+            }
+        }
         // The allocation starts from the empty shape, which is true: an object literal *is*
         // empty until its first property is stored.
         //
