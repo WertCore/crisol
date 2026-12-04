@@ -19435,7 +19435,9 @@ pub extern "C" fn crisol_object_spread(object: u64, source: u64) -> u64 {
                     enumerable: Some(true),
                     configurable: Some(true),
                 };
-                with_rooted(&[value], || define_own_property(object, key, &descriptor, object))?;
+                with_rooted(&[value], || {
+                    define_own_property(object, key, &descriptor, object)
+                })?;
             }
             Ok(())
         })
@@ -31129,33 +31131,37 @@ fn ordinary_has_instance(constructor: u64, object: u64) -> u64 {
 
     // **A proxy on the chain answers its `getPrototypeOf` trap** — `OrdinaryHasInstance` asks
     // each object's `[[GetPrototypeOf]]` — so the walk steps through `object_get_prototype` there.
-    with_rooted(&[object, constructor, prototype.to_value().to_bits()], || {
-        with_holder(|holder| {
-            let mut current = object;
-            for _ in 0..PROTOTYPE_CHAIN_LIMIT {
-                let parent = if proxy_parts(current).is_some() {
-                    let arguments = [current];
-                    let parent = object_get_prototype(0, 0, 0, 1, arguments.as_ptr());
-                    if Value::from_bits(parent).is_exception() {
-                        return parent;
+    with_rooted(
+        &[object, constructor, prototype.to_value().to_bits()],
+        || {
+            with_holder(|holder| {
+                let mut current = object;
+                for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+                    let parent = if proxy_parts(current).is_some() {
+                        let arguments = [current];
+                        let parent = object_get_prototype(0, 0, 0, 1, arguments.as_ptr());
+                        if Value::from_bits(parent).is_exception() {
+                            return parent;
+                        }
+                        hold(holder, Value::from_bits(parent));
+                        handle_of(parent)
+                    } else {
+                        handle_of(current).and_then(|link| {
+                            with_runtime(|runtime| runtime.heap.prototype_of(link))
+                        })
+                    };
+                    let Some(link) = parent else {
+                        return Value::FALSE.to_bits();
+                    };
+                    if link == prototype {
+                        return Value::TRUE.to_bits();
                     }
-                    hold(holder, Value::from_bits(parent));
-                    handle_of(parent)
-                } else {
-                    handle_of(current)
-                        .and_then(|link| with_runtime(|runtime| runtime.heap.prototype_of(link)))
-                };
-                let Some(link) = parent else {
-                    return Value::FALSE.to_bits();
-                };
-                if link == prototype {
-                    return Value::TRUE.to_bits();
+                    current = link.to_value().to_bits();
                 }
-                current = link.to_value().to_bits();
-            }
-            Value::FALSE.to_bits()
-        })
-    })
+                Value::FALSE.to_bits()
+            })
+        },
+    )
 }
 
 /// The characters of a string value.

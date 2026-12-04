@@ -3348,17 +3348,13 @@ impl Lowering {
     ) -> Option<(ValueId, Option<ValueId>)> {
         use oxc_ast::ast::AssignmentTarget as Target;
         match target {
-            Target::StaticMemberExpression(member) => {
-                Some((self.expression(&member.object), None))
-            }
+            Target::StaticMemberExpression(member) => Some((self.expression(&member.object), None)),
             Target::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
                 Some((object, Some(key)))
             }
-            Target::PrivateFieldExpression(member) => {
-                Some((self.expression(&member.object), None))
-            }
+            Target::PrivateFieldExpression(member) => Some((self.expression(&member.object), None)),
             _ => None,
         }
     }
@@ -7265,7 +7261,9 @@ impl Lowering {
                     }
                     // `(a?.b)()`: the chain's last member keeps its receiver — `undefined`, like
                     // the method, when the chain short-circuits (D-432).
-                    Expression::ChainExpression(chain) if chain.expression.is_member_expression() => {
+                    Expression::ChainExpression(chain)
+                        if chain.expression.is_member_expression() =>
+                    {
                         self.chain_reference(chain)
                     }
                     // **`o[k]()` is a method call too.** Only the dotted form passed a
@@ -12429,9 +12427,8 @@ impl Lowering {
         // only that first evaluation builds the arrays. Sites are numbered across the process;
         // code compiled at run time numbers from a range of its own (see
         // [`begin_run_time_compilation`]), so no `eval` site meets one of the program's.
-        let site_number = f64::from(
-            TEMPLATE_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        );
+        let site_number =
+            f64::from(TEMPLATE_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let site = self.emit(Type::Number, Op::Const(Constant::Number(site_number)));
         let cached = self.emit(
             Type::Unknown,
@@ -13011,7 +13008,10 @@ enum ArrayElement<'p, 'a> {
 
 /// Whether any element of an array destructuring — a target, a default, a nested pattern — may
 /// `yield` or `await` (not counting a nested function's own), so a `return` can leave through it.
-fn destructuring_may_suspend(elements: &[ArrayElement<'_, '_>], rest: Option<&ArrayRest<'_, '_>>) -> bool {
+fn destructuring_may_suspend(
+    elements: &[ArrayElement<'_, '_>],
+    rest: Option<&ArrayRest<'_, '_>>,
+) -> bool {
     use oxc_ast_visit::Visit;
 
     struct Suspends(bool);

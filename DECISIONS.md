@@ -11233,3 +11233,59 @@ Measured (test262 `intl402` outside `Temporal`, local, current checkout): 1,325/
 per-locale skeleton matching with field widths adjusted, which ICU4X 2.4's semantic field sets do not do (its field
 bag widens `EEE` to `Samstag`); `usage: "search"` collation (ICU4X's compiled data has no `search` tailorings); and
 `gv`'s plural rules (not in ICU4X's compiled plural data).
+
+## D-432
+
+**A `yield`/`await` anywhere in an expression; reference evaluation order; completion values; `instanceof`.**
+
+Status: Accepted
+
+*Suspension spills.* A generator (or async) body is re-entered through a dispatch on its stored state, so a
+temporary computed before a `yield` and used after it is an SSA value whose definition no longer dominates its use.
+Rather than spilling by hand in each construct (D-276, D-281, D-289), `lower/suspend.rs` runs once per generator body
+in `finish`: lowered as if each `yield` fell through, the body is well-formed SSA, so every use its definition does
+not dominate on the real edges is a use across a suspension. Each such value is stored on the generator object right
+after its definition (under `$v<n>`; a call result checked by `propagate` is stored at the start of the normal
+continuation, so the exception signal is never written) and read back in every block that uses it undominated. A
+body with nothing live across a suspension is unchanged, and the hand-written spills stay valid. `yield`, `yield*`
+and `await` in any expression position now lower instead of being refused. `switch` keeps its discriminant in the
+temporary through `write`/`read`, so a `case (yield):` survives. The verifier's dominator sets gave an unreachable
+block with no predecessors only itself, which made a join it jumps into (a `catch` whose `try` cannot throw) lose its
+dominators — a false "malformed IR"; such a block now keeps the full set.
+
+*Destructuring with a suspending element* routes a `return` resumption through a finalizer of its own, closing the
+iterator (reporting `return()`'s error or non-object result) unless it is done. A sync `yield*` hands the inner
+result object through untouched (`GEN_YIELD_RAW_SIGNAL`, 2), so its `value` is read only once the inner iterator
+is done.
+
+*References before values.* `a()[b()] = c()` evaluates the member's object and key before the right side, and a
+destructuring element's or rest element's member target is evaluated before its iterator step or property read; a
+renamed property's computed key is converted (`ToPropertyKey`) before the target. Object patterns evaluate each
+computed key once and reuse it for the rest copy. A key that is read and written (`o[k] op= v`, `o[k]++`,
+`o[k] ??= v`) is converted once by `UnaryOp::ToKey` (`crisol_to_key`): an object goes through `ToPropertyKey`, any
+other value is kept as it is — a number index stays a number and takes the indexed path — and a key typed Number or
+String emits nothing.
+
+*Object spread* (`ObjectExtend`) is `CopyDataProperties`: `[[OwnPropertyKeys]]` order, symbols included, each
+property defined rather than assigned.
+
+*Strict references through `with`.* In strict code an object environment's binding is checked again (`in`) before
+the read or write, and a vanished one throws `UnaryOp::ThrowReferenceError`; sloppy code is unchanged.
+
+*`delete name`* is `false` for a declared binding (not read) and deletes the global object's property for an
+unresolvable one; parentheses around a `delete`/`typeof` operand keep its reference, and so do they around a callee:
+`(o.m)()` and `(a?.b)()` pass the receiver. Compound, logical and update assignment check the dead zone.
+
+*Completion values* (run-time code only, where something reads them): `if`, the loops, `switch`, `try`, `catch` and
+`with` reset the tracked completion to `undefined` as they start, which is `UpdateEmpty(C, undefined)`; a finally
+that completes normally restores the value the `try` or `catch` produced.
+
+*`instanceof`* is `InstanceofOperator`: a non-object right side is a `TypeError`, `@@hasInstance` decides when
+present (must be callable; answer through `ToBoolean`), else the right side must be callable and
+`OrdinaryHasInstance` runs — a bound function defers to its target, `prototype` is read with `Get` and must be an
+object. A `for-in` head's expression sees its lexical names in their dead zone.
+
+*Tagged templates* get one frozen site object per site and realm (`UnaryOp::TemplateCached`,
+`BinaryOp::TemplateObject`; a runtime registry rooted for the collector), with `raw` non-enumerable, non-writable and
+non-configurable. Only the first evaluation builds the arrays. Sites are numbered process-wide; code compiled at run
+time numbers from 2^30 (`begin_run_time_compilation`), so an `eval` site never meets one of the program's.

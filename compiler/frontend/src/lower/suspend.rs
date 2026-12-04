@@ -210,7 +210,10 @@ pub(super) fn spill_across_suspensions(function: &mut Function, this_slot: u32) 
         if length < 2 {
             continue;
         }
-        let (last, defining) = (&block.instructions[length - 1], &block.instructions[length - 2]);
+        let (last, defining) = (
+            &block.instructions[length - 1],
+            &block.instructions[length - 2],
+        );
         if let (
             Some(value),
             Op::Unary {
@@ -256,9 +259,9 @@ pub(super) fn spill_across_suspensions(function: &mut Function, this_slot: u32) 
             ));
         };
         let reload = |function: &mut Function,
-                          rebuilt: &mut Vec<Instruction>,
-                          renamed: &mut HashMap<ValueId, ValueId>,
-                          value: ValueId| {
+                      rebuilt: &mut Vec<Instruction>,
+                      renamed: &mut HashMap<ValueId, ValueId>,
+                      value: ValueId| {
             if renamed.contains_key(&value) {
                 return;
             }
@@ -302,8 +305,10 @@ pub(super) fn spill_across_suspensions(function: &mut Function, this_slot: u32) 
                 store(function, &mut rebuilt, value);
             }
         }
-        let mut terminator =
-            std::mem::replace(&mut function.blocks[raw].terminator, Terminator::Return(None));
+        let mut terminator = std::mem::replace(
+            &mut function.blocks[raw].terminator,
+            Terminator::Return(None),
+        );
         for operand in terminator.operands() {
             if wanted.contains(&operand) {
                 reload(function, &mut rebuilt, &mut renamed, operand);
