@@ -1807,28 +1807,45 @@ class C { constructor(x) { this.x = x; } }
 --- ir
 function class-with-a-constructor {
 bb0:  ; entry
-    v1: object = object #0  ; safepoint []
-    v2: object = closure @1 []  ; safepoint []
-    v3: string = const "C"
-    v4: number = const 1.0
-    name-closure v2 name=v3 length=v4  ; safepoint []
-    set v2."prototype" = v1  ; safepoint []
-    set v1."constructor" = v2  ; safepoint []
-    hide-members v1 (lock prototype: false)
-    hide-members v2 (lock prototype: true)
-    store $1, v2
+    v1: unknown = const empty
+    store $2, v1
+    v2: object = object #0  ; safepoint []
+    v3: object = closure @1 []  ; safepoint []
+    v4: string = const "C"
+    v5: number = const 1.0
+    name-closure v3 name=v4 length=v5  ; safepoint []
+    set v3."prototype" = v2  ; safepoint []
+    set v2."constructor" = v3  ; safepoint []
+    hide-members v2 (lock prototype: false)
+    hide-members v3 (lock prototype: true)
+    store $2, v3
+    store $1, v3
     return
 }
-function C.constructor($1) {
+function C.constructor($2) {
 bb0:  ; entry
-    v0: unknown = load $0
-    v1: unknown = load $1
-    v2: unknown = set.strict v0."x" = v1  ; safepoint []
-    v3: bool = is-exception v2
-    branch v3 -> bb1, bb2
+    v0: unknown = load $1
+    v1: undefined = const undefined
+    v2: bool = eq v0, v1
+    branch v2 -> bb1, bb2
 bb1:
-    return v2
+    v3: string = const "Class constructor cannot be invoked without 'new'"
+    v4: unknown = throw-type-error v3  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb3, bb4
 bb2:
+    v6: unknown = load $0
+    v7: unknown = load $2
+    v8: unknown = set.strict v6."x" = v7  ; safepoint []
+    v9: bool = is-exception v8
+    branch v9 -> bb5, bb6
+bb3:
+    return v4
+bb4:
+    jump bb2
+bb5:
+    return v8
+bb6:
     return
 }
 
@@ -1838,31 +1855,48 @@ class C { m() { return 1; } }
 --- ir
 function class-with-a-method {
 bb0:  ; entry
-    v1: object = object #0  ; safepoint []
-    v2: object = closure @1 [] non-constructor  ; safepoint []
-    v3: string = const "m"
-    v4: number = const 0.0
-    name-closure v2 name=v3 length=v4  ; safepoint []
-    define v1."m" = v2  ; safepoint []
-    v5: object = closure @2 []  ; safepoint []
-    v6: string = const "C"
-    v7: number = const 0.0
-    name-closure v5 name=v6 length=v7  ; safepoint []
-    set v5."prototype" = v1  ; safepoint []
-    set v1."constructor" = v5  ; safepoint []
-    hide-members v1 (lock prototype: false)
-    hide-members v5 (lock prototype: true)
-    store $1, v5
+    v1: unknown = const empty
+    store $2, v1
+    v2: object = object #0  ; safepoint []
+    v3: object = closure @1 []  ; safepoint []
+    v4: string = const "C"
+    v5: number = const 0.0
+    name-closure v3 name=v4 length=v5  ; safepoint []
+    set v3."prototype" = v2  ; safepoint []
+    set v2."constructor" = v3  ; safepoint []
+    v6: object = closure @2 [] non-constructor  ; safepoint []
+    v7: string = const "m"
+    v8: number = const 0.0
+    name-closure v6 name=v7 length=v8  ; safepoint []
+    define v2."m" = v6  ; safepoint []
+    hide-members v2 (lock prototype: false)
+    hide-members v3 (lock prototype: true)
+    store $2, v3
+    store $1, v3
     return
+}
+function C.constructor {
+bb0:  ; entry
+    v0: unknown = load $1
+    v1: undefined = const undefined
+    v2: bool = eq v0, v1
+    branch v2 -> bb1, bb2
+bb1:
+    v3: string = const "Class constructor cannot be invoked without 'new'"
+    v4: unknown = throw-type-error v3  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb3, bb4
+bb2:
+    return
+bb3:
+    return v4
+bb4:
+    jump bb2
 }
 function C.m {
 bb0:  ; entry
     v0: number = const 1.0
     return v0
-}
-function C.constructor {
-bb0:  ; entry
-    return
 }
 
 === class-with-both ===
@@ -1871,21 +1905,50 @@ class C { constructor(x) { this.x = x; } m() { return this.x; } }
 --- ir
 function class-with-both {
 bb0:  ; entry
-    v1: object = object #0  ; safepoint []
-    v2: object = closure @1 [] non-constructor  ; safepoint []
-    v3: string = const "m"
-    v4: number = const 0.0
-    name-closure v2 name=v3 length=v4  ; safepoint []
-    define v1."m" = v2  ; safepoint []
-    v5: object = closure @2 []  ; safepoint []
-    v6: string = const "C"
-    v7: number = const 1.0
-    name-closure v5 name=v6 length=v7  ; safepoint []
-    set v5."prototype" = v1  ; safepoint []
-    set v1."constructor" = v5  ; safepoint []
-    hide-members v1 (lock prototype: false)
-    hide-members v5 (lock prototype: true)
-    store $1, v5
+    v1: unknown = const empty
+    store $2, v1
+    v2: object = object #0  ; safepoint []
+    v3: object = closure @1 []  ; safepoint []
+    v4: string = const "C"
+    v5: number = const 1.0
+    name-closure v3 name=v4 length=v5  ; safepoint []
+    set v3."prototype" = v2  ; safepoint []
+    set v2."constructor" = v3  ; safepoint []
+    v6: object = closure @2 [] non-constructor  ; safepoint []
+    v7: string = const "m"
+    v8: number = const 0.0
+    name-closure v6 name=v7 length=v8  ; safepoint []
+    define v2."m" = v6  ; safepoint []
+    hide-members v2 (lock prototype: false)
+    hide-members v3 (lock prototype: true)
+    store $2, v3
+    store $1, v3
+    return
+}
+function C.constructor($2) {
+bb0:  ; entry
+    v0: unknown = load $1
+    v1: undefined = const undefined
+    v2: bool = eq v0, v1
+    branch v2 -> bb1, bb2
+bb1:
+    v3: string = const "Class constructor cannot be invoked without 'new'"
+    v4: unknown = throw-type-error v3  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb3, bb4
+bb2:
+    v6: unknown = load $0
+    v7: unknown = load $2
+    v8: unknown = set.strict v6."x" = v7  ; safepoint []
+    v9: bool = is-exception v8
+    branch v9 -> bb5, bb6
+bb3:
+    return v4
+bb4:
+    jump bb2
+bb5:
+    return v8
+bb6:
     return
 }
 function C.m {
@@ -1899,18 +1962,6 @@ bb1:
 bb2:
     return v1
 }
-function C.constructor($1) {
-bb0:  ; entry
-    v0: unknown = load $0
-    v1: unknown = load $1
-    v2: unknown = set.strict v0."x" = v1  ; safepoint []
-    v3: bool = is-exception v2
-    branch v3 -> bb1, bb2
-bb1:
-    return v2
-bb2:
-    return
-}
 
 === class-with-no-constructor-still-has-one ===
 --- source
@@ -1918,29 +1969,8 @@ class C { }
 --- ir
 function class-with-no-constructor-still-has-one {
 bb0:  ; entry
-    v1: object = object #0  ; safepoint []
-    v2: object = closure @1 []  ; safepoint []
-    v3: string = const "C"
-    v4: number = const 0.0
-    name-closure v2 name=v3 length=v4  ; safepoint []
-    set v2."prototype" = v1  ; safepoint []
-    set v1."constructor" = v2  ; safepoint []
-    hide-members v1 (lock prototype: false)
-    hide-members v2 (lock prototype: true)
-    store $1, v2
-    return
-}
-function C.constructor {
-bb0:  ; entry
-    return
-}
-
-=== new-expression ===
---- source
-class C { } let c = new C();
---- ir
-function new-expression {
-bb0:  ; entry
+    v1: unknown = const empty
+    store $2, v1
     v2: object = object #0  ; safepoint []
     v3: object = closure @1 []  ; safepoint []
     v4: string = const "C"
@@ -1951,40 +1981,49 @@ bb0:  ; entry
     hide-members v2 (lock prototype: false)
     hide-members v3 (lock prototype: true)
     store $2, v3
-    v6: unknown = load $2
-    v7: object = new v6()  ; safepoint []
-    v8: bool = is-exception v7
-    branch v8 -> bb1, bb2
-bb1:
-    return v7
-bb2:
-    store $1, v7
+    store $1, v3
     return
 }
 function C.constructor {
 bb0:  ; entry
+    v0: unknown = load $1
+    v1: undefined = const undefined
+    v2: bool = eq v0, v1
+    branch v2 -> bb1, bb2
+bb1:
+    v3: string = const "Class constructor cannot be invoked without 'new'"
+    v4: unknown = throw-type-error v3  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb3, bb4
+bb2:
     return
+bb3:
+    return v4
+bb4:
+    jump bb2
 }
 
-=== new-with-arguments ===
+=== new-expression ===
 --- source
-class C { constructor(x) { this.x = x; } } let c = new C(1);
+class C { } let c = new C();
 --- ir
-function new-with-arguments {
+function new-expression {
 bb0:  ; entry
-    v2: object = object #0  ; safepoint []
-    v3: object = closure @1 []  ; safepoint []
-    v4: string = const "C"
-    v5: number = const 1.0
-    name-closure v3 name=v4 length=v5  ; safepoint []
-    set v3."prototype" = v2  ; safepoint []
-    set v2."constructor" = v3  ; safepoint []
-    hide-members v2 (lock prototype: false)
-    hide-members v3 (lock prototype: true)
-    store $2, v3
-    v6: unknown = load $2
-    v7: number = const 1.0
-    v8: object = new v6(v7)  ; safepoint []
+    v2: unknown = const empty
+    store $3, v2
+    v3: object = object #0  ; safepoint []
+    v4: object = closure @1 []  ; safepoint []
+    v5: string = const "C"
+    v6: number = const 0.0
+    name-closure v4 name=v5 length=v6  ; safepoint []
+    set v4."prototype" = v3  ; safepoint []
+    set v3."constructor" = v4  ; safepoint []
+    hide-members v3 (lock prototype: false)
+    hide-members v4 (lock prototype: true)
+    store $3, v4
+    store $2, v4
+    v7: unknown = load $2
+    v8: object = new v7()  ; safepoint []
     v9: bool = is-exception v8
     branch v9 -> bb1, bb2
 bb1:
@@ -1993,16 +2032,79 @@ bb2:
     store $1, v8
     return
 }
-function C.constructor($1) {
+function C.constructor {
 bb0:  ; entry
-    v0: unknown = load $0
-    v1: unknown = load $1
-    v2: unknown = set.strict v0."x" = v1  ; safepoint []
-    v3: bool = is-exception v2
-    branch v3 -> bb1, bb2
+    v0: unknown = load $1
+    v1: undefined = const undefined
+    v2: bool = eq v0, v1
+    branch v2 -> bb1, bb2
 bb1:
-    return v2
+    v3: string = const "Class constructor cannot be invoked without 'new'"
+    v4: unknown = throw-type-error v3  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb3, bb4
 bb2:
+    return
+bb3:
+    return v4
+bb4:
+    jump bb2
+}
+
+=== new-with-arguments ===
+--- source
+class C { constructor(x) { this.x = x; } } let c = new C(1);
+--- ir
+function new-with-arguments {
+bb0:  ; entry
+    v2: unknown = const empty
+    store $3, v2
+    v3: object = object #0  ; safepoint []
+    v4: object = closure @1 []  ; safepoint []
+    v5: string = const "C"
+    v6: number = const 1.0
+    name-closure v4 name=v5 length=v6  ; safepoint []
+    set v4."prototype" = v3  ; safepoint []
+    set v3."constructor" = v4  ; safepoint []
+    hide-members v3 (lock prototype: false)
+    hide-members v4 (lock prototype: true)
+    store $3, v4
+    store $2, v4
+    v7: unknown = load $2
+    v8: number = const 1.0
+    v9: object = new v7(v8)  ; safepoint []
+    v10: bool = is-exception v9
+    branch v10 -> bb1, bb2
+bb1:
+    return v9
+bb2:
+    store $1, v9
+    return
+}
+function C.constructor($2) {
+bb0:  ; entry
+    v0: unknown = load $1
+    v1: undefined = const undefined
+    v2: bool = eq v0, v1
+    branch v2 -> bb1, bb2
+bb1:
+    v3: string = const "Class constructor cannot be invoked without 'new'"
+    v4: unknown = throw-type-error v3  ; safepoint []
+    v5: bool = is-exception v4
+    branch v5 -> bb3, bb4
+bb2:
+    v6: unknown = load $0
+    v7: unknown = load $2
+    v8: unknown = set.strict v6."x" = v7  ; safepoint []
+    v9: bool = is-exception v8
+    branch v9 -> bb5, bb6
+bb3:
+    return v4
+bb4:
+    jump bb2
+bb5:
+    return v8
+bb6:
     return
 }
 
