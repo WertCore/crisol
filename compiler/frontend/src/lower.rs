@@ -7996,7 +7996,10 @@ impl Lowering {
             // fills from the third incoming argument, which an arrow captures from its enclosing
             // function (D-279).
             Expression::NewTarget(_) => {
-                if self.scope().generator.is_some() {
+                // A field initialiser is evaluated as a method of its own: `new.target` there (or
+                // in an arrow or `eval` inside it) is `undefined`, though crisol runs it inside the
+                // constructor (D-430).
+                if self.scope().generator.is_some() || self.eval_permits.in_field {
                     self.emit(Type::Undefined, Op::Const(Constant::Undefined))
                 } else {
                     match self.new_target_slot() {
