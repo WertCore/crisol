@@ -389,6 +389,11 @@ pub enum UnaryOp {
     /// as the active class's `[[Prototype]]` — unchanged when it is a constructor, otherwise a
     /// `TypeError`.
     SuperConstructor,
+    /// `CreateAsyncFromSyncIterator` (D-433): the operand is a sync iterator `for await` or an async
+    /// generator's `yield*` fell back to; the result is an async iterator whose `next`/`return`/
+    /// `throw` answer promises, awaiting each value and closing the sync iterator when one rejects.
+    /// Reads the iterator's `next`, which may throw.
+    AsyncFromSyncIterator,
 }
 
 impl UnaryOp {
@@ -422,6 +427,7 @@ impl UnaryOp {
             Self::TemplateCached => "template-cached",
             Self::SuperBase => "super-base",
             Self::SuperConstructor => "super-constructor",
+            Self::AsyncFromSyncIterator => "async-from-sync-iterator",
         }
     }
 }
@@ -1002,7 +1008,8 @@ impl Op {
                         | UnaryOp::ClassHeritage
                         | UnaryOp::ToKey
                         | UnaryOp::ThrowReferenceError
-                        | UnaryOp::SuperConstructor,
+                        | UnaryOp::SuperConstructor
+                        | UnaryOp::AsyncFromSyncIterator,
                     ..
                 }
                 // Adding an element can grow the object; a refusal allocates its `TypeError`.

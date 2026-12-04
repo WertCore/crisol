@@ -11426,3 +11426,18 @@ statics reach ordinary RegExp code through `LEGACY_REGEXP_HOOKS` (record a match
 `math_operand` instead of per-arity copies; `parseInt` digit folding as before). Measured with the runtime archive at
 the same path (the debug map records it): release hello world 2,819,800 bytes at 196afef, 2,819,496 now; every
 segment's page count is unchanged.
+
+*`CreateAsyncFromSyncIterator`.* `for await` over a sync iterable awaited each value inline and an async generator's
+`yield*` emulated the wrapper with a flag, so a rejected value never closed the sync iterator and a poisoned
+`then`/`constructor` never reached it. `UnaryOp::AsyncFromSyncIterator` (`crisol_async_from_sync_iterator`) now wraps
+a sync iterator the moment `Symbol.iterator` was the fallback: an object with `next`/`return`/`throw` natives that run
+`AsyncFromSyncIteratorContinuation` (shared with `Array.fromAsync`), closing on rejection for `next`/`throw`. `for
+await` no longer awaits the value itself — spec-exact for genuine async iterators, whose values are not awaited. The
+wrapper's natives register themselves as an extension on the first wrap, so only programs that wrap link them.
+
+*Spec ordering.* `RegExpBuiltinExec` reads and coerces `lastIndex` before it reads the matcher (a recompiling `valueOf`
+is seen); `RegExp(…)` reads `newTarget.prototype` after the pattern (`RegExp` joined the deferred-receiver
+constructors); `@@split` coerces its limit after building the species copy; `Set` of a non-numeric key on a typed
+array takes the ordinary path (`Uint8Array.from = Array.from; Uint8Array.from([])` throws on the getter-only `length`).
+`Array.prototype.fill` writes raw over an ordinary array's holes when nothing up its chain has an index (92 ms → 1 ms for
+10⁴ holes).

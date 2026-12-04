@@ -89,6 +89,7 @@ pub mod jit {
 }
 
 mod agents;
+mod async_from_sync;
 mod atomics;
 mod base64;
 mod disposable;
@@ -101,6 +102,7 @@ mod shadow_realm;
 mod temporal;
 mod typed;
 use agents::*;
+pub use async_from_sync::crisol_async_from_sync_iterator;
 use atomics::*;
 use base64::*;
 use disposable::*;
@@ -15932,10 +15934,10 @@ extern "C" fn regexp_exec(
                 };
                 match_result(subject, &found, has_indices)
             });
-            if !Value::from_bits(result).is_exception() {
-                if let Some(hooks) = extensions::LEGACY_REGEXP_HOOKS.get() {
-                    (hooks.record)(this_value, text, units, found);
-                }
+            if !Value::from_bits(result).is_exception()
+                && let Some(hooks) = extensions::LEGACY_REGEXP_HOOKS.get()
+            {
+                (hooks.record)(this_value, text, units, found);
             }
             result
         }

@@ -4004,8 +4004,10 @@ impl Lowering {
         let iterable = self.loop_head_subject(&statement.left, &statement.right);
         let iterable_slot = self.temporary();
         self.write(iterable_slot, iterable);
-        // `iterator = (iterable[Symbol.asyncIterator] ?? iterable[Symbol.iterator]).call(iterable)`.
-        let method = self.async_iterator_method(iterable_slot);
+        // `iterator = (iterable[Symbol.asyncIterator] ?? iterable[Symbol.iterator]).call(iterable)`,
+        // a sync one wrapped by `CreateAsyncFromSyncIterator` (D-433).
+        let sync_slot = self.temporary();
+        let method = self.async_iterator_method(iterable_slot, sync_slot);
         let iterable = self.read(iterable_slot);
         let iterator = self.emit(
             Type::Unknown,
@@ -4016,6 +4018,7 @@ impl Lowering {
             },
         );
         let iterator = self.propagate(iterator);
+        let iterator = self.wrap_if_sync(iterator, sync_slot);
         // The loop, closing, and finalizer routing are `for-of`'s (D-392); the turn awaits `next()`
         // and the close awaits `return()` (D-394).
         let saved = self.enter_lexical(loop_head_names(&statement.left));
@@ -4094,7 +4097,6 @@ impl Lowering {
             },
         );
         let value = self.propagate(value);
-        let value = self.yield_value(value, true);
         self.write(out, value);
         self.terminate(Terminator::Jump {
             target: join,
@@ -4146,8 +4148,10 @@ impl Lowering {
     /// The iterator method `for await` uses: `iterable[Symbol.asyncIterator]`, or its
     /// `[Symbol.iterator]` when that is nullish (so a sync iterable works too). `iterable` is read
     /// from its slot in each block, since the two reads live on different sides of the branch.
-    fn async_iterator_method(&mut self, iterable_slot: u32) -> ValueId {
+    fn async_iterator_method(&mut self, iterable_slot: u32, sync_slot: u32) -> ValueId {
         let result = self.temporary();
+        let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.write(sync_slot, no);
         let iterable = self.read(iterable_slot);
         let async_key = self.well_known_symbol_value("asyncIterator");
         let async_method = self.emit(
@@ -4182,6 +4186,8 @@ impl Lowering {
         );
         let sync_method = self.propagate(sync_method);
         self.write(result, sync_method);
+        let yes = self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+        self.write(sync_slot, yes);
         self.terminate(Terminator::Jump {
             target: join,
             args: Vec::new(),
@@ -4189,6 +4195,40 @@ impl Lowering {
 
         self.switch_to(join);
         self.read(result)
+    }
+
+    /// `CreateAsyncFromSyncIterator(iterator)` when the flag in `sync_slot` says the iterator came
+    /// from `Symbol.iterator`, the iterator itself otherwise (D-433).
+    fn wrap_if_sync(&mut self, iterator: ValueId, sync_slot: u32) -> ValueId {
+        let out = self.temporary();
+        self.write(out, iterator);
+        let sync = self.read(sync_slot);
+        let wrap = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: sync,
+            then_block: wrap,
+            then_args: Vec::new(),
+            else_block: join,
+            else_args: Vec::new(),
+        });
+        self.switch_to(wrap);
+        let iterator = self.read(out);
+        let wrapped = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::AsyncFromSyncIterator,
+                operand: iterator,
+            },
+        );
+        let wrapped = self.propagate(wrapped);
+        self.write(out, wrapped);
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        self.read(out)
     }
 
     /// `Symbol.<name>` as a value — a global `Symbol` load followed by the named property.
@@ -9942,8 +9982,22 @@ impl Lowering {
                     },
                 );
                 let iterator = self.propagate(iterator);
+                // A sync iterator is wrapped by `CreateAsyncFromSyncIterator` (D-433), after which
+                // it is an async iterator like any other.
+                let iterator = if wrapped {
+                    let wrapped = self.emit(
+                        Type::Unknown,
+                        Op::Unary {
+                            op: UnaryOp::AsyncFromSyncIterator,
+                            operand: iterator,
+                        },
+                    );
+                    self.propagate(wrapped)
+                } else {
+                    iterator
+                };
                 self.write(iterator_slot, iterator);
-                let flag = self.emit(Type::Bool, Op::Const(Constant::Bool(wrapped)));
+                let flag = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
                 self.write(wrapped_slot, flag);
                 self.terminate(Terminator::Jump {
                     target: join,

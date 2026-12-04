@@ -30,10 +30,11 @@ pub(super) const SUM_PRECISE: usize = 2;
 pub(super) const WEAK_COLLECTIONS: usize = 3;
 pub(super) const ABSTRACT_MODULE_SOURCE: usize = 4;
 pub(super) const HOST_GC: usize = 5;
+pub(super) const ASYNC_FROM_SYNC: usize = 6;
 
 /// Every extension, by slot; empty until its enable function runs.
-pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 6] =
-    [const { std::sync::OnceLock::new() }; 6];
+pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 7] =
+    [const { std::sync::OnceLock::new() }; 7];
 
 /// Where the extensions' natives begin: past `Temporal`'s range.
 pub(super) const EXTENSIONS_BASE: usize = 1 << 22;
@@ -134,10 +135,17 @@ fn install_sum_precise(runtime: &Runtime) {
 
 // ---- WeakMap / WeakSet / WeakRef / FinalizationRegistry -----------------------------------------
 
+/// One weak prototype's cell, its owner name for arities, and its methods' names and indices.
+type WeakPrototypeMethods = (
+    &'static IntrinsicCell,
+    &'static str,
+    &'static [(&'static str, usize)],
+);
+
 /// The weak collections' prototype methods, by prototype: the methods' names and their natives'
 /// indices in [`WEAK_NATIVES`]. The constructors and the empty prototypes are always built; their
 /// methods — and the hash table behind them — only for a program that names a weak collection.
-const WEAK_METHODS: &[(&IntrinsicCell, &str, &[(&str, usize)])] = &[
+const WEAK_METHODS: &[WeakPrototypeMethods] = &[
     (
         &WEAKMAP_PROTOTYPE,
         "WeakMap.prototype",
