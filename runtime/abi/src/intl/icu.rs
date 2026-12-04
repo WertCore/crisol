@@ -148,9 +148,44 @@ pub(super) fn canonicalize_tag(tag: &str) -> Option<String> {
     if !tag.is_ascii() || !is_structurally_valid(tag) {
         return None;
     }
-    let mut locale = Locale::try_from_str(tag).ok()?;
+    let (mut locale, long) = parse(tag)?;
     LocaleCanonicalizer::new_extended().canonicalize(&mut locale);
-    Some(canonicalize_extension_values(&locale.to_string()))
+    Some(canonicalize_extension_values(&render(
+        &locale,
+        long.as_deref(),
+    )))
+}
+
+/// What stands in for a five-to-eight-letter language subtag while ICU4X handles a tag: ICU4X's
+/// `Language` holds two or three letters, but `unicode_language_subtag` also allows `alpha{5,8}`
+/// (`posix`, `abcdefgh`). No such language has CLDR alias or likely-subtags data, and neither
+/// does the private-use `qaa`, so ICU4X treats the stand-in exactly as it would the real one.
+const LONG_LANGUAGE_STAND_IN: &str = "qaa";
+
+/// `tag` parsed by ICU4X, with a long language subtag (lowercased) set aside for [`render`].
+fn parse(tag: &str) -> Option<(Locale, Option<String>)> {
+    let first = tag.split('-').next()?;
+    if (5..=8).contains(&first.len()) && first.bytes().all(|b| b.is_ascii_alphabetic()) {
+        let rest = &tag[first.len()..];
+        let locale = Locale::try_from_str(&format!("{LONG_LANGUAGE_STAND_IN}{rest}")).ok()?;
+        return Some((locale, Some(first.to_ascii_lowercase())));
+    }
+    Locale::try_from_str(tag).ok().map(|locale| (locale, None))
+}
+
+/// `text` (a tag or identifier ICU4X wrote) with the long language [`parse`] set aside put back.
+fn restore(text: String, long: Option<&str>) -> String {
+    match long {
+        Some(language) if text.starts_with(LONG_LANGUAGE_STAND_IN) => {
+            format!("{language}{}", &text[LONG_LANGUAGE_STAND_IN.len()..])
+        }
+        _ => text,
+    }
+}
+
+/// `locale` as a tag, with its long language put back.
+fn render(locale: &Locale, long: Option<&str>) -> String {
+    restore(locale.to_string(), long)
 }
 
 /// The CLDR `bcp47` value aliases ICU4X's canonicalizer leaves (its alias data has only the
@@ -235,19 +270,22 @@ fn unicode_value_alias(key: &str, value: &str) -> Option<&'static str> {
 
 /// The tag's `language[-script][-region][-variants]`, canonical.
 pub(super) fn base_name(tag: &str) -> String {
-    Locale::try_from_str(tag).map_or_else(|_| tag.to_owned(), |locale| locale.id.to_string())
+    parse(tag).map_or_else(
+        || tag.to_owned(),
+        |(locale, long)| restore(locale.id.to_string(), long.as_deref()),
+    )
 }
 
 /// The parts of a canonical tag's language identifier: language, script, region, variants.
 pub(super) fn subtags(tag: &str) -> (String, Option<String>, Option<String>, Vec<String>) {
-    match Locale::try_from_str(tag) {
-        Ok(locale) => (
-            locale.id.language.to_string(),
+    match parse(tag) {
+        Some((locale, long)) => (
+            long.unwrap_or_else(|| locale.id.language.to_string()),
             locale.id.script.map(|script| script.to_string()),
             locale.id.region.map(|region| region.to_string()),
             locale.id.variants.iter().map(ToString::to_string).collect(),
         ),
-        Err(_) => (tag.to_owned(), None, None, Vec::new()),
+        None => (tag.to_owned(), None, None, Vec::new()),
     }
 }
 
@@ -263,42 +301,81 @@ fn with_base(tag: &str, base: &str) -> String {
     }
 }
 
-/// Add Likely Subtags (`maximize`).
-pub(super) fn maximize(tag: &str) -> String {
-    let Ok(mut locale) = Locale::try_from_str(tag) else {
-        return tag.to_owned();
-    };
-    if locale.id.language.is_unknown() && locale.id.script.is_none() && locale.id.region.is_none() {
-        locale.id.language = icu_locale_core::subtags::language!("en");
+/// Add Likely Subtags (UTS #35 §4.3) on a language identifier, in place. ICU4X's expander leaves an
+/// identifier whose language is `und` alone when nothing more specific matched (`und-150`,
+/// `und-AQ`); the algorithm's last lookup, `und` itself (`en-Latn-US`), then supplies what is still
+/// missing. A language without data (`posix`, `tlh`) is left as it is.
+fn add_likely_subtags(id: &mut icu_locale_core::LanguageIdentifier) {
+    LocaleExpander::new_extended().maximize(id);
+    if id.language.is_unknown() {
+        id.language = icu_locale_core::subtags::language!("en");
+        if id.script.is_none() {
+            id.script = Some(icu_locale_core::subtags::script!("Latn"));
+        }
+        if id.region.is_none() {
+            id.region = Some(icu_locale_core::subtags::region!("US"));
+        }
     }
-    LocaleExpander::new_extended().maximize(&mut locale.id);
-    with_base(tag, &locale.id.to_string())
 }
 
-/// Remove Likely Subtags (`minimize`).
-pub(super) fn minimize(tag: &str) -> String {
-    let Ok(mut locale) = Locale::try_from_str(tag) else {
+/// Add Likely Subtags (`maximize`).
+pub(super) fn maximize(tag: &str) -> String {
+    let Some((mut locale, long)) = parse(tag) else {
         return tag.to_owned();
     };
-    if locale.id.language.is_unknown() && locale.id.script.is_none() && locale.id.region.is_none() {
-        locale.id.language = icu_locale_core::subtags::language!("en");
+    add_likely_subtags(&mut locale.id);
+    with_base(tag, &restore(locale.id.to_string(), long.as_deref()))
+}
+
+/// Remove Likely Subtags (`minimize`, UTS #35 §4.3, favouring the region): the shortest of the
+/// language, language-region and language-script that maximizes to what the tag maximizes to.
+pub(super) fn minimize(tag: &str) -> String {
+    let Some((locale, long)) = parse(tag) else {
+        return tag.to_owned();
+    };
+    let mut max = locale.id.clone();
+    max.variants = icu_locale_core::subtags::Variants::new();
+    add_likely_subtags(&mut max);
+    let mut result = max.clone();
+    for (script, region) in [(false, false), (false, true), (true, false)] {
+        let mut trial = icu_locale_core::LanguageIdentifier::UNKNOWN;
+        trial.language = max.language;
+        trial.script = if script { max.script } else { None };
+        trial.region = if region { max.region } else { None };
+        let mut expanded = trial.clone();
+        add_likely_subtags(&mut expanded);
+        if expanded == max {
+            result = trial;
+            break;
+        }
     }
-    LocaleExpander::new_extended().minimize(&mut locale.id);
-    with_base(tag, &locale.id.to_string())
+    result.variants = locale.id.variants.clone();
+    with_base(tag, &restore(result.to_string(), long.as_deref()))
 }
 
 /// The likely region of `tag`, when it names none itself.
 pub(super) fn likely_region(tag: &str) -> Option<String> {
-    let mut locale = Locale::try_from_str(tag).ok()?;
-    LocaleExpander::new_extended().maximize(&mut locale.id);
+    let (mut locale, _) = parse(tag)?;
+    add_likely_subtags(&mut locale.id);
     locale.id.region.map(|region| region.to_string())
 }
 
 /// The likely script of `tag`.
 pub(super) fn likely_script(tag: &str) -> Option<String> {
-    let mut locale = Locale::try_from_str(tag).ok()?;
-    LocaleExpander::new_extended().maximize(&mut locale.id);
+    let (mut locale, _) = parse(tag)?;
+    add_likely_subtags(&mut locale.id);
     locale.id.script.map(|script| script.to_string())
+}
+
+/// The writing direction of `script` as CLDR's script metadata records it: `Some(true)` for
+/// right-to-left, `Some(false)` for left-to-right, `None` where it is unknown (`Zyyy`, `Brai`) or
+/// the script is not registered (`Aaaa`, `Qaaq`).
+pub(super) fn script_is_rtl(script: &str) -> Option<bool> {
+    let script = icu_locale_core::subtags::Script::try_from_str(script).ok()?;
+    let id = icu_locale_core::LanguageIdentifier::from(Some(script));
+    icu_locale::LocaleDirectionality::new_common()
+        .get(&id)
+        .map(|direction| direction == icu_locale::Direction::RightToLeft)
 }
 
 /// The languages with locale data — the specification's `[[AvailableLocales]]`, by language. A
@@ -323,7 +400,7 @@ const AVAILABLE_LANGUAGES: &[&str] = &[
 
 /// Whether `tag` (no extensions) is an available locale.
 pub(super) fn is_available(tag: &str) -> bool {
-    let Ok(locale) = Locale::try_from_str(tag) else {
+    let Some((locale, _)) = parse(tag) else {
         return false;
     };
     let language = locale.id.language.to_string();
@@ -396,28 +473,51 @@ pub(super) fn hour_cycle_for_region(region: &str) -> &'static str {
     }
 }
 
-/// The default numbering system of a locale.
-pub(super) fn default_numbering_system(base: &str) -> &'static str {
-    let Ok(locale) = Locale::try_from_str(base) else {
-        return "latn";
-    };
-    match locale.id.language.as_str() {
-        "ar" => match locale.id.region.map(|region| region.to_string()).as_deref() {
-            None
-            | Some(
-                "EG" | "SA" | "IQ" | "JO" | "KW" | "LB" | "OM" | "QA" | "SD" | "SY" | "YE" | "AE"
-                | "BH" | "DJ" | "ER" | "KM" | "PS" | "SO" | "SS" | "TD",
-            ) => "arab",
-            _ => "latn",
-        },
-        "fa" | "ps" => "arabext",
-        "bn" | "as" | "mni" => "beng",
-        "mr" | "ne" | "sa" => "deva",
-        "my" => "mymr",
-        "dz" => "tibt",
-        "sat" => "olck",
-        _ => "latn",
+/// The hour cycle of `locale`'s own hour-and-minute time pattern, or `None` without data for it.
+pub(super) fn locale_hour_cycle(locale: &str) -> Option<&'static str> {
+    use icu_datetime::NoCalendarFormatter;
+    use icu_datetime::fieldsets::T;
+    let (locale, _) = parse(locale)?;
+    let formatter = NoCalendarFormatter::try_new((&locale).into(), T::hm()).ok()?;
+    let time = icu_time::Time::try_new(13, 0, 0, 0).ok()?;
+    let pattern = formatter.format(&time).pattern().to_string();
+    let mut quoted = false;
+    for c in pattern.chars() {
+        match c {
+            '\'' => quoted = !quoted,
+            'h' if !quoted => return Some("h12"),
+            'H' if !quoted => return Some("h23"),
+            'K' if !quoted => return Some("h11"),
+            'k' if !quoted => return Some("h24"),
+            _ => {}
+        }
     }
+    None
+}
+
+/// The default numbering system of a locale: the system whose digits ICU4X's decimal data writes
+/// for it (`ar` → `latn`, `ar-SA` → `arab`, CLDR's `defaultNumberingSystem`).
+pub(super) fn default_numbering_system(base: &str) -> &'static str {
+    let zero = zero_digit(base);
+    super::locale::NUMBERING_SYSTEMS
+        .iter()
+        .find(|system| transliterate_digits("0", system) == zero)
+        .copied()
+        .unwrap_or("latn")
+}
+
+/// The native numbering system of a script, where it has one of its own (CLDR's `native`).
+pub(super) fn native_numbering_system(script: &str) -> Option<&'static str> {
+    let lower = script.to_ascii_lowercase();
+    let name = match lower.as_str() {
+        "hans" | "hant" | "hani" => "hanidec",
+        "taml" => "tamldec",
+        other => other,
+    };
+    super::locale::NUMBERING_SYSTEMS
+        .iter()
+        .find(|system| **system == name)
+        .copied()
 }
 
 /// The regions whose week needs four days in the new year to be its first week (ISO 8601).

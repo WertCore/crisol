@@ -149,7 +149,28 @@ pub(super) fn hooks() -> IntlHooks {
         constructors: CONSTRUCTORS,
         install,
         temporal_to_locale: datetime::temporal_to_locale,
+        prototype_in_realm: constructor_prototype_in_realm,
     }
+}
+
+/// The prototype realm `realm`'s `Intl` built for the constructor at `native` in [`TABLE`].
+fn constructor_prototype_in_realm(realm: u32, native: usize) -> Option<GcRef> {
+    let kind = [
+        (N::Locale, "Locale"),
+        (N::NumberFormat, "NumberFormat"),
+        (N::PluralRules, "PluralRules"),
+        (N::Collator, "Collator"),
+        (N::DateTimeFormat, "DateTimeFormat"),
+        (N::ListFormat, "ListFormat"),
+        (N::RelativeTimeFormat, "RelativeTimeFormat"),
+        (N::Segmenter, "Segmenter"),
+        (N::DisplayNames, "DisplayNames"),
+        (N::DurationFormat, "DurationFormat"),
+    ]
+    .into_iter()
+    .find(|(constructor, _)| *constructor as usize == native)?
+    .1;
+    prototype_in_realm(realm, kind)
 }
 
 // ---- internal slots -------------------------------------------------------------------------------
@@ -198,7 +219,10 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
     /// The prototypes `Intl` built, by constructor name, for a constructor called without `new`
     /// and for the objects the runtime makes itself (segments, their iterators).
-    static PROTOTYPES: RefCell<std::collections::HashMap<&'static str, GcRef>> =
+    ///
+    /// Keyed by realm too: a `$262.createRealm()` realm builds its own `Intl`, and a constructor
+    /// whose `new.target.prototype` is not an object takes **`new.target`'s realm's** prototype.
+    static PROTOTYPES: RefCell<std::collections::HashMap<(u32, &'static str), GcRef>> =
         RefCell::new(std::collections::HashMap::new());
 }
 
@@ -226,7 +250,17 @@ pub(super) fn has_slots(object: u64) -> bool {
 
 /// The prototype `Intl` built for `name`.
 pub(super) fn prototype_of_kind(name: &str) -> Option<GcRef> {
-    PROTOTYPES.with(|map| map.borrow().get(name).copied())
+    prototype_in_realm(current_realm(), name)
+}
+
+/// The prototype realm `realm`'s `Intl` built for `name`.
+fn prototype_in_realm(realm: u32, name: &str) -> Option<GcRef> {
+    PROTOTYPES.with(|map| {
+        map.borrow()
+            .iter()
+            .find(|((owner, kind), _)| *owner == realm && *kind == name)
+            .map(|(_, prototype)| *prototype)
+    })
 }
 
 // ---- building -------------------------------------------------------------------------------------
@@ -440,7 +474,7 @@ impl Builder<'_> {
         if let Some(supported) = supported {
             self.method(constructor, "supportedLocalesOf", supported, 1);
         }
-        PROTOTYPES.with(|map| map.borrow_mut().insert(name, prototype));
+        PROTOTYPES.with(|map| map.borrow_mut().insert((current_realm(), name), prototype));
         (constructor, prototype)
     }
 
@@ -455,7 +489,7 @@ impl Builder<'_> {
         let prototype = self.object();
         self.runtime
             .define_internal(holder, slot, prototype.to_value());
-        PROTOTYPES.with(|map| map.borrow_mut().insert(name, prototype));
+        PROTOTYPES.with(|map| map.borrow_mut().insert((current_realm(), name), prototype));
         prototype
     }
 
@@ -603,12 +637,16 @@ pub(super) fn new_array() -> u64 {
 pub(super) fn constructed(this_value: u64, new_target: u64, kind: &str) -> u64 {
     if !is_undefined(new_target) && is_object(this_value) && !has_slots(this_value) {
         // `new.target.prototype` was not an object: the receiver came out unlinked and takes the
-        // constructor's own.
+        // constructor's own — `new.target`'s realm's (`GetPrototypeFromConstructor`, §10.1.14).
         if let Some(handle) = handle_of(this_value)
             && with_runtime(|runtime| runtime.heap.prototype_of(handle)).is_none()
-            && let Some(prototype) = prototype_of_kind(kind)
         {
-            with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(prototype)));
+            let realm = function_realm(new_target).unwrap_or_else(|_| current_realm());
+            if let Some(prototype) =
+                prototype_in_realm(realm, kind).or_else(|| prototype_of_kind(kind))
+            {
+                with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(prototype)));
+            }
         }
         return this_value;
     }
@@ -1015,29 +1053,48 @@ fn make_fallback_symbol(runtime: &Runtime) {
     FALLBACK_SYMBOL.with(|cell| cell.set(bits));
 }
 
-/// Whether `value` has `kind`'s prototype on its chain (`OrdinaryHasInstance`).
-fn inherits(value: u64, kind: &str) -> bool {
-    let (Some(mut current), Some(target)) = (handle_of(value), prototype_of_kind(kind)) else {
-        return false;
+/// Whether `value` has `kind`'s prototype on its chain (`OrdinaryHasInstance`), asking a proxy's
+/// `getPrototypeOf` trap on the way. `Err` is what a trap threw.
+fn inherits(value: u64, kind: &str) -> Result<bool, u64> {
+    let Some(target) = prototype_of_kind(kind) else {
+        return Ok(false);
     };
     if !is_object(value) {
-        return false;
+        return Ok(false);
     }
+    let mut current = value;
     for _ in 0..10_000 {
-        match with_runtime(|runtime| runtime.heap.prototype_of(current)) {
-            Some(parent) if parent == target => return true,
-            Some(parent) => current = parent,
-            None => return false,
+        let parent = if let Some((behind, handler)) = proxy_parts(current) {
+            let reported = with_rooted(&[current], || proxy_prototype(behind, handler));
+            if Value::from_bits(reported).is_exception() {
+                return Err(reported);
+            }
+            handle_of(reported).filter(|_| is_object(reported))
+        } else {
+            match handle_of(current) {
+                Some(handle) => with_runtime(|runtime| runtime.heap.prototype_of(handle)),
+                None => None,
+            }
+        };
+        match parent {
+            Some(parent) if parent == target => return Ok(true),
+            Some(parent) => current = parent.to_value().to_bits(),
+            None => return Ok(false),
         }
     }
-    false
+    Ok(false)
 }
 
 /// `ChainNumberFormat`/`ChainDateTimeFormat`: called without `new` on an object inheriting the
 /// prototype, the formatter is hung off it under the fallback symbol and it is answered instead.
 pub(super) fn legacy_chain(this_value: u64, new_target: u64, kind: &str, made: u64) -> u64 {
-    if !is_undefined(new_target) || !inherits(this_value, kind) {
+    if !is_undefined(new_target) {
         return made;
+    }
+    match inherits(this_value, kind) {
+        Ok(true) => {}
+        Ok(false) => return made,
+        Err(thrown) => return thrown,
     }
     let symbol = FALLBACK_SYMBOL.with(std::cell::Cell::get);
     with_rooted(&[this_value, made], || {
@@ -1062,13 +1119,14 @@ pub(super) fn legacy_chain(this_value: u64, new_target: u64, kind: &str, made: u
 /// `UnwrapNumberFormat`/`UnwrapDateTimeFormat`: an object without the slots that inherits the
 /// prototype answers what its fallback symbol holds.
 pub(super) fn legacy_unwrap(value: u64, kind: &str) -> u64 {
-    if has_slots(value) || !inherits(value, kind) {
+    if has_slots(value) {
         return value;
+    }
+    match inherits(value, kind) {
+        Ok(true) => {}
+        Ok(false) => return value,
+        Err(thrown) => return thrown,
     }
     let symbol = FALLBACK_SYMBOL.with(std::cell::Cell::get);
-    let found = with_rooted(&[value], || crisol_computed_load(value, symbol));
-    if Value::from_bits(found).is_exception() {
-        return value;
-    }
-    found
+    with_rooted(&[value], || crisol_computed_load(value, symbol))
 }

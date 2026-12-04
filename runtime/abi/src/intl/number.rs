@@ -978,7 +978,17 @@ fn number_format_of(value: u64) -> Option<Rc<NumberFormatRecord>> {
 /// `UnwrapNumberFormat(nf)`, with the legacy `Intl.NumberFormat.call(Object.create(…))`
 /// fallback through `[[FallbackSymbol]]` not supported.
 fn this_number_format(value: u64) -> Result<Rc<NumberFormatRecord>, u64> {
-    number_format_of(legacy_unwrap(value, "NumberFormat"))
+    this_number_format_unwrapped(value).map(|(record, _)| record)
+}
+
+/// [`this_number_format`] with the object holding the slots.
+fn this_number_format_unwrapped(value: u64) -> Result<(Rc<NumberFormatRecord>, u64), u64> {
+    let unwrapped = legacy_unwrap(value, "NumberFormat");
+    if Value::from_bits(unwrapped).is_exception() {
+        return Err(unwrapped);
+    }
+    number_format_of(unwrapped)
+        .map(|record| (record, unwrapped))
         .ok_or_else(|| type_error("this is not an Intl.NumberFormat"))
 }
 
@@ -1022,12 +1032,8 @@ pub(super) extern "C" fn format_getter(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match this_number_format(this_value) {
-        Ok(_) => bound_function(
-            legacy_unwrap(this_value, "NumberFormat"),
-            N::NumberFormat_bound,
-            1,
-        ),
+    match this_number_format_unwrapped(this_value) {
+        Ok((_, unwrapped)) => bound_function(unwrapped, N::NumberFormat_bound, 1),
         Err(thrown) => thrown,
     }
 }
@@ -1302,23 +1308,77 @@ fn range_parts(
         let sources = vec!["shared"; parts.len()];
         return Ok((parts, sources));
     }
-    let plain = |parts: &[Part]| {
-        parts
+    Ok(collapse_range(&record.data_locale, x_parts, y_parts))
+}
+
+/// The parts of a number that are the number itself rather than an affix around it.
+fn is_number_core(kind: &str) -> bool {
+    matches!(
+        kind,
+        "integer"
+            | "group"
+            | "decimal"
+            | "fraction"
+            | "exponentSeparator"
+            | "exponentMinusSign"
+            | "exponentInteger"
+            | "compact"
+            | "nan"
+            | "infinity"
+    )
+}
+
+/// `FormatNumericRange`'s collapsing, as ICU's `auto` collapse does it: when both ends carry the
+/// same affixes (sign, currency, percent, unit) and they are more than one code point, they are
+/// shown once around the two numbers (`+$2.90–3.10`, `3 - 5 €`); a one-code-point affix is
+/// repeated (`$3 – $5`). The locale's range pattern joins them, with spaces added around a bare
+/// dash when anything is repeated.
+fn collapse_range(locale: &str, x: Vec<Part>, y: Vec<Part>) -> (Vec<Part>, Vec<&'static str>) {
+    let split = |parts: &[Part]| {
+        let first = parts.iter().position(|(kind, _)| is_number_core(kind));
+        let last = parts.iter().rposition(|(kind, _)| is_number_core(kind));
+        match (first, last) {
+            (Some(first), Some(last)) => (first, last + 1),
+            _ => (0, parts.len()),
+        }
+    };
+    let (x_start, x_end) = split(&x);
+    let (y_start, y_end) = split(&y);
+    let affix_text = |parts: &[Part]| join_parts(parts);
+    let same_affixes = x[..x_start] == y[..y_start] && x[x_end..] == y[y_end..];
+    let affix_length =
+        affix_text(&x[..x_start]).chars().count() + affix_text(&x[x_end..]).chars().count();
+    let collapse = same_affixes && affix_length > 1;
+    let repeated = (!collapse && affix_length > 0)
+        || x.iter()
+            .chain(&y)
+            .any(|(kind, _)| matches!(*kind, "compact" | "exponentSeparator"));
+    let mut separator = icu::number_range_separator(locale).to_owned();
+    if repeated && !separator.starts_with(char::is_whitespace) {
+        separator = format!(" {separator} ");
+    }
+    let mut parts = Vec::new();
+    let mut sources = Vec::new();
+    let mut push = |part: &Part, source: &'static str| {
+        parts.push(part.clone());
+        sources.push(source);
+    };
+    if collapse {
+        x[..x_start].iter().for_each(|part| push(part, "shared"));
+        x[x_start..x_end]
             .iter()
-            .all(|(kind, _)| matches!(*kind, "integer" | "group" | "decimal" | "fraction"))
-    };
-    let separator = if plain(&x_parts) && plain(&y_parts) {
-        "–"
+            .for_each(|part| push(part, "startRange"));
+        push(&("literal", separator), "shared");
+        y[y_start..y_end]
+            .iter()
+            .for_each(|part| push(part, "endRange"));
+        x[x_end..].iter().for_each(|part| push(part, "shared"));
     } else {
-        " – "
-    };
-    let mut parts = x_parts.clone();
-    let mut sources = vec!["startRange"; x_parts.len()];
-    parts.push(("literal", separator.to_owned()));
-    sources.push("shared");
-    sources.extend(std::iter::repeat_n("endRange", y_parts.len()));
-    parts.extend(y_parts);
-    Ok((parts, sources))
+        x.iter().for_each(|part| push(part, "startRange"));
+        push(&("literal", separator), "shared");
+        y.iter().for_each(|part| push(part, "endRange"));
+    }
+    (parts, sources)
 }
 
 /// `Intl.NumberFormat.prototype.resolvedOptions()`.
@@ -1573,8 +1633,20 @@ fn resolve_plural(record: &PluralRulesRecord, n: f64) -> &'static str {
     let Numeric::Finite(negative, value) = Numeric::from_f64(n) else {
         return "other";
     };
-    let raw = format_numeric(&record.digits, negative, &value);
-    icu::plural_category(&record.locale, record.ordinal, &raw.text)
+    // The number is formatted as `Intl.NumberFormat` with the same notation would show it, so a
+    // compact `1.5 M` is chosen for as `1.5c6` (CLDR's compact exponent operand).
+    let mut format = plain_record(&record.locale, "latn");
+    format.digits = record.digits.clone();
+    format.notation = record.notation;
+    if let Some(display) = &record.compact_display {
+        format.compact_display.clone_from(display);
+    }
+    let (exponent, raw) = scale_and_round(&format, negative, &value);
+    let text = match exponent {
+        Some(exponent) if exponent != 0 => format!("{}c{exponent}", raw.text),
+        _ => raw.text,
+    };
+    icu::plural_category(&record.locale, record.ordinal, &text)
 }
 
 /// `Intl.PluralRules.prototype.select(value)`.

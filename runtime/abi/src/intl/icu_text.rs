@@ -30,9 +30,13 @@ impl Comparator {
         if sensitivity == "case" {
             options.case_level = Some(CaseLevel::On);
         }
-        if ignore_punctuation {
-            options.alternate_handling = Some(AlternateHandling::Shifted);
-        }
+        // Set either way: a locale whose data ignores punctuation by default (`th`) must not when
+        // `ignorePunctuation: false` was asked for.
+        options.alternate_handling = Some(if ignore_punctuation {
+            AlternateHandling::Shifted
+        } else {
+            AlternateHandling::NonIgnorable
+        });
         let locale = parse_locale(locale);
         icu_collator::Collator::try_new((&locale).into(), options)
             .ok()

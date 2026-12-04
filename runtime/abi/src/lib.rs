@@ -1644,6 +1644,9 @@ struct TemporalHooks {
     install: fn(&Runtime),
     /// What `Intl.DateTimeFormat` formats for a `Temporal` value, or `None` for anything else.
     formattable: fn(u64) -> Option<Result<TemporalFormattable, u64>>,
+    /// A `Temporal.Duration`'s ten fields, read from its slots (`Intl.DurationFormat`, D-434), or
+    /// `None` for anything else.
+    duration_fields: fn(u64) -> Option<[f64; 10]>,
 }
 
 /// A `Temporal` value as `Intl.DateTimeFormat` formats it (D-425, D-426): its kind (the `temporal`
@@ -1670,6 +1673,7 @@ pub extern "C" fn crisol_enable_temporal() {
         is_constructor: temporal::is_constructor,
         install: temporal::install,
         formattable: temporal::formattable,
+        duration_fields: temporal::duration_fields,
     });
 }
 
@@ -1771,6 +1775,10 @@ struct IntlHooks {
     install: fn(&Runtime),
     /// A `Temporal` value's `toLocaleString(locales, options)` (D-425): `(value, locales, options)`.
     temporal_to_locale: fn(u64, u64, u64) -> u64,
+    /// The prototype a realm's `Intl` constructor (by table index) gives what it makes — its
+    /// `GetPrototypeFromConstructor` default, which is not a global for [`constructor_in_realm`] to
+    /// find (D-434).
+    prototype_in_realm: fn(u32, usize) -> Option<GcRef>,
 }
 
 static INTL_HOOKS: std::sync::OnceLock<IntlHooks> = std::sync::OnceLock::new();
@@ -2031,6 +2039,28 @@ fn constructor_in_realm(constructor: u64, realm: u32) -> Option<GcRef> {
     })
 }
 
+/// The default prototype realm `realm`'s copy of the `Intl` constructor `callee` gives, when
+/// `callee` is one (D-434).
+fn intl_prototype_in_realm(callee: u64, realm: u32) -> Option<GcRef> {
+    let hooks = INTL_HOOKS.get()?;
+    let handle = handle_of(callee)?;
+    let index = with_runtime(|runtime| runtime.heap.internal(handle, 0))?.as_number()?;
+    if index >= 0.0 {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked negative, and the count of built-ins is small"
+    )]
+    let native = (-index - 1.0) as usize;
+    let at = native.checked_sub(INTL_NATIVES_BASE)?;
+    if native >= temporal_natives_base() {
+        return None;
+    }
+    (hooks.prototype_in_realm)(realm, at)
+}
+
 /// `GetPrototypeFromConstructor`'s fallback (§10.1.14 step 4) for a constructor whose `new.target`
 /// has no object `prototype`: the intrinsic default prototype of `callee`, taken from **the realm
 /// of `new_target`** — `callee`'s own `prototype` when that is its own realm, the matching
@@ -2052,6 +2082,8 @@ fn default_prototype_now(callee: u64, new_target: u64) -> Result<Option<GcRef>, 
     }
     let owner = if realm == callee_realm(callee).unwrap_or(0) {
         handle_of(callee)
+    } else if let Some(prototype) = intl_prototype_in_realm(callee, realm) {
+        return Ok(Some(prototype));
     } else {
         constructor_in_realm(callee, realm)
     };

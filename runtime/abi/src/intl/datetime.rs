@@ -525,6 +525,13 @@ fn formattable(
 /// `locales` and `options` as `Date.prototype.toLocaleString` makes it, applied to the value. A
 /// `ZonedDateTime` formats in its own zone, and refuses a `timeZone` option.
 pub(super) fn temporal_to_locale(value: u64, locales: u64, options: u64) -> u64 {
+    // `Temporal.Duration.prototype.toLocaleString` formats through `Intl.DurationFormat`.
+    if let Some(fields) = TEMPORAL_HOOKS
+        .get()
+        .and_then(|hooks| (hooks.duration_fields)(value))
+    {
+        return misc::duration_to_locale(&fields, locales, options);
+    }
     with_rooted(&[value, locales, options], || {
         let Some(hooks) = TEMPORAL_HOOKS.get() else {
             return type_error("not a Temporal value");
@@ -944,7 +951,17 @@ fn date_time_format_of(value: u64) -> Option<Rc<DateTimeFormatRecord>> {
 
 /// The slots of `this`, or the `TypeError`.
 fn this_date_time_format(value: u64) -> Result<Rc<DateTimeFormatRecord>, u64> {
-    date_time_format_of(legacy_unwrap(value, "DateTimeFormat"))
+    this_date_time_format_unwrapped(value).map(|(record, _)| record)
+}
+
+/// [`this_date_time_format`] with the object holding the slots.
+fn this_date_time_format_unwrapped(value: u64) -> Result<(Rc<DateTimeFormatRecord>, u64), u64> {
+    let unwrapped = legacy_unwrap(value, "DateTimeFormat");
+    if Value::from_bits(unwrapped).is_exception() {
+        return Err(unwrapped);
+    }
+    date_time_format_of(unwrapped)
+        .map(|record| (record, unwrapped))
         .ok_or_else(|| type_error("this is not an Intl.DateTimeFormat"))
 }
 
@@ -990,12 +1007,8 @@ pub(super) extern "C" fn format_getter(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match this_date_time_format(this_value) {
-        Ok(_) => bound_function(
-            legacy_unwrap(this_value, "DateTimeFormat"),
-            N::DateTimeFormat_bound,
-            1,
-        ),
+    match this_date_time_format_unwrapped(this_value) {
+        Ok((_, unwrapped)) => bound_function(unwrapped, N::DateTimeFormat_bound, 1),
         Err(thrown) => thrown,
     }
 }

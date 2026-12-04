@@ -263,7 +263,11 @@ fn build_tag(tag: &str, options: Option<u64>) -> Result<String, u64> {
         )));
     }
     let invalid = |name: &str| range_error(&format!("the {name} option is invalid"));
-    let (base, extensions) = split_base(tag);
+    // The tag is canonicalized before the options apply, and the result again after: `und-Armn-SU`
+    // with `language: "ru"` is `ru-Armn-AM`, its region replaced in the tag's own context, and
+    // `cel-gaulish` becomes `xtg` before a `language` option replaces that.
+    let tag = icu::canonicalize_tag(tag).ok_or_else(|| invalid("language"))?;
+    let (base, extensions) = split_base(&tag);
     let (language, script, region, variants) = icu::subtags(&base);
     let language = string_option(options, "language", &[], Some(&language))?.unwrap_or_default();
     if !is_language_subtag(&language) {
@@ -696,12 +700,23 @@ pub(super) extern "C" fn get_hour_cycles(
         if let Some(cycle) = keyword(record, "hc") {
             return string_array(&[cycle]);
         }
-        let region = preference_region(record).unwrap_or_default();
-        string_array(&[icu::hour_cycle_for_region(&region)])
+        string_array(&[preferred_hour_cycle(record)])
     })
 }
 
-/// `Intl.Locale.prototype.getNumberingSystems()`.
+/// The hour cycle a locale prefers: its own time pattern's where it has a language (CLDR's
+/// language-and-region data, so `fr-CA` and `en-CA` differ), else its region's.
+fn preferred_hour_cycle(record: &LocaleRecord) -> &'static str {
+    let base = icu::base_name(&record.tag);
+    let region = || preference_region(record).unwrap_or_default();
+    if icu::subtags(&base).0 == "und" {
+        return icu::hour_cycle_for_region(&region());
+    }
+    icu::locale_hour_cycle(&base).unwrap_or_else(|| icu::hour_cycle_for_region(&region()))
+}
+
+/// `Intl.Locale.prototype.getNumberingSystems()`: the locale's default system, then its script's
+/// native one where that differs (`ar` → `latn`, `arab`; `ar-SA` → `arab`).
 pub(super) extern "C" fn get_numbering_systems(
     _closure: u64,
     this_value: u64,
@@ -713,7 +728,17 @@ pub(super) extern "C" fn get_numbering_systems(
         if let Some(system) = keyword(record, "nu") {
             return string_array(&[system]);
         }
-        string_array(&[icu::default_numbering_system(&icu::base_name(&record.tag))])
+        let base = icu::base_name(&record.tag);
+        let default = icu::default_numbering_system(&base);
+        let mut list = vec![default];
+        if let Some(native) = icu::likely_script(&base)
+            .as_deref()
+            .and_then(icu::native_numbering_system)
+            && native != default
+        {
+            list.push(native);
+        }
+        string_array(&list)
     })
 }
 
@@ -731,7 +756,9 @@ pub(super) extern "C" fn get_time_zones(
     })
 }
 
-/// `Intl.Locale.prototype.getTextInfo()`.
+/// `Intl.Locale.prototype.getTextInfo()`: the direction of the locale's script — its own, or the
+/// one Add Likely Subtags gives it — and no `direction` at all where the script is unknown or its
+/// direction is (`Zyyy`, `Brai`, an unregistered code, a language without likely-subtags data).
 pub(super) extern "C" fn get_text_info(
     _closure: u64,
     this_value: u64,
@@ -740,12 +767,16 @@ pub(super) extern "C" fn get_text_info(
     _argv: *const u64,
 ) -> u64 {
     getter(this_value, |record| {
-        let rtl = matches!(
-            icu::likely_script(&record.tag).as_deref(),
-            Some("Arab" | "Hebr" | "Thaa" | "Syrc" | "Nkoo" | "Adlm" | "Rohg" | "Mand")
-        );
+        let script = icu::subtags(&record.tag)
+            .1
+            .or_else(|| icu::subtags(&icu::maximize(&record.tag)).1);
+        let direction = script.as_deref().and_then(icu::script_is_rtl);
         let object = new_object();
-        put_string(object, "direction", if rtl { "rtl" } else { "ltr" });
+        with_rooted(&[object], || match direction {
+            Some(true) => put_string(object, "direction", "rtl"),
+            Some(false) => put_string(object, "direction", "ltr"),
+            None => {}
+        });
         object
     })
 }

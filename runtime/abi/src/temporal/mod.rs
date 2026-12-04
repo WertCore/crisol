@@ -749,6 +749,14 @@ pub(super) fn formattable(value: u64) -> Option<Result<TemporalFormattable, u64>
     Some(formattable_of(kind, &data).or_throw())
 }
 
+/// A `Temporal.Duration`'s fields, for `Intl.DurationFormat` (D-434): `None` for anything else.
+pub(super) fn duration_fields(value: u64) -> Option<[f64; 10]> {
+    let data = load_kind(value, Kind::Duration)?;
+    backend::decode_duration(&data)
+        .ok()
+        .map(|duration| backend::duration_fields(&duration))
+}
+
 /// [`formattable`] of a decoded object.
 #[expect(
     clippy::cast_precision_loss,

@@ -330,6 +330,7 @@ fn to_json_body(this: u64, _: u64, _: &[u64]) -> JsResult<u64> {
     render(&this_duration(this)?, None)
 }
 
-fn to_locale_string_body(this: u64, _: u64, _: &[u64]) -> JsResult<u64> {
-    render(&this_duration(this)?, None)
+fn to_locale_string_body(this: u64, _: u64, arguments: &[u64]) -> JsResult<u64> {
+    let duration = this_duration(this)?;
+    to_locale(this, Kind::Duration, arguments, || render(&duration, None))
 }

@@ -2,8 +2,8 @@
 //! `Intl.DurationFormat` and the remaining locale-sensitive methods (D-426).
 
 use super::number::{
-    Decimal, Numeric, Part, RoundingMode, RoundingType, Style, join_parts, partition_number,
-    parts_array,
+    Decimal, Numeric, Part, RoundingMode, RoundingType, Style, format_numeric, join_parts,
+    partition_number, parts_array,
 };
 use super::*;
 
@@ -404,26 +404,36 @@ fn relative_parts(
     }
     let unit = singular_unit(&unit).ok_or_else(|| range_error(&format!("{unit} is not a unit")))?;
     let negative = value.is_sign_negative();
-    if record.numeric == "auto"
-        && (value == 0.0 || value.abs() == 1.0 || value.abs() == 2.0)
-        && let Some(text) = icu::relative_word(&record.data_locale, unit, value, &record.style)
-    {
-        return Ok(vec![(("literal", text), None)]);
-    }
     let number_record = number::plain_record(&record.data_locale, &record.numbering_system);
-    let number_parts = partition_number(&number_record, &Numeric::from_f64(value.abs()));
-    let plural = icu::plural_category(
-        &record.data_locale,
-        false,
-        &Numeric::from_f64(value.abs()).plain_text(),
-    );
-    let (before, after) = icu::relative_affixes(
+    let rounded = Numeric::from_f64(value.abs());
+    let text = match &rounded {
+        Numeric::Finite(sign, decimal) => {
+            format_numeric(&number_record.digits, *sign, decimal).text
+        }
+        _ => rounded.plain_text(),
+    };
+    // `ToString(value)` names the word `numeric: "auto"` looks for, so `-0` is `0`'s.
+    let auto_word = (record.numeric == "auto").then_some(value < 0.0);
+    let relative = icu::relative_time(
         &record.data_locale,
         unit,
-        negative,
-        plural == "one",
         &record.style,
-    );
+        auto_word,
+        negative,
+        &text,
+    )
+    .unwrap_or_else(|| {
+        if negative {
+            icu::Relative::Around(String::new(), format!(" {unit} ago"))
+        } else {
+            icu::Relative::Around("in ".to_owned(), format!(" {unit}"))
+        }
+    });
+    let (before, after) = match relative {
+        icu::Relative::Word(text) => return Ok(vec![(("literal", text), None)]),
+        icu::Relative::Around(before, after) => (before, after),
+    };
+    let number_parts = partition_number(&number_record, &rounded);
     let mut parts: Vec<(Part, Option<&'static str>)> = Vec::new();
     if !before.is_empty() {
         parts.push((("literal", before), None));
@@ -926,6 +936,16 @@ pub(in crate::intl) extern "C" fn construct_duration_format(
         argv,
         "DurationFormat",
         |locales, options| {
+            create_duration_format(locales, options)
+                .map(|record| Slots::DurationFormat(Rc::new(record)))
+        },
+    )
+}
+
+/// The body of `new Intl.DurationFormat(locales, options)`: the record it makes.
+fn create_duration_format(locales: u64, options: u64) -> Result<DurationFormatRecord, u64> {
+    {
+        {
             let (requested, options) = begin(locales, options, true)?;
             let roots: Vec<u64> = options.into_iter().collect();
             with_rooted(&roots, || {
@@ -1010,7 +1030,7 @@ pub(in crate::intl) extern "C" fn construct_duration_format(
                     units.push((unit_style, display));
                 }
                 let fractional_digits = number_option(options, "fractionalDigits", 0, 9, None)?;
-                Ok(Slots::DurationFormat(Rc::new(DurationFormatRecord {
+                Ok(DurationFormatRecord {
                     locale: resolved.locale,
                     data_locale: resolved.data_locale,
                     numbering_system: resolved.keywords[0]
@@ -1019,10 +1039,26 @@ pub(in crate::intl) extern "C" fn construct_duration_format(
                     style,
                     units,
                     fractional_digits,
-                })))
+                })
             })
-        },
-    )
+        }
+    }
+}
+
+/// `Temporal.Duration.prototype.toLocaleString(locales, options)` with `Intl` present: the
+/// duration's own fields formatted by `new Intl.DurationFormat(locales, options)`.
+pub(in crate::intl) fn duration_to_locale(fields: &[f64; 10], locales: u64, options: u64) -> u64 {
+    with_rooted(&[locales, options], || {
+        done(create_duration_format(locales, options).map(|record| {
+            let parts = duration_parts(&record, fields);
+            string(
+                &parts
+                    .iter()
+                    .map(|((_, text), _)| text.as_str())
+                    .collect::<String>(),
+            )
+        }))
+    })
 }
 
 /// `ToIntegerIfIntegral(value)`.
@@ -1036,9 +1072,17 @@ fn integer_if_integral(value: u64) -> Result<f64, u64> {
 
 /// `ToDurationRecord(input)`: the ten fields, in [`DURATION_UNITS`] order.
 fn duration_record(input: u64) -> Result<[f64; 10], u64> {
+    // A `Temporal.Duration` is read from its internal slots, not through its getters.
+    if let Some(fields) = TEMPORAL_HOOKS
+        .get()
+        .and_then(|hooks| (hooks.duration_fields)(input))
+    {
+        return Ok(fields);
+    }
     if !is_object(input) {
         if Value::from_bits(input).kind() == crisol_value::Kind::String {
-            return Err(range_error("a duration string is not supported"));
+            // `ToTemporalDuration` of an ISO 8601 duration string.
+            return parse_duration_string(&string_of(input)?);
         }
         return Err(type_error("a duration must be an object"));
     }
@@ -1083,6 +1127,47 @@ fn duration_record(input: u64) -> Result<[f64; 10], u64> {
     Ok(fields)
 }
 
+/// An ISO 8601 duration string (`P1Y2M3W4DT5H6M7.008S`) as `Temporal.Duration.from` reads it.
+#[cfg(feature = "temporal")]
+fn parse_duration_string(text: &str) -> Result<[f64; 10], u64> {
+    let duration: temporal_rs::Duration = text
+        .parse()
+        .map_err(|_| range_error(&format!("{text} is not a valid duration string")))?;
+    #[expect(clippy::cast_precision_loss, reason = "a duration field is a double")]
+    Ok([
+        duration.years() as f64,
+        duration.months() as f64,
+        duration.weeks() as f64,
+        duration.days() as f64,
+        duration.hours() as f64,
+        duration.minutes() as f64,
+        duration.seconds() as f64,
+        duration.milliseconds() as f64,
+        duration.microseconds() as f64,
+        duration.nanoseconds() as f64,
+    ])
+}
+
+/// Without `Temporal` compiled in there is no duration string syntax to read.
+#[cfg(not(feature = "temporal"))]
+fn parse_duration_string(_text: &str) -> Result<[f64; 10], u64> {
+    Err(range_error("a duration string is not supported"))
+}
+
+/// The exact value of an integral double, as a non-negative decimal.
+fn exact_integer(value: f64) -> Decimal {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "an integral duration field, below 2^127 in magnitude"
+    )]
+    let magnitude = value.abs() as u128;
+    Decimal {
+        digits: num_bigint::BigUint::from(magnitude),
+        exponent: 0,
+    }
+}
+
 /// The singular unit names `Intl.NumberFormat` formats.
 const SINGULAR: [&str; 10] = [
     "year",
@@ -1101,17 +1186,13 @@ const SINGULAR: [&str; 10] = [
 fn field_decimal(fields: &[f64; 10], index: usize, fold: bool) -> (bool, Decimal) {
     let negative =
         fields[index] < 0.0 || (fields[index] == 0.0 && fields[index].is_sign_negative());
-    let mut total = Decimal::zero();
-    let whole = Numeric::from_f64(fields[index].abs());
-    if let Numeric::Finite(_, value) = whole {
-        total = value;
-    }
+    // Each field's exact mathematical value: `4503599627370497000` is the double
+    // 4503599627370497024, and the sum carries every digit of it.
+    let mut total = exact_integer(fields[index]);
     if fold {
         for (offset, smaller) in (index + 1..10).enumerate() {
-            if let Numeric::Finite(_, value) = Numeric::from_f64(fields[smaller].abs()) {
-                let shift = -3 * i32::try_from(offset + 1).unwrap_or(0);
-                total = add_decimals(&total, &value.shifted(shift));
-            }
+            let shift = -3 * i32::try_from(offset + 1).unwrap_or(0);
+            total = add_decimals(&total, &exact_integer(fields[smaller]).shifted(shift));
         }
     }
     (negative, total)
@@ -1159,8 +1240,13 @@ fn duration_parts(
         let negative = duration_negative;
         if matches!(style.as_str(), "numeric" | "2-digit") {
             // Hours, minutes and seconds as one `h:mm:ss` element.
+            // A zero unit with `auto` display is left out — except minutes between a shown
+            // hour and shown seconds (`1:00:01`).
             let zero = value.is_zero();
-            if !(zero && display == "auto" && index == 4 && numeric.is_empty()) {
+            let required = index == 5
+                && !numeric.is_empty()
+                && (record.units[6].1 == "always" || fields[6..].iter().any(|f| *f != 0.0));
+            if !zero || display != "auto" || required {
                 if !numeric.is_empty() {
                     numeric.push((("literal", ":".to_owned()), None));
                 }

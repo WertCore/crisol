@@ -40,6 +40,19 @@ fn formatter(
     DecimalFormatter::try_new((&locale_with_numbering(locale, numbering)).into(), options).ok()
 }
 
+/// What ICU4X's decimal data writes for zero in `locale`'s default numbering system.
+pub(in crate::intl) fn zero_digit(locale: &str) -> String {
+    formatter(locale, "", GroupingStrategy::Auto).map_or_else(
+        || "0".to_owned(),
+        |formatter| join(&parts_of(&formatter, &fixed_decimal::Decimal::from(0))),
+    )
+}
+
+/// The text of `parts`.
+fn join(parts: &[Part]) -> String {
+    parts.iter().map(|(_, text)| text.as_str()).collect()
+}
+
 /// A [`PartsWrite`] that collects each annotated run, the innermost annotation winning.
 #[derive(Default)]
 struct Collect {
@@ -145,32 +158,111 @@ pub(in crate::intl) fn digit_parts(
             decimal
                 .absolute
                 .pad_start(i16::try_from(integer_digits).unwrap_or(1));
+            // ICU4X's data carries only some numbering systems; the rest fall back to the
+            // locale's digits, so the digits are mapped afterwards (a no-op where ICU4X already
+            // used the system's own).
             parts_of(&formatter, &decimal)
+                .into_iter()
+                .map(|(kind, value)| {
+                    if matches!(kind, "integer" | "fraction") {
+                        (kind, transliterate_digits(&value, numbering))
+                    } else {
+                        (kind, value)
+                    }
+                })
+                .collect()
         }
-        _ => vec![("integer", text.to_owned())],
+        _ => vec![("integer", transliterate_digits(text, numbering))],
     }
 }
 
 /// The digits of `text` in numbering system `numbering`.
 pub(in crate::intl) fn transliterate_digits(text: &str, numbering: &str) -> String {
+    if numbering == "hanidec" {
+        const HANIDEC: [char; 10] = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
+        return text
+            .chars()
+            .map(|c| c.to_digit(10).map_or(c, |d| HANIDEC[d as usize]))
+            .collect();
+    }
+    // The zero of each simple numbering system with contiguous digits (ECMA-402 Table 30).
     let zero = match numbering {
+        "adlm" => '\u{1e950}',
+        "ahom" => '\u{11730}',
         "arab" => '\u{660}',
         "arabext" => '\u{6f0}',
+        "bali" => '\u{1b50}',
         "beng" => '\u{9e6}',
+        "bhks" => '\u{11c50}',
+        "brah" => '\u{11066}',
+        "cakm" => '\u{11136}',
+        "cham" => '\u{aa50}',
         "deva" => '\u{966}',
+        "diak" => '\u{11950}',
         "fullwide" => '\u{ff10}',
+        "gara" => '\u{10d40}',
+        "gong" => '\u{11da0}',
+        "gonm" => '\u{11d50}',
         "gujr" => '\u{ae6}',
+        "gukh" => '\u{16130}',
         "guru" => '\u{a66}',
+        "hmng" => '\u{16b50}',
+        "hmnp" => '\u{1e140}',
+        "java" => '\u{a9d0}',
+        "kali" => '\u{a900}',
+        "kawi" => '\u{11f50}',
         "khmr" => '\u{17e0}',
         "knda" => '\u{ce6}',
+        "krai" => '\u{16d70}',
+        "lana" => '\u{1a80}',
+        "lanatham" => '\u{1a90}',
         "laoo" => '\u{ed0}',
+        "lepc" => '\u{1c40}',
+        "limb" => '\u{1946}',
+        "mathbold" => '\u{1d7ce}',
+        "mathdbl" => '\u{1d7d8}',
+        "mathmono" => '\u{1d7f6}',
+        "mathsanb" => '\u{1d7ec}',
+        "mathsans" => '\u{1d7e2}',
         "mlym" => '\u{d66}',
+        "modi" => '\u{11650}',
+        "mong" => '\u{1810}',
+        "mroo" => '\u{16a60}',
+        "mtei" => '\u{abf0}',
         "mymr" => '\u{1040}',
+        "mymrepka" => '\u{116da}',
+        "mymrpao" => '\u{116d0}',
+        "mymrshan" => '\u{1090}',
+        "mymrtlng" => '\u{a9f0}',
+        "nagm" => '\u{1e4f0}',
+        "newa" => '\u{11450}',
+        "nkoo" => '\u{7c0}',
+        "olck" => '\u{1c50}',
+        "onao" => '\u{1e5f1}',
         "orya" => '\u{b66}',
+        "osma" => '\u{104a0}',
+        "outlined" => '\u{1ccf0}',
+        "rohg" => '\u{10d30}',
+        "saur" => '\u{a8d0}',
+        "segment" => '\u{1fbf0}',
+        "shrd" => '\u{111d0}',
+        "sind" => '\u{112f0}',
+        "sinh" => '\u{de6}',
+        "sora" => '\u{110f0}',
+        "sund" => '\u{1bb0}',
+        "sunu" => '\u{11bf0}',
+        "takr" => '\u{116c0}',
+        "talu" => '\u{19d0}',
         "tamldec" => '\u{be6}',
         "telu" => '\u{c66}',
         "thai" => '\u{e50}',
         "tibt" => '\u{f20}',
+        "tirh" => '\u{114d0}',
+        "tnsa" => '\u{16ac0}',
+        "tols" => '\u{11de0}',
+        "vaii" => '\u{a620}',
+        "wara" => '\u{118e0}',
+        "wcho" => '\u{1e2f0}',
         _ => return text.to_owned(),
     };
     text.chars()
@@ -190,6 +282,16 @@ pub(in crate::intl) fn language_of(locale: &str) -> &str {
 /// The compact patterns of a locale: for each exponent, the short and long suffixes (`None` where
 /// the locale does not abbreviate). The text after `\u{1}` is the long plural (`other`) form.
 fn compact_table(locale: &str) -> &'static [(i32, &'static str, &'static str)] {
+    // Indian English counts in lakhs and crores.
+    if language_of(locale) == "en" && locale.split('-').any(|part| part == "IN") {
+        return &[
+            (3, "K", " thousand"),
+            (5, "L", " lakh"),
+            (7, "Cr", " crore"),
+            (10, "KCr", " thousand crore"),
+            (12, "LCr", " lakh crore"),
+        ];
+    }
     match language_of(locale) {
         "de" => &[
             (3, "", " Tausend"),
@@ -217,6 +319,14 @@ fn compact_table(locale: &str) -> &'static [(i32, &'static str, &'static str)] {
             (9, "B", " billion"),
             (12, "T", " trillion"),
         ],
+    }
+}
+
+/// The separator of CLDR's number range pattern (`{0}–{1}`; `{0} - {1}` in Portuguese).
+pub(in crate::intl) fn number_range_separator(locale: &str) -> &'static str {
+    match language_of(locale) {
+        "pt" => " - ",
+        _ => "–",
     }
 }
 
@@ -580,6 +690,12 @@ pub(in crate::intl) fn plural_category(locale: &str, ordinal: bool, text: &str) 
     let Some(rules) = plural_rules(locale, ordinal) else {
         return "other";
     };
+    if text.contains('c') {
+        return match text.parse::<fixed_decimal::CompactDecimal>() {
+            Ok(compact) => category_name(rules.category_for(&compact)),
+            Err(_) => "other",
+        };
+    }
     match fixed_decimal::Decimal::try_from_str(text) {
         Ok(decimal) => category_name(rules.category_for(&decimal)),
         Err(_) => "other",
@@ -659,84 +775,103 @@ pub(in crate::intl) fn list_parts(
     parts
 }
 
-/// The English word for a relative time with `numeric: "auto"` (`yesterday`, `next month`).
-pub(in crate::intl) fn relative_word(
-    locale: &str,
-    unit: &str,
-    value: f64,
-    style: &str,
-) -> Option<String> {
-    if language_of(locale) != "en" {
-        return None;
-    }
-    let name = |unit: &str| -> String {
-        if style == "long" {
-            return unit.to_owned();
-        }
-        match unit {
-            "month" => "mo.",
-            "quarter" => "qtr.",
-            "year" => "yr.",
-            "week" => "wk.",
-            "hour" => "hr.",
-            "minute" => "min.",
-            other => other,
-        }
-        .to_owned()
-    };
-    let one = (value.abs() - 1.0).abs() < f64::EPSILON;
-    let text = match unit {
-        "second" if value == 0.0 => "now".to_owned(),
-        "day" if value == 0.0 => "today".to_owned(),
-        "day" if one && value > 0.0 => "tomorrow".to_owned(),
-        "day" if one => "yesterday".to_owned(),
-        "minute" | "hour" | "week" | "month" | "quarter" | "year" if value == 0.0 => {
-            format!("this {}", name(unit))
-        }
-        "week" | "month" | "quarter" | "year" if one && value > 0.0 => {
-            format!("next {}", name(unit))
-        }
-        "week" | "month" | "quarter" | "year" if one => format!("last {}", name(unit)),
-        _ => return None,
-    };
-    Some(text)
+/// A relative time as CLDR writes it around its number (ICU4X's relative-time data).
+pub(in crate::intl) enum Relative {
+    /// A word standing for the whole of it (`tomorrow`, `jutro`) — `numeric: "auto"` only.
+    Word(String),
+    /// The text before and after the number (`za ` … ` sekund`, `` … ` sekund temu`).
+    Around(String, String),
 }
 
-/// The text around the number of a relative time: `in ` … ` days`, or … ` days ago`.
-pub(in crate::intl) fn relative_affixes(
-    _locale: &str,
+/// ICU4X's relative-time formatter for `unit` at `style`.
+fn relative_formatter(
+    locale: &str,
     unit: &str,
-    past: bool,
-    one: bool,
     style: &str,
-) -> (String, String) {
-    let name = if style == "long" {
-        if one {
-            unit.to_owned()
-        } else {
-            format!("{unit}s")
-        }
-    } else {
-        match (unit, one) {
-            ("second", _) => "sec.",
-            ("minute", _) => "min.",
-            ("hour", _) => "hr.",
-            ("day", true) => "day",
-            ("day", false) => "days",
-            ("week", _) => "wk.",
-            ("month", _) => "mo.",
-            ("quarter", true) => "qtr.",
-            ("quarter", false) => "qtrs.",
-            ("year", _) => "yr.",
-            _ => unit,
-        }
-        .to_owned()
+    auto: bool,
+) -> Option<icu_experimental::relativetime::RelativeTimeFormatter> {
+    use icu_experimental::relativetime::RelativeTimeFormatter as F;
+    use icu_experimental::relativetime::options::{Numeric, RelativeTimeFormatterOptions};
+    let locale = Locale::try_from_str(locale).unwrap_or(Locale::UNKNOWN);
+    let prefs = (&locale).into();
+    let mut options = RelativeTimeFormatterOptions::default();
+    options.numeric = Some(if auto { Numeric::Auto } else { Numeric::Always });
+    let made = match (unit, style) {
+        ("second", "long") => F::try_new_long_second(prefs, options),
+        ("second", "short") => F::try_new_short_second(prefs, options),
+        ("second", _) => F::try_new_narrow_second(prefs, options),
+        ("minute", "long") => F::try_new_long_minute(prefs, options),
+        ("minute", "short") => F::try_new_short_minute(prefs, options),
+        ("minute", _) => F::try_new_narrow_minute(prefs, options),
+        ("hour", "long") => F::try_new_long_hour(prefs, options),
+        ("hour", "short") => F::try_new_short_hour(prefs, options),
+        ("hour", _) => F::try_new_narrow_hour(prefs, options),
+        ("day", "long") => F::try_new_long_day(prefs, options),
+        ("day", "short") => F::try_new_short_day(prefs, options),
+        ("day", _) => F::try_new_narrow_day(prefs, options),
+        ("week", "long") => F::try_new_long_week(prefs, options),
+        ("week", "short") => F::try_new_short_week(prefs, options),
+        ("week", _) => F::try_new_narrow_week(prefs, options),
+        ("month", "long") => F::try_new_long_month(prefs, options),
+        ("month", "short") => F::try_new_short_month(prefs, options),
+        ("month", _) => F::try_new_narrow_month(prefs, options),
+        ("quarter", "long") => F::try_new_long_quarter(prefs, options),
+        ("quarter", "short") => F::try_new_short_quarter(prefs, options),
+        ("quarter", _) => F::try_new_narrow_quarter(prefs, options),
+        ("year", "long") => F::try_new_long_year(prefs, options),
+        ("year", "short") => F::try_new_short_year(prefs, options),
+        _ => F::try_new_narrow_year(prefs, options),
     };
-    if past {
-        (String::new(), format!(" {name} ago"))
-    } else {
-        ("in ".to_owned(), format!(" {name}"))
+    made.ok()
+}
+
+/// `PartitionRelativeTimePattern`'s pattern for the number `text` (unsigned, as `Intl.NumberFormat`
+/// rounded it), in the past when `past`. With `auto`, a value CLDR has a word for
+/// (`valueString` of `-1`, `0`, `1`, …) answers that word; the plural category of `text` picks the
+/// pattern otherwise. `None` without data for the unit.
+pub(in crate::intl) fn relative_time(
+    locale: &str,
+    unit: &str,
+    style: &str,
+    auto_word: Option<bool>,
+    past: bool,
+    text: &str,
+) -> Option<Relative> {
+    let decimal = |negative: bool| {
+        fixed_decimal::Decimal::try_from_str(text)
+            .ok()
+            .map(|mut decimal| {
+                decimal.sign = if negative {
+                    fixed_decimal::Sign::Negative
+                } else {
+                    fixed_decimal::Sign::None
+                };
+                decimal
+            })
+    };
+    // A word replaces the whole when the formatter writes no number at all.
+    if let Some(negative) = auto_word {
+        let formatter = relative_formatter(locale, unit, style, true)?;
+        let mut sink = Collect::default();
+        let _ = formatter
+            .format(decimal(negative)?)
+            .write_to_parts(&mut sink);
+        if sink.parts.iter().all(|(kind, _)| *kind == "literal") {
+            return Some(Relative::Word(join(&sink.parts)));
+        }
     }
+    let formatter = relative_formatter(locale, unit, style, false)?;
+    let mut sink = Collect::default();
+    let _ = formatter.format(decimal(past)?).write_to_parts(&mut sink);
+    let first = sink.parts.iter().position(|(kind, _)| *kind != "literal")?;
+    let last = sink
+        .parts
+        .iter()
+        .rposition(|(kind, _)| *kind != "literal")?;
+    Some(Relative::Around(
+        join(&sink.parts[..first]),
+        join(&sink.parts[last + 1..]),
+    ))
 }
 
 /// An English display name, where one is known.

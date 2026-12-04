@@ -107,6 +107,10 @@ fn initialize_collator(locales: u64, options: u64) -> Result<CollatorRecord, u64
         let mut keywords: Vec<(String, String)> = Vec::new();
         if collation != "default" {
             keywords.push(("co".to_owned(), collation.clone()));
+        } else if usage == "search" {
+            // `usage: "search"` compares with the locale's search collation (CLDR's `search`
+            // type), which `resolvedOptions` does not report as a collation.
+            keywords.push(("co".to_owned(), "search".to_owned()));
         }
         if case_first != "false" {
             keywords.push(("kf".to_owned(), case_first.clone()));
