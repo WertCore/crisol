@@ -4801,7 +4801,8 @@ fn defers_receiver_prototype(constructor: u64) -> bool {
         return false;
     }
     let code = closure_code(constructor);
-    let deferring: [Native; 14] = [
+    let deferring: [Native; 15] = [
+        make_regexp,
         make_array_buffer,
         make_shared_array_buffer,
         make_data_view,
@@ -9169,6 +9170,11 @@ fn make_regexp_inner(
         && Value::from_bits(this_value).kind() == crisol_value::Kind::Object
         && own_property(this_value, REGEXP_ORIGINAL_SOURCE).is_none())
     .then_some(this_value);
+    // `RegExpAlloc(newTarget)` reads `newTarget.prototype` only now, after the pattern and flags
+    // were read — a `prototype` getter that recompiles the pattern does not change this one.
+    if let Err(thrown) = link_receiver_prototype(closure, receiver, new_target) {
+        return thrown;
+    }
     let regexp = initialize_regexp(receiver, source, flags_text, true);
     // `[[LegacyFeaturesEnabled]]` is `SameValue(newTarget, %RegExp%)`: a subclass instance, or one
     // `Reflect.construct` made for another `new.target`, does not update the statics (D-433).
@@ -15707,15 +15713,9 @@ fn with_pattern<T>(
     // `[[RegExpMatcher]]` is the receiver's own: an object merely inheriting from a RegExp, or one
     // with `source`/`flags` properties, is not a pattern.
     own_property(this_value, REGEXP_ORIGINAL_SOURCE)?;
-    let source = property_text(this_value, REGEXP_ORIGINAL_SOURCE)?;
-    let flags_text = property_text(this_value, REGEXP_ORIGINAL_FLAGS)?;
-    // **Only a global or sticky match consults and updates `lastIndex`** (`RegExpBuiltinExec`): one
-    // that is neither always starts at zero and leaves `lastIndex` untouched. `Some(Err)` is the
-    // thrown value from a failing write-back, `Some(Ok)` the body's outcome, `None` a receiver that
-    // is not a usable pattern.
-    let global_or_sticky = flags_text.contains('g') || flags_text.contains('y');
-    // `ToLength(? Get(rx, "lastIndex"))` — a throwing `lastIndex` getter or a value whose coercion
-    // throws aborts the call (the `coerce-lastindex-err` cases), rather than being read as zero.
+    // `ToLength(? Get(rx, "lastIndex"))` comes first — a throwing `lastIndex` getter or a value
+    // whose coercion throws aborts the call (the `coerce-lastindex-err` cases), and a `valueOf`
+    // that recompiles the pattern is seen by the match that follows.
     let last_index = property_of(this_value, "lastIndex");
     if Value::from_bits(last_index).is_exception() {
         return Some(Err(last_index));
@@ -15724,6 +15724,13 @@ fn with_pattern<T>(
         Ok(index) => index,
         Err(thrown) => return Some(Err(thrown)),
     };
+    let source = property_text(this_value, REGEXP_ORIGINAL_SOURCE)?;
+    let flags_text = property_text(this_value, REGEXP_ORIGINAL_FLAGS)?;
+    // **Only a global or sticky match consults and updates `lastIndex`** (`RegExpBuiltinExec`): one
+    // that is neither always starts at zero and leaves `lastIndex` untouched. `Some(Err)` is the
+    // thrown value from a failing write-back, `Some(Ok)` the body's outcome, `None` a receiver that
+    // is not a usable pattern.
+    let global_or_sticky = flags_text.contains('g') || flags_text.contains('y');
 
     let (outcome, moved) = PATTERNS.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -17555,7 +17562,7 @@ fn make_splitter(rx: u64, new_flags: &str) -> Result<u64, u64> {
 /// (`u-lastindex-adv-thru-failure`). Captures are appended **as `exec` yielded them**, not coerced,
 /// so a group that did not participate stays `undefined`. `cap` is the already-computed limit and is
 /// at least one (the zero case returns before here).
-fn split_via_exec(text: &str, rx: u64, cap: usize) -> u64 {
+fn split_via_exec(text: &str, rx: u64, limit: u64) -> u64 {
     let flags = property_of(rx, "flags");
     if Value::from_bits(flags).is_exception() {
         return flags;
@@ -17571,10 +17578,19 @@ fn split_via_exec(text: &str, rx: u64, cap: usize) -> u64 {
     } else {
         format!("{flags_text}y")
     };
-    let splitter = match make_splitter(rx, &new_flags) {
+    let splitter = match with_rooted(&[limit], || make_splitter(rx, &new_flags)) {
         Ok(splitter) => splitter,
         Err(thrown) => return thrown,
     };
+    // `ToUint32(limit)` only now, after the splitter is built — a `valueOf` that recompiles `rx`
+    // does not change what the copy matches.
+    let cap = match with_rooted(&[rx, splitter], || split_limit(limit)) {
+        Ok(cap) => cap,
+        Err(thrown) => return thrown,
+    };
+    if cap == 0 {
+        return with_new_array(0, |array| array.to_value().to_bits());
+    }
     let subject = with_rooted(&[rx, splitter], || new_string(text));
     let size = text.encode_utf16().count();
     let mut pieces: Vec<u64> = Vec::new();
@@ -17698,19 +17714,13 @@ extern "C" fn regexp_symbol_split(
     let given = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
     let limit = unsafe { argument(argc, argv, 1) };
-    let cap = match split_limit(limit) {
-        Ok(cap) => cap,
-        Err(thrown) => return thrown,
-    };
-    let text = match subject_text(&[this_value, given], given) {
+    // `ToString(string)`, then the species copy, and `ToUint32(limit)` last (in `split_via_exec`).
+    let text = match subject_text(&[this_value, given, limit], given) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
-    with_rooted(&[this_value], || {
-        if cap == 0 {
-            return with_new_array(0, |array| array.to_value().to_bits());
-        }
-        split_via_exec(&text, this_value, cap)
+    with_rooted(&[this_value, limit], || {
+        split_via_exec(&text, this_value, limit)
     })
 }
 
@@ -28969,7 +28979,10 @@ fn set_plan(object: u64, name: &str) -> SetPlan {
     let key = PropertyKey::new(name);
     let mut current = object;
     for _ in 0..PROTOTYPE_CHAIN_LIMIT {
-        if proxy_parts(current).is_some() || is_typed_array(current) {
+        // A typed array answers its numeric keys itself; any other key — `length` among them, an
+        // accessor without a setter up its chain — is the ordinary walk.
+        if proxy_parts(current).is_some() || (is_typed_numeric_key(name) && is_typed_array(current))
+        {
             return SetPlan::Store;
         }
         let Some(handle) = handle_of(current) else {
