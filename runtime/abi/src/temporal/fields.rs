@@ -253,8 +253,21 @@ pub(super) fn to_calendar(value: u64) -> JsResult<Calendar> {
         return backend::calendar_of(kind, &data).or_throw();
     }
     let text = require_string(value, "calendar")?;
+    reject_bare_islamic(&text)?;
     text.parse::<Calendar>()
         .map_err(|_| range_error(&format!("{text} is not a valid calendar")))
+}
+
+/// The bare `islamic` calendar is a fallback `Intl.DateTimeFormat` resolves, not a `Temporal`
+/// calendar: a `RangeError` here, though the engine would read it as the tabular one.
+pub(super) fn reject_bare_islamic(text: &str) -> JsResult<()> {
+    let lower = text.to_ascii_lowercase();
+    if lower == "islamic" || lower.contains("u-ca=islamic]") {
+        return Err(range_error(
+            "the islamic calendar is not supported by Temporal",
+        ));
+    }
+    Ok(())
 }
 
 /// `GetTemporalCalendarIdentifierWithISODefault(item)`.

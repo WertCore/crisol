@@ -341,25 +341,25 @@ fn create_date_time_format(
 /// `PlainDate` shows no time, a `PlainTime` no date) and its own defaults when the format named
 /// none; a plain type is wall-clock time, formatted as UTC; a calendar other than the format's (or
 /// ISO, for the types with a full date) is a `RangeError`. A `ZonedDateTime` is a `TypeError`
-/// unless `zoned` (its own `toLocaleString`).
+/// unless `own_locale_string` (its own `toLocaleString`).
 fn temporal_format(
     record: &DateTimeFormatRecord,
     value: u64,
-    zoned: bool,
+    own_locale_string: bool,
 ) -> Option<Result<(DateTimeFormatRecord, f64), u64>> {
     let hooks = TEMPORAL_HOOKS.get()?;
     let formattable = match (hooks.formattable)(value)? {
         Ok(formattable) => formattable,
         Err(thrown) => return Some(Err(thrown)),
     };
-    Some(temporal_record(record, formattable, zoned))
+    Some(temporal_record(record, formattable, own_locale_string))
 }
 
 /// [`temporal_format`] for a value already known to be a `Temporal` one.
 fn temporal_record(
     record: &DateTimeFormatRecord,
     value: TemporalFormattable,
-    zoned: bool,
+    own_locale_string: bool,
 ) -> Result<(DateTimeFormatRecord, f64), u64> {
     // The `temporal` module's kinds.
     const INSTANT: u8 = 1;
@@ -369,7 +369,7 @@ fn temporal_record(
     const PLAIN_YEAR_MONTH: u8 = 5;
     const PLAIN_MONTH_DAY: u8 = 6;
     const ZONED: u8 = 7;
-    if value.kind == ZONED && !zoned {
+    if value.kind == ZONED && !own_locale_string {
         return Err(type_error(
             "Intl.DateTimeFormat cannot format a Temporal.ZonedDateTime; use toLocaleString",
         ));
@@ -416,6 +416,14 @@ fn temporal_record(
     let mut out = record.clone();
     out.calendar = record.calendar.clone();
     if record.date_style.is_some() || record.time_style.is_some() {
+        // A value's own `toLocaleString` refuses a style it has nothing to show for.
+        if own_locale_string
+            && ((!dates && record.date_style.is_some()) || (!times && record.time_style.is_some()))
+        {
+            return Err(type_error(
+                "dateStyle/timeStyle names what this Temporal value does not have",
+            ));
+        }
         if !dates {
             out.date_style = None;
         }

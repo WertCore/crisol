@@ -57,6 +57,7 @@ pub(super) fn calendar_argument(value: u64) -> JsResult<Calendar> {
         return Ok(Calendar::ISO);
     }
     let text = require_string(value, "calendar")?;
+    fields::reject_bare_islamic(&text)?;
     Calendar::try_from_utf8(text.as_bytes())
         .map_err(|_| range_error(&format!("{text} is not a valid calendar")))
 }
