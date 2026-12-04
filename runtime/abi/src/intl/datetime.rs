@@ -60,9 +60,14 @@ pub(in crate::intl) struct DateTimeFormatRecord {
     /// Whether any component option was given — a `Temporal` value keeps the ones relevant to it,
     /// and takes its own defaults when there were none (D-425).
     explicit: bool,
+    /// The components as given, before any defaults were added.
+    explicit_fields: [Option<String>; 10],
     /// The hour cycle a format showing the hour uses, for a `Temporal` value that shows one where
     /// the format itself did not.
     shown_hour_cycle: Option<String>,
+    /// Components a `Temporal` value does not have, dropped even where a style would show them
+    /// (a `PlainYearMonth`'s day, a plain type's time zone name).
+    omitted: [bool; 10],
 }
 
 /// Builds `Intl.DateTimeFormat`.
@@ -256,6 +261,7 @@ fn create_date_time_format(
             None,
         )?;
         let has_explicit = fields.iter().any(Option::is_some) || fractional.is_some();
+        let explicit_fields = fields.clone();
         if (date_style.is_some() || time_style.is_some()) && has_explicit {
             return Err(type_error(
                 "dateStyle and timeStyle cannot be combined with components",
@@ -323,7 +329,9 @@ fn create_date_time_format(
             date_style,
             time_style,
             explicit: has_explicit,
+            explicit_fields,
             shown_hour_cycle: shown_cycle,
+            omitted: [false; 10],
         })
     })
 }
@@ -420,6 +428,7 @@ fn temporal_record(
             ));
         }
     } else if record.explicit {
+        out.fields.clone_from(&record.explicit_fields);
         for (index, field) in out.fields.iter_mut().enumerate() {
             if !relevant.contains(&index) {
                 *field = None;
@@ -428,10 +437,23 @@ fn temporal_record(
         if !times {
             out.fractional_second_digits = None;
         }
-        if out.fields.iter().all(Option::is_none) && out.fractional_second_digits.is_none() {
-            return Err(type_error(
-                "none of the format's components apply to this Temporal value",
-            ));
+        // `era` and `timeZoneName` decide nothing: a format naming only those takes the value's
+        // defaults; one naming other components none of which apply cannot format it.
+        let determining = |fields: &[Option<String>; 10], fractional: Option<u32>| {
+            fractional.is_some()
+                || fields.iter().enumerate().any(|(index, field)| {
+                    field.is_some() && index != ERA && index != TIME_ZONE_NAME
+                })
+        };
+        if !determining(&out.fields, out.fractional_second_digits) {
+            if determining(&record.explicit_fields, record.fractional_second_digits) {
+                return Err(type_error(
+                    "none of the format's components apply to this Temporal value",
+                ));
+            }
+            for index in defaults {
+                out.fields[index] = Some("numeric".to_owned());
+            }
         }
     } else {
         out.fields = Default::default();
@@ -461,14 +483,20 @@ fn temporal_record(
             out.time_zone = "UTC".to_owned();
             out.offset_minutes = 0;
             out.fields[TIME_ZONE_NAME] = None;
-            if out
-                .time_style
-                .as_deref()
-                .is_some_and(|s| s == "full" || s == "long")
-            {
-                out.time_style = Some("medium".to_owned());
-            }
+            out.omitted[TIME_ZONE_NAME] = true;
         }
+    }
+    match value.kind {
+        PLAIN_YEAR_MONTH => {
+            out.omitted[WEEKDAY] = true;
+            out.omitted[DAY] = true;
+        }
+        PLAIN_MONTH_DAY => {
+            out.omitted[WEEKDAY] = true;
+            out.omitted[YEAR] = true;
+            out.omitted[ERA] = true;
+        }
+        _ => {}
     }
     Ok((out, value.epoch_milliseconds))
 }
@@ -699,6 +727,11 @@ fn partition(record: &DateTimeFormatRecord, time: f64) -> Vec<Part> {
             _ => {}
         }
         fractional = None;
+    }
+    for (field, omitted) in fields.iter_mut().zip(record.omitted) {
+        if omitted {
+            *field = None;
+        }
     }
     let mut date: Vec<Part> = Vec::new();
     let text_month = fields[MONTH]
