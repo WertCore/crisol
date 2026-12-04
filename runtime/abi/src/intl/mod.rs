@@ -15,6 +15,7 @@ use super::*;
 mod collator;
 mod datetime;
 mod icu;
+mod icu_date;
 mod icu_number;
 mod icu_text;
 mod locale;

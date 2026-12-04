@@ -163,16 +163,38 @@ pub(in crate::intl) fn digit_parts(
             // used the system's own).
             parts_of(&formatter, &decimal)
                 .into_iter()
-                .map(|(kind, value)| {
-                    if matches!(kind, "integer" | "fraction") {
-                        (kind, transliterate_digits(&value, numbering))
-                    } else {
-                        (kind, value)
-                    }
+                .map(|(kind, value)| match kind {
+                    "integer" | "fraction" => (kind, transliterate_digits(&value, numbering)),
+                    "decimal" | "group" => (kind, separator_in(&value, numbering)),
+                    _ => (kind, value),
                 })
                 .collect()
         }
         _ => vec![("integer", transliterate_digits(text, numbering))],
+    }
+}
+
+/// The decimal separator of `locale` in numbering system `numbering` (`.`, `٫`).
+pub(in crate::intl) fn decimal_separator(locale: &str, numbering: &str) -> String {
+    formatter(locale, numbering, GroupingStrategy::Never)
+        .zip(fixed_decimal::Decimal::try_from_str("0.5").ok())
+        .and_then(|(formatter, half)| {
+            parts_of(&formatter, &half)
+                .into_iter()
+                .find(|(kind, _)| *kind == "decimal")
+                .map(|(_, text)| separator_in(&text, numbering))
+        })
+        .unwrap_or_else(|| ".".to_owned())
+}
+
+/// A Latin decimal or group separator as numbering system `numbering` writes it where the
+/// locale's own data has none for that system: CLDR's root symbols for the Arabic-Indic digits
+/// (`٫`, `٬`), which a locale without `arab` symbols of its own inherits.
+fn separator_in(text: &str, numbering: &str) -> String {
+    match (numbering, text) {
+        ("arab" | "arabext", ".") => "\u{66b}".to_owned(),
+        ("arab" | "arabext", ",") => "\u{66c}".to_owned(),
+        _ => text.to_owned(),
     }
 }
 

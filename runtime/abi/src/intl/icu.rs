@@ -6,6 +6,7 @@
 use icu_locale::{LocaleCanonicalizer, LocaleExpander};
 use icu_locale_core::Locale;
 
+pub(in crate::intl) use super::icu_date::*;
 pub(in crate::intl) use super::icu_number::*;
 pub(in crate::intl) use super::icu_text::*;
 

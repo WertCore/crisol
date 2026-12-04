@@ -595,13 +595,13 @@ struct Fields {
     millisecond: u32,
 }
 
-/// The fields of `time` (milliseconds since the epoch) shifted by `offset` minutes.
-fn fields_of(time: f64, offset: i32) -> Fields {
+/// The fields of `time` (milliseconds since the epoch) shifted by `offset` milliseconds.
+fn fields_of(time: f64, offset: i64) -> Fields {
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a time value is within ±8.64e15"
     )]
-    let local = time as i64 + i64::from(offset) * 60_000;
+    let local = time as i64 + offset;
     let days = local.div_euclid(86_400_000);
     let in_day = local.rem_euclid(86_400_000);
     // Days to civil date (Howard Hinnant's algorithm).
@@ -673,8 +673,26 @@ fn flexible_day_period(hour: u32, style: &str) -> &'static str {
     }
 }
 
-/// The time zone name of the record's zone.
-fn zone_name(record: &DateTimeFormatRecord, style: &str) -> String {
+/// Whether `zone` is an IANA zone with rules of its own, rather than UTC or a fixed offset.
+fn is_named_zone(zone: &str) -> bool {
+    zone != "UTC" && !zone.starts_with(['+', '-']) && !zone.starts_with("Etc/")
+}
+
+/// The offset of the record's zone from UTC at the instant `time`, in milliseconds: a named zone's
+/// from the time-zone database (D-434), a fixed one's as resolved.
+fn offset_at(record: &DateTimeFormatRecord, time: f64) -> i64 {
+    let fixed = i64::from(record.offset_minutes) * 60_000;
+    if is_named_zone(&record.time_zone) {
+        icu::zone_offset_milliseconds(&record.time_zone, time).unwrap_or(fixed)
+    } else {
+        fixed
+    }
+}
+
+/// The time zone name of the record's zone, whose offset is `offset` milliseconds at the
+/// wall-clock time `f`: CLDR's names for a named zone (`Pacific Daylight Time`, `PDT`, `PT`), and
+/// the localized GMT format otherwise.
+fn zone_name(record: &DateTimeFormatRecord, style: &str, offset: i64, f: &Fields) -> String {
     if record.time_zone == "UTC" {
         return match style {
             "long" => "Coordinated Universal Time",
@@ -683,13 +701,34 @@ fn zone_name(record: &DateTimeFormatRecord, style: &str) -> String {
         }
         .to_owned();
     }
-    let minutes = record.offset_minutes;
-    if minutes == 0 && !record.time_zone.starts_with(['+', '-']) {
-        return match style {
-            "long" | "longGeneric" => record.time_zone.clone(),
-            _ => "GMT".to_owned(),
-        };
+    if is_named_zone(&record.time_zone)
+        && let Some(pattern) = match style {
+            "short" => Some("z"),
+            "long" => Some("zzzz"),
+            "shortGeneric" => Some("v"),
+            "longGeneric" => Some("vvvv"),
+            _ => None,
+        }
+        && let (Ok(year), Ok(month), Ok(day), Ok(hour), Ok(minute), Ok(second), Ok(seconds)) = (
+            i32::try_from(f.year),
+            u8::try_from(f.month),
+            u8::try_from(f.day),
+            u8::try_from(f.hour),
+            u8::try_from(f.minute),
+            u8::try_from(f.second),
+            i32::try_from(offset / 1000),
+        )
+        && let Some(name) = icu::zone_display_name(
+            &record.locale,
+            &record.time_zone,
+            seconds,
+            (year, month, day, hour, minute, second),
+            pattern,
+        )
+    {
+        return name;
     }
+    let minutes = offset.div_euclid(60_000);
     if minutes == 0 {
         return "GMT".to_owned();
     }
@@ -702,9 +741,124 @@ fn zone_name(record: &DateTimeFormatRecord, style: &str) -> String {
     }
 }
 
+/// The date fields of `f` written in the record's calendar when that is not the Gregorian one
+/// (D-434): the same English layout, each field from ICU4X in the calendar (`Ramadan 17, 1445
+/// AH`, `4bis/1/2020`, `2020(geng-zi)`). A calendar with eras shows its era with the year, as CLDR's
+/// patterns for it do; the lunisolar calendars show the related Gregorian year and, with a month
+/// name or alone, the cyclic year's name; Hebrew months are never numeric (CLDR-15510). `None`
+/// leaves the Gregorian layout to do it.
+fn calendar_date(
+    record: &DateTimeFormatRecord,
+    fields: &[Option<String>; 10],
+    f: &Fields,
+) -> Option<Vec<Part>> {
+    let calendar = record.calendar.as_str();
+    if matches!(calendar, "gregory" | "iso8601") {
+        return None;
+    }
+    let lunisolar = matches!(calendar, "chinese" | "dangi");
+    let hebrew = calendar == "hebrew";
+    let month = fields[MONTH].as_deref();
+    let text_month =
+        matches!(month, Some("long" | "short" | "narrow")) || (hebrew && month.is_some());
+    let month_pattern = month.map(|style| match style {
+        "long" => "MMMM",
+        "short" => "MMM",
+        "narrow" => "MMMMM",
+        _ if hebrew => "MMMM",
+        "2-digit" => "MM",
+        _ => "M",
+    });
+    let day_pattern = fields[DAY]
+        .as_deref()
+        .map(|style| if style == "2-digit" { "dd" } else { "d" });
+    let year_pattern = fields[YEAR].as_deref().map(|style| {
+        if lunisolar {
+            if text_month || (month.is_none() && fields[DAY].is_none()) {
+                "r(U)"
+            } else {
+                "r"
+            }
+        } else if style == "2-digit" {
+            "yy"
+        } else {
+            "y"
+        }
+    });
+    let era_pattern = match fields[ERA].as_deref() {
+        _ if lunisolar => None,
+        Some("long") => Some("GGGG"),
+        Some("narrow") => Some("GGGGG"),
+        Some(_) => Some("G"),
+        None if year_pattern.is_some() && !hebrew => Some("G"),
+        None => None,
+    };
+    let weekday_pattern = fields[WEEKDAY].as_deref().map(|style| match style {
+        "long" => "EEEE",
+        "short" => "EEE",
+        _ => "EEEEE",
+    });
+    let mut pattern = String::new();
+    if text_month {
+        pattern.push_str(month_pattern.unwrap_or("MMMM"));
+        if let Some(day) = day_pattern {
+            pattern.push(' ');
+            pattern.push_str(day);
+        }
+        if let Some(year) = year_pattern {
+            pattern.push_str(if day_pattern.is_some() { ", " } else { " " });
+            pattern.push_str(year);
+        }
+    } else {
+        let numeric: Vec<&str> = [month_pattern, day_pattern, year_pattern]
+            .into_iter()
+            .flatten()
+            .collect();
+        pattern.push_str(&numeric.join("/"));
+    }
+    if let Some(era) = era_pattern {
+        if !pattern.is_empty() {
+            pattern.push(' ');
+        }
+        pattern.push_str(era);
+    }
+    if let Some(weekday) = weekday_pattern {
+        pattern = if pattern.is_empty() {
+            weekday.to_owned()
+        } else {
+            format!("{weekday}, {pattern}")
+        };
+    }
+    if pattern.is_empty() {
+        return Some(Vec::new());
+    }
+    let iso = (
+        i32::try_from(f.year).ok()?,
+        u8::try_from(f.month).ok()?,
+        u8::try_from(f.day).ok()?,
+    );
+    let parts = icu::calendar_date_parts(&record.locale, calendar, iso, &pattern)?;
+    Some(
+        parts
+            .into_iter()
+            .map(|(kind, text)| {
+                if matches!(kind, "year" | "relatedYear" | "month" | "day") {
+                    (
+                        kind,
+                        icu::transliterate_digits(&text, &record.numbering_system),
+                    )
+                } else {
+                    (kind, text)
+                }
+            })
+            .collect(),
+    )
+}
+
 /// The parts of the time value `time` formatted by `record`.
 fn partition(record: &DateTimeFormatRecord, time: f64) -> Vec<Part> {
-    let f = fields_of(time, record.offset_minutes);
+    let offset = offset_at(record, time);
+    let f = fields_of(time, offset);
     let mut fields = record.fields.clone();
     let mut fractional = record.fractional_second_digits;
     let mut joiner = ", ";
@@ -748,6 +902,112 @@ fn partition(record: &DateTimeFormatRecord, time: f64) -> Vec<Part> {
             *field = None;
         }
     }
+    let mut date: Vec<Part> =
+        calendar_date(record, &fields, &f).unwrap_or_else(|| gregorian_date(record, &fields, &f));
+    let mut time: Vec<Part> = Vec::new();
+    let cycle = record.hour_cycle.as_deref().unwrap_or("h23");
+    let twelve = matches!(cycle, "h11" | "h12");
+    if let Some(style) = &fields[HOUR] {
+        let hour = match cycle {
+            "h11" => f.hour % 12,
+            "h12" => {
+                if f.hour.is_multiple_of(12) {
+                    12
+                } else {
+                    f.hour % 12
+                }
+            }
+            "h24" if f.hour == 0 => 24,
+            _ => f.hour,
+        };
+        let style = if !twelve && (fields[MINUTE].is_some()) {
+            "2-digit"
+        } else {
+            style.as_str()
+        };
+        time.push(("hour", digits(record, i64::from(hour), style)));
+    }
+    if fields[MINUTE].is_some() {
+        if !time.is_empty() {
+            time.push(("literal", ":".to_owned()));
+        }
+        let style = if fields[HOUR].is_some() || fields[SECOND].is_some() {
+            "2-digit"
+        } else {
+            fields[MINUTE].as_deref().unwrap_or("numeric")
+        };
+        time.push(("minute", digits(record, i64::from(f.minute), style)));
+    }
+    if fields[SECOND].is_some() || fractional.is_some() {
+        if fields[SECOND].is_some() {
+            if !time.is_empty() {
+                time.push(("literal", ":".to_owned()));
+            }
+            let style = if fields[MINUTE].is_some() {
+                "2-digit"
+            } else {
+                fields[SECOND].as_deref().unwrap_or("numeric")
+            };
+            time.push(("second", digits(record, i64::from(f.second), style)));
+        }
+        if let Some(count) = fractional {
+            if !time.is_empty() {
+                time.push((
+                    "literal",
+                    icu::decimal_separator(&record.locale, &record.numbering_system),
+                ));
+            }
+            let text = format!("{:03}", f.millisecond);
+            let text = &text[..count.clamp(1, 3) as usize];
+            time.push((
+                "fractionalSecond",
+                icu::transliterate_digits(text, &record.numbering_system),
+            ));
+        }
+    }
+    if fields[HOUR].is_some() && twelve && fields[DAY_PERIOD].is_none() {
+        time.push(("literal", " ".to_owned()));
+        let period = if f.hour < 12 { "AM" } else { "PM" };
+        time.push(("dayPeriod", period.to_owned()));
+    } else if let Some(style) = &fields[DAY_PERIOD] {
+        if fields[HOUR].is_some() && !twelve {
+            // A 24-hour clock shows no day period.
+        } else {
+            if !time.is_empty() {
+                time.push(("literal", " ".to_owned()));
+            }
+            time.push(("dayPeriod", flexible_day_period(f.hour, style).to_owned()));
+        }
+    }
+    if let Some(style) = &fields[TIME_ZONE_NAME] {
+        let target = if time.is_empty() {
+            &mut date
+        } else {
+            &mut time
+        };
+        if !target.is_empty() {
+            target.push(("literal", " ".to_owned()));
+        }
+        target.push(("timeZoneName", zone_name(record, style, offset, &f)));
+    }
+    if date.is_empty() {
+        return time;
+    }
+    if time.is_empty() {
+        return date;
+    }
+    date.push(("literal", joiner.to_owned()));
+    date.extend(time);
+    date
+}
+
+/// The date fields of `f` in the proleptic Gregorian calendar, in CLDR's English layout
+/// (`Weekday, Month Day, Year Era` or `M/D/Y Era`).
+fn gregorian_date(
+    record: &DateTimeFormatRecord,
+    fields: &[Option<String>; 10],
+    f: &Fields,
+) -> Vec<Part> {
     let mut date: Vec<Part> = Vec::new();
     let text_month = fields[MONTH]
         .as_deref()
@@ -830,97 +1090,6 @@ fn partition(record: &DateTimeFormatRecord, time: f64) -> Vec<Part> {
         with_weekday.extend(date);
         date = with_weekday;
     }
-    let mut time: Vec<Part> = Vec::new();
-    let cycle = record.hour_cycle.as_deref().unwrap_or("h23");
-    let twelve = matches!(cycle, "h11" | "h12");
-    if let Some(style) = &fields[HOUR] {
-        let hour = match cycle {
-            "h11" => f.hour % 12,
-            "h12" => {
-                if f.hour.is_multiple_of(12) {
-                    12
-                } else {
-                    f.hour % 12
-                }
-            }
-            "h24" if f.hour == 0 => 24,
-            _ => f.hour,
-        };
-        let style = if !twelve && (fields[MINUTE].is_some()) {
-            "2-digit"
-        } else {
-            style.as_str()
-        };
-        time.push(("hour", digits(record, i64::from(hour), style)));
-    }
-    if fields[MINUTE].is_some() {
-        if !time.is_empty() {
-            time.push(("literal", ":".to_owned()));
-        }
-        let style = if fields[HOUR].is_some() || fields[SECOND].is_some() {
-            "2-digit"
-        } else {
-            fields[MINUTE].as_deref().unwrap_or("numeric")
-        };
-        time.push(("minute", digits(record, i64::from(f.minute), style)));
-    }
-    if fields[SECOND].is_some() || fractional.is_some() {
-        if fields[SECOND].is_some() {
-            if !time.is_empty() {
-                time.push(("literal", ":".to_owned()));
-            }
-            let style = if fields[MINUTE].is_some() {
-                "2-digit"
-            } else {
-                fields[SECOND].as_deref().unwrap_or("numeric")
-            };
-            time.push(("second", digits(record, i64::from(f.second), style)));
-        }
-        if let Some(count) = fractional {
-            if !time.is_empty() {
-                time.push(("literal", ".".to_owned()));
-            }
-            let text = format!("{:03}", f.millisecond);
-            let text = &text[..count.clamp(1, 3) as usize];
-            time.push((
-                "fractionalSecond",
-                icu::transliterate_digits(text, &record.numbering_system),
-            ));
-        }
-    }
-    if fields[HOUR].is_some() && twelve && fields[DAY_PERIOD].is_none() {
-        time.push(("literal", " ".to_owned()));
-        let period = if f.hour < 12 { "AM" } else { "PM" };
-        time.push(("dayPeriod", period.to_owned()));
-    } else if let Some(style) = &fields[DAY_PERIOD] {
-        if fields[HOUR].is_some() && !twelve {
-            // A 24-hour clock shows no day period.
-        } else {
-            if !time.is_empty() {
-                time.push(("literal", " ".to_owned()));
-            }
-            time.push(("dayPeriod", flexible_day_period(f.hour, style).to_owned()));
-        }
-    }
-    if let Some(style) = &fields[TIME_ZONE_NAME] {
-        let target = if time.is_empty() {
-            &mut date
-        } else {
-            &mut time
-        };
-        if !target.is_empty() {
-            target.push(("literal", " ".to_owned()));
-        }
-        target.push(("timeZoneName", zone_name(record, style)));
-    }
-    if date.is_empty() {
-        return time;
-    }
-    if time.is_empty() {
-        return date;
-    }
-    date.push(("literal", joiner.to_owned()));
-    date.extend(time);
     date
 }
 
@@ -935,6 +1104,11 @@ fn time_value(value: u64) -> Result<f64, u64> {
     } else {
         to_number_value(value)?
     };
+    time_clip(time)
+}
+
+/// `TimeClip(time)`, a `RangeError` for what it would make `NaN`.
+fn time_clip(time: f64) -> Result<f64, u64> {
     if !time.is_finite() || time.abs() > 8.64e15 {
         return Err(range_error("the date is not a finite time value"));
     }
@@ -1060,22 +1234,28 @@ fn range_parts(
     if is_undefined(start) || is_undefined(end) {
         return Err(type_error("formatRange needs a start and an end"));
     }
-    let x_temporal = TEMPORAL_HOOKS
-        .get()
-        .and_then(|hooks| (hooks.formattable)(start))
-        .transpose()?;
-    let y_temporal = TEMPORAL_HOOKS
-        .get()
-        .and_then(|hooks| (hooks.formattable)(end))
-        .transpose()?;
-    let (x_record, x, y_record, y) = match (x_temporal, y_temporal) {
-        (None, None) => (
+    // `ToDateTimeFormattable` of both — a number is converted, not yet clipped — before the
+    // kinds are compared, so a mismatch is a `TypeError` after both conversions.
+    let formattable_of = |value: u64| -> Result<Result<TemporalFormattable, f64>, u64> {
+        match TEMPORAL_HOOKS
+            .get()
+            .and_then(|hooks| (hooks.formattable)(value))
+        {
+            Some(formattable) => formattable.map(Ok),
+            None if is_undefined(value) => time_value(value).map(Err),
+            None => to_number_value(value).map(Err),
+        }
+    };
+    let x_value = formattable_of(start)?;
+    let y_value = with_rooted(&[start, end], || formattable_of(end))?;
+    let (x_record, x, y_record, y) = match (x_value, y_value) {
+        (Err(x), Err(y)) => (
             Rc::clone(&record),
-            time_value(start)?,
+            time_clip(x)?,
             Rc::clone(&record),
-            time_value(end)?,
+            time_clip(y)?,
         ),
-        (Some(a), Some(b)) if a.kind == b.kind => {
+        (Ok(a), Ok(b)) if a.kind == b.kind => {
             let (ra, x) = temporal_record(&record, a, false)?;
             let (rb, y) = temporal_record(&record, b, false)?;
             (Rc::new(ra), x, Rc::new(rb), y)
@@ -1088,17 +1268,110 @@ fn range_parts(
     };
     let x_parts = partition(&x_record, x);
     let y_parts = partition(&y_record, y);
-    if join_parts(&x_parts) == join_parts(&y_parts) {
-        let sources = vec!["shared"; x_parts.len()];
-        return Ok((x_parts, sources));
+    Ok(collapse_range(x_parts, y_parts))
+}
+
+/// The date fields of a format, and its time fields.
+const DATE_PARTS: [&str; 7] = [
+    "weekday",
+    "era",
+    "year",
+    "month",
+    "day",
+    "relatedYear",
+    "yearName",
+];
+const TIME_PARTS: [&str; 5] = ["hour", "minute", "second", "fractionalSecond", "dayPeriod"];
+
+/// `PartitionDateTimeRangePattern`'s choice of range pattern, as CLDR's English interval formats
+/// make it: when the two ends format alike the range is one date; otherwise the parts that differ
+/// — widened to what the greatest differing field repeats — are shown twice around ` – ` and the
+/// rest once. A differing year (or era), a numeric date or a date that differs where a time is
+/// also shown repeats everything (`1/3/2019 – 1/5/2019`); a differing month repeats month, day and
+/// weekday (`Jan 3 – Mar 4, 2019`); a differing day repeats day and weekday (`Jan 3 – 5, 2019`); a
+/// differing time repeats the time from its first field, keeping the date, a shared day period and
+/// the zone once (`8/4/2021, 12:30 – 1:30 AM`).
+fn collapse_range(x: Vec<Part>, y: Vec<Part>) -> (Vec<Part>, Vec<&'static str>) {
+    if x == y {
+        let sources = vec!["shared"; x.len()];
+        return (x, sources);
     }
-    let mut parts = x_parts.clone();
-    let mut sources = vec!["startRange"; x_parts.len()];
+    let full = |x: Vec<Part>, y: Vec<Part>| {
+        let mut sources = vec!["startRange"; x.len()];
+        let mut parts = x;
+        parts.push(("literal", " – ".to_owned()));
+        sources.push("shared");
+        sources.extend(std::iter::repeat_n("endRange", y.len()));
+        parts.extend(y);
+        (parts, sources)
+    };
+    let same_shape = x.len() == y.len()
+        && x.iter()
+            .zip(&y)
+            .all(|((a, a_text), (b, b_text))| a == b && (*a != "literal" || a_text == b_text));
+    if !same_shape {
+        return full(x, y);
+    }
+    let differing: Vec<&str> = x
+        .iter()
+        .zip(&y)
+        .filter(|((_, a), (_, b))| a != b)
+        .map(|((kind, _), _)| *kind)
+        .collect();
+    let has = |kinds: &[&str]| x.iter().any(|(kind, _)| kinds.contains(kind));
+    let numeric_month = x
+        .iter()
+        .any(|(kind, text)| *kind == "month" && text.chars().all(|c| c.is_numeric()));
+    let repeated: Vec<&str> = if differing.iter().any(|kind| DATE_PARTS.contains(kind)) {
+        if differing
+            .iter()
+            .any(|kind| matches!(*kind, "era" | "year" | "relatedYear" | "yearName"))
+            || has(&TIME_PARTS)
+            || numeric_month
+        {
+            return full(x, y);
+        }
+        if differing.contains(&"month") {
+            vec!["weekday", "month", "day"]
+        } else {
+            vec!["weekday", "day"]
+        }
+    } else if differing.iter().any(|kind| TIME_PARTS.contains(kind)) {
+        let mut kinds = vec!["hour", "minute", "second", "fractionalSecond"];
+        if differing.contains(&"dayPeriod") {
+            kinds.push("dayPeriod");
+        }
+        kinds
+    } else {
+        return full(x, y);
+    };
+    let (Some(first), Some(last)) = (
+        x.iter().position(|(kind, _)| repeated.contains(kind)),
+        x.iter().rposition(|(kind, _)| repeated.contains(kind)),
+    ) else {
+        return full(x, y);
+    };
+    let mut parts = Vec::with_capacity(x.len() + last - first + 2);
+    let mut sources = Vec::with_capacity(parts.capacity());
+    for part in &x[..first] {
+        parts.push(part.clone());
+        sources.push("shared");
+    }
+    for part in &x[first..=last] {
+        parts.push(part.clone());
+        sources.push("startRange");
+    }
     parts.push(("literal", " – ".to_owned()));
     sources.push("shared");
-    sources.extend(std::iter::repeat_n("endRange", y_parts.len()));
-    parts.extend(y_parts);
-    Ok((parts, sources))
+    for part in &y[first..=last] {
+        parts.push(part.clone());
+        sources.push("endRange");
+    }
+    for part in &x[last + 1..] {
+        parts.push(part.clone());
+        sources.push("shared");
+    }
+    (parts, sources)
 }
 
 /// `Intl.DateTimeFormat.prototype.formatRange(start, end)`.
