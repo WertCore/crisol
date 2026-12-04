@@ -15817,6 +15817,29 @@ extern "C" fn regexp_test(
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
+    // `RegExpExec(R, S)`: a callable `exec` other than the built-in one is asked instead, and its
+    // answer must be an object or `null` (D-433).
+    if Value::from_bits(this_value).kind() == crisol_value::Kind::Object {
+        let exec = with_rooted(&[this_value], || property_of(this_value, "exec"));
+        if Value::from_bits(exec).is_exception() {
+            return exec;
+        }
+        let builtin: Native = regexp_exec;
+        if is_callable(exec) && !std::ptr::eq(closure_code(exec), builtin as *const u8) {
+            let subject = with_rooted(&[this_value, exec], || text.into_value());
+            let result = with_rooted(&[this_value, exec, subject], || {
+                call_value(exec, this_value, &[subject])
+            });
+            if Value::from_bits(result).is_exception() {
+                return result;
+            }
+            return match Value::from_bits(result).kind() {
+                crisol_value::Kind::Null => Value::FALSE.to_bits(),
+                crisol_value::Kind::Object => Value::TRUE.to_bits(),
+                _ => raise("exec must answer an object or null", "TypeError"),
+            };
+        }
+    }
     match with_pattern(this_value, |pattern| run_pattern(pattern, &text)) {
         Some(Ok(Some((found, units)))) => {
             legacy_regexp::record_match(this_value, text, units, found);
