@@ -809,7 +809,7 @@ pub extern "C" fn crisol_exponent(left: u64, right: u64) -> u64 {
     if let Some(bits) = bigint_numeric(left, right, NumericOp::Exponent) {
         return bits;
     }
-    from_number(to_number(left).powf(to_number(right)))
+    from_number(number_exponentiate(to_number(left), to_number(right)))
 }
 
 /// `left & right`, on int32 — or on the full BigInts when either is one.
@@ -3483,6 +3483,8 @@ const WEAK_NATIVES: &[(&str, Native)] = &[
     ("deref", weakref_deref),
     ("register", finreg_register),
     ("unregister", finreg_unregister),
+    ("getOrInsert", weakmap_get_or_insert),
+    ("getOrInsertComputed", weakmap_get_or_insert_computed),
 ];
 /// `%Iterator.prototype%`'s helper methods (D-305) — the lazy ones first, then the eager ones.
 const ITERATOR_PROTOTYPE_NATIVES: &[(&str, Native)] = &[
@@ -3634,6 +3636,8 @@ const WEAKSET_DELETE: usize = 6;
 const WEAKREF_DEREF: usize = 7;
 const FINREG_REGISTER: usize = 8;
 const FINREG_UNREGISTER: usize = 9;
+const WEAKMAP_GET_OR_INSERT: usize = 10;
+const WEAKMAP_GET_OR_INSERT_COMPUTED: usize = 11;
 
 /// The global index at which [`WEAK_NATIVES`] begins — every table before it, in
 /// [`crisol_closure_code`] order. Shared by the build and the dispatch so they cannot drift.
@@ -5197,6 +5201,9 @@ extern "C" fn make_weakmap(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    if Value::from_bits(new_target).is_undefined() {
+        return raise("Constructor WeakMap requires 'new'", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let iterable = unsafe { argument(argc, argv, 0) };
     // Rooted before `new_weak_collection` allocates, as in `make_map`/`make_weakref`.
@@ -5218,6 +5225,9 @@ extern "C" fn make_weakset(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    if Value::from_bits(new_target).is_undefined() {
+        return raise("Constructor WeakSet requires 'new'", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let iterable = unsafe { argument(argc, argv, 0) };
     // Rooted before `new_weak_collection` allocates, as in `make_map`/`make_weakref`.
@@ -5244,6 +5254,9 @@ extern "C" fn make_weakref(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    if Value::from_bits(new_target).is_undefined() {
+        return raise("Constructor WeakRef requires 'new'", "TypeError");
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let target = unsafe { argument(argc, argv, 0) };
     if !can_be_weak_key(target) {
@@ -5284,6 +5297,12 @@ extern "C" fn make_finalization_registry(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    if Value::from_bits(new_target).is_undefined() {
+        return raise(
+            "Constructor FinalizationRegistry requires 'new'",
+            "TypeError",
+        );
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let callback = unsafe { argument(argc, argv, 0) };
     if !is_callable(callback) {
@@ -5312,6 +5331,164 @@ extern "C" fn make_finalization_registry(
     })
 }
 
+/// The slots of a weak collection's backing array before its buckets: the live count, then the
+/// occupied count (live entries plus tombstones).
+const WEAK_HEADER: usize = 2;
+
+/// The bucket `key` starts probing from in a table of `mask + 1` buckets. Keys are objects and
+/// symbols compared by identity, and the collector never moves a cell, so the value's bits are a
+/// stable identity hash (D-433).
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "the high half of the product is the hash"
+)]
+const fn weak_bucket(key: u64, mask: usize) -> usize {
+    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize & mask
+}
+
+/// Where `key` sits in a weak collection's hash table `elements` (the element index of its key
+/// slot), or the first reusable bucket to put it in when it is absent — `Err(None)` for a full or
+/// empty table. A key slot holds the key, [`Value::EMPTY`] for a never-used bucket, or `undefined`
+/// for a tombstone (a weak key can be neither).
+fn weak_probe(elements: &[Value], stride: usize, key: u64) -> Result<usize, Option<usize>> {
+    let buckets = elements.len().saturating_sub(WEAK_HEADER) / stride;
+    if buckets == 0 {
+        return Err(None);
+    }
+    let mask = buckets - 1;
+    let mut bucket = weak_bucket(key, mask);
+    let mut reusable = None;
+    for _ in 0..buckets {
+        let at = WEAK_HEADER + bucket * stride;
+        let held = elements[at];
+        if held.to_bits() == key {
+            return Ok(at);
+        }
+        if held.is_empty() {
+            return Err(reusable.or(Some(at)));
+        }
+        if held.is_undefined() && reusable.is_none() {
+            reusable = Some(at);
+        }
+        bucket = (bucket + 1) & mask;
+    }
+    Err(reusable)
+}
+
+/// A header count of a weak table, `0` for a table not yet allocated.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "a count this runtime wrote"
+)]
+fn weak_count(elements: &[Value], index: usize) -> usize {
+    elements
+        .get(index)
+        .and_then(|count| count.as_number())
+        .map_or(0, |count| count as usize)
+}
+
+/// The weak collection `collection`'s hash table, if it has one.
+fn weak_table(collection: u64) -> Option<GcRef> {
+    entries_of(collection).map(|(array, _)| array)
+}
+
+/// The element index of `key`'s slot in the weak table `array`, if present.
+fn weak_find(array: GcRef, stride: usize, key: u64) -> Option<usize> {
+    with_runtime(|runtime| {
+        runtime
+            .heap
+            .with_elements(array, |elements| weak_probe(elements, stride, key).ok())
+    })
+    .flatten()
+}
+
+/// Stores `key` (and, for a map, `value`) in the weak table `array`, overwriting a present key's
+/// value. **Allocates nothing on the collector's heap** — a rebuild replaces the array's element
+/// vector in place — so no argument needs rooting across it.
+fn weak_insert(array: GcRef, stride: usize, key: u64, value: u64) {
+    with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let probed = heap
+            .with_elements(array, |elements| {
+                let live = weak_count(elements, 0);
+                let used = weak_count(elements, 1);
+                let buckets = elements.len().saturating_sub(WEAK_HEADER) / stride;
+                (weak_probe(elements, stride, key), live, used, buckets)
+            })
+            .unwrap_or((Err(None), 0, 0, 0));
+        let (probed, live, used, buckets) = probed;
+        if let Ok(at) = probed {
+            if stride == 2 {
+                heap.set_element(array, at + 1, Value::from_bits(value));
+            }
+            return;
+        }
+        // Kept at most three-quarters occupied: past that the table is rebuilt from its live
+        // entries — larger when they fill half of it, the same size when tombstones were the bulk.
+        let at = match probed {
+            Err(Some(at)) if (used + 1) * 4 <= buckets * 3 => at,
+            _ => {
+                let size = ((live + 1) * 2).max(8).next_power_of_two();
+                let mut table = vec![Value::EMPTY; WEAK_HEADER + size * stride];
+                heap.with_elements(array, |elements| {
+                    let keys = elements.get(WEAK_HEADER..).unwrap_or_default();
+                    for entry in keys.chunks_exact(stride) {
+                        if entry[0].is_empty() || entry[0].is_undefined() {
+                            continue;
+                        }
+                        if let Err(Some(slot)) = weak_probe(&table, stride, entry[0].to_bits()) {
+                            table[slot..slot + stride].copy_from_slice(entry);
+                        }
+                    }
+                });
+                let slot = match weak_probe(&table, stride, key) {
+                    Ok(slot) | Err(Some(slot)) => slot,
+                    Err(None) => return,
+                };
+                table[0] = Value::number(live as f64);
+                table[1] = Value::number(live as f64);
+                heap.replace_elements(array, table);
+                slot
+            }
+        };
+        let (live, used) = heap
+            .with_elements(array, |elements| {
+                let reused = elements[at].is_undefined();
+                (
+                    weak_count(elements, 0) + 1,
+                    weak_count(elements, 1) + usize::from(!reused),
+                )
+            })
+            .unwrap_or((1, 1));
+        heap.set_element(array, at, Value::from_bits(key));
+        if stride == 2 {
+            heap.set_element(array, at + 1, Value::from_bits(value));
+        }
+        heap.set_element(array, 0, Value::number(live as f64));
+        heap.set_element(array, 1, Value::number(used as f64));
+    });
+}
+
+/// Removes `key` from the weak table `array`, leaving a tombstone; whether it was present.
+fn weak_remove(array: GcRef, stride: usize, key: u64) -> bool {
+    let Some(at) = weak_find(array, stride, key) else {
+        return false;
+    };
+    with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let live = heap
+            .with_elements(array, |elements| weak_count(elements, 0))
+            .unwrap_or(1);
+        heap.set_element(array, at, Value::UNDEFINED);
+        if stride == 2 {
+            heap.set_element(array, at + 1, Value::UNDEFINED);
+        }
+        heap.set_element(array, 0, Value::number(live.saturating_sub(1) as f64));
+    });
+    true
+}
+
 /// `WeakMap.prototype.get` — `undefined` for a missing or non-weak-holdable key, never a throw.
 extern "C" fn weakmap_get(
     _closure: u64,
@@ -5328,13 +5505,9 @@ extern "C" fn weakmap_get(
     if !can_be_weak_key(key) {
         return Value::UNDEFINED.to_bits();
     }
-    let Some((array, length)) = entries_of(this_value) else {
-        return Value::UNDEFINED.to_bits();
-    };
-    find_entry(array, length, 2, key).map_or_else(
-        || Value::UNDEFINED.to_bits(),
-        |at| element_at(array, at + 1),
-    )
+    weak_table(this_value)
+        .and_then(|array| Some(element_at(array, weak_find(array, 2, key)? + 1)))
+        .unwrap_or(Value::UNDEFINED.to_bits())
 }
 
 /// `WeakMap.prototype.set` — throws unless the key can be held weakly; returns the map.
@@ -5358,25 +5531,81 @@ extern "C" fn weakmap_set(
     }
     // SAFETY: as above.
     let value = unsafe { argument(argc, argv, 1) };
-    let Some((array, length)) = entries_of(this_value) else {
-        return this_value;
-    };
-    match find_entry(array, length, 2, key) {
-        Some(at) => with_runtime(|runtime| {
-            runtime
-                .heap
-                .set_element(array, at + 1, Value::from_bits(value));
-        }),
-        None => with_runtime(|runtime| {
-            runtime
-                .heap
-                .set_element(array, length, Value::from_bits(key));
-            runtime
-                .heap
-                .set_element(array, length + 1, Value::from_bits(value));
-        }),
+    if let Some(array) = weak_table(this_value) {
+        weak_insert(array, 2, key, value);
     }
     this_value
+}
+
+/// `WeakMap.prototype.getOrInsert(key, value)` — the value under `key`, storing `value` first when
+/// it is absent; a key that cannot be held weakly is a `TypeError`.
+extern "C" fn weakmap_get_or_insert(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if !own_flag(this_value, WEAKMAP_BRAND) {
+        return raise("this is not a WeakMap", "TypeError");
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let (key, value) = unsafe { (argument(argc, argv, 0), argument(argc, argv, 1)) };
+    if !can_be_weak_key(key) {
+        return raise(
+            "WeakMap key must be an object or a non-registered symbol",
+            "TypeError",
+        );
+    }
+    let Some(array) = weak_table(this_value) else {
+        return value;
+    };
+    if let Some(at) = weak_find(array, 2, key) {
+        return element_at(array, at + 1);
+    }
+    weak_insert(array, 2, key, value);
+    value
+}
+
+/// `WeakMap.prototype.getOrInsertComputed(key, callback)` — the value under `key`, or
+/// `callback(key)` stored and answered when it is absent. The callback may itself insert `key`;
+/// its result overwrites that entry.
+extern "C" fn weakmap_get_or_insert_computed(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
+    if !own_flag(this_value, WEAKMAP_BRAND) {
+        return raise("this is not a WeakMap", "TypeError");
+    }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let (key, callback) = unsafe { (argument(argc, argv, 0), argument(argc, argv, 1)) };
+    if !can_be_weak_key(key) {
+        return raise(
+            "WeakMap key must be an object or a non-registered symbol",
+            "TypeError",
+        );
+    }
+    if !is_callable(callback) {
+        return raise("a callback must be a function", "TypeError");
+    }
+    if let Some(array) = weak_table(this_value)
+        && let Some(at) = weak_find(array, 2, key)
+    {
+        return element_at(array, at + 1);
+    }
+    with_rooted(&[this_value, callback, key], || {
+        let value = call_value(callback, Value::UNDEFINED.to_bits(), &[key]);
+        if Value::from_bits(value).is_exception() {
+            return value;
+        }
+        if let Some(array) = weak_table(this_value) {
+            weak_insert(array, 2, key, value);
+        }
+        value
+    })
 }
 
 /// `WeakMap.prototype.has` — `false`, never a throw, for a non-weak-holdable key.
@@ -5392,13 +5621,11 @@ extern "C" fn weakmap_has(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let key = unsafe { argument(argc, argv, 0) };
-    if !can_be_weak_key(key) {
-        return Value::FALSE.to_bits();
-    }
-    let Some((array, length)) = entries_of(this_value) else {
-        return Value::FALSE.to_bits();
-    };
-    boolean(find_entry(array, length, 2, key).is_some()).to_bits()
+    boolean(
+        can_be_weak_key(key)
+            && weak_table(this_value).is_some_and(|array| weak_find(array, 2, key).is_some()),
+    )
+    .to_bits()
 }
 
 /// `WeakMap.prototype.delete` — `false` for a key that was not present or cannot be one.
@@ -5414,19 +5641,11 @@ extern "C" fn weakmap_delete(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let key = unsafe { argument(argc, argv, 0) };
-    if !can_be_weak_key(key) {
-        return Value::FALSE.to_bits();
-    }
-    let Some((array, length)) = entries_of(this_value) else {
-        return Value::FALSE.to_bits();
-    };
-    match find_entry(array, length, 2, key) {
-        Some(at) => {
-            weak_remove_entry(array, length, at, 2);
-            Value::TRUE.to_bits()
-        }
-        None => Value::FALSE.to_bits(),
-    }
+    boolean(
+        can_be_weak_key(key)
+            && weak_table(this_value).is_some_and(|array| weak_remove(array, 2, key)),
+    )
+    .to_bits()
 }
 
 /// `WeakSet.prototype.add` — throws unless the value can be held weakly; returns the set.
@@ -5448,15 +5667,8 @@ extern "C" fn weakset_add(
             "TypeError",
         );
     }
-    let Some((array, length)) = entries_of(this_value) else {
-        return this_value;
-    };
-    if find_entry(array, length, 1, value).is_none() {
-        with_runtime(|runtime| {
-            runtime
-                .heap
-                .set_element(array, length, Value::from_bits(value));
-        });
+    if let Some(array) = weak_table(this_value) {
+        weak_insert(array, 1, value, value);
     }
     this_value
 }
@@ -5474,13 +5686,11 @@ extern "C" fn weakset_has(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    if !can_be_weak_key(value) {
-        return Value::FALSE.to_bits();
-    }
-    let Some((array, length)) = entries_of(this_value) else {
-        return Value::FALSE.to_bits();
-    };
-    boolean(find_entry(array, length, 1, value).is_some()).to_bits()
+    boolean(
+        can_be_weak_key(value)
+            && weak_table(this_value).is_some_and(|array| weak_find(array, 1, value).is_some()),
+    )
+    .to_bits()
 }
 
 /// `WeakSet.prototype.delete` — `false` for a value that was not present or cannot be one.
@@ -5496,19 +5706,11 @@ extern "C" fn weakset_delete(
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    if !can_be_weak_key(value) {
-        return Value::FALSE.to_bits();
-    }
-    let Some((array, length)) = entries_of(this_value) else {
-        return Value::FALSE.to_bits();
-    };
-    match find_entry(array, length, 1, value) {
-        Some(at) => {
-            weak_remove_entry(array, length, at, 1);
-            Value::TRUE.to_bits()
-        }
-        None => Value::FALSE.to_bits(),
-    }
+    boolean(
+        can_be_weak_key(value)
+            && weak_table(this_value).is_some_and(|array| weak_remove(array, 1, value)),
+    )
+    .to_bits()
 }
 
 /// `WeakRef.prototype.deref` — the referent, which this strong-holding implementation always has.
@@ -7795,6 +7997,9 @@ const GEN_YIELDED: &str = "__genYielded";
 const GEN_RETURN: &str = "__genReturn";
 const GEN_THIS: &str = "__genThis";
 const GEN_BODY: &str = "__genBody";
+/// Set while the body runs: `GeneratorValidate`'s *executing* state, in which a re-entrant
+/// `next`/`return`/`throw` is a `TypeError` (D-433).
+const GEN_EXECUTING: &str = "__genExecuting";
 /// The mark an async generator carries, so its `next`/`return`/`throw` answer promises (D-267).
 const ASYNC_GENERATOR_BRAND: &str = "__asyncGenerator";
 /// Set on each suspension: `true` when the body stopped on an `await`, `false` on a `yield`. Only
@@ -7990,6 +8195,12 @@ pub extern "C" fn crisol_make_generator(body: u64, this_value: u64, function: u6
     })
 }
 
+/// `GeneratorValidate`'s check for the *executing* state: a generator reached again from inside
+/// its own body.
+fn generator_executing(generator: u64) -> bool {
+    is_truthy(Value::from_bits(property_of(generator, GEN_EXECUTING)))
+}
+
 /// Marks a generator finished, so every later `next` answers `{ value: undefined, done: true }`.
 fn set_generator_done(generator: u64) {
     if let Some(handle) = handle_of(generator) {
@@ -8002,7 +8213,15 @@ fn generator_resume(generator: u64) -> u64 {
     let body = property_of(generator, GEN_BODY);
     // The body is called with the generator object as its `this` — that is how it reaches its own
     // locals and resume state.
+    let handle = handle_of(generator);
+    let executing = |flag: bool| {
+        if let Some(handle) = handle {
+            with_runtime(|runtime| runtime.define_hidden(handle, GEN_EXECUTING, boolean(flag)));
+        }
+    };
+    executing(true);
     let signal = with_rooted(&[generator, body], || call_value(body, generator, &[]));
+    executing(false);
     if Value::from_bits(signal).is_exception() {
         set_generator_done(generator);
         return signal;
@@ -8031,6 +8250,9 @@ extern "C" fn generator_next(
     if !is_generator(this_value) {
         return raise("this is not a generator", "TypeError");
     }
+    if generator_executing(this_value) {
+        return raise("the generator is already running", "TypeError");
+    }
     if is_truthy(Value::from_bits(property_of(this_value, GEN_DONE))) {
         return iterator_result(Value::UNDEFINED.to_bits(), true);
     }
@@ -8057,6 +8279,9 @@ extern "C" fn generator_return(
 ) -> u64 {
     if !is_generator(this_value) {
         return raise("this is not a generator", "TypeError");
+    }
+    if generator_executing(this_value) {
+        return raise("the generator is already running", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
@@ -8105,6 +8330,9 @@ extern "C" fn generator_throw(
 ) -> u64 {
     if !is_generator(this_value) {
         return raise("this is not a generator", "TypeError");
+    }
+    if generator_executing(this_value) {
+        return raise("the generator is already running", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
@@ -9657,6 +9885,27 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("global", "Error", 1),
     ("global", "Function", 1),
     ("global", "Map", 0),
+    ("global", "WeakMap", 0),
+    ("global", "WeakSet", 0),
+    ("global", "WeakRef", 1),
+    ("global", "FinalizationRegistry", 1),
+    ("WeakMap.prototype", "get", 1),
+    ("WeakMap.prototype", "set", 2),
+    ("WeakMap.prototype", "has", 1),
+    ("WeakMap.prototype", "delete", 1),
+    ("WeakMap.prototype", "getOrInsert", 2),
+    ("WeakMap.prototype", "getOrInsertComputed", 2),
+    ("WeakSet.prototype", "add", 1),
+    ("WeakSet.prototype", "has", 1),
+    ("WeakSet.prototype", "delete", 1),
+    ("WeakRef.prototype", "deref", 0),
+    ("FinalizationRegistry.prototype", "register", 2),
+    ("FinalizationRegistry.prototype", "unregister", 1),
+    ("Generator", "next", 1),
+    ("Generator", "return", 1),
+    ("Generator", "throw", 1),
+    ("Array Iterator", "next", 0),
+    ("RegExp String Iterator", "next", 0),
     ("global", "Number", 1),
     ("global", "Object", 1),
     ("global", "RangeError", 1),
@@ -9829,6 +10078,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Math", "exp", 1),
     ("Math", "floor", 1),
     ("Math", "hypot", 2),
+    ("Math", "sumPrecise", 1),
     ("Math", "expm1", 1),
     ("Math", "log1p", 1),
     ("Math", "sinh", 1),
@@ -14400,20 +14650,56 @@ extern "C" fn global_parse_float(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let Some(text) = to_text(unsafe { argument(argc, argv, 0) }) else {
-        return from_number(f64::NAN);
+    let text = match string_argument(unsafe { argument(argc, argv, 0) }) {
+        Ok(text) => text,
+        Err(thrown) => return thrown,
     };
-    let trimmed = text.trim_start();
-    // The longest prefix that parses. Walking down from the whole string is not the fastest
-    // way and is the one that cannot disagree with `f64`'s own parser about what it accepts.
-    let mut end = trimmed.len();
-    while end > 0 {
-        if let Ok(value) = trimmed[..end].parse::<f64>() {
-            return from_number(value);
-        }
-        end -= 1;
+    from_number(parse_float_prefix(
+        text.trim_start_matches(is_js_whitespace),
+    ))
+}
+
+/// The value of the longest `StrDecimalLiteral` prefix of `text`, `NaN` when there is none —
+/// **only `Infinity` spelled so**, never Rust's `inf`/`nan`, and a scan rather than re-parsing ever
+/// shorter prefixes (which also cut multi-byte characters in half).
+fn parse_float_prefix(text: &str) -> f64 {
+    let bytes = text.as_bytes();
+    let mut end = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    if text[end..].starts_with("Infinity") {
+        return if bytes.first() == Some(&b'-') {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
     }
-    from_number(f64::NAN)
+    let digits = |from: usize| {
+        bytes
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let whole = digits(end);
+    end += whole;
+    let mut fraction = 0;
+    if bytes.get(end) == Some(&b'.') {
+        fraction = digits(end + 1);
+        if whole > 0 || fraction > 0 {
+            end += 1 + fraction;
+        }
+    }
+    if whole == 0 && fraction == 0 {
+        return f64::NAN;
+    }
+    if matches!(bytes.get(end), Some(b'e' | b'E')) {
+        let sign = usize::from(matches!(bytes.get(end + 1), Some(b'+' | b'-')));
+        let exponent = digits(end + 1 + sign);
+        if exponent > 0 {
+            end += 1 + sign + exponent;
+        }
+    }
+    text[..end].parse().unwrap_or(f64::NAN)
 }
 
 /// `parseInt(text, radix)`.
@@ -14424,52 +14710,62 @@ extern "C" fn global_parse_int(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // `ToString(string)` then `ToInt32(radix)`, both able to throw, in that order.
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let Some(text) = to_text(unsafe { argument(argc, argv, 0) }) else {
-        return from_number(f64::NAN);
+    let (input, asked) = unsafe { (argument(argc, argv, 0), argument(argc, argv, 1)) };
+    let text = match with_rooted(&[asked], || string_argument(input)) {
+        Ok(text) => text,
+        Err(thrown) => return thrown,
     };
-    // SAFETY: as above.
-    let asked = to_number(unsafe { argument(argc, argv, 1) });
-    let mut body = text.trim_start();
-
+    let asked = match with_rooted(&[asked], || coerce_number_strict(asked)) {
+        Ok(number) => to_int32(number),
+        Err(thrown) => return thrown,
+    };
+    let mut body = text.trim_start_matches(is_js_whitespace);
     let negative = body.starts_with('-');
     if negative || body.starts_with('+') {
         body = &body[1..];
     }
     // **A leading `0x` means sixteen** unless a radix says otherwise, which is the rule that
     // makes `parseInt("0x10")` sixteen and `parseInt("0x10", 10)` zero.
-    let mut radix = if asked.is_finite() && asked != 0.0 {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "checked finite, and rejected below unless 2..=36"
-        )]
-        let given = asked as u32;
-        given
-    } else {
-        10
-    };
-    if (radix == 16 || !asked.is_finite() || asked == 0.0)
-        && (body.starts_with("0x") || body.starts_with("0X"))
-    {
+    let mut radix = 10;
+    let mut strip_prefix = true;
+    if asked != 0 {
+        if !(2..=36).contains(&asked) {
+            return from_number(f64::NAN);
+        }
+        radix = asked.unsigned_abs();
+        strip_prefix = radix == 16;
+    }
+    if strip_prefix && (body.starts_with("0x") || body.starts_with("0X")) {
         body = &body[2..];
         radix = 16;
     }
-    if !(2..=36).contains(&radix) {
-        return from_number(f64::NAN);
-    }
-
     // The longest prefix of digits valid in this radix, which is what makes `parseInt("12ab")`
-    // twelve rather than `NaN`.
-    let digits: String = body.chars().take_while(|c| c.is_digit(radix)).collect();
+    // twelve rather than `NaN`. Digits are ASCII, so the byte count is a char boundary.
+    let length = body
+        .bytes()
+        .take_while(|byte| char::from(*byte).is_digit(radix))
+        .count();
+    let digits = &body[..length];
     if digits.is_empty() {
         return from_number(f64::NAN);
     }
-    let mut value = 0.0_f64;
-    for character in digits.chars() {
-        let digit = character.to_digit(radix).unwrap_or(0);
-        value = value.mul_add(f64::from(radix), f64::from(digit));
-    }
+    // Rounded once from the exact integer: decimal through the float parser, a short run of other
+    // digits through `u64`, a long one through a big integer.
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "the one rounding of the exact value"
+    )]
+    let value = if radix == 10 {
+        digits.parse().unwrap_or(f64::NAN)
+    } else if length <= 12 {
+        u64::from_str_radix(digits, radix).unwrap_or(0) as f64
+    } else {
+        BigInt::parse_bytes(digits.as_bytes(), radix)
+            .and_then(|value| value.to_f64())
+            .unwrap_or(f64::NAN)
+    };
     from_number(if negative { -value } else { value })
 }
 
@@ -14482,8 +14778,11 @@ extern "C" fn global_is_nan(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let value = to_number(unsafe { argument(argc, argv, 0) });
-    boolean(value.is_nan()).to_bits()
+    let value = unsafe { argument(argc, argv, 0) };
+    match with_rooted(&[value], || coerce_number_strict(value)) {
+        Ok(number) => boolean(number.is_nan()).to_bits(),
+        Err(thrown) => thrown,
+    }
 }
 
 /// `print(value)` — writes `value` to stdout, the host hook test262's async harness
@@ -14512,8 +14811,11 @@ extern "C" fn global_is_finite(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let value = to_number(unsafe { argument(argc, argv, 0) });
-    boolean(value.is_finite()).to_bits()
+    let value = unsafe { argument(argc, argv, 0) };
+    match with_rooted(&[value], || coerce_number_strict(value)) {
+        Ok(number) => boolean(number.is_finite()).to_bits(),
+        Err(thrown) => thrown,
+    }
 }
 
 /// The characters `encodeURIComponent` leaves alone: `uriAlpha`, `DecimalDigit` and `uriMark`.
@@ -19535,6 +19837,7 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Math", "f16round", math_f16round),
     ("Math", "clz32", math_clz32),
     ("Math", "imul", math_imul),
+    ("Math", "sumPrecise", math_sum_precise),
     ("Array", "of", array_of),
     ("Proxy", "revocable", proxy_revocable),
     ("Promise", "all", promise_all),
@@ -22611,9 +22914,63 @@ extern "C" fn object_assign(
 }
 
 /// The first argument as a number, which is what every one-argument `Math` function takes.
-fn math_argument(argc: u64, argv: *const u64) -> f64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    to_number(unsafe { argument(argc, argv, 0) })
+fn math_argument(argc: u64, argv: *const u64) -> Result<f64, u64> {
+    math_operands::<1>(argc, argv).map(|[number]| number)
+}
+
+/// `ToNumber` of the first `N` arguments, in order, each able to throw (an object's
+/// `valueOf`, a symbol). A number needs no rooting, so the common call allocates nothing; the
+/// first argument that needs coercion roots them all, since its `valueOf` may collect.
+fn math_operands<const N: usize>(argc: u64, argv: *const u64) -> Result<[f64; N], u64> {
+    let mut numbers = [0.0; N];
+    let mut live: Option<Vec<u64>> = None;
+    for (position, number) in numbers.iter_mut().enumerate() {
+        // SAFETY: the convention guarantees `argc` readable values at `argv`; past them is
+        // `undefined`.
+        let value = unsafe { argument(argc, argv, position) };
+        *number = match Value::from_bits(value).as_number() {
+            Some(number) => number,
+            None => {
+                // SAFETY: as above.
+                let roots = live.get_or_insert_with(|| unsafe {
+                    live_values(Value::UNDEFINED.to_bits(), argc, argv)
+                });
+                with_rooted(roots, || coerce_number_strict(value))?
+            }
+        };
+    }
+    Ok(numbers)
+}
+
+/// `ToNumber` of every argument, for the variadic `Math.hypot`/`max`/`min`, which coerce them
+/// all before looking at any.
+fn math_all_operands(argc: u64, argv: *const u64) -> Result<Vec<f64>, u64> {
+    let mut numbers = Vec::with_capacity(argc as usize);
+    let mut live: Option<Vec<u64>> = None;
+    for position in 0..argc as usize {
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        let value = unsafe { argument(argc, argv, position) };
+        numbers.push(match Value::from_bits(value).as_number() {
+            Some(number) => number,
+            None => {
+                // SAFETY: as above.
+                let roots = live.get_or_insert_with(|| unsafe {
+                    live_values(Value::UNDEFINED.to_bits(), argc, argv)
+                });
+                with_rooted(roots, || coerce_number_strict(value))?
+            }
+        });
+    }
+    Ok(numbers)
+}
+
+/// `Number::exponentiate` — `powf` but for the two cases IEEE 754 and ECMAScript disagree on: a
+/// `NaN` exponent is always `NaN` (`powf(1, NaN)` is `1`), and so is `±1` to an infinite power.
+fn number_exponentiate(base: f64, exponent: f64) -> f64 {
+    if exponent.is_nan() || (base.abs() == 1.0 && exponent.is_infinite()) {
+        return f64::NAN;
+    }
+    base.powf(exponent)
 }
 
 /// Defines a one-argument `Math` function from a plain `f64` operation.
@@ -22628,7 +22985,10 @@ macro_rules! math_unary {
             argv: *const u64,
         ) -> u64 {
             let operation: fn(f64) -> f64 = $body;
-            from_number(operation(math_argument(argc, argv)))
+            match math_argument(argc, argv) {
+                Ok(number) => from_number(operation(number)),
+                Err(thrown) => thrown,
+            }
         }
     };
 }
@@ -22684,8 +23044,10 @@ extern "C" fn math_clz32(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let value = to_uint32(math_argument(argc, argv));
-    from_number(f64::from(value.leading_zeros()))
+    match math_argument(argc, argv) {
+        Ok(number) => from_number(f64::from(to_uint32(number).leading_zeros())),
+        Err(thrown) => thrown,
+    }
 }
 
 /// `Math.imul(a, b)` — the C-like 32-bit integer multiply, wrapping modulo 2³².
@@ -22696,19 +23058,140 @@ extern "C" fn math_imul(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    match math_operands::<2>(argc, argv) {
+        Ok([a, b]) => from_number(f64::from(to_int32(a).wrapping_mul(to_int32(b)))),
+        Err(thrown) => thrown,
+    }
+}
+
+/// `Math.sumPrecise(items)` — the exactly rounded sum of an iterable of numbers.
+///
+/// Every finite addend is an integer multiple of 2⁻¹⁰⁷⁴, so the sum is kept **exactly** as a big
+/// integer count of that unit and rounded once at the end — no compensated-summation error bound
+/// to reason about, and intermediate overflow (`1e308 + 1e308 - 1e308`) is simply not a thing. A
+/// non-number item closes the iterator and throws; `NaN` and opposing infinities poison the result
+/// but iteration still runs to the end, as the specification orders it.
+extern "C" fn math_sum_precise(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    argc: u64,
+    argv: *const u64,
+) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let a = to_int32(to_number(unsafe { argument(argc, argv, 0) }));
-    // SAFETY: as above.
-    let b = to_int32(to_number(unsafe { argument(argc, argv, 1) }));
-    from_number(f64::from(a.wrapping_mul(b)))
+    let items = unsafe { argument(argc, argv, 0) };
+    if Value::from_bits(items).is_nullish() {
+        return raise("Math.sumPrecise needs an iterable", "TypeError");
+    }
+    settle(with_rooted(&[items], || {
+        let (iterator, next) = open_iterator(items)?;
+        with_rooted(&[iterator, next], || {
+            let mut sum = BigInt::zero();
+            // The state the specification threads through: `-0` until a non-`-0` addend, then
+            // finite, an infinity, or `NaN`.
+            let (mut minus_zero, mut infinity, mut nan) = (true, 0.0_f64, false);
+            while let Some(item) = step_cached_iterator(iterator, next)? {
+                let Some(number) = Value::from_bits(item).as_number() else {
+                    close_silently(iterator);
+                    return Err(raise(
+                        "Math.sumPrecise: an item is not a number",
+                        "TypeError",
+                    ));
+                };
+                if number.is_nan() {
+                    nan = true;
+                } else if number.is_infinite() {
+                    if infinity != 0.0 && infinity != number {
+                        nan = true;
+                    }
+                    infinity = number;
+                } else if !(number == 0.0 && number.is_sign_negative()) {
+                    minus_zero = false;
+                    sum += exact_units(number);
+                }
+            }
+            Ok(from_number(if nan {
+                f64::NAN
+            } else if infinity != 0.0 {
+                infinity
+            } else if minus_zero {
+                -0.0
+            } else {
+                round_units(&sum)
+            }))
+        })
+    }))
+}
+
+/// A finite double as an exact integer count of 2⁻¹⁰⁷⁴, the smallest subnormal.
+fn exact_units(number: f64) -> BigInt {
+    let bits = number.to_bits();
+    let exponent = (bits >> 52) & 0x7FF;
+    let fraction = bits & ((1 << 52) - 1);
+    // A subnormal's significand is the fraction alone, at the same scale as the smallest normal.
+    let (significand, shift) = if exponent == 0 {
+        (fraction, 0)
+    } else {
+        (fraction | (1 << 52), exponent - 1)
+    };
+    let magnitude = BigInt::from(significand) << shift;
+    if number.is_sign_negative() {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+/// `units × 2⁻¹⁰⁷⁴` rounded once to the nearest double, ties to even; `±∞` past the largest.
+fn round_units(units: &BigInt) -> f64 {
+    if units.is_zero() {
+        return 0.0;
+    }
+    let negative = units.is_negative();
+    let magnitude = units.magnitude();
+    let length = magnitude.bits();
+    // 53 significant bits, or fewer when the value is subnormal and the unit is the last bit.
+    let shift = length.saturating_sub(53);
+    let mut significand = (magnitude >> shift).to_u64().unwrap_or(0);
+    let mut exponent = shift;
+    if shift > 0 {
+        let remainder = magnitude - (num_bigint::BigUint::from(significand) << shift);
+        let half = num_bigint::BigUint::from(1u8) << (shift - 1);
+        if remainder > half || (remainder == half && significand & 1 == 1) {
+            significand += 1;
+            if significand == 1 << 53 {
+                significand >>= 1;
+                exponent += 1;
+            }
+        }
+    }
+    // `significand × 2^(exponent − 1074)`, scaled in steps no single one of which leaves the
+    // normal range, so the only rounding is the one above.
+    #[expect(clippy::cast_precision_loss, reason = "at most 53 bits, so exact")]
+    let mut value = significand as f64;
+    #[expect(
+        clippy::cast_possible_wrap,
+        clippy::cast_possible_truncation,
+        reason = "a bit count of a sum of doubles"
+    )]
+    let mut scale = exponent as i64 - 1074;
+    while scale != 0 {
+        let step = scale.clamp(-1022, 1023);
+        #[expect(clippy::cast_sign_loss, reason = "biased into 1..=2046")]
+        let power = f64::from_bits(((step + 1023) as u64) << 52);
+        value *= power;
+        scale -= step;
+    }
+    if negative { -value } else { value }
 }
 
 /// `Math.round`.
 ///
 /// **Not `f64::round`.** JavaScript rounds a half *upward* — toward positive infinity — and
 /// Rust rounds it *away from zero*. They agree on `0.5` and disagree on `-0.5`, which is `-0`
-/// in JavaScript and `-1` in Rust. `floor(x + 0.5)` is the rule, with the non-finite cases
-/// passed through because adding to an infinity or a `NaN` would not survive it.
+/// in JavaScript and `-1` in Rust. Not `floor(x + 0.5)` either: the addition itself rounds, so
+/// `0.49999999999999994` came out `1` and an odd integer past 2⁵² its successor. The floor is
+/// compared with the fraction instead, and a value in `[-0.5, -0]` keeps the zero's sign.
 extern "C" fn math_round(
     _closure: u64,
     _this_value: u64,
@@ -22716,11 +23199,22 @@ extern "C" fn math_round(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let value = math_argument(argc, argv);
-    if !value.is_finite() {
+    let value = match math_argument(argc, argv) {
+        Ok(value) => value,
+        Err(thrown) => return thrown,
+    };
+    if !value.is_finite() || value == 0.0 {
         return from_number(value);
     }
-    from_number((value + 0.5).floor())
+    if (-0.5..0.0).contains(&value) {
+        return from_number(-0.0);
+    }
+    let floor = value.floor();
+    from_number(if value - floor >= 0.5 {
+        floor + 1.0
+    } else {
+        floor
+    })
 }
 
 /// `Math.sign`.
@@ -22735,7 +23229,10 @@ extern "C" fn math_sign(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let value = math_argument(argc, argv);
+    let value = match math_argument(argc, argv) {
+        Ok(value) => value,
+        Err(thrown) => return thrown,
+    };
     if value.is_nan() || value == 0.0 {
         return from_number(value);
     }
@@ -22750,11 +23247,10 @@ extern "C" fn math_atan2(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let y = to_number(unsafe { argument(argc, argv, 0) });
-    // SAFETY: as above.
-    let x = to_number(unsafe { argument(argc, argv, 1) });
-    from_number(y.atan2(x))
+    match math_operands::<2>(argc, argv) {
+        Ok([y, x]) => from_number(y.atan2(x)),
+        Err(thrown) => thrown,
+    }
 }
 
 /// `Math.pow`.
@@ -22765,14 +23261,14 @@ extern "C" fn math_pow(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let base = to_number(unsafe { argument(argc, argv, 0) });
-    // SAFETY: as above.
-    let exponent = to_number(unsafe { argument(argc, argv, 1) });
-    from_number(base.powf(exponent))
+    match math_operands::<2>(argc, argv) {
+        Ok([base, exponent]) => from_number(number_exponentiate(base, exponent)),
+        Err(thrown) => thrown,
+    }
 }
 
-/// `Math.hypot`.
+/// `Math.hypot` — every argument coerced first; then an infinity wins over a `NaN`, and the sum
+/// of squares is scaled by the largest magnitude so it neither overflows nor underflows.
 extern "C" fn math_hypot(
     _closure: u64,
     _this_value: u64,
@@ -22780,13 +23276,31 @@ extern "C" fn math_hypot(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let mut total = 0.0;
-    for position in 0..argc as usize {
-        // SAFETY: the convention guarantees `argc` readable values at `argv`.
-        let value = to_number(unsafe { argument(argc, argv, position) });
-        total += value * value;
+    let numbers = match math_all_operands(argc, argv) {
+        Ok(numbers) => numbers,
+        Err(thrown) => return thrown,
+    };
+    if numbers.iter().any(|number| number.is_infinite()) {
+        return from_number(f64::INFINITY);
     }
-    from_number(total.sqrt())
+    if numbers.iter().any(|number| number.is_nan()) {
+        return from_number(f64::NAN);
+    }
+    let plain: f64 = numbers.iter().map(|number| number * number).sum();
+    if plain.is_finite() && plain >= f64::MIN_POSITIVE {
+        return from_number(plain.sqrt());
+    }
+    let largest = numbers
+        .iter()
+        .fold(0.0_f64, |most, number| most.max(number.abs()));
+    if largest == 0.0 {
+        return from_number(0.0);
+    }
+    let total: f64 = numbers
+        .iter()
+        .map(|number| (number / largest) * (number / largest))
+        .sum();
+    from_number(total.sqrt() * largest)
 }
 
 /// `min` and `max`, which differ only in which way they lean.
@@ -22800,9 +23314,11 @@ fn extremum(argc: u64, argv: *const u64, want_max: bool) -> u64 {
     } else {
         f64::INFINITY
     };
-    for position in 0..argc as usize {
-        // SAFETY: the convention guarantees `argc` readable values at `argv`.
-        let value = to_number(unsafe { argument(argc, argv, position) });
+    let numbers = match math_all_operands(argc, argv) {
+        Ok(numbers) => numbers,
+        Err(thrown) => return thrown,
+    };
+    for value in numbers {
         if value.is_nan() {
             return from_number(f64::NAN);
         }
@@ -24560,6 +25076,11 @@ impl Runtime {
                 (&BIGINT_PROTOTYPE, "BigInt"),
                 (&MAP_ITERATOR_PROTOTYPE, "Map Iterator"),
                 (&SET_ITERATOR_PROTOTYPE, "Set Iterator"),
+                (&REGEXP_STRING_ITERATOR_PROTOTYPE, "RegExp String Iterator"),
+                (&WEAKMAP_PROTOTYPE, "WeakMap"),
+                (&WEAKSET_PROTOTYPE, "WeakSet"),
+                (&WEAKREF_PROTOTYPE, "WeakRef"),
+                (&FINALIZATION_REGISTRY_PROTOTYPE, "FinalizationRegistry"),
             ] {
                 let Some(prototype) = cell.with(std::cell::Cell::get) else {
                     continue;
@@ -26553,6 +27074,8 @@ impl Runtime {
                         ("set", WEAKMAP_SET),
                         ("has", WEAKMAP_HAS),
                         ("delete", WEAKMAP_DELETE),
+                        ("getOrInsert", WEAKMAP_GET_OR_INSERT),
+                        ("getOrInsertComputed", WEAKMAP_GET_OR_INSERT_COMPUTED),
                     ][..],
                 ),
                 (
