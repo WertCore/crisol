@@ -285,6 +285,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             function,
             captures,
             constructor,
+            ..
         } => {
             let captures: Vec<String> = captures.iter().map(ToString::to_string).collect();
             let kind = if *constructor { "" } else { " non-constructor" };

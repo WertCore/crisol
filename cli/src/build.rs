@@ -536,9 +536,17 @@ fn compile_and_link(
     let intl = dynamic_code || needs_intl(lowered);
     let temporal = dynamic_code || needs_temporal(lowered);
     let extensions = needed_extensions(lowered, dynamic_code);
+    // **The source table only when the program wrote a function** (D-431): every function the
+    // program creates can reach `Function.prototype.toString` (any string conversion of it does),
+    // so no narrower rule is sound — but a program with none, a hello world, links no table.
+    let sources = lowered
+        .functions
+        .iter()
+        .any(|function| function.source.is_some());
     let entry = Entry {
         print_result,
         dynamic_code,
+        sources,
         realms,
         intl,
         temporal,
@@ -554,6 +562,8 @@ struct Entry {
     print_result: bool,
     /// Install the run-time compiler (D-382).
     dynamic_code: bool,
+    /// Register the function source table (D-431): the program wrote at least one function.
+    sources: bool,
     /// Install the realm machinery (D-400).
     realms: bool,
     /// Install `Intl` (D-426).
@@ -585,6 +595,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
     let Entry {
         print_result,
         dynamic_code,
+        sources,
         realms,
         intl,
         temporal,
@@ -629,8 +640,6 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
             "extern unsigned long long crisol_stack_maps[];\n\
              extern unsigned long long crisol_functions[];\n\
              extern void crisol_register_functions(const void *table, unsigned long long count);\n\
-             extern unsigned long long crisol_function_sources[];\n\
-             extern void crisol_register_function_sources(const void *table);\n\
              extern void crisol_register_stack_maps(const void *rows, unsigned long long count);\n\
              extern unsigned long long crisol_program(unsigned long long closure,\n\
                  unsigned long long this_value, unsigned long long new_target,\n\
@@ -640,6 +649,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
              extern unsigned long long crisol_global_object(void);\n\
              extern unsigned long long crisol_run_microtasks(unsigned long long keep);\n\
              {dynamic_decl}\
+             {sources_decl}\
              {settle_decl}\
              {realms_decl}\
              {intl_decl}\
@@ -652,7 +662,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
                  {shadow_call}\
                  crisol_register_stack_maps(&crisol_stack_maps[1], crisol_stack_maps[0]);\n\
                  crisol_register_functions(&crisol_functions[1], crisol_functions[0]);\n\
-                 crisol_register_function_sources(crisol_function_sources);\n\
+                 {sources_call}\
                  {dynamic_call}\
                  {realms_call}\
                  unsigned long long result =\n\
@@ -672,6 +682,17 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
             // without this call nothing reaches it and dead stripping removes it from the binary.
             dynamic_decl = if dynamic_code {
                 "extern void crisol_enable_dynamic_code(void);\n"
+            } else {
+                ""
+            },
+            sources_decl = if sources {
+                "extern unsigned long long crisol_function_sources[];\n\
+                 extern void crisol_register_function_sources(const void *table);\n"
+            } else {
+                ""
+            },
+            sources_call = if sources {
+                "crisol_register_function_sources(crisol_function_sources);\n                 "
             } else {
                 ""
             },

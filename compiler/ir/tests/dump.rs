@@ -166,6 +166,7 @@ fn every_operation_prints() {
             function: crisol_ir::FunctionId(7),
             captures: vec![value],
             constructor: true,
+            sloppy: false,
         },
         Op::Await { value },
         Op::Compare {

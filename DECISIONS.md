@@ -11496,11 +11496,24 @@ folded and lowered inline like a single literal — escape analysis folds it the
 run-time compiler, which treats every eval as indirect. A simple catch parameter no longer stops Annex B hoisting of
 a function declared in the catch block (B.3.5); a destructuring one still does.
 
-*Not done: the `caller` extension.* A sloppy function has no own `caller`/`arguments`, so it inherits the poisoned
-accessors and `sloppyFn.caller` throws. That is conformant (the own properties are an optional legacy extension), but
-the twenty test262 cases tagged `features: [caller]` that read a sloppy function's `caller` from strict code
-(`built-ins/Function/15.3.5.4_2-{12,14,75…93}gs`) used to pass on `undefined` and now fail. Supporting the extension
-needs the closure's strictness at run time, which is not recorded; it was not worth a per-closure cost.
+*The legacy `caller`/`arguments` extension.* With the poisoned accessors on `Function.prototype`, a sloppy function
+inherited them and `sloppyFn.caller` threw — conformant, but the test262 cases tagged `features: [caller]` read a
+sloppy function's `caller` and expect the extension engines provide. Strictness is known when the closure is made:
+`Op::Closure` carries `sloppy` (a non-strict ordinary, constructible `function`), which rides in
+`crisol_create_closure`'s capture count as bit 33 beside D-428's non-constructor bit 32, and the runtime records it as
+kind 2 in the closure's kind slot — no extra call, no extra slot. `%ThrowTypeError%`, reached as those accessors with a
+receiver of that kind, answers `null` for a read (no caller is ever reported) and ignores a write; for every other
+receiver — strict functions, arrows, methods, classes, generators, `Function.prototype` itself, arguments objects — it
+throws. That gives the extension's observable behaviour without the two own properties per sloppy closure engines
+allocate; `Object.getOwnPropertyDescriptor(sloppyFn, "caller")` is `undefined`, which the specification permits.
+
+*The source table is linked on use.* The backend writes `crisol_function_sources`, and the entry point declares and
+registers it, only when the program wrote at least one function (a range is recorded for it). No narrower rule is
+sound: any string conversion of a function value — `"" + f`, a template, `String(f)`, `[f].join()`, a property key —
+reaches `Function.prototype.toString` without the program naming it, and the frontend cannot follow function values
+that far. A program with no functions of its own, such as a hello world, emits no table and an entry point identical
+to before, so its object file is unchanged; `toString` itself is a few hundred bytes in the always-linked natives table,
+like every other built-in method.
 
 Remaining in this area: a sloppy direct eval's `var` that would hoist over a `let` (or a script's `let`) is not yet a
 `SyntaxError` — the lowering does not record which slots are lexical; an arrow body's `var` that shadows an

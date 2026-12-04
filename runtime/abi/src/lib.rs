@@ -3935,15 +3935,45 @@ extern "C" fn error_stack_get(
 /// `%ThrowTypeError%` (§10.2.4.1) — the getter and setter of a strict `arguments.callee`.
 extern "C" fn throw_type_error_call(
     _closure: u64,
-    _this_value: u64,
+    this_value: u64,
     _new_target: u64,
-    _argc: u64,
+    argc: u64,
     _argv: *const u64,
 ) -> u64 {
+    // **The legacy `caller`/`arguments` extension** (D-431): a sloppy-mode ordinary function
+    // reached through `Function.prototype`'s accessors reads `null` — no caller is reported — and
+    // ignores a write, as engines' own properties of that name do. Every other receiver (strict
+    // functions, arrows, methods, classes, generators, `Function.prototype` itself) throws.
+    if is_sloppy_function(this_value) {
+        return if argc == 0 {
+            Value::NULL.to_bits()
+        } else {
+            Value::UNDEFINED.to_bits()
+        };
+    }
     raise(
         "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
         "TypeError",
     )
+}
+
+/// Whether `value` is a closure the frontend marked as a sloppy-mode ordinary function (D-431).
+fn is_sloppy_function(value: u64) -> bool {
+    let Some(handle) = handle_of(value) else {
+        return false;
+    };
+    with_runtime(|runtime| {
+        runtime
+            .heap
+            .internal(handle, 0)
+            .and_then(|v| v.as_number())
+            .is_some_and(|i| i >= 0.0)
+            && runtime
+                .heap
+                .internal(handle, CLOSURE_KIND_AT)
+                .and_then(|kind| kind.as_number())
+                == Some(2.0)
+    })
 }
 
 /// `set Error.prototype.stack(value)`: `SetterThatIgnoresPrototypeProperties` — a non-object
@@ -28549,6 +28579,9 @@ const CLOSURE_KIND_AT: u32 = 1;
 /// The bit in [`crisol_create_closure`]'s capture count that asks for a non-constructor; the
 /// code generator's `NON_CONSTRUCTOR_FLAG`.
 const CLOSURE_NON_CONSTRUCTOR: u64 = 1 << 32;
+/// The bit of [`crisol_create_closure`]'s capture count that marks a sloppy-mode ordinary function
+/// (D-431) — the code generator's `SLOPPY_FLAG`. Recorded as kind 2 in [`CLOSURE_KIND_AT`].
+const CLOSURE_SLOPPY: u64 = 1 << 33;
 
 /// Every compiled function's entry point, indexed by `FunctionId`.
 ///
@@ -28728,6 +28761,7 @@ extern "C" fn function_to_string(
 #[must_use]
 pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
     let constructor = captures & CLOSURE_NON_CONSTRUCTOR == 0;
+    let sloppy = captures & CLOSURE_SLOPPY != 0;
     let captures = usize::try_from(captures & (CLOSURE_NON_CONSTRUCTOR - 1)).unwrap_or(0);
     with_runtime(|runtime| {
         let shape = runtime.shapes.borrow().root();
@@ -28745,6 +28779,10 @@ pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
             runtime
                 .heap
                 .set_internal(closure.handle(), CLOSURE_KIND_AT, Value::number(1.0));
+        } else if sloppy {
+            runtime
+                .heap
+                .set_internal(closure.handle(), CLOSURE_KIND_AT, Value::number(2.0));
         }
         // Inherits from `Function.prototype`, which is what makes `f.call` and `f.apply` reach
         // anything at all.

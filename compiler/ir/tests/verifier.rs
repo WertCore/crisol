@@ -426,6 +426,7 @@ fn caller(count: usize) -> Function {
                 function: FunctionId(1),
                 captures,
                 constructor: true,
+                sloppy: false,
             },
             safepoint: Some(Safepoint::default()),
         });

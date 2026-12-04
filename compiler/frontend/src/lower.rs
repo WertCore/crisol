@@ -5929,6 +5929,7 @@ impl Lowering {
                 captures: Vec::new(),
                 // `Function(...)` makes an ordinary, constructible function.
                 constructor: true,
+                sloppy: false,
             },
         );
         let elements: Vec<ValueId> = texts
@@ -11406,12 +11407,15 @@ impl Lowering {
         // An arrow, a method, an accessor, a generator or an async function has no
         // `[[Construct]]` (D-428).
         let constructor = !self.non_constructors.contains(&function.0);
+        // A non-strict ordinary function: the legacy `caller`/`arguments` apply (D-431).
+        let sloppy = constructor && self.functions[function.index() as usize].sloppy_this;
         let closure = self.emit(
             Type::Object(None),
             Op::Closure {
                 function,
                 captures,
                 constructor,
+                sloppy,
             },
         );
         // Stamp the closure with its `.length` and `.name` (D-298). Read from the function the frontend

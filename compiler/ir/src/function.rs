@@ -922,6 +922,9 @@ pub enum Op {
         /// Whether the closure has `[[Construct]]` — false for an arrow, a method, an accessor, a
         /// generator or an async function, which `new` and `extends` refuse (D-428).
         constructor: bool,
+        /// Whether it is a **sloppy-mode ordinary function** — a non-strict `function`, the one
+        /// kind the legacy `caller`/`arguments` extension applies to (D-431).
+        sloppy: bool,
     },
     /// `new callee(args)`.
     ///

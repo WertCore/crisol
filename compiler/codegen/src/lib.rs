@@ -312,6 +312,10 @@ pub const FUNCTION_TABLE_SYMBOL: &str = "crisol_functions";
 /// the runtime's `CLOSURE_NON_CONSTRUCTOR` is the same bit.
 const NON_CONSTRUCTOR_FLAG: i64 = 1 << 32;
 
+/// The bit of `crisol_create_closure`'s capture count that marks a sloppy-mode ordinary function
+/// (D-431); the runtime's `CLOSURE_SLOPPY` is the same bit.
+const SLOPPY_FLAG: i64 = 1 << 33;
+
 /// The runtime entry points objects and closures need, as declared in a module.
 #[derive(Clone, Debug)]
 struct ObjectHelpers<T> {
@@ -1720,7 +1724,11 @@ impl Backend for Cranelift {
     fn finish(mut self) -> Result<Vec<u8>, CodegenError> {
         self.emit_stack_map_table()?;
         self.emit_function_table()?;
-        self.emit_source_table()?;
+        // Only a program that wrote a function has source text to keep (D-431); the entry point
+        // registers the table under the same condition.
+        if !self.sources.is_empty() {
+            self.emit_source_table()?;
+        }
         self.module
             .finish()
             .emit()
@@ -2354,6 +2362,7 @@ impl Lowering<'_> {
                 function,
                 captures,
                 constructor,
+                sloppy,
             } => {
                 // The captures are written one at a time rather than passed to the allocation.
                 // A variadic C call would need the backend and the runtime to agree on how the
@@ -2367,6 +2376,7 @@ impl Lowering<'_> {
                 } else {
                     count | NON_CONSTRUCTOR_FLAG
                 };
+                let count = if *sloppy { count | SLOPPY_FLAG } else { count };
                 let index = self.builder.ins().iconst(
                     types::I64,
                     i64::from(function.index()) + i64::from(self.function_base),
