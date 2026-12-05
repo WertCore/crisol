@@ -156,6 +156,7 @@ fn parse_script<'a>(
             errors: parsed.diagnostics.iter().map(ToString::to_string).collect(),
         });
     }
+    refuse_module_declarations(&parsed.program)?;
     let regex_errors = regex_diagnostics(&parsed.program);
     if !regex_errors.is_empty() {
         return Err(ParseFailed {
@@ -163,6 +164,21 @@ fn parse_script<'a>(
         });
     }
     Ok(parsed)
+}
+
+/// An `import` or `export` declaration is a `SyntaxError` in a Script — eval code and a dynamic
+/// function's text are Scripts (D-431) — whatever the parser let through.
+fn refuse_module_declarations(program: &Program<'_>) -> Result<(), ParseFailed> {
+    if program
+        .body
+        .iter()
+        .any(|statement| statement.is_module_declaration())
+    {
+        return Err(ParseFailed {
+            errors: vec!["import and export declarations may only appear in a module".to_owned()],
+        });
+    }
+    Ok(())
 }
 
 /// [`parse_script`] for a direct `eval` whose caller has a `new.target` (D-423): the parser refuses
@@ -201,6 +217,7 @@ fn parse_eval_with_new_target<'a>(
             errors: parsed.diagnostics.iter().map(ToString::to_string).collect(),
         });
     }
+    refuse_module_declarations(&parsed.program)?;
     let mut check = TopLevelReturn(false);
     check.visit_program(&parsed.program);
     if check.0 {
@@ -1260,6 +1277,13 @@ struct Lowering {
     /// The slots (function, slot) whose cell a sloppy eval's global binding supplied (D-431); a
     /// function declaration of the name keeps that cell rather than making its own.
     eval_global_cells: std::collections::HashSet<(usize, u32)>,
+    /// The lexical environments open around the code being lowered (D-431): the function each
+    /// belongs to, the names it declares, and whether a sloppy eval's `var` of one of them is a
+    /// `SyntaxError` there — every environment but a catch clause's parameters (B.3.4).
+    lexical_stack: Vec<(usize, Vec<String>, bool)>,
+    /// The `let`/`const`/`class` names declared at the top of each function body or script, by
+    /// function index (D-431).
+    top_lexical: HashMap<usize, Vec<String>>,
     /// The slot holding the script's **completion value**, when the program's result is that value
     /// rather than what a top-level `return` hands back — run-time code (`eval`, `new Function`,
     /// D-381). Every expression statement lowered directly in the program function writes here.
@@ -1461,6 +1485,8 @@ impl Lowering {
             pending_source: None,
             method_sources: HashMap::new(),
             eval_global_cells: std::collections::HashSet::new(),
+            lexical_stack: Vec::new(),
+            top_lexical: HashMap::new(),
             completion: None,
             completion_depth: 1,
             publish_vars: false,
@@ -4672,6 +4698,7 @@ impl Lowering {
 
         self.switch_to(handler);
         let caught_names = self.enter_lexical(catch_parameter_names(catch));
+        self.catch_parameters_allow_var();
         self.bind_caught(catch);
         self.reset_completion();
         let saved = self.enter_lexical(block_lexical_names(&catch.body.body));
@@ -4752,6 +4779,7 @@ impl Lowering {
         if let (Some(catch_entry), Some(catch)) = (catch_entry, statement.handler.as_ref()) {
             self.switch_to(catch_entry);
             let caught_names = self.enter_lexical(catch_parameter_names(catch));
+            self.catch_parameters_allow_var();
             self.bind_caught(catch);
             self.reset_completion();
             self.scope_mut().handlers.push(throw_land);
@@ -5483,6 +5511,24 @@ impl Lowering {
                 }
             }
         }
+        // At a function body's or a script's top level (no block of this function open), these are
+        // the names a sloppy eval's `var` may not hoist over (D-431).
+        let function = self.scope().function;
+        if !self
+            .lexical_stack
+            .iter()
+            .any(|(owner, _, _)| *owner == function)
+        {
+            let mut top = lexical.clone();
+            for statement in statements {
+                if let Statement::ClassDeclaration(class) = statement
+                    && let Some(id) = &class.id
+                {
+                    top.push(id.name.to_string());
+                }
+            }
+            self.top_lexical.entry(function).or_default().extend(top);
+        }
         for name in lexical {
             if !self.scope().slots.contains_key(&name) {
                 let slot = self.declare(&name);
@@ -5989,18 +6035,30 @@ impl Lowering {
         // **A sloppy eval in a parameter list may not declare `var arguments`** when the function
         // has an `arguments` binding there — any ordinary function, or an arrow with a parameter of
         // that name (§19.2.1.3 EvalDeclarationInstantiation): a `SyntaxError` when the call runs.
-        if !strict_caller
-            && let Some((function, ordinary, named)) = self.in_parameters
-            && function == self.scope().function
-            && (ordinary || named)
-            && eval_declares_var(&source, "arguments")
-        {
-            source = syntax_error_source(&ParseFailed {
-                errors: vec![
-                    "eval in a parameter list cannot declare a variable named 'arguments'"
-                        .to_owned(),
-                ],
-            });
+        // Nor may it hoist a `var` over a `let`, `const`, class or block function between it and
+        // the function (step 3.d).
+        if !strict_caller {
+            let var_names = eval_var_names(&source);
+            let in_parameters = self
+                .in_parameters
+                .is_some_and(|(function, ordinary, named)| {
+                    function == self.scope().function && (ordinary || named)
+                });
+            if in_parameters && var_names.iter().any(|name| name == "arguments") {
+                source = syntax_error_source(&ParseFailed {
+                    errors: vec![
+                        "eval in a parameter list cannot declare a variable named 'arguments'"
+                            .to_owned(),
+                    ],
+                });
+            } else if let Some(name) = var_names
+                .iter()
+                .find(|name| self.var_hoists_over_lexical(name))
+            {
+                source = syntax_error_source(&ParseFailed {
+                    errors: vec![format!("Identifier '{name}' has already been declared")],
+                });
+            }
         }
 
         let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
@@ -6674,6 +6732,8 @@ impl Lowering {
     /// name meant before, for [`Lowering::leave_lexical`]; a name new to the block is recorded too,
     /// so it stops resolving once the block ends.
     fn enter_lexical(&mut self, names: Vec<String>) -> Vec<(String, Option<u32>)> {
+        let function = self.scope().function;
+        self.lexical_stack.push((function, names.clone(), true));
         let mut saved: Vec<(String, Option<u32>)> = Vec::new();
         for name in names {
             if saved.iter().any(|(known, _)| *known == name) {
@@ -6702,9 +6762,31 @@ impl Lowering {
         saved
     }
 
+    /// Marks the environment just entered as a catch clause's parameters, which a sloppy eval's
+    /// `var` may name (B.3.4, D-431).
+    fn catch_parameters_allow_var(&mut self) {
+        if let Some(top) = self.lexical_stack.last_mut() {
+            top.2 = false;
+        }
+    }
+
+    /// Whether a sloppy direct eval here declaring `var name` would hoist it over a lexical
+    /// declaration between the eval and its variable environment (the current function) — the
+    /// `SyntaxError` of EvalDeclarationInstantiation step 3.d (D-431).
+    fn var_hoists_over_lexical(&self, name: &str) -> bool {
+        let function = self.scope().function;
+        self.lexical_stack.iter().any(|(owner, names, blocks)| {
+            *owner == function && *blocks && names.iter().any(|known| known == name)
+        }) || self
+            .top_lexical
+            .get(&function)
+            .is_some_and(|names| names.iter().any(|known| known == name))
+    }
+
     /// Leaves a lexical environment entered with [`Lowering::enter_lexical`]: each name means again
     /// what it meant before the block, or nothing at all.
     fn leave_lexical(&mut self, saved: Vec<(String, Option<u32>)>) {
+        self.lexical_stack.pop();
         for (name, previous) in saved.into_iter().rev() {
             match previous {
                 Some(slot) => {
@@ -13987,22 +14069,25 @@ fn block_lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
     names
 }
 
-/// Whether sloppy eval code `source` declares `name` in its variable environment — a `var` or a
-/// top-level function (D-431). Strict code, or text that does not parse, declares nothing there.
-fn eval_declares_var(source: &str, name: &str) -> bool {
+/// The names sloppy eval code `source` declares in its variable environment — its `var`s and
+/// top-level functions (D-431). Strict code, or text that does not parse, declares none there.
+fn eval_var_names(source: &str) -> Vec<String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
     let program = &parsed.program;
     if !parsed.diagnostics.is_empty() || has_use_strict(&program.directives) {
-        return false;
+        return Vec::new();
     }
     let mut vars = Vec::new();
     collect_var_names(&program.body, &mut vars);
-    vars.iter().any(|var| var == name)
-        || program.body.iter().any(|statement| {
-            matches!(statement, Statement::FunctionDeclaration(declaration)
-                if declaration.id.as_ref().is_some_and(|id| id.name == name))
-        })
+    for statement in &program.body {
+        if let Statement::FunctionDeclaration(declaration) = statement
+            && let Some(id) = &declaration.id
+        {
+            vars.push(id.name.to_string());
+        }
+    }
+    vars
 }
 
 /// Whether a directive prologue contains `"use strict"`.

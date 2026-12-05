@@ -3937,19 +3937,15 @@ extern "C" fn throw_type_error_call(
     _closure: u64,
     this_value: u64,
     _new_target: u64,
-    argc: u64,
+    _argc: u64,
     _argv: *const u64,
 ) -> u64 {
     // **The legacy `caller`/`arguments` extension** (D-431): a sloppy-mode ordinary function
-    // reached through `Function.prototype`'s accessors reads `null` — no caller is reported — and
+    // reached through `Function.prototype`'s accessors reads `undefined` — no caller is reported — and
     // ignores a write, as engines' own properties of that name do. Every other receiver (strict
     // functions, arrows, methods, classes, generators, `Function.prototype` itself) throws.
     if is_sloppy_function(this_value) {
-        return if argc == 0 {
-            Value::NULL.to_bits()
-        } else {
-            Value::UNDEFINED.to_bits()
-        };
+        return Value::UNDEFINED.to_bits();
     }
     raise(
         "'caller', 'callee', and 'arguments' properties may not be accessed on strict mode functions or the arguments objects for calls to them",
@@ -19756,7 +19752,7 @@ extern "C" fn function_apply(
             // Any other object is array-like — `f.apply(this, arguments)` is the common case
             // (`CreateListFromArrayLike`).
             None => {
-                if handle_of(given).is_none() {
+                if Value::from_bits(given).kind() != crisol_value::Kind::Object {
                     return raise("an argument list must be an object", "TypeError");
                 }
                 let length = match indexed_length(given) {
@@ -24530,6 +24526,16 @@ impl Runtime {
             shapes: RefCell::new(Shapes::new()),
         };
         runtime.build_intrinsics();
+        // The program's own `$262` carries `global` and `evalScript` too, as a created realm's
+        // does (D-431): test262's `$262.evalScript(src)` runs `src` as global code here.
+        if let Some(globals) = GLOBALS.with(std::cell::Cell::get)
+            && let Some(host) = runtime.global_object(globals, "$262")
+        {
+            runtime.define_linking(host, "global", globals.to_value());
+            if let Some(eval) = runtime.global_object(globals, "eval") {
+                runtime.define_linking(host, "evalScript", eval.to_value());
+            }
+        }
         runtime
     }
 
@@ -33302,6 +33308,10 @@ fn binding_cell_of_key(global: u64, key: &PropertyKey) -> Option<u64> {
 #[unsafe(no_mangle)]
 #[must_use]
 pub unsafe extern "C" fn crisol_bind_global_var(name: *const u8, length: u64, cell: u64) -> u64 {
+    if length & EVAL_BINDING != 0 {
+        // SAFETY: the caller's promise, passed on.
+        return unsafe { bind_eval(name, length & !EVAL_BINDING, cell, false) };
+    }
     // SAFETY: the caller's promise, passed on.
     unsafe { bind_global(name, length, cell, false, false) }
 }
@@ -33318,9 +33328,17 @@ pub unsafe extern "C" fn crisol_bind_global_function(
     length: u64,
     cell: u64,
 ) -> u64 {
+    if length & EVAL_BINDING != 0 {
+        // SAFETY: the caller's promise, passed on.
+        return unsafe { bind_eval(name, length & !EVAL_BINDING, cell, true) };
+    }
     // SAFETY: the caller's promise, passed on.
     unsafe { bind_global(name, length, cell, true, false) }
 }
+
+/// The bit of `crisol_bind_global_var`/`crisol_bind_global_function`'s name length that marks a
+/// sloppy eval's binding (D-431) — the code generator's `EVAL_BINDING_FLAG`.
+const EVAL_BINDING: u64 = 1 << 62;
 
 /// A sloppy `eval`'s global `var` or function binding (D-431): `CanDeclareGlobalVar` /
 /// `CanDeclareGlobalFunction` when `cell` is not an object — a `TypeError` when the global object
@@ -33377,30 +33395,6 @@ unsafe fn bind_eval(name: *const u8, length: u64, cell: u64, function: bool) -> 
             "TypeError",
         )
     }
-}
-
-/// A sloppy `eval`'s global `var` (D-431).
-///
-/// # Safety
-///
-/// `name` must point at `length` readable bytes of UTF-8.
-#[unsafe(no_mangle)]
-#[must_use]
-pub unsafe extern "C" fn crisol_bind_eval_var(name: *const u8, length: u64, cell: u64) -> u64 {
-    // SAFETY: the caller's promise, passed on.
-    unsafe { bind_eval(name, length, cell, false) }
-}
-
-/// A sloppy `eval`'s global function declaration (D-431).
-///
-/// # Safety
-///
-/// `name` must point at `length` readable bytes of UTF-8.
-#[unsafe(no_mangle)]
-#[must_use]
-pub unsafe extern "C" fn crisol_bind_eval_function(name: *const u8, length: u64, cell: u64) -> u64 {
-    // SAFETY: the caller's promise, passed on.
-    unsafe { bind_eval(name, length, cell, true) }
 }
 
 /// `delete object[key]`.

@@ -11481,8 +11481,8 @@ does `EvalDeclarationInstantiation`: every function and `var` name is checked fi
 then each name gets a cell with an accessor over it on the global object — D-406's script bindings, but configurable
 — **before** anything is hoisted. A name the global already binds to a cell (a script's `var`, an earlier eval's)
 hands that cell back and the eval adopts it, so both name one variable. `Op::BindGlobal` gained `eval`, lowered to
-`crisol_bind_eval_var`/`crisol_bind_eval_function` (in the JIT table); a non-object `cell` operand is the check
-pass. A direct eval at a script's top level does the same for the names the script does not already bind.
+the same `crisol_bind_global_var`/`crisol_bind_global_function` with bit 62 of the name length set — no new
+helper, so a program without eval imports exactly what it did; a non-object `cell` operand is the check pass. A direct eval at a script's top level does the same for the names the script does not already bind.
 
 *Eval in parameters.* A sloppy direct eval evaluated in a parameter list whose code declares `arguments` (a `var`
 or a top-level function) is a `SyntaxError` when the call runs, if the function has an `arguments` binding there:
@@ -11502,7 +11502,7 @@ sloppy function's `caller` and expect the extension engines provide. Strictness 
 `Op::Closure` carries `sloppy` (a non-strict ordinary, constructible `function`), which rides in
 `crisol_create_closure`'s capture count as bit 33 beside D-428's non-constructor bit 32, and the runtime records it as
 kind 2 in the closure's kind slot — no extra call, no extra slot. `%ThrowTypeError%`, reached as those accessors with a
-receiver of that kind, answers `null` for a read (no caller is ever reported) and ignores a write; for every other
+receiver of that kind, answers `undefined` for a read (no caller is ever reported — test262's own feature check, `f.caller === undefined`, reads that as "not supported") and ignores a write; for every other
 receiver — strict functions, arrows, methods, classes, generators, `Function.prototype` itself, arguments objects — it
 throws. That gives the extension's observable behaviour without the two own properties per sloppy closure engines
 allocate; `Object.getOwnPropertyDescriptor(sloppyFn, "caller")` is `undefined`, which the specification permits.
@@ -11515,7 +11515,19 @@ that far. A program with no functions of its own, such as a hello world, emits n
 to before, so its object file is unchanged; `toString` itself is a few hundred bytes in the always-linked natives table,
 like every other built-in method.
 
-Remaining in this area: a sloppy direct eval's `var` that would hoist over a `let` (or a script's `let`) is not yet a
-`SyntaxError` — the lowering does not record which slots are lexical; an arrow body's `var` that shadows an
-eval-in-parameters `var` shares its slot; a global binding an eval made is a cell behind an accessor, so deleting the
-property and re-defining it (as `verifyProperty(…, { restore: true })` does) detaches the eval's code from it.
+*Var over lexical.* A sloppy direct eval whose `var` (or top-level function) would hoist over a `let`, `const`, class
+or block function between it and its function is a `SyntaxError` when it runs (step 3.d). The lowering keeps a stack
+of the lexical environments it has open (`enter_lexical`/`leave_lexical` push and pop it; a catch clause's parameters
+are marked as not blocking, B.3.4) and each function body's or script's top-level lexical names, and the inline eval
+checks its var names against the current function's entries at build time.
+
+*Also.* `import`/`export` in eval code or a dynamic function's text is the `SyntaxError` it is in a Script (it used to
+fall to the run-time compiler and surface as an `EvalError`). `f.apply(t, "1,2")` — a non-object argument list,
+strings included — is a `TypeError`; `"" instanceof String` is `false` (a string is a heap value but not an object).
+The program's own `$262` carries `global` and `evalScript` (its `eval`), as a created realm's always did.
+
+Remaining in this area: a script's `let` is still invisible to an *indirect* eval's var check (the runtime keeps no
+global lexical environment); an arrow body's `var` that shadows an eval-in-parameters `var` shares its slot; a global
+binding an eval made is a cell behind an accessor, so deleting the property and re-defining it (as
+`verifyProperty(…, { restore: true })` does) detaches the eval's code from it; a class constructor called without
+`new` does not throw.

@@ -141,8 +141,6 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_global_store,
         crisol_bind_global_var,
         crisol_bind_global_function,
-        crisol_bind_eval_var,
-        crisol_bind_eval_function,
         crisol_function_kind,
         crisol_to_number,
         crisol_to_numeric,

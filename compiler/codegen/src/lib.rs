@@ -245,8 +245,10 @@ const GLOBAL_STORE_SYMBOL: &str = "crisol_global_store";
 // A script's top-level `var` and function bindings, published on the global object (D-406).
 const BIND_GLOBAL_VAR_SYMBOL: &str = "crisol_bind_global_var";
 const BIND_GLOBAL_FUNCTION_SYMBOL: &str = "crisol_bind_global_function";
-const BIND_EVAL_VAR_SYMBOL: &str = "crisol_bind_eval_var";
-const BIND_EVAL_FUNCTION_SYMBOL: &str = "crisol_bind_eval_function";
+/// The bit of a global binding's name length that marks a sloppy eval's binding (D-431): the same
+/// two helpers serve both, so a program with no eval imports nothing more. The runtime's
+/// `EVAL_BINDING` is the same bit.
+const EVAL_BINDING_FLAG: i64 = 1 << 62;
 // Whether an identifier inside a `with` body resolves on the statement's object (D-405).
 const WITH_HAS_SYMBOL: &str = "crisol_with_has";
 // A private element's `PrivateSet` and `PrivateFieldAdd` (D-417).
@@ -449,10 +451,6 @@ struct ObjectHelpers<T> {
     bind_global_var: T,
     /// `crisol_bind_global_function(name, length, cell)` — a script's top-level function (D-406)
     bind_global_function: T,
-    /// `crisol_bind_eval_var(name, length, cell)` — a sloppy eval's global `var` (D-431)
-    bind_eval_var: T,
-    /// `crisol_bind_eval_function(name, length, cell)` — a sloppy eval's global function (D-431)
-    bind_eval_function: T,
     /// `crisol_with_has(object, name, length) -> boolean` — a `with` body's identifier (D-405)
     with_has: T,
 }
@@ -798,8 +796,6 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         global_store: declare(GLOBAL_STORE_SYMBOL, &global_store)?,
         bind_global_var: declare(BIND_GLOBAL_VAR_SYMBOL, &global_store)?,
         bind_global_function: declare(BIND_GLOBAL_FUNCTION_SYMBOL, &global_store)?,
-        bind_eval_var: declare(BIND_EVAL_VAR_SYMBOL, &global_store)?,
-        bind_eval_function: declare(BIND_EVAL_FUNCTION_SYMBOL, &global_store)?,
         // (object, name, length) -> boolean: the property load's shape.
         with_has: declare(WITH_HAS_SYMBOL, &load)?,
         unary,
@@ -1118,8 +1114,6 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         GLOBAL_STORE_SYMBOL,
         BIND_GLOBAL_VAR_SYMBOL,
         BIND_GLOBAL_FUNCTION_SYMBOL,
-        BIND_EVAL_VAR_SYMBOL,
-        BIND_EVAL_FUNCTION_SYMBOL,
         WITH_HAS_SYMBOL,
         PRIVATE_SET_SYMBOL,
         PRIVATE_ADD_SYMBOL,
@@ -1633,12 +1627,6 @@ impl Backend for Cranelift {
             bind_global_function: self
                 .module
                 .declare_func_in_func(self.objects.bind_global_function, &mut context.func),
-            bind_eval_var: self
-                .module
-                .declare_func_in_func(self.objects.bind_eval_var, &mut context.func),
-            bind_eval_function: self
-                .module
-                .declare_func_in_func(self.objects.bind_eval_function, &mut context.func),
             with_has: self
                 .module
                 .declare_func_in_func(self.objects.with_has, &mut context.func),
@@ -2793,11 +2781,15 @@ impl Lowering<'_> {
             } => {
                 let cell = self.value(*cell);
                 let (pointer, length) = self.key_operands(name)?;
-                let helper = match (*function, *eval) {
-                    (true, false) => self.objects.bind_global_function,
-                    (false, false) => self.objects.bind_global_var,
-                    (true, true) => self.objects.bind_eval_function,
-                    (false, true) => self.objects.bind_eval_var,
+                let length = if *eval {
+                    self.builder.ins().bor_imm_s(length, EVAL_BINDING_FLAG)
+                } else {
+                    length
+                };
+                let helper = if *function {
+                    self.objects.bind_global_function
+                } else {
+                    self.objects.bind_global_var
                 };
                 let call = self.builder.ins().call(helper, &[pointer, length, cell]);
                 Some(self.builder.inst_results(call)[0])
@@ -3547,12 +3539,6 @@ impl Jit {
             bind_global_function: self
                 .module
                 .declare_func_in_func(self.objects.bind_global_function, &mut context.func),
-            bind_eval_var: self
-                .module
-                .declare_func_in_func(self.objects.bind_eval_var, &mut context.func),
-            bind_eval_function: self
-                .module
-                .declare_func_in_func(self.objects.bind_eval_function, &mut context.func),
             with_has: self
                 .module
                 .declare_func_in_func(self.objects.with_has, &mut context.func),
