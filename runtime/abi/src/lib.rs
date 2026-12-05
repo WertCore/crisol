@@ -94,6 +94,7 @@ mod base64;
 mod disposable;
 #[cfg(feature = "intl")]
 mod intl;
+mod legacy_regexp;
 mod shadow_realm;
 #[cfg(feature = "temporal")]
 mod temporal;
@@ -2306,6 +2307,13 @@ extern "C" fn array_iterator_next(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
+    // The iterated object is the receiver's own slot: an object merely inheriting from an array
+    // iterator is not one (`non-own-slots`).
+    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object
+        || own_property(this_value, ITERATOR_TARGET).is_none()
+    {
+        return raise("this is not an Array Iterator", "TypeError");
+    }
     let target = {
         let key = ITERATOR_TARGET.to_owned();
         // SAFETY: `key` is a live Rust string.
@@ -9193,7 +9201,17 @@ fn make_regexp_inner(
         && Value::from_bits(this_value).kind() == crisol_value::Kind::Object
         && own_property(this_value, REGEXP_ORIGINAL_SOURCE).is_none())
     .then_some(this_value);
-    initialize_regexp(receiver, source, flags_text)
+    let regexp = initialize_regexp(receiver, source, flags_text, true);
+    // `[[LegacyFeaturesEnabled]]` is `SameValue(newTarget, %RegExp%)`: a subclass instance, or one
+    // `Reflect.construct` made for another `new.target`, does not update the statics (D-433).
+    let legacy = Value::from_bits(new_target).is_undefined()
+        || same_value(Value::from_bits(new_target), Value::from_bits(closure));
+    if !legacy && let Some(handle) = handle_of(regexp) {
+        with_runtime(|runtime| {
+            runtime.define_internal(handle, legacy_regexp::LEGACY_DISABLED, Value::TRUE);
+        });
+    }
+    regexp
 }
 
 /// `new Error(message)` and every error subclass.
@@ -9550,7 +9568,11 @@ extern "C" fn bigint_global(
         match held.kind() {
             crisol_value::Kind::Number => number_to_bigint(held.as_number().unwrap_or(f64::NAN)),
             crisol_value::Kind::Object => {
-                let primitive = to_primitive(value);
+                // `ToPrimitive(value, number)` — a throwing `valueOf`/`toString` propagates.
+                let primitive = match coerce_primitive_hinted(value, "number") {
+                    Ok(primitive) => primitive,
+                    Err(thrown) => return thrown,
+                };
                 if Value::from_bits(primitive).kind() == crisol_value::Kind::Number {
                     return number_to_bigint(
                         Value::from_bits(primitive).as_number().unwrap_or(f64::NAN),
@@ -9727,10 +9749,14 @@ extern "C" fn bigint_to_text(
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let radix_arg = unsafe { argument(argc, argv, 0) };
+    // `ToIntegerOrInfinity(radix)` — a symbol, a BigInt or a throwing `valueOf` is the answer.
     let radix = if Value::from_bits(radix_arg).is_undefined() {
         10.0
     } else {
-        to_number(radix_arg)
+        match to_integer_or_infinity(radix_arg) {
+            Ok(radix) => radix,
+            Err(thrown) => return thrown,
+        }
     };
     if radix == 10.0 {
         return new_string(&value.to_string());
@@ -9933,6 +9959,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("global", "Error", 1),
     ("global", "Function", 1),
     ("global", "Map", 0),
+    ("RegExp.prototype", "compile", 2),
     ("global", "WeakMap", 0),
     ("global", "WeakSet", 0),
     ("global", "WeakRef", 1),
@@ -15400,6 +15427,8 @@ const REGEXP_NATIVES: &[(&str, Native)] = &[
     ("test", regexp_test),
     ("exec", regexp_exec),
     ("toString", regexp_to_string),
+    // Annex B (D-433).
+    ("compile", legacy_regexp::compile),
 ];
 
 /// The accessor getters `RegExp.prototype` exposes (D-345). These are *accessor* properties, not the
@@ -15781,8 +15810,12 @@ extern "C" fn regexp_test(
         Ok(text) => text,
         Err(thrown) => return thrown,
     };
-    match with_pattern(this_value, |pattern| run_pattern(pattern, &text).is_some()) {
-        Some(Ok(found)) => (if found { Value::TRUE } else { Value::FALSE }).to_bits(),
+    match with_pattern(this_value, |pattern| run_pattern(pattern, &text)) {
+        Some(Ok(Some((found, units)))) => {
+            legacy_regexp::record_match(this_value, text, units, found);
+            Value::TRUE.to_bits()
+        }
+        Some(Ok(None)) => Value::FALSE.to_bits(),
         // A throwing write-back of `lastIndex` is the answer.
         Some(Err(thrown)) => thrown,
         // As `exec`: a non-RegExp receiver is a `TypeError`, not a quiet `false`.
@@ -15870,13 +15903,19 @@ extern "C" fn regexp_exec(
     // Rooted across the array's allocation: `this_value` reached here in a register and the
     // text came out of it.
     match with_pattern(this_value, |pattern| run_pattern(pattern, &text)) {
-        Some(Ok(Some((found, units)))) => with_rooted(&[this_value], || {
-            let subject = match (&units, &text) {
-                (Some(units), _) => Subject::Units(units),
-                (None, text) => Subject::Text(text.as_text().unwrap_or_default()),
-            };
-            match_result(subject, &found, has_indices)
-        }),
+        Some(Ok(Some((found, units)))) => {
+            let result = with_rooted(&[this_value], || {
+                let subject = match (&units, &text) {
+                    (Some(units), _) => Subject::Units(units),
+                    (None, text) => Subject::Text(text.as_text().unwrap_or_default()),
+                };
+                match_result(subject, &found, has_indices)
+            });
+            if !Value::from_bits(result).is_exception() {
+                legacy_regexp::record_match(this_value, text, units, found);
+            }
+            result
+        }
         // **`null`, not `undefined`**, which is what `while ((m = re.exec(s)) !== null)` tests.
         Some(Ok(None)) => Value::NULL.to_bits(),
         // A throwing write-back of `lastIndex` is the answer.
@@ -16623,7 +16662,7 @@ fn regexp_create_invoke(text: &str, pattern: u64, flags: &str, name: &str) -> u6
             Err(thrown) => return thrown,
         }
     };
-    let rx = initialize_regexp(None, source, flags.to_owned());
+    let rx = initialize_regexp(None, source, flags.to_owned(), true);
     if Value::from_bits(rx).is_exception() {
         return rx;
     }
@@ -16690,25 +16729,6 @@ fn regexp_exec_value(rx: u64, subject: u64) -> u64 {
     with_rooted(&[rx, subject], || {
         regexp_exec(0, rx, 0, 1, arguments.as_ptr())
     })
-}
-
-/// Reads a pattern's `lastIndex`, which a program may have assigned. A `lastIndex` getter that throws
-/// is propagated as `Err` rather than swallowed to zero (D-328); an absent or non-numeric one is zero,
-/// as before.
-fn last_index_of(rx: u64) -> Result<f64, u64> {
-    let value = property_of(rx, "lastIndex");
-    if Value::from_bits(value).is_exception() {
-        return Err(value);
-    }
-    Ok(Value::from_bits(value).as_number().unwrap_or(0.0))
-}
-
-/// Writes a pattern's `lastIndex` through the ordinary path, so one made non-writable is
-/// honoured rather than bypassed.
-fn set_last_index(rx: u64, to: f64) {
-    if let Some(handle) = handle_of(rx) {
-        with_runtime(|runtime| runtime.define(handle, "lastIndex", Value::number(to)));
-    }
 }
 
 /// `RegExp.prototype[Symbol.match]`.
@@ -17789,6 +17809,13 @@ extern "C" fn regexp_string_iterator_next(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
+    // The state is the receiver's own: an object merely inheriting from an iterator has none of
+    // its internal slots (`next-missing-internal-slots`).
+    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object
+        || own_property(this_value, REGEXP_ITER_MATCHER).is_none()
+    {
+        return raise("this is not a RegExp String Iterator", "TypeError");
+    }
     if property_number(this_value, REGEXP_ITER_DONE).unwrap_or(0.0) != 0.0 {
         return regexp_iter_result_done();
     }
@@ -17823,11 +17850,23 @@ extern "C" fn regexp_string_iterator_next(
                     Err(thrown) => return thrown,
                 };
             if matched.is_empty() {
-                let at = match last_index_of(matcher) {
+                // `ToLength(? Get(R, "lastIndex"))`, then a throwing `Set` — a `lastIndex` whose
+                // coercion throws, or one made non-writable, is the answer.
+                let held = with_rooted(&[result, matcher], || property_of(matcher, "lastIndex"));
+                if Value::from_bits(held).is_exception() {
+                    return held;
+                }
+                let at = match with_rooted(&[result, matcher], || to_length_bits(held)) {
                     Ok(at) => at,
                     Err(thrown) => return thrown,
                 };
-                set_last_index(matcher, at + 1.0);
+                #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
+                let next = Value::number(at as f64 + 1.0).to_bits();
+                if let Some(thrown) = with_rooted(&[result, matcher], || {
+                    set_honoring(matcher, "lastIndex", next)
+                }) {
+                    return thrown;
+                }
             }
         } else {
             // A non-global pattern yields this one match and then stops.
@@ -22242,6 +22281,9 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     FINREG_BRAND,
     FINREG_CALLBACK,
     shadow_realm::SHADOW_REALM_SLOT,
+    legacy_regexp::LEGACY_DISABLED,
+    legacy_regexp::REGEXP_REALM,
+    legacy_regexp::REGEXP_CONSTRUCTOR,
     shadow_realm::WRAPPED_TARGET,
     GEN_EXECUTING,
     BOUND_TARGET,
@@ -25175,6 +25217,13 @@ impl Runtime {
 
     /// Installs `get Symbol.prototype.description` and the `Error.prototype.stack` accessor pair.
     fn install_late_accessors(&self, globals: GcRef) {
+        // The legacy `RegExp` statics (Annex B, D-433), on `%RegExp%` itself.
+        if let (Some(constructor), Some(prototype)) = (
+            self.global_object(globals, "RegExp"),
+            REGEXP_PROTOTYPE.with(std::cell::Cell::get),
+        ) {
+            legacy_regexp::install(self, constructor, prototype);
+        }
         let base = NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len();
         // `%ThrowTypeError%` (§10.2.4.1): rooted through its cell before anything else allocates.
         let thrower = self.native_function(base + THROW_TYPE_ERROR_CALL);
@@ -31194,7 +31243,11 @@ fn closure_code(closure: u64) -> *const u8 {
             return *function as *const u8;
         }
         let offset = offset + COLLECTION_GETTER_NATIVES.len();
-        return DISPOSABLE_NATIVES
+        if let Some(function) = DISPOSABLE_NATIVES.get(native.wrapping_sub(offset)) {
+            return *function as *const u8;
+        }
+        let offset = offset + DISPOSABLE_NATIVES.len();
+        return legacy_regexp::NATIVES
             .get(native.wrapping_sub(offset))
             .map_or(fallback, |function| *function as *const u8);
     }
@@ -39477,7 +39530,7 @@ pub unsafe extern "C" fn crisol_create_regexp(
     let Some(flags_text) = (unsafe { key_text(flags, flags_len) }) else {
         return raise("a regular expression needs its flags", "SyntaxError");
     };
-    initialize_regexp(None, source, flags_text)
+    initialize_regexp(None, source, flags_text, true)
 }
 
 /// `RegExpInitialize` — compiles `source`/`flags_text` and installs the matcher slots on `target`,
@@ -39488,7 +39541,12 @@ pub unsafe extern "C" fn crisol_create_regexp(
 /// `Reflect.construct(RegExp, [p], F)` keep the subclass prototype *and* carry the slots — building
 /// a separate object instead left the subclass `this` slot-less, and every accessor threw
 /// "requires a RegExp" (`named-groups/groups-object-subclass`). The caller roots `target`.
-fn initialize_regexp(target: Option<u64>, source: String, flags_text: String) -> u64 {
+fn initialize_regexp(
+    target: Option<u64>,
+    source: String,
+    flags_text: String,
+    define_last_index: bool,
+) -> u64 {
     let Ok(parsed) = crisol_builtins::Flags::parse(&flags_text) else {
         return raise("invalid regular expression flags", "SyntaxError");
     };
@@ -39547,7 +39605,18 @@ fn initialize_regexp(target: Option<u64>, source: String, flags_text: String) ->
             // `lastIndex` is the cursor, and it is a property because a program may assign to it — the
             // compiled pattern is set from it rather than owning it. It is **writable but not
             // enumerable or configurable** (`RegExpAlloc`), which `define_hidden` gives.
-            runtime.define_hidden(handle, "lastIndex", Value::number(0.0));
+            if define_last_index {
+                runtime.define_hidden(handle, "lastIndex", Value::number(0.0));
+            }
+            // The realm it belongs to, outside the first (D-433).
+            let realm = current_realm();
+            if realm != 0 {
+                runtime.define_internal(
+                    handle,
+                    legacy_regexp::REGEXP_REALM,
+                    Value::number(f64::from(realm)),
+                );
+            }
             // A receiver keeps the prototype `new.target` gave it; only a fresh object, or a
             // receiver whose `new.target.prototype` was not an object (allocated with none), falls
             // back to `%RegExp.prototype%` (`GetPrototypeFromConstructor`).
@@ -39559,6 +39628,12 @@ fn initialize_regexp(target: Option<u64>, source: String, flags_text: String) ->
         });
     });
     object
+}
+
+/// `RegExpInitialize` of an existing RegExp, for `RegExp.prototype.compile` (D-433): its matcher
+/// slots replaced, `lastIndex` left for the caller's throwing `Set`.
+fn reinitialize_regexp(regexp: u64, source: String, flags_text: String) -> u64 {
+    initialize_regexp(Some(regexp), source, flags_text, false)
 }
 
 /// The flags string in the specification's fixed `dgimsuy` order, from the parsed flag bits.
@@ -40609,45 +40684,6 @@ fn to_primitive_text(value: u64) -> u64 {
         if handle_of(result).is_none()
             || Value::from_bits(result).kind() != crisol_value::Kind::Object
         {
-            return result;
-        }
-    }
-    value
-}
-
-/// An object as a primitive, for `==`.
-///
-/// `valueOf` first and `toString` second, which is the order for everything except `Date`. A
-/// result that is still an object is handed back unchanged and the round limit stops the
-/// recursion — the specification throws there, and throwing from inside `==` would need an
-/// exception path the operator does not have.
-fn to_primitive(value: u64) -> u64 {
-    // **Only an object has a `ToPrimitive` to run.** Every primitive — a number, a string, a
-    // symbol and a BigInt — already is one, and the specification returns it untouched rather than
-    // calling `valueOf` on it. Running the loop anyway was harmless until BigInt grew a `valueOf`
-    // (D-248): it then allocated a copy of the operand mid-comparison, an intermediate the stack
-    // map did not yet carry, so a collection under stress freed it and `2n < 3n` read `false`.
-    if Value::from_bits(value).kind() != crisol_value::Kind::Object {
-        return value;
-    }
-    // **`@@toPrimitive` (default hint) wins when present** (D-332), which is the hint `==` and binary
-    // `+` use. A throwing one falls through here, where this path cannot raise.
-    if let Some(result) = symbol_to_primitive(value, "default")
-        && !Value::from_bits(result).is_exception()
-    {
-        return result;
-    }
-    for name in ["valueOf", "toString"] {
-        let key = name.to_owned();
-        // SAFETY: `key` is a live Rust string.
-        let method = unsafe { crisol_property_load(value, key.as_ptr(), key.len() as u64) };
-        if !is_callable(method) {
-            continue;
-        }
-        let result = call_value(method, value, &[]);
-        // Any non-object answers: a symbol or a BigInt is a heap cell, but a primitive all the
-        // same — taken for an object, `Object(sym) == "Symbol()"` went on to `toString`.
-        if Value::from_bits(result).kind() != crisol_value::Kind::Object {
             return result;
         }
     }

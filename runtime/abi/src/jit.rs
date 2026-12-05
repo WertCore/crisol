@@ -340,6 +340,9 @@ type Compiled = extern "C" fn(u64, u64, u64, u64, *const u64) -> u64;
 ///
 /// [`Refusal::Unsupported`] when the program cannot be compiled; nothing has run then.
 pub fn run(lowered: &crisol_frontend::Lowered) -> Result<u64, Refusal> {
+    if let Some(value) = run_straight_line(lowered) {
+        return Ok(value);
+    }
     let entry = compile(lowered)?;
     // SAFETY: `entry` is function 0 of the unit just compiled, which the backend defined with the
     // uniform signature every compiled function has (`push_fixed_params`), and its code is never
@@ -354,6 +357,123 @@ pub fn run(lowered: &crisol_frontend::Lowered) -> Result<u64, Refusal> {
         0,
         argv.as_ptr(),
     ))
+}
+
+/// Runs a program that is nothing but literals, its completion slot and regular-expression
+/// literals **without compiling it** (D-433) — `eval("/*…*/")`, `eval("/x/")`, `eval("'s'")`.
+///
+/// Compiling costs a Cranelift module per call, a fraction of a millisecond that dominates a loop
+/// of tens of thousands of such evals (test262's per-code-point lexer cases). Such a program has
+/// no effect but making its values, so walking its IR directly is the same program; anything else
+/// — a call, a property, a loop, a second function — answers `None` before anything has run, and
+/// goes to the compiler as before.
+fn run_straight_line(lowered: &crisol_frontend::Lowered) -> Option<u64> {
+    use crisol_ir::{Constant, Op, Terminator, UnaryOp};
+    let [function] = lowered.functions.as_slice() else {
+        return None;
+    };
+    let mut width = 0;
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            let allowed = matches!(
+                &instruction.op,
+                Op::Const(
+                    Constant::Undefined
+                        | Constant::Null
+                        | Constant::Bool(_)
+                        | Constant::Number(_)
+                        | Constant::String(_)
+                ) | Op::Load { .. }
+                    | Op::Store { .. }
+                    | Op::CreateRegExp { .. }
+                    | Op::Unary {
+                        op: UnaryOp::IsException,
+                        ..
+                    }
+            );
+            if !allowed {
+                return None;
+            }
+            if let Some(result) = instruction.result {
+                width = width.max(result.index() as usize + 1);
+            }
+        }
+        if !block.params.is_empty() || matches!(block.terminator, Terminator::Throw(_)) {
+            return None;
+        }
+    }
+    let mut values = vec![Value::UNDEFINED.to_bits(); width];
+    let mut slots: Vec<(u32, u64)> = Vec::new();
+    let mut block = crisol_ir::BlockId::ENTRY;
+    // Straight-line code visits each block at most once; more steps than blocks is a loop.
+    for _ in 0..=function.blocks.len() {
+        let current = function.blocks.get(block.index() as usize)?;
+        for instruction in &current.instructions {
+            let produced = match &instruction.op {
+                Op::Const(constant) => match constant {
+                    Constant::Null => Value::NULL.to_bits(),
+                    Constant::Bool(flag) => {
+                        if *flag {
+                            Value::TRUE.to_bits()
+                        } else {
+                            Value::FALSE.to_bits()
+                        }
+                    }
+                    Constant::Number(number) => Value::number(*number).to_bits(),
+                    Constant::String(text) => {
+                        super::with_rooted(&values, || super::new_string(text))
+                    }
+                    _ => Value::UNDEFINED.to_bits(),
+                },
+                Op::Load { slot } => slots
+                    .iter()
+                    .find(|(held, _)| held == slot)
+                    .map_or(Value::UNDEFINED.to_bits(), |(_, value)| *value),
+                Op::Store { slot, value } => {
+                    let value = values[value.index() as usize];
+                    slots.retain(|(held, _)| held != slot);
+                    slots.push((*slot, value));
+                    continue;
+                }
+                Op::CreateRegExp { source, flags } => super::with_rooted(&values, || {
+                    super::initialize_regexp(None, source.clone(), flags.clone(), true)
+                }),
+                Op::Unary { operand, .. } => {
+                    if Value::from_bits(values[operand.index() as usize]).is_exception() {
+                        Value::TRUE.to_bits()
+                    } else {
+                        Value::FALSE.to_bits()
+                    }
+                }
+                _ => return None,
+            };
+            if let Some(result) = instruction.result {
+                values[result.index() as usize] = produced;
+            }
+        }
+        block = match &current.terminator {
+            Terminator::Return(value) => {
+                return Some(value.map_or(Value::UNDEFINED.to_bits(), |value| {
+                    values[value.index() as usize]
+                }));
+            }
+            Terminator::Jump { target, .. } => *target,
+            Terminator::Branch {
+                condition,
+                then_block,
+                else_block,
+                ..
+            } => {
+                if values[condition.index() as usize] == Value::TRUE.to_bits() {
+                    *then_block
+                } else {
+                    *else_block
+                }
+            }
+            Terminator::Throw(_) => return None,
+        };
+    }
+    None
 }
 
 /// The entry of run-time-compiled function `index` (counted from [`JIT_FUNCTION_BASE`]), if there
