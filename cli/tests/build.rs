@@ -18887,3 +18887,29 @@ fn sum_precise_is_exact() {
         "1e+308,0.30000000000000004,2,true",
     );
 }
+
+/// The link-on-use built-ins (D-433) are linked exactly when the program names one of them: a hello
+/// world calls no enable function, and a program that compiles code at run time gets them all.
+#[test]
+fn link_on_use_built_ins_follow_the_names_a_program_uses() {
+    let needed = |source: &str, dynamic: bool| {
+        let lowered = crisol_frontend::lower("t", source).expect("parses");
+        crisol::build::needed_extensions(&lowered, dynamic)
+    };
+    assert!(needed("print('hello');", false).is_empty());
+    assert_eq!(
+        needed("return new WeakMap();", false),
+        ["crisol_enable_weak_collections"]
+    );
+    assert_eq!(
+        needed("return RegExp.lastMatch + Math.sumPrecise([1]);", false),
+        ["crisol_enable_legacy_regexp", "crisol_enable_sum_precise"]
+    );
+    assert_eq!(needed("return 1;", true).len(), 6);
+    // Without the weak collections linked, their constructors still build objects.
+    check(
+        "weak-not-linked",
+        "var C = globalThis['Weak' + 'Set']; return typeof new C();",
+        "object",
+    );
+}
