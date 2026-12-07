@@ -25907,6 +25907,9 @@ impl Runtime {
                 // Explicit resource management's two; defined although no `using` consults them.
                 "dispose",
                 "asyncDispose",
+                // Decorators' (D-436): every class a decorator touches gets its metadata object
+                // under it, and a program feature-tests it before it decorates anything.
+                "metadata",
             ] {
                 // **The well-known symbols are shared by every realm** (§6.1.5.1): a realm made by
                 // `createRealm` takes the first realm's rather than making its own (D-400).
