@@ -41,6 +41,7 @@ use oxc_parser::{ParseOptions, Parser};
 use oxc_span::SourceType;
 
 mod classes;
+mod decorators;
 mod dynamic;
 mod suspend;
 
@@ -1081,6 +1082,13 @@ enum FieldKey {
     /// The class's brand — added before any field when the class has private methods or
     /// accessors, which are then reached through it rather than copied onto the object (D-417).
     Brand(PrivateKey),
+    /// A decorated field or auto-accessor storage (D-436): the field, the hidden cell holding the
+    /// class's decoration array, and where in it the field's initialiser runner is (its
+    /// extra-initialiser runner follows).
+    Decorated(Box<FieldKey>, String, u32),
+    /// The decorated methods' extra initialisers (D-436), entry `.1` of the decoration array in the
+    /// cell `.0` — run on the object before its fields.
+    DecoratorExtras(String, u32),
 }
 
 /// Where one of a class evaluation's private names is (D-423): entry `index` of the table in the
@@ -1381,6 +1389,8 @@ struct Lowering {
     script_importer: Option<u32>,
     /// Whether the driver answers the entry module's evaluation promise (D-411).
     async_entry: bool,
+    /// The decorator runtime's factory, once a decorated class has needed it (D-436).
+    decorator_helper: Option<FunctionId>,
 }
 
 /// An enclosing `with` statement (D-405).
@@ -1534,6 +1544,7 @@ impl Lowering {
             with_counter: 0,
             script_importer: None,
             async_entry: false,
+            decorator_helper: None,
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
         // global object in a script. Binding it here means a top-level arrow captures it
@@ -11532,22 +11543,6 @@ impl Lowering {
         reuse_slot: Option<u32>,
         is_expression: bool,
     ) -> ValueId {
-        // **Decorators are refused, not dropped** (D-428): lowering the class without them would
-        // build a different class than the program asked for — a silent miscompile.
-        let decorated = !class.decorators.is_empty()
-            || class.body.body.iter().any(|element| match element {
-                oxc_ast::ast::ClassElement::MethodDefinition(method) => {
-                    !method.decorators.is_empty()
-                }
-                oxc_ast::ast::ClassElement::PropertyDefinition(field) => {
-                    !field.decorators.is_empty()
-                }
-                oxc_ast::ast::ClassElement::AccessorProperty(field) => !field.decorators.is_empty(),
-                _ => false,
-            });
-        if decorated {
-            self.note("decorator", class.span.start);
-        }
         // **All parts of a class are strict code**, whatever surrounds it.
         let was = std::mem::replace(&mut self.strict, true);
         let value = self.class_body(class, name, reuse_slot, is_expression);
@@ -11564,6 +11559,42 @@ impl Lowering {
         is_expression: bool,
     ) -> ValueId {
         let name_key = self.class_name_key.take();
+        // **Decorators** (D-436): the class's own are evaluated first, outside the class scope —
+        // before its name is bound and before its heritage — and the decorator runtime is made for
+        // this evaluation. The array the runtime answers lives in a hidden cell the constructor and
+        // the static initialiser capture.
+        let decorated = decorators::class_is_decorated(class);
+        let decoration = decorated.then(|| {
+            let suspends = self.scope().generator.is_some();
+            let runtime = self.decorator_runtime();
+            let runtime = self.hold(runtime, suspends);
+            let class_decorators = self.decorator_list(&class.decorators, suspends);
+            let cell_name = format!(" decorations{}", self.scope().next_slot);
+            let slot = self.declare(&cell_name);
+            self.make_cell(slot);
+            self.shared.insert(cell_name.clone());
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            self.write(slot, undefined);
+            (runtime, class_decorators, cell_name, slot)
+        });
+        let decoration_cell = decoration.as_ref().map(|(_, _, name, _)| name.clone());
+        let member_index = if decorated {
+            decorators::member_indices(class)
+        } else {
+            HashMap::new()
+        };
+        let mut members: Vec<Option<decorators::Decorated<'_, '_>>> =
+            (0..member_index.len()).map(|_| None).collect();
+        // A field's key, wrapped when the field at `position` is decorated.
+        let decorate_field = |position: usize, key: FieldKey| match (
+            member_index.get(&position),
+            &decoration_cell,
+        ) {
+            (Some(&member), Some(cell)) => {
+                FieldKey::Decorated(Box::new(key), cell.clone(), decorators::member_base(member))
+            }
+            _ => key,
+        };
         // A named class binds its own name for its methods to see — `class C { m() { return C; }
         // }`. The binding is made here, before any method is lowered, so a method captures it; a
         // cell when the name is shared, exactly as a named function's own name is (see `hoist`),
@@ -11668,8 +11699,21 @@ impl Lowering {
         if let Some(brand) = instance_brand {
             fields.push((FieldKey::Brand(brand), None));
         }
+        // A method decorator's `addInitializer` runs on each instance before its fields (D-436).
+        if let Some(cell) = &decoration_cell
+            && class.body.body.iter().any(|element| {
+                matches!(element, oxc_ast::ast::ClassElement::MethodDefinition(method)
+                    if !method.r#static && !method.decorators.is_empty())
+            })
+        {
+            fields.push((
+                FieldKey::DecoratorExtras(cell.clone(), decorators::RESULT_PROTO_EXTRAS),
+                None,
+            ));
+        }
         let mut instance_key_cells: Vec<u32> = Vec::new();
-        for element in &class.body.body {
+        for (position, element) in class.body.body.iter().enumerate() {
+            let before = fields.len();
             match element {
                 oxc_ast::ast::ClassElement::MethodDefinition(method)
                     if !method.r#static
@@ -11687,14 +11731,13 @@ impl Lowering {
                                 property.value.as_ref(),
                             ));
                         }
-                        continue;
-                    }
-                    let named = property
-                        .key
-                        .static_name()
-                        .filter(|_| !matches!(property.key, Key::NumericLiteral(_)))
-                        .map(|key| key.to_string());
-                    match named {
+                    } else {
+                        let named = property
+                            .key
+                            .static_name()
+                            .filter(|_| !matches!(property.key, Key::NumericLiteral(_)))
+                            .map(|key| key.to_string());
+                        match named {
                         Some(name) => fields.push((FieldKey::Named(name), property.value.as_ref())),
                         None => {
                             // A cell, since the constructor captures it before the loop writes it.
@@ -11704,6 +11747,7 @@ impl Lowering {
                             self.shared.insert(slot_name.clone());
                             instance_key_cells.push(slot);
                             fields.push((FieldKey::Computed(slot_name), property.value.as_ref()));
+                        }
                         }
                     }
                 }
@@ -11717,6 +11761,12 @@ impl Lowering {
                     }
                 }
                 _ => {}
+            }
+            // A decorated field's definition runs through its decorators' initialisers (D-436).
+            if fields.len() > before
+                && let Some((key, initialiser)) = fields.pop()
+            {
+                fields.push((decorate_field(position, key), initialiser));
             }
         }
         let has_parent = parent.is_some();
@@ -11825,7 +11875,13 @@ impl Lowering {
         // One synthetic slot per static computed field key, named apart from any identifier by its
         // space; the instance ones are the cells made above, filled in the same order.
         let mut instance_key_cells = instance_key_cells.into_iter();
-        for element in &class.body.body {
+        for (position, element) in class.body.body.iter().enumerate() {
+            // An element's decorators are evaluated before its key, in source order (D-436); what
+            // the element makes is recorded below for the runtime.
+            let element_decorators = member_index.get(&position).map(|&member| {
+                let list = decorators::element_decorators(element);
+                (member, self.decorator_list(list, suspends))
+            });
             let method = match element {
                 oxc_ast::ast::ClassElement::MethodDefinition(method) => method,
                 // `x = 1;` / `static x = 1;` / `#x = 1;` — an instance or static field, named,
@@ -11839,8 +11895,19 @@ impl Lowering {
                         };
                         if property.r#static {
                             let key = FieldKey::Private(binding.key, private_key(field));
+                            let key = decorate_field(position, key);
                             static_fields.push(StaticElement::Field(key, property.value.as_ref()));
                         }
+                        decorators::record(
+                            &mut members,
+                            element_decorators,
+                            decorators::ElementKind::Field,
+                            property.r#static,
+                            Some(field),
+                            decorators::DecoratedKey::Private,
+                            None,
+                            None,
+                        );
                         continue;
                     }
                     // A numeric key is named by its canonical string (`0.0000001` is `"1e-7"`), which the
@@ -11850,10 +11917,14 @@ impl Lowering {
                         .static_name()
                         .filter(|_| !matches!(property.key, Key::NumericLiteral(_)))
                         .map(|key| key.to_string());
+                    let decorated_key = match &named {
+                        Some(name) => Some(decorators::DecoratedKey::Named(name.clone())),
+                        None => None,
+                    };
                     match named {
                         Some(name) if property.r#static => {
                             static_fields.push(StaticElement::Field(
-                                FieldKey::Named(name),
+                                decorate_field(position, FieldKey::Named(name)),
                                 property.value.as_ref(),
                             ));
                         }
@@ -11867,18 +11938,43 @@ impl Lowering {
                                 self.note("computed class field", property.span.start);
                                 continue;
                             };
+                            if element_decorators.is_some() {
+                                let held = self.hold(key_value, suspends);
+                                decorators::record(
+                                    &mut members,
+                                    element_decorators,
+                                    decorators::ElementKind::Field,
+                                    property.r#static,
+                                    None,
+                                    decorators::DecoratedKey::Computed(held),
+                                    None,
+                                    None,
+                                );
+                            }
                             if property.r#static {
                                 let slot_name = format!(" sfieldkey{}", self.scope().next_slot);
                                 let slot = self.declare(&slot_name);
                                 self.bind(&slot_name, slot, key_value);
                                 static_fields.push(StaticElement::Field(
-                                    FieldKey::Computed(slot_name),
+                                    decorate_field(position, FieldKey::Computed(slot_name)),
                                     property.value.as_ref(),
                                 ));
                             } else if let Some(slot) = instance_key_cells.next() {
                                 self.write(slot, key_value);
                             }
                         }
+                    }
+                    if let Some(key) = decorated_key {
+                        decorators::record(
+                            &mut members,
+                            element_decorators,
+                            decorators::ElementKind::Field,
+                            property.r#static,
+                            None,
+                            key,
+                            None,
+                            None,
+                        );
                     }
                     continue;
                 }
@@ -11900,6 +11996,20 @@ impl Lowering {
                             self.auto_accessor(&format!("get #{}", field.name), &storage, false);
                         let setter =
                             self.auto_accessor(&format!("set #{}", field.name), &storage, true);
+                        if element_decorators.is_some() {
+                            let first = self.hold(getter, suspends);
+                            let second = self.hold(setter, suspends);
+                            decorators::record(
+                                &mut members,
+                                element_decorators,
+                                decorators::ElementKind::Accessor,
+                                accessor.r#static,
+                                Some(field),
+                                decorators::DecoratedKey::Private,
+                                Some(first),
+                                Some(second),
+                            );
+                        }
                         if let Some(binding) = self.private_binding(field.name.as_str()) {
                             for (cell, closure) in
                                 [(binding.getter, getter), (binding.setter, setter)]
@@ -11928,6 +12038,27 @@ impl Lowering {
                         };
                         let getter = self.auto_accessor(&label, &storage, false);
                         let setter = self.auto_accessor(&label, &storage, true);
+                        if element_decorators.is_some() {
+                            let decorated_key = match (&named, key) {
+                                (Some(name), _) => decorators::DecoratedKey::Named(name.clone()),
+                                (None, Some(key)) => {
+                                    decorators::DecoratedKey::Computed(self.hold(key, suspends))
+                                }
+                                (None, None) => decorators::DecoratedKey::Private,
+                            };
+                            let first = self.hold(getter, suspends);
+                            let second = self.hold(setter, suspends);
+                            decorators::record(
+                                &mut members,
+                                element_decorators,
+                                decorators::ElementKind::Accessor,
+                                accessor.r#static,
+                                None,
+                                decorated_key,
+                                Some(first),
+                                Some(second),
+                            );
+                        }
                         if accessor.r#static {
                             let static_key = |me: &mut Self| match (&named, key) {
                                 (Some(name), _) => StaticKey::Named(name.clone()),
@@ -11961,7 +12092,7 @@ impl Lowering {
                     }
                     if accessor.r#static {
                         static_fields.push(StaticElement::Field(
-                            FieldKey::Private(storage, label),
+                            decorate_field(position, FieldKey::Private(storage, label)),
                             accessor.value.as_ref(),
                         ));
                     }
@@ -12000,6 +12131,19 @@ impl Lowering {
                 let closure = self.close_over(id, &captures);
                 self.leave_names(home);
                 self.set_initialised(inner, false);
+                if element_decorators.is_some() {
+                    let held = self.hold(closure, suspends);
+                    decorators::record(
+                        &mut members,
+                        element_decorators,
+                        decorators::method_kind(method.kind),
+                        method.r#static,
+                        Some(field),
+                        decorators::DecoratedKey::Private,
+                        Some(held),
+                        None,
+                    );
+                }
                 if let Some(cell) = cell {
                     let slot = self.slot(&cell);
                     self.write(slot, closure);
@@ -12041,6 +12185,20 @@ impl Lowering {
                         closure,
                         key: computed_key,
                     });
+                }
+                if element_decorators.is_some() {
+                    let key = self.hold(computed_key, suspends);
+                    let held = self.hold(closure, suspends);
+                    decorators::record(
+                        &mut members,
+                        element_decorators,
+                        decorators::method_kind(method.kind),
+                        method.r#static,
+                        None,
+                        decorators::DecoratedKey::Computed(key),
+                        Some(held),
+                        None,
+                    );
                 }
                 if method.r#static {
                     let key = self.hold(computed_key, suspends);
@@ -12088,6 +12246,19 @@ impl Lowering {
             let closure = self.close_over(id, &captures);
             self.leave_names(home);
             self.set_initialised(inner, false);
+            if element_decorators.is_some() {
+                let held = self.hold(closure, suspends);
+                decorators::record(
+                    &mut members,
+                    element_decorators,
+                    decorators::method_kind(method.kind),
+                    method.r#static,
+                    None,
+                    decorators::DecoratedKey::Named(method_name.clone()),
+                    Some(held),
+                    None,
+                );
+            }
             // A static method goes on the constructor, which is not built yet — collected and
             // installed below (D-261).
             if method.r#static {
@@ -12191,12 +12362,73 @@ impl Lowering {
             object: constructor,
             lock_prototype: true,
         });
+        // **The decorators are applied** to the members now in place, then to the class (D-436).
+        // A private method or accessor's cell gets the function its decorators left; the class the
+        // program sees is the class decorators' answer.
+        let mut decorated_class = None;
+        if let Some((runtime, class_decorators, _, cell_slot)) = &decoration {
+            let result = self.apply_decorators(
+                *runtime,
+                *class_decorators,
+                constructor,
+                prototype,
+                parent,
+                &members,
+                name,
+                *cell_slot,
+            );
+            for (index, member) in members.iter().enumerate() {
+                let Some(member) = member else { continue };
+                let Some(field) = member.private else {
+                    continue;
+                };
+                let Some(binding) = self.private_binding(field.name.as_str()) else {
+                    continue;
+                };
+                let base = decorators::member_base(index);
+                let cells = match member.kind {
+                    decorators::ElementKind::Field => [None, None],
+                    decorators::ElementKind::Method => [binding.method, None],
+                    decorators::ElementKind::Getter => [binding.getter, None],
+                    decorators::ElementKind::Setter => [binding.setter, None],
+                    decorators::ElementKind::Accessor => [binding.getter, binding.setter],
+                };
+                for (offset, cell) in (2..).zip(cells) {
+                    if let Some(cell) = cell {
+                        let function = self.decoration_entry(result, base + offset);
+                        let slot = self.slot(&cell);
+                        self.write(slot, function);
+                    }
+                }
+            }
+            decorated_class = Some((
+                result,
+                self.decoration_entry(result, decorators::RESULT_CLASS),
+            ));
+        }
+        let final_class = decorated_class.map_or(constructor, |(_, class)| class);
         // The inner name now has its value: written through the cell the methods captured, so a
         // method reading the class name sees the finished constructor (D-271) — and before the
         // static elements run, which may name it (`static y = C.#x`), as the specification
-        // initialises the binding (D-417).
+        // initialises the binding (D-417). With decorators it is the decorated class (D-436).
         if let Some(slot) = name_slot {
-            self.write(slot, constructor);
+            self.write(slot, final_class);
+        }
+        // A static method decorator's `addInitializer` runs with the class before its static
+        // fields (D-436).
+        if let Some(cell) = &decoration_cell
+            && class.body.body.iter().any(|element| {
+                matches!(element, oxc_ast::ast::ClassElement::MethodDefinition(method)
+                    if method.r#static && !method.decorators.is_empty())
+            })
+        {
+            static_fields.insert(
+                0,
+                StaticElement::Field(
+                    FieldKey::DecoratorExtras(cell.clone(), decorators::RESULT_STATIC_EXTRAS),
+                    None,
+                ),
+            );
         }
         self.set_initialised(inner, true);
         // The static brand, then the static fields and blocks in source order, run by a static
@@ -12222,6 +12454,20 @@ impl Lowering {
             );
             self.propagate(ran);
         }
+        // A class decorator's `addInitializer` runs with the decorated class, last (D-436).
+        if let Some((result, class)) = decorated_class {
+            let extras = self.decoration_entry(result, decorators::RESULT_CLASS_EXTRAS);
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            let ran = self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: extras,
+                    this_value: undefined,
+                    args: vec![class],
+                },
+            );
+            self.propagate(ran);
+        }
         self.private_scopes.pop();
         // The inner name was scoped to the body: put the enclosing meaning back, so `var C = 1;
         // (class C {}); C` is still `1` and the name does not escape (D-273). The slot and its cell
@@ -12241,10 +12487,10 @@ impl Lowering {
                     Some(slot) => slot,
                     None => self.declare(name),
                 };
-                self.write(outer, constructor);
+                self.write(outer, final_class);
             }
         }
-        constructor
+        final_class
     }
 
     /// Static computed members, their keys already evaluated at definition — installed on the
@@ -12922,11 +13168,46 @@ impl Lowering {
     ) {
         // The brand goes on first — `PrivateMethodOrAccessorAdd` for the class's private methods and
         // accessors, ahead of every field (D-417).
-        if let FieldKey::Brand(slot_name) = field_name {
-            let this = self.read(this_slot);
-            self.private_add(this, slot_name, None);
-            return;
+        match field_name {
+            FieldKey::Brand(slot_name) => {
+                let this = self.read(this_slot);
+                self.private_add(this, slot_name, None);
+                return;
+            }
+            // `addInitializer` from a method decorator: run before any field (D-436).
+            FieldKey::DecoratorExtras(cell, index) => {
+                let this = self.read(this_slot);
+                let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+                self.call_decoration(cell, *index, vec![this], undefined);
+                return;
+            }
+            // `DefineField` with decorators (D-436): the initial value through the decorators'
+            // initialisers, the field defined, then the field's extra initialisers.
+            FieldKey::Decorated(inner, cell, base) => {
+                let value = self.field_value(inner, initialiser);
+                let this = self.read(this_slot);
+                let value = self.call_decoration(cell, *base, vec![this, value], value);
+                let this = self.read(this_slot);
+                self.define_field(this, inner, value);
+                let this = self.read(this_slot);
+                let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+                self.call_decoration(cell, *base + 1, vec![this], undefined);
+                return;
+            }
+            _ => {}
         }
+        let value = self.field_value(field_name, initialiser);
+        let this = self.read(this_slot);
+        self.define_field(this, field_name, value);
+    }
+
+    /// A field's initial value: its initialiser run as a field initialiser (no `super()`, no
+    /// `arguments`), an anonymous function named from the field, or `undefined`.
+    fn field_value(
+        &mut self,
+        field_name: &FieldKey,
+        initialiser: Option<&Expression<'_>>,
+    ) -> ValueId {
         let permits = std::mem::replace(
             &mut self.eval_permits,
             EvalPermits {
@@ -12944,12 +13225,17 @@ impl Lowering {
             (None, _) => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
         };
         self.eval_permits = permits;
-        let this = self.read(this_slot);
+        value
+    }
+
+    /// Defines the field `field_name` on `this` with `value`.
+    fn define_field(&mut self, this: ValueId, field_name: &FieldKey, value: ValueId) {
         match field_name {
             FieldKey::Private(slot_name, _) => {
                 self.private_add(this, slot_name, Some(value));
             }
-            FieldKey::Brand(_) => {}
+            FieldKey::Brand(_) | FieldKey::DecoratorExtras(..) => {}
+            FieldKey::Decorated(inner, ..) => self.define_field(this, inner, value),
             // `CreateDataPropertyOrThrow`: a refusal — a frozen receiver, a non-configurable
             // `prototype` under a static field, a proxy's `defineProperty` trap — throws (D-423).
             FieldKey::Named(name) => {
