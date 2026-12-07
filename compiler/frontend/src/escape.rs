@@ -144,10 +144,13 @@ impl<'a> Visit<'a> for Escape {
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
         if let oxc_ast::ast::Expression::Identifier(callee) = &call.callee
             && callee.name == "eval"
-            && let Some(oxc_ast::ast::Argument::StringLiteral(literal)) = call.arguments.first()
+            && let Some(source) = call
+                .arguments
+                .first()
+                .and_then(oxc_ast::ast::Argument::as_expression)
+                .and_then(crate::lower::literal_text)
         {
             let allocator = oxc_allocator::Allocator::default();
-            let source = literal.value.to_string();
             let parsed =
                 oxc_parser::Parser::new(&allocator, &source, oxc_span::SourceType::script())
                     .parse();

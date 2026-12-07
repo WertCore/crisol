@@ -133,6 +133,7 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
         return Err(ParseFailed { errors: early });
     }
     let mut lowering = Lowering::new(name);
+    lowering.source_text = Some(std::sync::Arc::from(source));
     // A script is sloppy unless its directive prologue says otherwise.
     lowering.strict = has_use_strict(&parsed.program.directives);
     // Answered before lowering, because whether a variable is a cell changes every read and
@@ -262,6 +263,7 @@ fn lower_eval_unit(
         return Err(ParseFailed { errors: early });
     }
     let mut lowering = Lowering::new(name);
+    lowering.source_text = Some(std::sync::Arc::from(source));
     lowering.strict = has_use_strict(&parsed.program.directives);
     lowering.shared = crate::escape::shared_variables(&parsed.program);
     lowering.completion = Some(0);
@@ -329,6 +331,7 @@ pub fn lower_dynamic_function(
         return Err(ParseFailed { errors: early });
     }
     let mut lowering = Lowering::new("anonymous");
+    lowering.source_text = Some(std::sync::Arc::from(source.as_str()));
     lowering.shared = crate::escape::shared_variables(program);
     lowering.completion = Some(0);
     // The one function in the source is the first lowered, so it is the one this names.
@@ -797,7 +800,14 @@ fn annexb_functions(
                 list(&statement.block.body, above, excluded, out);
                 if let Some(handler) = &statement.handler {
                     let mut here = above.clone();
-                    if let Some(param) = &handler.param {
+                    // A simple catch parameter does not block the hoisting (B.3.5): a `var` of
+                    // its name in the catch block is no early error. A destructuring one does.
+                    if let Some(param) = &handler.param
+                        && !matches!(
+                            param.pattern,
+                            oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                        )
+                    {
                         let mut names = Vec::new();
                         collect_binding_names(&param.pattern, &mut names);
                         here.extend(names);
@@ -1233,6 +1243,23 @@ struct Lowering {
     /// body, and neither `super()` nor `arguments` in a class field initialiser. Arrows inherit both;
     /// every other function resets them.
     eval_permits: EvalPermits,
+    /// While a function's parameter list is lowered: that function's index, whether it is an
+    /// ordinary function (one with an `arguments` object) and whether a parameter is named
+    /// `arguments` (D-431). A sloppy direct eval there that declares `var arguments` is a
+    /// `SyntaxError`.
+    in_parameters: Option<(usize, bool, bool)>,
+    /// The source text of the code being lowered, which each function's `[[SourceText]]` is a
+    /// range of (D-431). Swapped for an inline direct eval's own text while that is lowered.
+    source_text: Option<std::sync::Arc<str>>,
+    /// The source range of the function about to be lowered, set by the caller that has the
+    /// syntax node in hand and taken by `lower_function`/`lower_generator` (D-431).
+    pending_source: Option<(u32, u32)>,
+    /// An object literal's method or accessor: its function's span start → the whole property's
+    /// range, which is that function's source text (`get f() {}`, not just `() {}`).
+    method_sources: HashMap<u32, (u32, u32)>,
+    /// The slots (function, slot) whose cell a sloppy eval's global binding supplied (D-431); a
+    /// function declaration of the name keeps that cell rather than making its own.
+    eval_global_cells: std::collections::HashSet<(usize, u32)>,
     /// The slot holding the script's **completion value**, when the program's result is that value
     /// rather than what a top-level `return` hands back — run-time code (`eval`, `new Function`,
     /// D-381). Every expression statement lowered directly in the program function writes here.
@@ -1429,6 +1456,11 @@ impl Lowering {
             derived_constructor_pending: false,
             class_constructor_pending: false,
             eval_permits: EvalPermits::default(),
+            in_parameters: None,
+            source_text: None,
+            pending_source: None,
+            method_sources: HashMap::new(),
+            eval_global_cells: std::collections::HashSet::new(),
             completion: None,
             completion_depth: 1,
             publish_vars: false,
@@ -1863,6 +1895,7 @@ impl Lowering {
         name: &str,
         function: &oxc_ast::ast::Function<'_>,
     ) -> ValueId {
+        self.pending_source = Some((function.span.start, function.span.end));
         let (id, captures) = if function.generator || function.r#async {
             self.lower_generator(
                 name,
@@ -2075,6 +2108,12 @@ impl Lowering {
         function: &oxc_ast::ast::Function<'_>,
         name: &str,
     ) -> ValueId {
+        self.pending_source = Some(
+            self.method_sources
+                .get(&function.span.start)
+                .copied()
+                .unwrap_or((function.span.start, function.span.end)),
+        );
         let (id, names) = if function.generator || function.r#async {
             self.lower_generator(
                 name,
@@ -2176,9 +2215,15 @@ impl Lowering {
         // **A script's top-level `var` and function declarations are global bindings** (D-406).
         // Each stays a cell, so the script's own reads and writes are cell accesses, and the global
         // object gets an accessor over that same cell — `this.x++` and `x` then see one variable.
+        //
+        // **A sloppy `eval`'s are too, and deletable** (D-431): the same cells and accessors, made
+        // by `EvalDeclarationInstantiation` — every name checked before any is bound, a `TypeError`
+        // when the global object cannot take one.
+        let eval_globals = self.publish_vars;
         let mut global_vars = Vec::new();
         let mut global_functions = Vec::new();
-        if self.script_globals {
+        let mut annex_names = Vec::new();
+        if self.script_globals || eval_globals {
             collect_var_names(&program.body, &mut global_vars);
             for statement in &program.body {
                 if let Statement::FunctionDeclaration(declaration) = statement
@@ -2191,18 +2236,26 @@ impl Lowering {
                 for (name, _) in annexb_functions(&program.body, &std::collections::HashSet::new())
                 {
                     if !global_vars.contains(&name) {
+                        annex_names.push(name.clone());
                         global_vars.push(name);
                     }
                 }
             }
             global_vars.retain(|name| !global_functions.contains(name));
+            annex_names.retain(|name| !global_functions.contains(name));
             for name in global_vars.iter().chain(&global_functions) {
                 self.shared.insert(name.clone());
             }
         }
+        if eval_globals {
+            self.declare_eval_globals(&global_functions, &global_vars, &annex_names);
+        }
         self.hoist_annexb(&program.body, &std::collections::HashSet::new());
         self.hoist(&program.body);
         for (names, function) in [(&global_functions, true), (&global_vars, false)] {
+            if eval_globals {
+                break;
+            }
             let mut bound = std::collections::HashSet::new();
             for name in names {
                 if !bound.insert(name.clone()) {
@@ -2214,25 +2267,8 @@ impl Lowering {
                     name: PropertyKey::new(name),
                     cell,
                     function,
+                    eval: false,
                 });
-            }
-        }
-        // **A sloppy `eval`'s `var`s are global bindings** (D-381). They stay slots while the code
-        // runs, so every read inside it is a plain load; each starts from the global's current value
-        // (a re-declared `var` keeps it), and is published back when the code completes.
-        let mut published = Vec::new();
-        if self.publish_vars {
-            collect_var_names(&program.body, &mut published);
-            for name in &published {
-                let current = self.emit(
-                    Type::Unknown,
-                    Op::GlobalLoadOptional {
-                        name: PropertyKey::new(name),
-                    },
-                );
-                let current = self.propagate(current);
-                let slot = self.slot(name);
-                self.write(slot, current);
             }
         }
         // **A script's top-level function declarations are properties of the global object**
@@ -2254,7 +2290,8 @@ impl Lowering {
         // them in its own variable environment (D-381).
         if !declared.is_empty()
             && !self.script_globals
-            && (self.completion.is_none() || self.publish_vars)
+            && !eval_globals
+            && self.completion.is_none()
         {
             let global = self.emit(
                 Type::Unknown,
@@ -2279,32 +2316,66 @@ impl Lowering {
         if self.scope().terminated {
             return;
         }
-        if !published.is_empty() {
-            let global = self.emit(
-                Type::Unknown,
-                Op::GlobalLoad {
-                    name: PropertyKey::new("globalThis"),
-                },
-            );
-            let global = self.propagate(global);
-            for name in &published {
-                let slot = self.slot(name);
-                let value = self.read(slot);
-                let stored = self.emit(
-                    Type::Unknown,
-                    Op::PropertyStore {
-                        object: global,
-                        key: PropertyKey::new(name),
-                        value,
-                        strict: false,
-                    },
-                );
-                self.propagate(stored);
-            }
-        }
         if let Some(slot) = self.completion {
             let value = self.read(slot);
             self.terminate(Terminator::Return(Some(value)));
+        }
+    }
+
+    /// `EvalDeclarationInstantiation` for sloppy eval code whose variable environment is the global
+    /// one (D-431), run **before** anything is hoisted. Every function and `var` name is checked
+    /// first (`CanDeclareGlobalFunction`/`CanDeclareGlobalVar`), so a refusal is a `TypeError` that
+    /// leaves no binding behind; an Annex B function the global cannot take is not checked, only
+    /// skipped. Then each name gets a slot holding a **cell** the global object's property is an
+    /// accessor over — a fresh, deletable one, or the cell a binding of that name already has (a
+    /// script's `var`, an earlier eval's), so both see one variable.
+    fn declare_eval_globals(&mut self, functions: &[String], vars: &[String], annex: &[String]) {
+        let unchecked = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        for (names, function) in [(functions, true), (vars, false)] {
+            for name in names {
+                if annex.contains(name) {
+                    continue;
+                }
+                let checked = self.emit(
+                    Type::Unknown,
+                    Op::BindGlobal {
+                        name: PropertyKey::new(name),
+                        cell: unchecked,
+                        function,
+                        eval: true,
+                    },
+                );
+                self.propagate(checked);
+            }
+        }
+        let mut bound = std::collections::HashSet::new();
+        for (names, function) in [(functions, true), (vars, false)] {
+            for name in names {
+                if !bound.insert(name.clone()) {
+                    continue;
+                }
+                self.shared.insert(name.clone());
+                let slot = self.declare(name);
+                let fresh = self.emit(
+                    Type::Object(None),
+                    Op::CreateObject {
+                        shape: crisol_value::Shapes::new().root(),
+                    },
+                );
+                let cell = self.emit(
+                    Type::Object(None),
+                    Op::BindGlobal {
+                        name: PropertyKey::new(name),
+                        cell: fresh,
+                        function,
+                        eval: true,
+                    },
+                );
+                self.emit_effect(Op::Store { slot, value: cell });
+                self.scope_mut().cells.insert(slot);
+                let function = self.scope().function;
+                self.eval_global_cells.insert((function, slot));
+            }
         }
     }
 
@@ -5382,7 +5453,9 @@ impl Lowering {
         // captures the cell rather than the empty slot that preceded it.
         for (name, _) in &named {
             let slot = self.declare(name);
-            if self.shared.contains(name) {
+            // A slot that already holds a cell keeps it — an eval's global binding (D-431).
+            let function = self.scope().function;
+            if self.shared.contains(name) && !self.eval_global_cells.contains(&(function, slot)) {
                 self.make_cell(slot);
             }
         }
@@ -5449,6 +5522,7 @@ impl Lowering {
         }
 
         for (name, declaration) in &named {
+            self.pending_source = Some((declaration.span.start, declaration.span.end));
             let (id, captures) = if declaration.generator || declaration.r#async {
                 // An async generator (`async function*`) is both — the body takes `yield` and
                 // `await`, and the outer returns an async generator (D-267).
@@ -5810,17 +5884,7 @@ impl Lowering {
         }
         let texts: Vec<String> = arguments
             .iter()
-            .map(|argument| match argument.as_expression()? {
-                Expression::StringLiteral(literal) => Some(literal.value.to_string()),
-                Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
-                    template
-                        .quasis
-                        .first()
-                        .and_then(|quasi| quasi.value.cooked.as_ref())
-                        .map(ToString::to_string)
-                }
-                _ => None,
-            })
+            .map(|argument| literal_text(argument.as_expression()?))
             .collect::<Option<Vec<String>>>()?;
         if name == "eval" {
             // `new eval(…)` is a TypeError and `eval()` is `undefined`; both stay on the ordinary path.
@@ -5916,11 +5980,27 @@ impl Lowering {
             in_field: self.eval_permits.in_field,
             new_target,
         };
-        let source = match lower_eval_unit("eval", &parse_text, unit, private_names) {
+        let mut source = match lower_eval_unit("eval", &parse_text, unit, private_names) {
             Ok(unit) if unit.is_faithful() => parse_text,
             Ok(_) => return None,
             Err(failed) => syntax_error_source(&failed),
         };
+        // **A sloppy eval in a parameter list may not declare `var arguments`** when the function
+        // has an `arguments` binding there — any ordinary function, or an arrow with a parameter of
+        // that name (§19.2.1.3 EvalDeclarationInstantiation): a `SyntaxError` when the call runs.
+        if !strict_caller
+            && let Some((function, ordinary, named)) = self.in_parameters
+            && function == self.scope().function
+            && (ordinary || named)
+            && eval_declares_var(&source, "arguments")
+        {
+            source = syntax_error_source(&ParseFailed {
+                errors: vec![
+                    "eval in a parameter list cannot declare a variable named 'arguments'"
+                        .to_owned(),
+                ],
+            });
+        }
 
         let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
         let elements: Vec<ValueId> = texts
@@ -5966,6 +6046,10 @@ impl Lowering {
             parse_script(&allocator, &source).ok()?
         };
         let body = &parsed.program.body;
+        // The eval's functions are ranges of its own text (D-431).
+        let was_text = self
+            .source_text
+            .replace(std::sync::Arc::from(source.as_str()));
         let strict = strict_caller || has_use_strict(&parsed.program.directives);
         let was_strict = std::mem::replace(&mut self.strict, strict);
         let completion = self.temporary();
@@ -6008,6 +6092,51 @@ impl Lowering {
         }
         let saved = self.enter_lexical(names);
         let at_top = self.scopes.len() == 1;
+        // **At a sloppy script's top level, a name the script does not already bind becomes a
+        // deletable global binding** (D-431): a cell, with an accessor over it on the global object
+        // made on entry — as an indirect eval's are — so the global sees it from the start.
+        let mut new_globals: Vec<(String, bool)> = Vec::new();
+        if at_top && !strict {
+            let functions: Vec<String> = body
+                .iter()
+                .filter_map(|statement| match statement {
+                    Statement::FunctionDeclaration(declaration) => {
+                        declaration.id.as_ref().map(|id| id.name.to_string())
+                    }
+                    _ => None,
+                })
+                .collect();
+            let annex = annexb_functions(body, &std::collections::HashSet::new());
+            for name in vars
+                .iter()
+                .cloned()
+                .chain(annex.into_iter().map(|(name, _)| name))
+            {
+                if !self.resolves(&name) && !new_globals.iter().any(|(seen, _)| *seen == name) {
+                    self.shared.insert(name.clone());
+                    let function = functions.contains(&name);
+                    new_globals.push((name, function));
+                }
+            }
+        }
+        if !new_globals.is_empty() {
+            let functions: Vec<String> = new_globals
+                .iter()
+                .filter(|(_, function)| *function)
+                .map(|(name, _)| name.clone())
+                .collect();
+            let variables: Vec<String> = new_globals
+                .iter()
+                .filter(|(_, function)| !*function)
+                .map(|(name, _)| name.clone())
+                .collect();
+            let annex: Vec<String> = variables
+                .iter()
+                .filter(|name| !vars.contains(name))
+                .cloned()
+                .collect();
+            self.declare_eval_globals(&functions, &variables, &annex);
+        }
         let mut annex_vars = Vec::new();
         for name in self.hoist_annexb_from(body, &std::collections::HashSet::new(), at_top) {
             if !vars.contains(&name) {
@@ -6016,11 +6145,13 @@ impl Lowering {
             }
         }
         self.hoist(body);
+        vars.retain(|name| !new_globals.iter().any(|(bound, _)| bound == name));
         for statement in body {
             self.statement(statement);
         }
         self.leave_lexical(saved);
 
+        self.source_text = was_text;
         self.completion = was_completion;
         self.completion_depth = was_depth;
         self.strict = was_strict;
@@ -7707,6 +7838,7 @@ impl Lowering {
                         return self.placeholder();
                     }
                 };
+                self.pending_source = Some((arrow.span.start, arrow.span.end));
                 let (id, names) = if arrow.r#async {
                     // An async arrow is an async function with lexical `this`: the generator
                     // machinery (so `await` works), `binds_this: false` (so a `this` inside resolves
@@ -9245,6 +9377,7 @@ impl Lowering {
         // arrow's (D-291). Every non-arrow form passes `true`.
         binds_this: bool,
     ) -> (FunctionId, Vec<String>) {
+        let source = self.pending_source.take();
         let strict = self.strict || body.is_some_and(|body| has_use_strict(&body.directives));
         let was = std::mem::replace(&mut self.strict, strict);
         let permits = self.eval_permits;
@@ -9271,6 +9404,7 @@ impl Lowering {
         };
         self.function_kinds.insert(lowered.0.0, kind);
         self.non_constructors.insert(lowered.0.0);
+        self.stamp_source(lowered.0, source);
         // The outer stub binds the caller's `this`; the body's `this` is the generator object.
         if binds_this && !strict {
             self.functions[lowered.0.0 as usize].sloppy_this = true;
@@ -9372,6 +9506,9 @@ impl Lowering {
             self.scope_mut().handlers.push(block);
         }
         let pending = self.enter_parameter_tdz(params);
+        let outer_parameters =
+            self.in_parameters
+                .replace((index, binds_this, names_arguments(params)));
         for param in &params.items {
             match (&param.pattern, &param.initializer) {
                 (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) => {
@@ -9396,6 +9533,7 @@ impl Lowering {
             self.bind_pattern(&rest.rest.argument, gathered, false, rest.rest.span.start);
             self.collect_binding_names(&rest.rest.argument, &mut parameter_names);
         }
+        self.in_parameters = outer_parameters;
         for name in pending {
             self.leave_tdz(&name);
         }
@@ -10832,6 +10970,21 @@ impl Lowering {
     /// not, so a `this` inside it resolves outward and becomes an ordinary capture (D-81) —
     /// which is exactly what the language specifies, and it falls out of the scope machinery
     /// rather than needing a rule of its own.
+    /// A class method's source text (D-431): the `MethodDefinition`, which a `static` prefix is
+    /// not part of — `static m() {}` is `"m() {}"`.
+    fn method_source(&self, method: &oxc_ast::ast::MethodDefinition<'_>) -> Option<(u32, u32)> {
+        let mut start = method.span.start;
+        if method.r#static
+            && let Some(text) = &self.source_text
+            && let Some(rest) = text.get(start as usize..)
+            && let Some(after) = rest.strip_prefix("static")
+        {
+            let skipped = after.len() - skip_trivia(after).len() + "static".len();
+            start += u32::try_from(skipped).unwrap_or(0);
+        }
+        Some((start, method.span.end))
+    }
+
     /// A class or object method's function, routed to the generator machinery when it is `async`,
     /// `*`, or both — exactly as a `function` declaration is. The class member loop used to call
     /// `lower_function` unconditionally, so `async m() { await x }`, `*g() { yield }`, and
@@ -10880,6 +11033,7 @@ impl Lowering {
         // constructor, where they initialise each instance ahead of the user's code (D-263).
         constructor_fields: &[(FieldKey, Option<&Expression<'_>>)],
     ) -> (FunctionId, Vec<String>) {
+        let source = self.pending_source.take();
         // Strict if the enclosing code is, or its own directive prologue says so.
         let strict = self.strict || body.is_some_and(|body| has_use_strict(&body.directives));
         let was = std::mem::replace(&mut self.strict, strict);
@@ -10903,7 +11057,21 @@ impl Lowering {
         if binds_this && !strict {
             self.functions[lowered.0.0 as usize].sloppy_this = true;
         }
+        self.stamp_source(lowered.0, source);
         lowered
+    }
+
+    /// Records `range` of the current source text as `function`'s `[[SourceText]]` (D-431).
+    fn stamp_source(&mut self, function: FunctionId, range: Option<(u32, u32)>) {
+        if let (Some((start, end)), Some(text)) = (range, &self.source_text)
+            && let Some(slot) = self.functions.get_mut(function.0 as usize)
+        {
+            slot.source = Some(crisol_ir::SourceText {
+                text: text.clone(),
+                start,
+                end,
+            });
+        }
     }
 
     /// [`Lowering::lower_function`] once its strictness is settled.
@@ -11034,6 +11202,9 @@ impl Lowering {
         let mut parameter_slots = Vec::with_capacity(params.items.len());
         let mut shared_parameters = Vec::new();
         let pending = self.enter_parameter_tdz(params);
+        let outer_parameters =
+            self.in_parameters
+                .replace((index, binds_this, names_arguments(params)));
         for param in &params.items {
             match (&param.pattern, &param.initializer) {
                 // A plain parameter with no default: its slot *is* the binding, and the incoming
@@ -11072,6 +11243,7 @@ impl Lowering {
             let gathered = self.rest_parameter(index, params.items.len());
             self.bind_pattern(&rest.rest.argument, gathered, false, rest.rest.span.start);
         }
+        self.in_parameters = outer_parameters;
         for name in pending {
             self.leave_tdz(&name);
         }
@@ -11479,6 +11651,8 @@ impl Lowering {
                     true,
                     &fields,
                 );
+                // A class's source text is the whole class (D-431).
+                self.stamp_source(id, Some((class.span.start, class.span.end)));
                 self.close_over(id, &captures)
             }
             None => {
@@ -11490,6 +11664,7 @@ impl Lowering {
                 } else {
                     self.implicit_constructor(name, &fields)
                 };
+                self.stamp_source(id, Some((class.span.start, class.span.end)));
                 self.close_over(id, &captures)
             }
         };
@@ -11733,6 +11908,7 @@ impl Lowering {
                 self.next_js_name = Some(label);
                 let home = self.enter_member_home(method.r#static, home_slot, class_slot);
                 self.set_initialised(inner, true);
+                self.pending_source = self.method_source(method);
                 let (id, captures) =
                     self.lower_method(&format!("{name}.#{}", field.name), &method.value);
                 let closure = self.close_over(id, &captures);
@@ -11764,6 +11940,7 @@ impl Lowering {
                 };
                 let home = self.enter_member_home(method.r#static, home_slot, class_slot);
                 self.set_initialised(inner, true);
+                self.pending_source = self.method_source(method);
                 let (id, captures) =
                     self.lower_method(&format!("{name}.<computed>"), &method.value);
                 let closure = self.close_over(id, &captures);
@@ -11820,6 +11997,7 @@ impl Lowering {
             }
             let home = self.enter_member_home(method.r#static, home_slot, class_slot);
             self.set_initialised(inner, true);
+            self.pending_source = self.method_source(method);
             let (id, captures) = self.lower_method(&format!("{name}.{method_name}"), &method.value);
             let closure = self.close_over(id, &captures);
             self.leave_names(home);
@@ -13091,6 +13269,10 @@ impl Lowering {
                 && let Expression::FunctionExpression(function) = &property.value
             {
                 self.method_functions.insert(function.span.start);
+                self.method_sources.insert(
+                    function.span.start,
+                    (property.span.start, property.span.end),
+                );
             }
         }
         // The allocation starts from the empty shape, which is true: an object literal *is*
@@ -13801,11 +13983,76 @@ fn block_lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
     names
 }
 
+/// Whether sloppy eval code `source` declares `name` in its variable environment — a `var` or a
+/// top-level function (D-431). Strict code, or text that does not parse, declares nothing there.
+fn eval_declares_var(source: &str, name: &str) -> bool {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
+    let program = &parsed.program;
+    if !parsed.diagnostics.is_empty() || has_use_strict(&program.directives) {
+        return false;
+    }
+    let mut vars = Vec::new();
+    collect_var_names(&program.body, &mut vars);
+    vars.iter().any(|var| var == name)
+        || program.body.iter().any(|statement| {
+            matches!(statement, Statement::FunctionDeclaration(declaration)
+                if declaration.id.as_ref().is_some_and(|id| id.name == name))
+        })
+}
+
 /// Whether a directive prologue contains `"use strict"`.
 fn has_use_strict(directives: &[oxc_ast::ast::Directive<'_>]) -> bool {
     directives
         .iter()
         .any(|directive| directive.directive.as_str() == "use strict")
+}
+
+/// The string an expression of literals alone evaluates to — a string literal, a template with no
+/// substitutions, or a `+` of two such (D-431) — so `eval('a' + 'b')` is known at build time too.
+pub(crate) fn literal_text(expression: &Expression<'_>) -> Option<String> {
+    match expression.without_parentheses() {
+        Expression::StringLiteral(literal) => Some(literal.value.to_string()),
+        Expression::TemplateLiteral(template) if template.expressions.is_empty() => template
+            .quasis
+            .first()
+            .and_then(|quasi| quasi.value.cooked.as_ref())
+            .map(ToString::to_string),
+        Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
+            let mut text = literal_text(&binary.left)?;
+            text.push_str(&literal_text(&binary.right)?);
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+/// `text` past its leading white space, line terminators and comments.
+fn skip_trivia(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{feff}');
+        if let Some(rest) = trimmed.strip_prefix("//") {
+            text = rest
+                .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+                .map_or("", |at| &rest[at..]);
+        } else if let Some(rest) = trimmed.strip_prefix("/*") {
+            text = rest.find("*/").map_or("", |at| &rest[at + 2..]);
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+/// Whether a parameter list binds the name `arguments` (D-431).
+fn names_arguments(params: &oxc_ast::ast::FormalParameters<'_>) -> bool {
+    let mut names = Vec::new();
+    for param in &params.items {
+        collect_binding_names(&param.pattern, &mut names);
+    }
+    if let Some(rest) = &params.rest {
+        collect_binding_names(&rest.rest.argument, &mut names);
+    }
+    names.iter().any(|name| name == "arguments")
 }
 
 /// Every name a binding pattern binds — `x`, `{a, b: [c]}`, `[d = 1, ...e]`.

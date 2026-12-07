@@ -1618,6 +1618,7 @@ impl Lowering {
                 graph.tla[index] = false;
                 let allocator = Allocator::default();
                 let parsed = Parser::new(&allocator, &source, SourceType::mjs()).parse();
+                self.source_text = Some(std::sync::Arc::from(source.as_str()));
                 self.shared = crate::escape::shared_variables(&parsed.program);
                 let id = self.lower_module(
                     &name,
@@ -1630,6 +1631,7 @@ impl Lowering {
                 init_ids.push(id);
                 continue;
             }
+            self.source_text = Some(std::sync::Arc::from(source));
             self.shared = crate::escape::shared_variables(&parsed.program);
             // Cloned, not taken: the namespace tables built after every module resolve `export *`
             // through these maps.
@@ -2196,6 +2198,7 @@ pub fn lower_script_graph(path: &Path, source: &str) -> Result<Lowered, ParseFai
         })?;
     lowering.build_dynamic_driver(&graph, &init_ids, Some(&known));
     lowering.script_importer = u32::try_from(graph.len()).ok();
+    lowering.source_text = Some(std::sync::Arc::from(source));
     lowering.strict = super::has_use_strict(&parsed.program.directives);
     lowering.shared = crate::escape::shared_variables(&parsed.program);
     lowering.script_globals = crate::escape::observes_global_object(&parsed.program);

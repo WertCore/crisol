@@ -141,6 +141,8 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_global_store,
         crisol_bind_global_var,
         crisol_bind_global_function,
+        crisol_bind_eval_var,
+        crisol_bind_eval_function,
         crisol_function_kind,
         crisol_to_number,
         crisol_to_numeric,
@@ -270,6 +272,12 @@ fn compile(lowered: &crisol_frontend::Lowered) -> Result<*const u8, Refusal> {
         code.borrow_mut()
             .extend(compiled.iter().map(|function| function.address));
     });
+    // Each function's `[[SourceText]]`, for `Function.prototype.toString` (D-431).
+    for (offset, function) in (0u32..).zip(&lowered.functions) {
+        if let Some(source) = &function.source {
+            super::register_dynamic_source(base + offset, source.slice());
+        }
+    }
     // Only a function of a later realm is recorded; one missing from the table is the first realm's,
     // so a program that never makes a realm keeps the table empty.
     let realm = super::current_realm();

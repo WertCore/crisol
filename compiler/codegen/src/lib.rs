@@ -245,6 +245,8 @@ const GLOBAL_STORE_SYMBOL: &str = "crisol_global_store";
 // A script's top-level `var` and function bindings, published on the global object (D-406).
 const BIND_GLOBAL_VAR_SYMBOL: &str = "crisol_bind_global_var";
 const BIND_GLOBAL_FUNCTION_SYMBOL: &str = "crisol_bind_global_function";
+const BIND_EVAL_VAR_SYMBOL: &str = "crisol_bind_eval_var";
+const BIND_EVAL_FUNCTION_SYMBOL: &str = "crisol_bind_eval_function";
 // Whether an identifier inside a `with` body resolves on the statement's object (D-405).
 const WITH_HAS_SYMBOL: &str = "crisol_with_has";
 // A private element's `PrivateSet` and `PrivateFieldAdd` (D-417).
@@ -443,6 +445,10 @@ struct ObjectHelpers<T> {
     bind_global_var: T,
     /// `crisol_bind_global_function(name, length, cell)` — a script's top-level function (D-406)
     bind_global_function: T,
+    /// `crisol_bind_eval_var(name, length, cell)` — a sloppy eval's global `var` (D-431)
+    bind_eval_var: T,
+    /// `crisol_bind_eval_function(name, length, cell)` — a sloppy eval's global function (D-431)
+    bind_eval_function: T,
     /// `crisol_with_has(object, name, length) -> boolean` — a `with` body's identifier (D-405)
     with_has: T,
 }
@@ -788,6 +794,8 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         global_store: declare(GLOBAL_STORE_SYMBOL, &global_store)?,
         bind_global_var: declare(BIND_GLOBAL_VAR_SYMBOL, &global_store)?,
         bind_global_function: declare(BIND_GLOBAL_FUNCTION_SYMBOL, &global_store)?,
+        bind_eval_var: declare(BIND_EVAL_VAR_SYMBOL, &global_store)?,
+        bind_eval_function: declare(BIND_EVAL_FUNCTION_SYMBOL, &global_store)?,
         // (object, name, length) -> boolean: the property load's shape.
         with_has: declare(WITH_HAS_SYMBOL, &load)?,
         unary,
@@ -964,6 +972,49 @@ const TABLE_ALIGN: u64 = 8;
 /// The symbol holding the stack map table a compiled program's collector reads.
 pub const STACK_MAP_SYMBOL: &str = "crisol_stack_maps";
 
+/// The data symbol holding every function's source text (D-431), for
+/// `Function.prototype.toString`.
+pub const SOURCE_TABLE_SYMBOL: &str = "crisol_function_sources";
+
+/// The source table's bytes (D-431). Little-endian `u64` words: the row count `n`, then `n` rows
+/// indexed by `FunctionId`, each `offset << 32 | length` into the text that follows the rows (all
+/// ones for a function with no source text), then the text — each unit's source **once**, however
+/// many functions are ranges of it.
+#[must_use]
+pub fn source_table(sources: &[(u32, crisol_ir::SourceText)]) -> Vec<u8> {
+    let width = sources
+        .iter()
+        .map(|(index, _)| *index as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut rows = vec![u64::MAX; width];
+    let mut text: Vec<u8> = Vec::new();
+    let mut placed: Vec<(*const u8, usize)> = Vec::new();
+    for (index, source) in sources {
+        let key = source.text.as_ptr();
+        let base = if let Some((_, base)) = placed.iter().find(|(seen, _)| *seen == key) {
+            *base
+        } else {
+            let base = text.len();
+            text.extend_from_slice(source.text.as_bytes());
+            placed.push((key, base));
+            base
+        };
+        let start = base + source.start as usize;
+        let length = source.end.saturating_sub(source.start) as usize;
+        if let (Ok(start), Ok(length)) = (u32::try_from(start), u32::try_from(length)) {
+            rows[*index as usize] = (u64::from(start) << 32) | u64::from(length);
+        }
+    }
+    let mut bytes = Vec::with_capacity(8 + width * 8 + text.len());
+    bytes.extend_from_slice(&(width as u64).to_le_bytes());
+    for row in rows {
+        bytes.extend_from_slice(&row.to_le_bytes());
+    }
+    bytes.extend_from_slice(&text);
+    bytes
+}
+
 /// Reads the safepoint tables out of a compiled function.
 ///
 /// Read after compilation rather than from the IR, because the offsets only exist once
@@ -1063,6 +1114,8 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         GLOBAL_STORE_SYMBOL,
         BIND_GLOBAL_VAR_SYMBOL,
         BIND_GLOBAL_FUNCTION_SYMBOL,
+        BIND_EVAL_VAR_SYMBOL,
+        BIND_EVAL_FUNCTION_SYMBOL,
         WITH_HAS_SYMBOL,
         PRIVATE_SET_SYMBOL,
         PRIVATE_ADD_SYMBOL,
@@ -1101,6 +1154,8 @@ pub struct Cranelift {
     /// Kept by id rather than by compile order: `finish` writes them into a table the runtime
     /// indexes with the id a closure carries, so the two have to agree on more than sequence.
     functions: Vec<(u32, cranelift_module::FuncId)>,
+    /// Each compiled function's `[[SourceText]]`, against its `FunctionId` (D-431).
+    sources: Vec<(u32, crisol_ir::SourceText)>,
 }
 
 impl std::fmt::Debug for Cranelift {
@@ -1193,6 +1248,7 @@ impl Cranelift {
             objects,
             keys: HashMap::new(),
             functions: Vec::new(),
+            sources: Vec::new(),
         })
     }
 }
@@ -1247,6 +1303,26 @@ impl Cranelift {
         let id = self
             .module
             .declare_data(FUNCTION_TABLE_SYMBOL, Linkage::Export, false, false)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        self.module
+            .define_data(id, &description)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        Ok(())
+    }
+
+    /// Writes every function's source text into the object as a data symbol (D-431) —
+    /// [`SOURCE_TABLE_SYMBOL`], laid out as [`source_table`] describes.
+    fn emit_source_table(&mut self) -> Result<(), CodegenError> {
+        let mut description = cranelift_module::DataDescription::new();
+        description.set_align(TABLE_ALIGN);
+        description.define(source_table(&self.sources).into_boxed_slice());
+        let id = self
+            .module
+            .declare_data(SOURCE_TABLE_SYMBOL, Linkage::Export, false, false)
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
@@ -1553,6 +1629,12 @@ impl Backend for Cranelift {
             bind_global_function: self
                 .module
                 .declare_func_in_func(self.objects.bind_global_function, &mut context.func),
+            bind_eval_var: self
+                .module
+                .declare_func_in_func(self.objects.bind_eval_var, &mut context.func),
+            bind_eval_function: self
+                .module
+                .declare_func_in_func(self.objects.bind_eval_function, &mut context.func),
             with_has: self
                 .module
                 .declare_func_in_func(self.objects.with_has, &mut context.func),
@@ -1615,6 +1697,9 @@ impl Backend for Cranelift {
                 message: error.to_string(),
             })?;
         self.functions.push((function.id.index(), id));
+        if let Some(source) = &function.source {
+            self.sources.push((function.id.index(), source.clone()));
+        }
         let safepoints = read_safepoints(&context);
         // `map.span` is the size of the stack region the safepoint's offsets are measured within —
         // the function's frame size. It rides into each row so the collector can reach a live slot
@@ -1635,6 +1720,7 @@ impl Backend for Cranelift {
     fn finish(mut self) -> Result<Vec<u8>, CodegenError> {
         self.emit_stack_map_table()?;
         self.emit_function_table()?;
+        self.emit_source_table()?;
         self.module
             .finish()
             .emit()
@@ -2693,13 +2779,15 @@ impl Lowering<'_> {
                 name,
                 cell,
                 function,
+                eval,
             } => {
                 let cell = self.value(*cell);
                 let (pointer, length) = self.key_operands(name)?;
-                let helper = if *function {
-                    self.objects.bind_global_function
-                } else {
-                    self.objects.bind_global_var
+                let helper = match (*function, *eval) {
+                    (true, false) => self.objects.bind_global_function,
+                    (false, false) => self.objects.bind_global_var,
+                    (true, true) => self.objects.bind_eval_function,
+                    (false, true) => self.objects.bind_eval_var,
                 };
                 let call = self.builder.ins().call(helper, &[pointer, length, cell]);
                 Some(self.builder.inst_results(call)[0])
@@ -3449,6 +3537,12 @@ impl Jit {
             bind_global_function: self
                 .module
                 .declare_func_in_func(self.objects.bind_global_function, &mut context.func),
+            bind_eval_var: self
+                .module
+                .declare_func_in_func(self.objects.bind_eval_var, &mut context.func),
+            bind_eval_function: self
+                .module
+                .declare_func_in_func(self.objects.bind_eval_function, &mut context.func),
             with_has: self
                 .module
                 .declare_func_in_func(self.objects.with_has, &mut context.func),

@@ -267,9 +267,11 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             name,
             cell,
             function,
+            eval,
         } => {
             let kind = if *function { "function" } else { "var" };
-            write!(f, "bind-global.{kind} {name:?} = {cell}")
+            let mode = if *eval { ".eval" } else { "" };
+            write!(f, "bind-global.{kind}{mode} {name:?} = {cell}")
         }
         Op::Construct { callee, args } => {
             let args: Vec<String> = args.iter().map(ToString::to_string).collect();

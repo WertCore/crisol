@@ -11441,3 +11441,54 @@ constructors); `@@split` coerces its limit after building the species copy; `Set
 array takes the ordinary path (`Uint8Array.from = Array.from; Uint8Array.from([])` throws on the getter-only `length`).
 `Array.prototype.fill` writes raw over an ordinary array's holes when nothing up its chain has an index (92 ms → 1 ms for
 10⁴ holes).
+
+## D-431
+
+**Functions carry their source text; `Function.prototype` is a function; a sloppy eval's globals are deletable
+bindings declared up front; `var arguments` from an eval in a parameter list is a `SyntaxError`.**
+
+Status: Accepted
+
+*`Function.prototype.toString`.* It did not exist — `"" + f` fell through to `Object.prototype.toString`'s
+`[object Function]`. Each IR `Function` now has `source: Option<SourceText>`, a byte range of an `Arc<str>` holding
+its unit's whole source, stamped by the frontend from the syntax node that defines it: the `function`/`async
+function`/generator node for declarations and expressions, the arrow node, the whole property for an object
+literal's method or accessor (`get /* a */ f() {}`), the `MethodDefinition` without its `static` prefix (and the
+trivia after it) for a class member, and the whole `class` for a constructor, explicit or implicit. Callers hand
+the range over in `pending_source`, which `lower_function`/`lower_generator` take before lowering anything nested.
+An inline direct eval swaps in its own text while it is lowered; each module, eval unit and `new Function` unit
+has its own. The backend writes one table, `crisol_function_sources`: a row per `FunctionId` (`offset << 32 |
+length`, all ones for none) followed by each distinct source text **once** — nested functions are ranges of the
+same text, so the cost is the program's source plus eight bytes per function, not quadratic in nesting. The entry
+point registers it (`crisol_register_function_sources`); run-time-compiled units record theirs in a per-thread
+map keyed by function index. `toString` answers that text for a compiled closure, and for everything else — a
+built-in, a bound function, a callable proxy — `function <name>() { [native code] }`, the name kept only when it
+is writable there (an identifier name, `[Symbol.x]`, either after `get `/`set `), so `bound f` becomes
+`function () { [native code] }`. A non-callable receiver is a `TypeError`.
+
+*`%Function.prototype%`.* It was an ordinary object. It is now a built-in function (an anonymous native answering
+`undefined`, not a constructor) with `length` 0 and `name` "", so `typeof` is `"function"` and
+`Object.prototype.toString` says `[object Function]`; it gains `caller`/`arguments` accessors whose getter and
+setter are `%ThrowTypeError%` (`AddRestrictedFunctionProperties`). `call`, `apply` and `bind` check
+`IsCallable(this)` first. `bind` reads `length` only when the target has it as an own property, keeps `Infinity`,
+and lets a throwing `length`/`name` getter propagate.
+
+*Sloppy eval at global scope.* An indirect sloppy eval kept its `var`s in slots and published them to the global
+object when it completed, and defined its functions as plain data properties; nothing existed on the global while
+it ran, a throw published nothing, Annex B block functions were never declared, and nothing was deletable. It now
+does `EvalDeclarationInstantiation`: every function and `var` name is checked first (`CanDeclareGlobalFunction`,
+`CanDeclareGlobalVar` — a `TypeError` that leaves no binding behind; Annex B names are not checked, only skipped),
+then each name gets a cell with an accessor over it on the global object — D-406's script bindings, but configurable
+— **before** anything is hoisted. A name the global already binds to a cell (a script's `var`, an earlier eval's)
+hands that cell back and the eval adopts it, so both name one variable. `Op::BindGlobal` gained `eval`, lowered to
+`crisol_bind_eval_var`/`crisol_bind_eval_function` (in the JIT table); a non-object `cell` operand is the check
+pass. A direct eval at a script's top level does the same for the names the script does not already bind.
+
+*Eval in parameters.* A sloppy direct eval evaluated in a parameter list whose code declares `arguments` (a `var`
+or a top-level function) is a `SyntaxError` when the call runs, if the function has an `arguments` binding there:
+every ordinary function, or an arrow with a parameter of that name. The lowering knows it is in a parameter list
+(`in_parameters`, the function index and those two facts).
+
+Remaining in this area: a sloppy direct eval's `var` that would hoist over a `let` (or a script's `let`) is not yet a
+`SyntaxError` — the lowering does not record which slots are lexical; an arrow body's `var` that shadows an
+eval-in-parameters `var` shares its slot.

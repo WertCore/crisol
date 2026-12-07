@@ -656,6 +656,11 @@ pub enum Op {
         /// Whether a function declaration made it (`CreateGlobalFunctionBinding`) rather than a
         /// `var` (`CreateGlobalVarBinding`).
         function: bool,
+        /// Whether sloppy `eval` code declares it (D-431): the binding is then **deletable**
+        /// (configurable), and one the global object cannot take is a `TypeError`. A `cell` that
+        /// is not an object only *checks* that the binding can be made — the pass
+        /// `EvalDeclarationInstantiation` runs over every name before it creates any.
+        eval: bool,
     },
     /// Reads a name that resolves to no binding: a global, answering `undefined` when it is
     /// absent instead of raising.
@@ -1527,6 +1532,32 @@ pub struct Function {
     pub blocks: Vec<Block>,
     /// How many SSA values have been handed out.
     pub values: u32,
+    /// The function's **source text** (`[[SourceText]]`), which `Function.prototype.toString`
+    /// answers (D-431): a byte range of the unit's source. `None` for a function the program did
+    /// not write — a generator's body, an initialiser — which nothing can call `toString` on.
+    pub source: Option<SourceText>,
+}
+
+/// A byte range of a unit's source text — the text shared by every function of the unit, so
+/// the backend stores it once however deeply the functions nest (D-431).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceText {
+    /// The whole source of the unit the function was written in.
+    pub text: std::sync::Arc<str>,
+    /// Byte offset of the first character of the function's text.
+    pub start: u32,
+    /// Byte offset just past its last character.
+    pub end: u32,
+}
+
+impl SourceText {
+    /// The function's own text.
+    #[must_use]
+    pub fn slice(&self) -> &str {
+        self.text
+            .get(self.start as usize..self.end as usize)
+            .unwrap_or_default()
+    }
 }
 
 /// Where a function's prologue gathers trailing arguments into an `Array` — see [`Function::rest`].
@@ -1563,6 +1594,7 @@ impl Function {
                 terminator: Terminator::Return(None),
             }],
             values: 0,
+            source: None,
         }
     }
 

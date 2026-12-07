@@ -629,6 +629,8 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
             "extern unsigned long long crisol_stack_maps[];\n\
              extern unsigned long long crisol_functions[];\n\
              extern void crisol_register_functions(const void *table, unsigned long long count);\n\
+             extern unsigned long long crisol_function_sources[];\n\
+             extern void crisol_register_function_sources(const void *table);\n\
              extern void crisol_register_stack_maps(const void *rows, unsigned long long count);\n\
              extern unsigned long long crisol_program(unsigned long long closure,\n\
                  unsigned long long this_value, unsigned long long new_target,\n\
@@ -650,6 +652,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
                  {shadow_call}\
                  crisol_register_stack_maps(&crisol_stack_maps[1], crisol_stack_maps[0]);\n\
                  crisol_register_functions(&crisol_functions[1], crisol_functions[0]);\n\
+                 crisol_register_function_sources(crisol_function_sources);\n\
                  {dynamic_call}\
                  {realms_call}\
                  unsigned long long result =\n\

@@ -10125,6 +10125,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Function.prototype", "apply", 2),
     ("Function.prototype", "bind", 1),
     ("Function.prototype", "call", 1),
+    ("Function.prototype", "toString", 0),
     ("JSON", "parse", 2),
     ("JSON", "stringify", 3),
     ("JSON", "rawJSON", 1),
@@ -10420,7 +10421,23 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     global_binding_get,
     global_binding_set,
     typed_array_abstract,
+    function_prototype_call,
 ];
+
+/// The index within [`ANONYMOUS_NATIVES`] of `%Function.prototype%`'s own behaviour (D-431): it is
+/// itself a function, which accepts any arguments and returns `undefined`.
+const FUNCTION_PROTOTYPE_CALL: usize = ANONYMOUS_NATIVES.len() - 1;
+
+/// What calling `Function.prototype` itself does (§20.2.3): nothing.
+extern "C" fn function_prototype_call(
+    _closure: u64,
+    _this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    Value::UNDEFINED.to_bits()
+}
 
 /// The indices within [`ANONYMOUS_NATIVES`] of `%MapIteratorPrototype%.next` and
 /// `%SetIteratorPrototype%.next` (D-386), installed by hand on their prototypes.
@@ -19393,6 +19410,7 @@ const FUNCTION_NATIVES: &[(&str, Native)] = &[
     ("call", function_call),
     ("apply", function_apply),
     ("bind", function_bind),
+    ("toString", function_to_string),
 ];
 
 /// `f.bind(receiver, …leading)`.
@@ -19407,6 +19425,13 @@ extern "C" fn function_bind(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // `IsCallable(Target)` comes first (§20.2.3.2, D-431).
+    if !is_callable(this_value) {
+        return raise(
+            "Function.prototype.bind was called on a value that is not a function",
+            "TypeError",
+        );
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
@@ -19446,23 +19471,43 @@ extern "C" fn function_bind(
             // configurable — which `define_named` is exactly. A target without a numeric `length`
             // contributes zero, and one without a string `name` contributes the empty string, so
             // the result is still `bound ` with nothing after it, as the specification says.
-            let target_length = {
-                let key = "length".to_owned();
-                // SAFETY: `key` is a live Rust string and `this_value` is rooted.
-                let value =
-                    unsafe { crisol_property_load(this_value, key.as_ptr(), key.len() as u64) };
-                Value::from_bits(value)
-                    .as_number()
-                    .filter(|number| number.is_finite())
-                    .map_or(0.0, |number| number.trunc().max(0.0))
+            // `length` only when the target has its own (§20.2.3.2 steps 4-6): a number, kept
+            // infinite, otherwise truncated, less the bound arguments and never below zero. A
+            // getter that throws, on `length` or `name`, makes `bind` throw.
+            let has_length = match with_rooted(&[bound], || {
+                has_own_property(this_value, &PropertyKey::new("length"))
+            }) {
+                Ok(has) => has,
+                Err(thrown) => return thrown,
             };
             #[expect(clippy::cast_precision_loss, reason = "a bound-argument count")]
-            let bound_length = (target_length - leading.len() as f64).max(0.0);
+            let bound_length = if has_length {
+                let key = "length".to_owned();
+                // SAFETY: `key` is a live Rust string and `this_value` is rooted.
+                let value = with_rooted(&[bound], || unsafe {
+                    crisol_property_load(this_value, key.as_ptr(), key.len() as u64)
+                });
+                if Value::from_bits(value).is_exception() {
+                    return value;
+                }
+                match Value::from_bits(value).as_number() {
+                    Some(number) if number == f64::INFINITY => f64::INFINITY,
+                    Some(number) if number.is_nan() => 0.0,
+                    Some(number) => (number.trunc() - leading.len() as f64).max(0.0),
+                    None => 0.0,
+                }
+            } else {
+                0.0
+            };
             let target_name = {
                 let key = "name".to_owned();
                 // SAFETY: as above.
-                let value =
-                    unsafe { crisol_property_load(this_value, key.as_ptr(), key.len() as u64) };
+                let value = with_rooted(&[bound], || unsafe {
+                    crisol_property_load(this_value, key.as_ptr(), key.len() as u64)
+                });
+                if Value::from_bits(value).is_exception() {
+                    return value;
+                }
                 if Value::from_bits(value).kind() == crisol_value::Kind::String {
                     text_of(value)
                         .map(|text| text.to_string())
@@ -19556,6 +19601,13 @@ extern "C" fn function_call(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // `IsCallable(func)` comes first (§20.2.3.3, D-431).
+    if !is_callable(this_value) {
+        return raise(
+            "Function.prototype.call was called on a value that is not a function",
+            "TypeError",
+        );
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
@@ -19577,6 +19629,13 @@ extern "C" fn function_apply(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // `IsCallable(func)` comes first (§20.2.3.1, D-431).
+    if !is_callable(this_value) {
+        return raise(
+            "Function.prototype.apply was called on a value that is not a function",
+            "TypeError",
+        );
+    }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let live = unsafe { live_values(this_value, argc, argv) };
     with_rooted(&live, || {
@@ -25232,6 +25291,13 @@ impl Runtime {
         self.define_frozen(thrower, "length", Value::number(0.0));
         self.define_frozen(thrower, "name", empty);
         self.define_hidden(thrower, NOT_EXTENSIBLE, Value::number(1.0));
+        // `AddRestrictedFunctionProperties(%Function.prototype%)` (§10.2.4, D-431): `caller` and
+        // `arguments` are accessors whose getter and setter are both `%ThrowTypeError%`.
+        if let Some(functions) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) {
+            for name in ["caller", "arguments"] {
+                self.install_accessor_pair(functions, name, thrower, Some(thrower));
+            }
+        }
         if let Some(prototype) = SYMBOL_PROTOTYPE.with(std::cell::Cell::get) {
             let getter = self.native_function(base + SYMBOL_DESCRIPTION_GET);
             self.install_accessor(prototype, "description", getter);
@@ -26421,11 +26487,20 @@ impl Runtime {
     /// The object is rooted **before** its own methods are made, because those are functions
     /// and will link to it.
     fn build_function_prototype(&self) {
-        let shape = self.shapes.borrow().root();
         let scope = self.heap.scope();
-        let prototype = scope.alloc(shape, 0);
+        // **`Function.prototype` is itself a function** (§20.2.3, D-431): callable, answering
+        // `undefined`, not a constructor, with `length` 0 and `name` "".
+        let prototype = scope.root(self.native_function(
+            NATIVES.len()
+                + GLOBAL_NATIVES.len()
+                + NAMESPACE_NATIVES.len()
+                + FUNCTION_PROTOTYPE_CALL,
+        ));
         FUNCTION_PROTOTYPE.with(|cell| cell.set(Some(prototype.handle())));
         self.inherit_from_object(prototype.handle());
+        self.define_named(prototype.handle(), "length", Value::number(0.0));
+        let empty = self.string("");
+        self.define_named(prototype.handle(), "name", empty);
 
         let base = NATIVES.len()
             + GLOBAL_NATIVES.len()
@@ -28389,6 +28464,145 @@ pub unsafe extern "C" fn crisol_register_functions(table: *const *const u8, coun
     if std::env::var_os("CRISOL_DEBUG_STACK_MAPS").is_some() {
         eprintln!("crisol: registered {} functions", rows.len());
     }
+}
+
+/// The program's source table (D-431), as the backend's `source_table` lays it out: the row
+/// count, the rows, then the text. Null until the program registers it.
+static FUNCTION_SOURCES: std::sync::atomic::AtomicPtr<u64> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+thread_local! {
+    /// The `[[SourceText]]` of each run-time-compiled function, by function index (D-431).
+    static DYNAMIC_SOURCES: RefCell<std::collections::HashMap<u32, Box<str>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+/// Hands the runtime the program's function source table (D-431).
+///
+/// # Safety
+///
+/// `table` must point at a table in the backend's `source_table` layout that outlives the
+/// program. Called once, before any compiled code runs.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crisol_register_function_sources(table: *const u64) {
+    FUNCTION_SOURCES.store(table.cast_mut(), std::sync::atomic::Ordering::Release);
+}
+
+/// Records the source text of run-time-compiled function `index` (D-431).
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) fn register_dynamic_source(index: u32, text: &str) {
+    DYNAMIC_SOURCES.with(|sources| {
+        sources.borrow_mut().insert(index, text.into());
+    });
+}
+
+/// The source text of the compiled function `closure` runs, if it is one the program wrote.
+fn function_source_of(closure: u64) -> Option<String> {
+    let handle = handle_of(closure)?;
+    let index =
+        with_runtime(|runtime| runtime.heap.internal(handle, 0).and_then(|v| v.as_number()))?;
+    if !(index >= 0.0 && index < f64::from(u32::MAX)) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked non-negative and below u32::MAX"
+    )]
+    let index = index as u32;
+    if let Some(text) = DYNAMIC_SOURCES.with(|sources| {
+        sources
+            .try_borrow()
+            .ok()
+            .and_then(|sources| sources.get(&index).map(ToString::to_string))
+    }) {
+        return Some(text);
+    }
+    let table = FUNCTION_SOURCES.load(std::sync::atomic::Ordering::Acquire);
+    if table.is_null() {
+        return None;
+    }
+    // SAFETY: the registered table starts with its row count, followed by that many rows and
+    // then the text the rows index, and lives as long as the program.
+    unsafe {
+        let count = usize::try_from(u64::from_le(*table)).ok()?;
+        if index as usize >= count {
+            return None;
+        }
+        let row = u64::from_le(*table.add(1 + index as usize));
+        if row == u64::MAX {
+            return None;
+        }
+        let start = usize::try_from(row >> 32).ok()?;
+        let length = usize::try_from(row & 0xffff_ffff).ok()?;
+        let text = table.add(1 + count).cast::<u8>();
+        let bytes = std::slice::from_raw_parts(text.add(start), length);
+        std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
+    }
+}
+
+/// Whether `name` can stand in a `NativeFunction`'s name position (§20.2.3.5, D-431): an
+/// identifier name, a symbol's bracketed description such as `[Symbol.iterator]`, either one after
+/// `get `/`set `.
+fn native_function_name(name: &str) -> bool {
+    fn identifier(text: &str) -> bool {
+        let mut chars = text.chars();
+        chars
+            .next()
+            .is_some_and(|first| first == '$' || first == '_' || first.is_alphabetic())
+            && chars.all(|ch| {
+                ch == '$'
+                    || ch == '_'
+                    || ch == '\u{200c}'
+                    || ch == '\u{200d}'
+                    || ch.is_alphanumeric()
+            })
+    }
+    let name = name
+        .strip_prefix("get ")
+        .or_else(|| name.strip_prefix("set "))
+        .unwrap_or(name);
+    if let Some(inner) = name
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        return !inner.is_empty() && inner.split('.').all(identifier);
+    }
+    identifier(name)
+}
+
+/// `Function.prototype.toString` (§20.2.3.5, D-431): a function the program wrote answers its
+/// exact source text; a built-in, a bound function or a callable proxy answers the
+/// `NativeFunction` form, named when its name can be written there.
+extern "C" fn function_to_string(
+    _closure: u64,
+    this_value: u64,
+    _new_target: u64,
+    _argc: u64,
+    _argv: *const u64,
+) -> u64 {
+    if !is_callable(this_value) {
+        return raise(
+            "Function.prototype.toString requires that 'this' be a Function",
+            "TypeError",
+        );
+    }
+    if proxy_parts(this_value).is_none()
+        && let Some(text) = function_source_of(this_value)
+    {
+        return new_string(&text);
+    }
+    let name = if proxy_parts(this_value).is_none()
+        && let Some((_, name)) = own_property(this_value, "name")
+        && name.kind() == crisol_value::Kind::String
+        && let Some(text) = text_of(name.to_bits())
+        && native_function_name(&text)
+    {
+        text.to_string()
+    } else {
+        String::new()
+    };
+    new_string(&format!("function {name}() {{ [native code] }}"))
 }
 
 /// Allocates a closure over `function`, with room for `captures` captured values.
@@ -32857,7 +33071,13 @@ fn install_global_binding(
 /// # Safety
 ///
 /// `name` must point at `length` readable bytes of UTF-8.
-unsafe fn bind_global(name: *const u8, length: u64, cell: u64, function: bool) -> u64 {
+unsafe fn bind_global(
+    name: *const u8,
+    length: u64,
+    cell: u64,
+    function: bool,
+    deletable: bool,
+) -> u64 {
     // SAFETY: the caller's promise, passed on.
     let Some(text) = (unsafe { key_text(name, length) }) else {
         return Value::UNDEFINED.to_bits();
@@ -32872,7 +33092,7 @@ unsafe fn bind_global(name: *const u8, length: u64, cell: u64, function: bool) -
         match current {
             None => {
                 if is_extensible(global) {
-                    install_global_binding(global, &key, cell, true, false);
+                    install_global_binding(global, &key, cell, true, deletable);
                 }
             }
             Some(crisol_builtins::Property::Data {
@@ -32885,7 +33105,7 @@ unsafe fn bind_global(name: *const u8, length: u64, cell: u64, function: bool) -
                     // A configurable property is replaced outright; a fixed writable one only
                     // takes the function as its value, and keeps its own storage.
                     if configurable {
-                        install_global_binding(global, &key, cell, true, false);
+                        install_global_binding(global, &key, cell, true, deletable);
                     } else if writable {
                         let function_value = property_of(cell, BINDING_VALUE);
                         with_rooted(&[function_value], || {
@@ -32904,7 +33124,7 @@ unsafe fn bind_global(name: *const u8, length: u64, cell: u64, function: bool) -
             }
             Some(crisol_builtins::Property::Accessor { configurable, .. }) => {
                 if function && configurable {
-                    install_global_binding(global, &key, cell, true, false);
+                    install_global_binding(global, &key, cell, true, deletable);
                 }
             }
         }
@@ -32931,7 +33151,7 @@ fn binding_cell_of_key(global: u64, key: &PropertyKey) -> Option<u64> {
 #[must_use]
 pub unsafe extern "C" fn crisol_bind_global_var(name: *const u8, length: u64, cell: u64) -> u64 {
     // SAFETY: the caller's promise, passed on.
-    unsafe { bind_global(name, length, cell, false) }
+    unsafe { bind_global(name, length, cell, false, false) }
 }
 
 /// A script's top-level function declaration (D-406).
@@ -32947,7 +33167,88 @@ pub unsafe extern "C" fn crisol_bind_global_function(
     cell: u64,
 ) -> u64 {
     // SAFETY: the caller's promise, passed on.
-    unsafe { bind_global(name, length, cell, true) }
+    unsafe { bind_global(name, length, cell, true, false) }
+}
+
+/// A sloppy `eval`'s global `var` or function binding (D-431): `CanDeclareGlobalVar` /
+/// `CanDeclareGlobalFunction` when `cell` is not an object — a `TypeError` when the global object
+/// cannot take the name — and otherwise `CreateGlobalVarBinding` / `CreateGlobalFunctionBinding`
+/// with `deletable` true, over the binding's cell.
+///
+/// # Safety
+///
+/// `name` must point at `length` readable bytes of UTF-8.
+unsafe fn bind_eval(name: *const u8, length: u64, cell: u64, function: bool) -> u64 {
+    if handle_of(cell).is_some() {
+        // A binding the global object already has — a script's `var`, an earlier eval's — keeps
+        // its cell, which the eval code adopts so both name one variable.
+        // SAFETY: the caller's promise, passed on.
+        if let Some(text) = unsafe { key_text(name, length) } {
+            let global = crisol_global_object();
+            if !Value::from_bits(global).is_undefined()
+                && let Some(existing) = binding_cell_of_key(global, &PropertyKey::new(&text))
+            {
+                return existing;
+            }
+        }
+        // SAFETY: the caller's promise, passed on.
+        unsafe { bind_global(name, length, cell, function, true) };
+        return cell;
+    }
+    // SAFETY: the caller's promise, passed on.
+    let Some(text) = (unsafe { key_text(name, length) }) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let global = crisol_global_object();
+    if Value::from_bits(global).is_undefined() {
+        return Value::UNDEFINED.to_bits();
+    }
+    let key = PropertyKey::new(&text);
+    let current = with_rooted(&[global], || {
+        crisol_builtins::Target::own_property(&HeapTarget(global), &key)
+    });
+    let definable = match current {
+        None => is_extensible(global),
+        Some(crisol_builtins::Property::Data {
+            writable,
+            enumerable,
+            configurable,
+            ..
+        }) => !function || configurable || (writable && enumerable),
+        Some(crisol_builtins::Property::Accessor { configurable, .. }) => !function || configurable,
+    };
+    if definable {
+        Value::UNDEFINED.to_bits()
+    } else {
+        raise(
+            &format!("cannot declare the global binding '{text}'"),
+            "TypeError",
+        )
+    }
+}
+
+/// A sloppy `eval`'s global `var` (D-431).
+///
+/// # Safety
+///
+/// `name` must point at `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_bind_eval_var(name: *const u8, length: u64, cell: u64) -> u64 {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { bind_eval(name, length, cell, false) }
+}
+
+/// A sloppy `eval`'s global function declaration (D-431).
+///
+/// # Safety
+///
+/// `name` must point at `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_bind_eval_function(name: *const u8, length: u64, cell: u64) -> u64 {
+    // SAFETY: the caller's promise, passed on.
+    unsafe { bind_eval(name, length, cell, true) }
 }
 
 /// `delete object[key]`.
