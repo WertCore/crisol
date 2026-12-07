@@ -11667,5 +11667,16 @@ the guard's load, compare, branch and cold call.
 
 Remaining: `JSON.parse` of very deeply nested text recurses in `crisol_builtins::parse` and in dropping the tree,
 outside the guard; the collector's marking of a deep ephemeron chain (`regress-1507322-deep-weakmap.js`) is not a
-stack-limit matter. Code on `integrate-r2` after this branch's base that names a slot by a string (ShadowRealm's
-`SHADOW_REALM_SLOT` and `WRAPPED_TARGET`, D-433) converts on merge the same way; the source check names each.
+stack-limit matter.
+
+*On `integrate-r2`.* ShadowRealm's `SHADOW_REALM_SLOT`/`WRAPPED_TARGET` (D-433) — so
+`ShadowRealm.prototype.evaluate.call({ __shadowRealm: 0 }, "1")` is a `TypeError` — the legacy `RegExp` slots
+(`[[LegacyFeaturesDisabled]]`, `[[RegExpRealm]]`, `[[RegExpConstructor]]`) and the async-from-sync iterator's
+`[[SyncIterator]]`/`[[SyncNextMethod]]` are `Slot`s too; D-433's generator *executing* flag is the frame-era
+`GEN_SLOT_RUNNING`. Two collector faults surfaced once deep recursion became survivable: the frame walk stopped at
+1024 frames (`FRAME_LIMIT`), so a collection under a deeper recursion — the `RangeError`'s own allocation, say —
+never reached the outer frames and freed what they held; it now walks to the thread's stack top
+(`stack::stack_top`, recorded with the limit) with a bound of 2^22 frames. And `crisol_make_generator` roots the
+generator function and its `prototype` across its two allocations: an immediately-called generator expression is
+held by nothing else, and its generator inherited a freed object (no `next`) under GC stress. Collecting on every
+allocation under a deep recursion that allocates per level is now quadratic in the depth, as the walk is honest.
