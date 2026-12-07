@@ -9181,62 +9181,54 @@ fn make_regexp_inner(
     // overridable `source`/`flags`); a RegExp-*like* object is asked for `source`/`flags` with the
     // reads propagating (`from-regexp-like-get-source-err`/`-get-flags-err`, source before flags);
     // anything else is `ToString`'d, with `undefined` spelled as `""`.
+    //
+    // **Only the reads happen here; the conversions wait for `RegExpAlloc`.** The specification
+    // takes `P`/`F` (internal slots, or the `source`/`flags` reads) first, then reads
+    // `newTarget.prototype`, and only `RegExpInitialize` converts them with `ToString` — so a
+    // `prototype` getter runs before a `flags` object's `toString` (D-433, D-437).
+    enum Pending {
+        Text(String),
+        Value(u64),
+    }
     let has_matcher = own_slot(first, REGEXP_ORIGINAL_SOURCE).is_some();
-    let (source, flags_text) = if has_matcher {
-        let source = slot_text(first, REGEXP_ORIGINAL_SOURCE).unwrap_or_default();
-        let flags_text = if flags_undefined {
-            slot_text(first, REGEXP_ORIGINAL_FLAGS).unwrap_or_default()
+    let (source, flags) = if has_matcher {
+        let source = Pending::Text(slot_text(first, REGEXP_ORIGINAL_SOURCE).unwrap_or_default());
+        let flags = if flags_undefined {
+            Pending::Text(slot_text(first, REGEXP_ORIGINAL_FLAGS).unwrap_or_default())
         } else {
-            match string_argument(given) {
-                Ok(text) => text,
-                Err(thrown) => return thrown,
-            }
+            Pending::Value(given)
         };
-        (source, flags_text)
+        (source, flags)
     } else if pattern_is_regexp {
         let source_value = property_of(first, "source");
         if Value::from_bits(source_value).is_exception() {
             return source_value;
         }
-        let source = match string_argument(source_value) {
-            Ok(text) => text,
-            Err(thrown) => return thrown,
-        };
-        let flags_text = if flags_undefined {
-            let flags_value = property_of(first, "flags");
+        let flags = if flags_undefined {
+            let flags_value = with_rooted(&[source_value], || property_of(first, "flags"));
             if Value::from_bits(flags_value).is_exception() {
                 return flags_value;
             }
-            match string_argument(flags_value) {
-                Ok(text) => text,
-                Err(thrown) => return thrown,
-            }
+            Pending::Value(flags_value)
         } else {
-            match string_argument(given) {
-                Ok(text) => text,
-                Err(thrown) => return thrown,
-            }
+            Pending::Value(given)
         };
-        (source, flags_text)
+        (Pending::Value(source_value), flags)
     } else {
-        let source = if Value::from_bits(first).is_undefined() {
-            String::new()
+        let flags = if flags_undefined {
+            Pending::Text(String::new())
         } else {
-            match string_argument(first) {
-                Ok(text) => text,
-                Err(thrown) => return thrown,
-            }
+            Pending::Value(given)
         };
-        let flags_text = if flags_undefined {
-            String::new()
-        } else {
-            match string_argument(given) {
-                Ok(text) => text,
-                Err(thrown) => return thrown,
-            }
-        };
-        (source, flags_text)
+        (Pending::Value(first), flags)
     };
+    let pending: Vec<u64> = [&source, &flags]
+        .into_iter()
+        .filter_map(|held| match held {
+            Pending::Value(bits) => Some(*bits),
+            Pending::Text(_) => None,
+        })
+        .collect();
 
     // **Under `new`/`super()`, the receiver is the RegExp** — it was allocated from
     // `new.target.prototype` before this ran, so initializing it in place is what makes subclass
@@ -9246,11 +9238,30 @@ fn make_regexp_inner(
         && Value::from_bits(this_value).kind() == crisol_value::Kind::Object
         && own_slot(this_value, REGEXP_ORIGINAL_SOURCE).is_none())
     .then_some(this_value);
-    // `RegExpAlloc(newTarget)` reads `newTarget.prototype` only now, after the pattern and flags
-    // were read — a `prototype` getter that recompiles the pattern does not change this one.
-    if let Err(thrown) = link_receiver_prototype(closure, receiver, new_target) {
+    // `RegExpAlloc(newTarget)` reads `newTarget.prototype` after the pattern and flags were read —
+    // a `prototype` getter that recompiles the pattern does not change this one — and before
+    // either is converted.
+    if let Err(thrown) = with_rooted(&pending, || {
+        link_receiver_prototype(closure, receiver, new_target)
+    }) {
         return thrown;
     }
+    // `RegExpInitialize`: `ToString(P)` (`undefined` is `""`), then `ToString(F)`.
+    let convert = |held: Pending| -> Result<String, u64> {
+        match held {
+            Pending::Text(text) => Ok(text),
+            Pending::Value(bits) if Value::from_bits(bits).is_undefined() => Ok(String::new()),
+            Pending::Value(bits) => string_argument(bits),
+        }
+    };
+    let (source, flags_text) = match with_rooted(&pending, || {
+        let source = convert(source)?;
+        let flags_text = convert(flags)?;
+        Ok((source, flags_text))
+    }) {
+        Ok(pair) => pair,
+        Err(thrown) => return thrown,
+    };
     let regexp = initialize_regexp(receiver, source, flags_text, true);
     // `[[LegacyFeaturesEnabled]]` is `SameValue(newTarget, %RegExp%)`: a subclass instance, or one
     // `Reflect.construct` made for another `new.target`, does not update the statics (D-433).
