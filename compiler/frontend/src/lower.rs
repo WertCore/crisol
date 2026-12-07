@@ -11738,16 +11738,19 @@ impl Lowering {
                             .filter(|_| !matches!(property.key, Key::NumericLiteral(_)))
                             .map(|key| key.to_string());
                         match named {
-                        Some(name) => fields.push((FieldKey::Named(name), property.value.as_ref())),
-                        None => {
-                            // A cell, since the constructor captures it before the loop writes it.
-                            let slot_name = format!(" fieldkey{}", self.scope().next_slot);
-                            let slot = self.declare(&slot_name);
-                            self.make_cell(slot);
-                            self.shared.insert(slot_name.clone());
-                            instance_key_cells.push(slot);
-                            fields.push((FieldKey::Computed(slot_name), property.value.as_ref()));
-                        }
+                            Some(name) => {
+                                fields.push((FieldKey::Named(name), property.value.as_ref()))
+                            }
+                            None => {
+                                // A cell, since the constructor captures it before the loop writes it.
+                                let slot_name = format!(" fieldkey{}", self.scope().next_slot);
+                                let slot = self.declare(&slot_name);
+                                self.make_cell(slot);
+                                self.shared.insert(slot_name.clone());
+                                instance_key_cells.push(slot);
+                                fields
+                                    .push((FieldKey::Computed(slot_name), property.value.as_ref()));
+                            }
                         }
                     }
                 }
@@ -11917,10 +11920,9 @@ impl Lowering {
                         .static_name()
                         .filter(|_| !matches!(property.key, Key::NumericLiteral(_)))
                         .map(|key| key.to_string());
-                    let decorated_key = match &named {
-                        Some(name) => Some(decorators::DecoratedKey::Named(name.clone())),
-                        None => None,
-                    };
+                    let decorated_key = named
+                        .as_ref()
+                        .map(|name| decorators::DecoratedKey::Named(name.clone()));
                     match named {
                         Some(name) if property.r#static => {
                             static_fields.push(StaticElement::Field(

@@ -339,13 +339,13 @@ fn unfaithful_programs_are_reported_not_guessed() {
         // Instance fields lower in every constructor now — base or derived, implicit or explicit
         // (D-252/D-263/D-266).
         // Static methods, fields (D-261) and blocks (D-417, run by the static initialiser) lower now,
-        // and so does an auto-accessor (`accessor x`, D-430); a decorator does not (D-428).
-        ("function d() {} class C { @d m() {} }", "decorator"),
+        // and so does an auto-accessor (`accessor x`, D-430) and a decorator (D-436). An `export`
+        // in a script — module syntax the script lowering does not take — is still refused.
+        ("export default 1;", "statement"),
         // `yield` in every expression position lowers now — call and spread-call arguments, binary
         // operands, conditional and logical branches, array elements, object values, computed keys,
         // and `new` arguments, each spilling its live operands across the suspension (D-276 through
-        // D-283). So no `yield` case is here any more; a decorator remains the stand-in for a
-        // construct genuinely still refused.
+        // D-283). So no `yield` case is here any more.
     ];
 
     for (source, expected) in cases {

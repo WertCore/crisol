@@ -1348,6 +1348,41 @@ fn an_auto_accessor_is_a_getter_and_setter_over_private_storage() {
     );
 }
 
+/// Decorators (D-436): application order, replacement of methods, fields, auto-accessors and private
+/// methods, initialisers, `addInitializer` ordering, metadata inherited from the parent, a class
+/// replaced by its decorator, and the `TypeError` for a bad result.
+#[test]
+fn decorators_replace_members_and_classes_in_order() {
+    check(
+        "decorators-order",
+        "var log = []; \
+         function d(n) { return function (v, c) { log.push(n + ':' + c.kind); \
+           c.addInitializer(function () { log.push('i' + n); }); }; } \
+         @d('c') class C { @d('f') f = 1; @d('m') m() {} @d('s') static s() {} \
+           @d('a') accessor a; @d('p') #p() {} } \
+         log.push('new'); new C(); return log.join();",
+        "s:method,m:method,a:accessor,p:method,f:field,c:class,is,ic,new,im,ip,if,ia",
+    );
+    check(
+        "decorators-replace",
+        "function twice(v, c) { \
+           if (c.kind === 'method') return function () { return v.call(this) * 2; }; \
+           if (c.kind === 'field') return function (x) { return x * 2; }; \
+           if (c.kind === 'accessor') return { get() { return v.get.call(this) + 1; }, init(x) { return x * 10; } }; } \
+         function meta(v, c) { c.metadata[c.name] = c.kind; } \
+         class P { @meta x; } \
+         class C extends P { @twice m() { return 4; } @twice f = 3; @twice accessor a = 2; \
+           @twice #q() { return 5; } q() { return this.#q(); } @meta y; } \
+         function wrap(K) { return class extends K { w() { return 'w'; } }; } \
+         @wrap class W {} \
+         var bad; try { class B { @(() => 1) m() {} } } catch (e) { bad = e instanceof TypeError; } \
+         var c = new C(), md = C[Symbol.metadata]; \
+         return [c.m(), c.f, c.a, c.q(), md.x, md.y, Object.getPrototypeOf(md) === P[Symbol.metadata], \
+           new W().w(), bad].join();",
+        "8,6,21,10,field,field,true,w,true",
+    );
+}
+
 /// Keyed and weak collections initialize the `new`/`super()` receiver too, so subclass instances
 /// carry the brand every method checks and keep the subclass prototype.
 #[test]
@@ -3577,8 +3612,8 @@ fn a_construct_the_compiler_cannot_handle_is_refused_rather_than_miscompiled() {
     // the point: the test is about *refusing*, so it must always name something actually refused.
     // It has named `for-of`, a regular expression literal, `class extends`, and an array hole, and
     // been rewritten each time one landed, then a class `static` block (D-423), then an `accessor`
-    // field (D-430). A decorator is not lowered (D-428).
-    std::fs::write(&file, "function d() {} class C { @d m() {} }").expect("write");
+    // field (D-430), then a decorator (D-436). An `export` in a script is not lowered.
+    std::fs::write(&file, "export default 1;").expect("write");
 
     let error =
         crisol::build::build(&file, &directory.join("main"), &runtime).expect_err("should refuse");

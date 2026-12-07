@@ -388,17 +388,18 @@ impl Lowering {
     fn lower_decorator_helper(&mut self) -> FunctionId {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, HELPER, SourceType::script()).parse();
-        debug_assert!(parsed.diagnostics.is_empty(), "the decorator runtime parses");
+        debug_assert!(
+            parsed.diagnostics.is_empty(),
+            "the decorator runtime parses"
+        );
         let function = match parsed.program.body.as_slice() {
-            [Statement::ExpressionStatement(statement)] => {
-                match &statement.expression {
-                    Expression::ParenthesizedExpression(inner) => match &inner.expression {
-                        Expression::FunctionExpression(function) => Some(function),
-                        _ => None,
-                    },
+            [Statement::ExpressionStatement(statement)] => match &statement.expression {
+                Expression::ParenthesizedExpression(inner) => match &inner.expression {
+                    Expression::FunctionExpression(function) => Some(function),
                     _ => None,
-                }
-            }
+                },
+                _ => None,
+            },
             _ => None,
         };
         let Some(function) = function else {
@@ -473,7 +474,7 @@ impl Lowering {
         self.derived_constructor_pending = derived;
         self.class_constructor_pending = class_constructor;
         if !captures.is_empty() {
-            self.note(&format!("decorator runtime {captures:?}"), 0);
+            self.note("decorator runtime", 0);
         }
         id
     }
@@ -636,7 +637,10 @@ impl Lowering {
 
     /// Builds the runtime's member records and calls it (D-436), once the class's members are all
     /// in place. Answers the runtime's array, already stored in the class's decoration cell.
-    #[expect(clippy::too_many_arguments, reason = "the parts of one class evaluation")]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts of one class evaluation"
+    )]
     pub(super) fn apply_decorators(
         &mut self,
         runtime: Held,

@@ -11531,3 +11531,62 @@ global lexical environment); an arrow body's `var` that shadows an eval-in-param
 binding an eval made is a cell behind an accessor, so deleting the property and re-defining it (as
 `verifyProperty(…, { restore: true })` does) detaches the eval's code from it; a class constructor called without
 `new` does not throw.
+
+## D-436
+
+**Decorators: the class lowers as before, and one call to a decorator runtime written in JavaScript applies them.**
+
+Status: Accepted (supersedes D-428's refusal of decorators)
+
+*Where they are evaluated.* A class's decorators are evaluated before anything else of the class — outside its scope,
+before its name is bound and before its heritage; each element's just before its key, interleaved with the computed
+keys in source order. `@a.b` and `@a.#b` keep `a` as the receiver the decorator is called with (as a method call
+would, parentheses kept); `@f`, `@f(x)` and `@(e)` are called with `undefined`. Each list becomes a
+`[receiver, decorator, …]` array, held across a `yield` in a generator as the class's other live values are (D-423).
+
+*How they are applied.* The class is lowered exactly as an undecorated one — constructor first, members defined, keys
+computed, members hidden (D-430) — and the lowering keeps what each decorated element made: its closure(s), its key,
+and for a private element `get`/`set`/`has` closures lowered inside the class (`PrivateGet`, `PrivateSet`, `#x in o`),
+which become `context.access`. Then one call hands everything to the *decorator runtime*
+(`compiler/frontend/src/lower/decorators.rs`, `HELPER`), which follows the proposal as Babel's `2023-11` and
+TypeScript's emit implement it: static methods/getters/setters/auto-accessors, then instance ones, then static fields,
+then instance fields, each element's decorators last-to-first, the class's last; a fresh context object per call
+(`kind`, `access` {`get`, `set`, `has`}, `static`, `private`, `name` — `#x` for a private one — `addInitializer`,
+`metadata`; a class's: `kind`, `name`, `addInitializer`, `metadata`); `addInitializer` a `TypeError` once that
+decoration has finished or for a non-callable; a method/getter/setter result callable or `undefined`, a field result
+callable or `undefined` (an initialiser), an auto-accessor result an object whose `get`/`set`/`init` are each callable or
+`undefined`, a class result callable or `undefined` — anything else a `TypeError`. A replaced public member is redefined
+with `Object.defineProperty` (its attributes kept); a replaced private one is written into the private name's method,
+getter or setter cell. The metadata object inherits from the superclass's `[Symbol.metadata]` (none for `extends null`
+or a base class) and is defined on the final class, enumerable and configurable. The runtime answers one array kept in a
+hidden cell of the class scope: the final class, the class's, the static methods' and the instance methods' extra
+initialisers, and per element its initialiser runner, its extra-initialiser runner and its final function(s).
+
+*Initialisers.* A decorated field — named, computed, private, or an auto-accessor's storage — is defined through a new
+`FieldKey::Decorated`: its value passes through the decorators' initialisers (outermost first, as both reference
+implementations order them), the field is defined, and its own `addInitializer` functions run. The instance methods'
+extra initialisers (`FieldKey::DecoratorExtras`) run on each instance after the brand and before the first field; the
+static ones first in the static initialiser, with the original class as `this`; the class's after every static element,
+with the final class. The class binding, a declaration's outer binding and the expression's value are the final class;
+static elements still see the original as `this`. The array is published into its cell before the class decorators run,
+so a class decorator constructing the class gets its fields initialised; a field defined before the array exists (only
+possible from code that reaches the class mid-decoration) skips the runners.
+
+*Why JavaScript, lowered with the program.* As with the module runtime (D-411): the algorithm is mostly ordinary
+object manipulation and calls into user code, which the compiler already lowers correctly, and no IR operation, runtime
+function or `jit.rs` symbol was added — so the runtime is untouched and a program without decorators compiles to the
+same code. Measured: the release hello world is byte-identical, 2,820,760 → 2,820,760 bytes (macOS arm64, same runtime
+archive, against 6f755b8). The helper is lowered once per unit, the first time a decorated class needs it, in a scope of
+its own (its free names are globals whatever the program declares around the class), and each decorated class
+evaluation calls its factory. Recorded shortcuts: the factory reads `TypeError`, `Object.defineProperty`,
+`Object.create`, `Reflect.apply` and `Symbol` when the class is evaluated, so a program that replaced one first is seen
+by it; `Symbol.metadata` is defined (non-writable, non-configurable) by the first decorated class evaluation when the
+realm has none — the always-linked runtime does not define it, so a program without decorators sees `undefined`; Babel's
+duplicate-name check is not made, and a public method decorated and then redefined by a later element of the same name
+has the decorated function written over the later one.
+
+Measured (test262, local): the 27 files with `features: [decorators]` — 3 passed and 23 refused at 196afef — now 26
+pass. `staging/decorators/public-auto-accessor.js` still fails: a direct `eval` inside an arrow does not see the
+enclosing `let` class binding (`ReferenceError`), which is not a decorator question. `language/*/class` samples and the
+`accessor` filter are unchanged. Also seen, not decorator-related and left: a `const C = class { … }` in a generator,
+whose static method names `C` after a `yield` in the class body, reads `C` in its dead zone.
