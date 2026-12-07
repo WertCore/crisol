@@ -6130,7 +6130,19 @@ impl Lowering {
             if construct || texts.is_empty() {
                 return None;
             }
-            return self.inline_direct_eval(texts);
+            // Source with a lone surrogate arrives in the parser's escape (D-395); lowered as such,
+            // its literals keep it (D-437).
+            let escaped = match arguments
+                .first()
+                .and_then(oxc_ast::ast::Argument::as_expression)
+            {
+                Some(Expression::StringLiteral(literal)) => literal.lone_surrogates,
+                Some(Expression::TemplateLiteral(template)) => {
+                    template.quasis.iter().any(|quasi| quasi.lone_surrogates)
+                }
+                _ => false,
+            };
+            return self.inline_direct_eval(texts, escaped);
         }
         let (kind, unit) = {
             let (parameters, body) = match texts.split_last() {
@@ -6198,7 +6210,7 @@ impl Lowering {
     /// replaced `eval`, the replacement is called with the original strings instead. Source that does
     /// not parse throws its `SyntaxError` when the call runs; source the lowering cannot handle is
     /// left to the run-time path (`None`).
-    fn inline_direct_eval(&mut self, texts: Vec<String>) -> Option<ValueId> {
+    fn inline_direct_eval(&mut self, texts: Vec<String>, escaped: bool) -> Option<ValueId> {
         let strict_caller = self.strict;
         // The caller's strictness is the eval's: parse it as such, so a strict-only early error
         // (`with`, legacy octal) is reported.
@@ -6220,7 +6232,7 @@ impl Lowering {
             in_field: self.eval_permits.in_field,
             new_target,
         };
-        let mut source = match lower_eval_unit("eval", &parse_text, unit, private_names, false) {
+        let mut source = match lower_eval_unit("eval", &parse_text, unit, private_names, escaped) {
             Ok(unit) if unit.is_faithful() => parse_text,
             Ok(_) => return None,
             Err(failed) => syntax_error_source(&failed),
@@ -6257,7 +6269,7 @@ impl Lowering {
         let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
         let elements: Vec<ValueId> = texts
             .into_iter()
-            .map(|text| self.emit(Type::String, Op::Const(Constant::String(text))))
+            .map(|text| self.emit(Type::String, Op::Const(string_constant(&text, escaped))))
             .collect();
         let arguments = self.emit(Type::Object(None), Op::CreateArray { elements });
         let replaced = self.emit(
@@ -6304,6 +6316,8 @@ impl Lowering {
             .replace(std::sync::Arc::from(source.as_str()));
         let strict = strict_caller || has_use_strict(&parsed.program.directives);
         let was_strict = std::mem::replace(&mut self.strict, strict);
+        let was_escaped = self.escaped_source;
+        self.escaped_source |= escaped;
         let completion = self.temporary();
         // **A directive is an expression statement too**, so `eval('"bj"')` is `"bj"`: the last
         // one is the completion until a statement replaces it. The `"use strict"` this lowering
@@ -6408,6 +6422,7 @@ impl Lowering {
         self.completion = was_completion;
         self.completion_depth = was_depth;
         self.strict = was_strict;
+        self.escaped_source = was_escaped;
         if !self.scope().terminated {
             // At a sloppy script's top level the eval's `var`s and functions are global bindings,
             // as an indirect eval's are (D-381).

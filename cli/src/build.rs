@@ -214,7 +214,17 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
         &["AbstractModuleSource"],
     ),
     ("crisol_enable_host_gc", &["gc"]),
+    // The pattern rewrite for lone surrogates and braced escapes (D-437): anything that can build a
+    // regular expression from a string — and every regular-expression literal, below.
+    (
+        REGEXP_REWRITE,
+        &["RegExp", "match", "matchAll", "search", "compile"],
+    ),
 ];
+
+/// The enable function of the RegExp pattern rewrite, also needed by any program with a
+/// regular-expression literal.
+const REGEXP_REWRITE: &str = "crisol_enable_regexp_rewrite";
 
 /// Whether a lowered program names any of `names`: reads a global or a property of that name, or
 /// holds the name as a string.
@@ -245,9 +255,25 @@ pub fn needed_extensions(
 ) -> Vec<&'static str> {
     EXTENSIONS
         .iter()
-        .filter(|(_, names)| dynamic_code || names_any(lowered, names))
+        .filter(|(enable, names)| {
+            dynamic_code
+                || names_any(lowered, names)
+                || (*enable == REGEXP_REWRITE && has_regexp_literal(lowered))
+        })
         .map(|(enable, _)| *enable)
         .collect()
+}
+
+/// Whether a lowered program evaluates a regular-expression literal.
+fn has_regexp_literal(lowered: &crisol_frontend::Lowered) -> bool {
+    lowered.functions.iter().any(|function| {
+        function.blocks.iter().any(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|instruction| matches!(instruction.op, crisol_ir::Op::CreateRegExp { .. }))
+        })
+    })
 }
 
 /// Whether a lowered program can reach `ShadowRealm` (D-433). Only then does the entry point install

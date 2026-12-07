@@ -349,6 +349,10 @@ pub fn eval_direct(
     crisol_frontend::begin_run_time_compilation();
     let lowered = crisol_frontend::lower_eval_direct("eval", source, strict, escaped)
         .map_err(|failed| syntax(&failed))?;
+    // Literals only — the per-code-point lexer loops' `eval("/" + c + "/")` — need no compiling.
+    if let Some(value) = run_straight_line(&lowered) {
+        return Ok(value);
+    }
     let entry = compile(&lowered)?;
     // SAFETY: as in `run` — function 0 of the unit just compiled, with the uniform signature.
     let program = unsafe { std::mem::transmute::<*const u8, Compiled>(entry) };

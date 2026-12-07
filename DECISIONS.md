@@ -11757,12 +11757,21 @@ literal (D-395). Well-formed patterns and sources take the paths they took befor
 `RegExpAlloc`, but `ToString`ed only after `newTarget.prototype` is read, as `RegExpInitialize` does
 (`constructor-ordering-2`, regressed by D-433's reorder); an `undefined` source from a RegExp-like object is `""`.
 
-*Engine workarounds (regress).* In Unicode mode the engine reads `\uD83D\u{DC38}` as a broken pair ("Invalid
-quantifier"), though only two four-digit escapes pair: `separate_lead_escape` puts an empty group between a `\uHHHH`
-lead and a following `\u{` outside a class, in the runtime and in the frontend's literal check alike
-(`unicode-braced`/`unicode-lead-trail` compile now). Outside Unicode mode `\u{41}` is the identity escape `u` and a
-quantifier (Annex B), which the engine read as a code point: `braced_escape_as_u` drops the backslash, except in a
-group name.
+*The engine pattern, linked on use.* `crisol_builtins::engine_pattern` turns pattern text into what regress compiles,
+in one pass that returns `None` for every pattern with neither a U+FFFD nor a `\u{`: an escaped unit becomes `\uHHHH`
+(`\u{HHHH}` in Unicode mode, so it never pairs with a neighbour), and a backslash before it is dropped; in Unicode mode
+an empty group goes between a `\uHHHH` lead and a following `\u{` or escaped unit, which regress otherwise mis-parses
+as a broken pair ("Invalid quantifier"; the frontend's literal check applies the same rule, `separate_lead_escape`);
+outside Unicode mode `\u{41}` is the identity escape `u` and a quantifier (Annex B), so the backslash is dropped except
+in a group name (`unicode-braced` passes). `JsRegExp::new` calls it through `PATTERN_REWRITE`, filled by
+`crisol_enable_regexp_rewrite` — an extension (D-433) enabled by a regular-expression literal, a run-time compiler, or
+the names `RegExp`/`match`/`matchAll`/`search`/`compile` — so a hello world does not link it. A non-Unicode pattern's
+supplementary-character check reads the engine spelling, so an escaped lead and a raw trail still match `🐸` as units.
+A direct `eval` of a literal holding a lone surrogate is lowered inline in the escape too.
+
+*Size.* Release hello world, both linked from the same archive path: 2,820,680 bytes at integrate-r2 and now; every
+segment's page count is unchanged (`__TEXT` 2,195,456; its sections 2,189,979 → 2,192,583 bytes of the page's 3.5 KB
+slack). The pattern helpers are forced inline and `@@split`'s body renamed shorter so the symbol table does not grow.
 
 *Run-time direct eval.* `eval(code)` with computed text, `eval` being the unshadowed global, used to reach the global
 `eval` — an indirect eval, blind to the caller's locals (`staging/sm/Array/species.js`, the decorators'
@@ -11780,5 +11789,6 @@ forward-capture rule above — `C` is a cell, so the method reads it after resum
 
 *Not done.* `ignoreCase` across Latin-1 (`Μ`/`\xB5`), back-references and classes over lone surrogates in
 Unicode mode (`unicode-back-reference`, `unicode-class-*`, `unicode-ignoreCase-escape`, `unicode-raw`) are the regress
-engine's matching; `split-trace` now gets past its trace (`@@split`/`@@matchAll` look up the species before `flags`) and stops at `@@split` reading a lone-surrogate subject lossily (D-395's deferred list).
+engine's matching. `split-trace` now gets past its trace (`@@split`/`@@matchAll` look up the species before
+`flags`) and stops at `@@split` reading a lone-surrogate subject lossily (D-395's deferred list).
 

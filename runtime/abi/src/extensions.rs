@@ -322,3 +322,13 @@ fn install_host_gc(runtime: &Runtime) {
     let method = function(runtime, HOST_GC, 0);
     runtime.define_method(host, "$262", "gc", method.to_value());
 }
+
+// ---- RegExp pattern rewrite (D-437) --------------------------------------------------------------
+
+/// Installs the engine-pattern rewrite (`crisol_builtins::engine_pattern`: lone surrogates, braced
+/// escapes) for a program that can make a regular expression; idempotent. Every other program
+/// leaves it unreferenced, and the linker drops it.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_enable_regexp_rewrite() {
+    let _ = crisol_builtins::PATTERN_REWRITE.set(crisol_builtins::engine_pattern);
+}

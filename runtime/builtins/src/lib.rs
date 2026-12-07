@@ -45,7 +45,7 @@ pub use object::{Got, ObjectId, OrdinaryObject, Realm, Setting};
 pub use promise::{Agent, Outcome, PromiseId, Reaction, State};
 pub use proxy::{Proxy, ProxyError, Target, Trap};
 pub use reflect::{BooleanObject, boolean};
-pub use regexp::{Captured, Flags, JsRegExp};
+pub use regexp::{Captured, Flags, JsRegExp, PATTERN_REWRITE, engine_pattern};
 
 /// `Reflect` — the non-throwing mirror of the `Object` statics.
 pub mod reflect_ns {

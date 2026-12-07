@@ -109,7 +109,7 @@ use base64::*;
 use disposable::*;
 pub use extensions::{
     crisol_enable_abstract_module_source, crisol_enable_host_gc, crisol_enable_legacy_regexp,
-    crisol_enable_sum_precise, crisol_enable_weak_collections,
+    crisol_enable_regexp_rewrite, crisol_enable_sum_precise, crisol_enable_weak_collections,
 };
 pub use stack::{STACK_LIMIT, crisol_stack_overflow};
 use typed::*;
@@ -15995,15 +15995,13 @@ fn property_text(object: u64, name: &str) -> Option<String> {
 
 /// [`property_text`] of a pattern, as pattern text (see [`literal_pattern`]): a lone surrogate in
 /// the string survives, in the escape (D-437).
+#[inline(always)]
 fn pattern_property(object: u64, name: &str) -> Option<String> {
-    let key = name.to_owned();
-    // SAFETY: `key` is a live Rust string.
-    let bits = unsafe { crisol_property_load(object, key.as_ptr(), key.len() as u64) };
-    match Value::from_bits(bits).kind() {
-        crisol_value::Kind::Undefined => None,
-        crisol_value::Kind::String => pattern_of(bits),
-        _ => to_text(bits),
+    let bits = property_of(object, name);
+    if Value::from_bits(bits).is_undefined() {
+        return None;
     }
+    pattern_of(bits).or_else(|| to_text(bits))
 }
 
 /// A RegExp's **fixed** source, read from its `[[OriginalSource]]` slot — a plain data slot, so no
@@ -17787,12 +17785,14 @@ fn split_via_exec(text: &str, rx: u64, limit: u64) -> u64 {
         Ok(species) => species,
         Err(thrown) => return thrown,
     };
-    let rooted: Vec<u64> = species.into_iter().collect();
-    with_rooted(&rooted, || split_with_species(text, rx, limit, species))
+    with_rooted(&[species.unwrap_or(Value::UNDEFINED.to_bits())], || {
+        split_from(text, rx, limit, species)
+    })
 }
 
-/// [`split_via_exec`] once `SpeciesConstructor(rx, %RegExp%)` is known.
-fn split_with_species(text: &str, rx: u64, limit: u64, species: Option<u64>) -> u64 {
+/// [`split_via_exec`] once `SpeciesConstructor(rx, %RegExp%)` is known — looked up before
+/// `flags` (D-437).
+fn split_from(text: &str, rx: u64, limit: u64, species: Option<u64>) -> u64 {
     let flags = property_of(rx, "flags");
     if Value::from_bits(flags).is_exception() {
         return flags;
@@ -17994,33 +17994,39 @@ extern "C" fn regexp_symbol_match_all(
     with_rooted(&[this_value, subject], || {
         // `SpeciesConstructor(R, %RegExp%)` first — a throwing `constructor`/`@@species` getter
         // propagates (`species-constructor-*-throws`) — then `flags` (D-437).
-        let species = match regexp_species(this_value) {
-            Ok(species) => species,
-            Err(thrown) => return thrown,
-        };
-        let rooted: Vec<u64> = species.into_iter().collect();
-        // **`flags` as a string, looked at for `g`** (D-327) — a throwing `flags` getter is the
-        // answer rather than being swallowed, as everywhere else in this protocol.
-        let flags = with_rooted(&rooted, || property_of(this_value, "flags"));
-        if Value::from_bits(flags).is_exception() {
-            return flags;
+        match regexp_species(this_value) {
+            Ok(species) => with_rooted(&[species.unwrap_or(Value::UNDEFINED.to_bits())], || {
+                match_all_with_species(this_value, subject, species)
+            }),
+            Err(thrown) => thrown,
         }
-        // `ToString(flags)` — a throwing `toString` propagates (`this-tostring-flags-throws`).
-        let flags_text = match with_rooted(&rooted, || string_argument(flags)) {
-            Ok(text) => text,
-            Err(thrown) => return thrown,
-        };
-        // **`matcher = Construct(C, [R, flags])`** — a fresh copy the iterator owns, so a global
-        // `matchAll` moves the copy's `lastIndex` and leaves R's alone. `make_splitter` (reused
-        // with the unchanged flags) performs the construction.
-        let matcher = match with_rooted(&rooted, || make_splitter(this_value, species, &flags_text))
-        {
-            Ok(matcher) => matcher,
-            Err(thrown) => return thrown,
-        };
-        // `Set(matcher, "lastIndex", ToLength(? Get(R, "lastIndex")), true)` — a throwing `lastIndex`
-        // getter or coercion propagates (`this-tolength-lastindex-throws`).
-        let last_index = with_rooted(&[matcher], || property_of(this_value, "lastIndex"));
+    })
+}
+
+/// [`regexp_symbol_match_all`] once `SpeciesConstructor(R, %RegExp%)` is known.
+fn match_all_with_species(this_value: u64, subject: u64, species: Option<u64>) -> u64 {
+    // **`flags` as a string, looked at for `g`** (D-327) — a throwing `flags` getter is the
+    // answer rather than being swallowed, as everywhere else in this protocol.
+    let flags = property_of(this_value, "flags");
+    if Value::from_bits(flags).is_exception() {
+        return flags;
+    }
+    // `ToString(flags)` — a throwing `toString` propagates (`this-tostring-flags-throws`).
+    let flags_text = match string_argument(flags) {
+        Ok(text) => text,
+        Err(thrown) => return thrown,
+    };
+    // **`matcher = Construct(C, [R, flags])`** — a fresh copy the iterator owns, so a global
+    // `matchAll` moves the copy's `lastIndex` and leaves R's alone. `make_splitter` (reused with
+    // the unchanged flags) performs the construction.
+    let matcher = match make_splitter(this_value, species, &flags_text) {
+        Ok(matcher) => matcher,
+        Err(thrown) => return thrown,
+    };
+    // `Set(matcher, "lastIndex", ToLength(? Get(R, "lastIndex")), true)` — a throwing `lastIndex`
+    // getter or coercion propagates (`this-tolength-lastindex-throws`).
+    with_rooted(&[matcher], || {
+        let last_index = property_of(this_value, "lastIndex");
         if Value::from_bits(last_index).is_exception() {
             return last_index;
         }
@@ -18030,15 +18036,10 @@ extern "C" fn regexp_symbol_match_all(
         };
         #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
         let cursor_value = Value::number(cursor as f64).to_bits();
-        if let Some(thrown) = with_rooted(&[matcher], || {
-            set_honoring(matcher, "lastIndex", cursor_value)
-        }) {
+        if let Some(thrown) = set_honoring(matcher, "lastIndex", cursor_value) {
             return thrown;
         }
-        let global = flags_text.contains('g');
-        with_rooted(&[matcher, subject], || {
-            make_regexp_string_iterator(matcher, subject, global)
-        })
+        make_regexp_string_iterator(matcher, subject, flags_text.contains('g'))
     })
 }
 
@@ -18850,11 +18851,7 @@ fn string_argument(bits: u64) -> Result<String, u64> {
 
 /// `ToString` of a pattern argument, as pattern text (see [`literal_pattern`], D-437).
 fn pattern_argument(bits: u64) -> Result<String, u64> {
-    argument_contents(bits).map(|contents| match contents {
-        Contents::Text(text) if !text.contains('\u{FFFD}') => text,
-        Contents::Text(text) => wtf8::to_escaped(text.as_bytes()),
-        Contents::Wtf8(bytes) => wtf8::to_escaped(&bytes),
-    })
+    argument_contents(bits).map(pattern_text)
 }
 
 /// `ToString` of a method argument, faithfully: a lone surrogate survives (D-395).
@@ -30203,12 +30200,9 @@ fn indexed_get_checked(value: u64, index: usize) -> Result<u64, u64> {
 /// blocked one. The fast path is the whole point — an array nobody has run `defineProperty` over has
 /// no per-element rules, so it truncates in a single step with no walk and no per-element lookup.
 fn truncate_respecting_rules(object: u64, handle: GcRef, count: usize, wanted: usize) -> usize {
-    if wanted >= count {
-        return count;
-    }
-    // An accessor element is a hole plus an index-named slot, outside the element rules: a
-    // non-configurable one stops the shrink just as a non-configurable data element does.
-    let wanted = named_index_floor(handle, wanted, count).unwrap_or(wanted);
+    // `wanted` is already raised to the index-named slots' floor by the caller
+    // ([`named_index_floor`]): an accessor element is a hole plus an index-named slot, outside the
+    // element rules, and a non-configurable one stops the shrink as a data element does.
     if wanted >= count {
         return count;
     }
@@ -30282,15 +30276,27 @@ fn resize_array(object: u64, handle: GcRef, count: usize, wanted: usize) -> usiz
     let sparse = own_slot(object, SPARSE_LENGTH)
         .and_then(|(_, logical)| logical.as_number())
         .is_some_and(|logical| logical > wanted_as_f64(wanted));
+    // The highest non-configurable index-named slot at or above `wanted` (in the dense part only,
+    // for an ordinary array) is the floor; a shrink never goes below it.
+    let floor = if sparse || wanted < count {
+        named_index_floor(
+            handle,
+            wanted,
+            if sparse { u32::MAX as usize } else { count },
+        )
+    } else {
+        None
+    };
+    if let Some(floor) = floor
+        && floor > count
+    {
+        drop_named_indices(handle, floor);
+        with_runtime(|runtime| {
+            runtime.define_slot(handle, SPARSE_LENGTH, Value::number(wanted_as_f64(floor)));
+        });
+        return floor;
+    }
     if sparse {
-        let floor = named_index_floor(handle, wanted.max(count), u32::MAX as usize);
-        if let Some(floor) = floor {
-            drop_named_indices(handle, floor);
-            with_runtime(|runtime| {
-                runtime.define_slot(handle, SPARSE_LENGTH, Value::number(wanted_as_f64(floor)));
-            });
-            return floor;
-        }
         drop_named_indices(handle, wanted.max(count));
     }
     if wanted > DENSE_ELEMENT_LIMIT {
@@ -30304,7 +30310,7 @@ fn resize_array(object: u64, handle: GcRef, count: usize, wanted: usize) -> usiz
     // Materialisable: forget any recorded logical length, then grow with holes or shrink the dense part.
     clear_sparse_length(object);
     if wanted < count {
-        let reached = truncate_respecting_rules(object, handle, count, wanted);
+        let reached = truncate_respecting_rules(object, handle, count, floor.unwrap_or(wanted));
         drop_named_indices(handle, reached);
         reached
     } else {
@@ -40121,11 +40127,17 @@ pub(crate) fn literal_pattern(text: &str, escaped: bool) -> String {
 
 /// The pattern text (see [`literal_pattern`]) of a string value, faithfully: a lone surrogate is
 /// kept, in the escape.
+#[inline(always)]
 fn pattern_of(value: u64) -> Option<String> {
-    match contents_of(value)? {
-        Contents::Text(text) if !text.contains('\u{FFFD}') => Some(text),
-        Contents::Text(text) => Some(wtf8::to_escaped(text.as_bytes())),
-        Contents::Wtf8(bytes) => Some(wtf8::to_escaped(&bytes)),
+    contents_of(value).map(pattern_text)
+}
+
+/// Faithful string contents as pattern text (see [`literal_pattern`]).
+fn pattern_text(contents: Contents) -> String {
+    match contents {
+        Contents::Text(text) if !text.contains('\u{FFFD}') => text,
+        Contents::Text(text) => wtf8::to_escaped(text.as_bytes()),
+        Contents::Wtf8(bytes) => wtf8::to_escaped(&bytes),
     }
 }
 
