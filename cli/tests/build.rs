@@ -149,6 +149,24 @@ fn check(name: &str, source: &str, expected: &str) {
     let _ = std::fs::remove_dir_all(&directory);
 }
 
+/// [`check`] without the GC-stress run — for a program whose heap makes collecting on every
+/// allocation take minutes.
+fn check_once(name: &str, source: &str, expected: &str) {
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let directory = std::env::temp_dir().join(format!("crisol-acceptance-{name}"));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a working directory");
+    let file = directory.join("main.js");
+    std::fs::write(&file, source).expect("write the source");
+    let binary = directory.join("main");
+    crisol::build::build(&file, &binary, &runtime)
+        .unwrap_or_else(|error| panic!("{name} should build: {error}"));
+    assert_eq!(execute(name, &binary, false), expected, "{name}: {source}");
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
 /// Asserts `source` fails to **compile** — the parse-phase error an invalid construct should be.
 fn check_build_fails(name: &str, source: &str) {
     let Some(runtime) = runtime() else {
@@ -17332,7 +17350,9 @@ fn deep_recursion_throws_a_range_error() {
          try { for (const x of g()) {} return 'no'; } catch (e) { return e instanceof RangeError; }",
         "true",
     );
-    check(
+    // Hundreds of thousands of objects: under GC stress every allocation would trace them all, so
+    // this case runs once, without it.
+    check_once(
         "recursion-native-chains",
         "var p = {}; for (var i = 0; i < 300000; i++) p = new Proxy(p, {}); \
          var a = []; for (var j = 0; j < 300000; j++) a = [a]; var r = []; \
