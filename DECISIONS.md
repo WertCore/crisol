@@ -11653,7 +11653,10 @@ process's main thread, whose stack is whatever the shell's limit gives (8 MiB, u
 a thread made with a 64 MiB stack (`PROGRAM_STACK`, reserved rather than committed — the agents' `AGENT_STACK`), and
 falls back to the main thread if that thread cannot be made; Windows keeps the main thread. A 96-byte frame
 (`tco-lhs-body.js`'s function on aarch64) recursed about 87,000 deep in 8 MiB; it now reaches 100,000 with room
-to spare (a minimal recursion reaches about 835,000 before the `RangeError`).
+to spare (a minimal recursion reaches about 835,000 before the `RangeError`). A deeper stack exposed one native recursion
+whose cost is not linear: `JSON.stringify` roots, at each level, everything the levels above hold, so its roots grow
+with the square of the depth — a 300,000-deep array exhausted memory before the stack. It is a `RangeError` past
+4,096 levels (`JSON_DEPTH_LIMIT`).
 Every compiled function's prologue, right after Cranelift's frame setup, loads the limit, compares the stack
 pointer with it and branches to a cold block that calls `crisol_stack_overflow` (a `RangeError`, "Maximum call stack
 size exceeded") and returns its exception signal, so the caller propagates it like any throw. Nothing is live there,

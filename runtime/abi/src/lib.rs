@@ -40525,6 +40525,9 @@ struct JsonSerializer {
     stack: Vec<u64>,
 }
 
+/// How deeply `JSON.stringify` nests before it is a `RangeError` (D-435).
+const JSON_DEPTH_LIMIT: usize = 4096;
+
 impl JsonSerializer {
     /// Everything this walk holds that the collector must see across a call into user code.
     fn live(&self, extra: &[u64]) -> Vec<u64> {
@@ -40537,8 +40540,11 @@ impl JsonSerializer {
 
     /// `SerializeJSONProperty(state, key, holder)` — `None` is `undefined` (nothing to write).
     fn property(&mut self, holder: u64, key: &str) -> Result<Option<String>, u64> {
-        // One level per nesting of the value, which the program decides (D-435).
-        if stack::exhausted() {
+        // One level per nesting of the value, which the program decides (D-435) — bounded by the
+        // stack, and by a depth of its own: each level roots everything the levels above it hold
+        // ([`JsonSerializer::live`]), so the roots grow with the square of the depth, and a 64 MiB
+        // stack let a 300,000-deep array grow them past memory before the stack ran out.
+        if stack::exhausted() || self.stack.len() >= JSON_DEPTH_LIMIT {
             return Err(stack::overflow());
         }
         let key_value = with_rooted(&self.live(&[holder]), || name_value(key));
