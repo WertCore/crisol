@@ -142,6 +142,8 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_await_using_add",
     "crisol_dispose",
     "crisol_dispose_async",
+    // A `for-in` step skips a name deleted before its turn (D-437).
+    "crisol_enumerate_live",
     "crisol_subtract",
     "crisol_multiply",
     "crisol_divide",
@@ -274,6 +276,7 @@ extern "C" fn global_eval(
 struct DynamicCode {
     eval: fn(&str) -> Result<u64, jit::Refusal>,
     eval_escaped: fn(&str) -> Result<u64, jit::Refusal>,
+    eval_direct: fn(&str, bool, bool, u64, u64) -> Result<u64, jit::Refusal>,
     function: fn(u8, &str, &str) -> Result<u64, jit::Refusal>,
 }
 
@@ -289,6 +292,7 @@ pub extern "C" fn crisol_enable_dynamic_code() {
         let _ = DYNAMIC_CODE.set(DynamicCode {
             eval: jit::eval,
             eval_escaped: jit::eval_escaped,
+            eval_direct: jit::eval_direct,
             function: jit::dynamic_function,
         });
         // An agent runs its script through the run-time compiler, so the agent machinery comes
@@ -310,18 +314,21 @@ pub extern "C" fn crisol_enable_dynamic_code() {
 #[must_use]
 pub extern "C" fn crisol_precompiled_dynamic(kind: u64, entry: u64, arguments: u64) -> u64 {
     with_rooted(&[entry, arguments], || {
-        let name = if kind == 2 { "eval" } else { "Function" };
+        let name = if kind >= 2 { "eval" } else { "Function" };
         let key = name.to_owned();
         // SAFETY: `key` is a live Rust string.
         let callee = unsafe { crisol_global_load(key.as_ptr(), key.len() as u64) };
         if Value::from_bits(callee).is_exception() {
             return callee;
         }
-        let intrinsic = if kind == 2 {
+        let intrinsic = if kind >= 2 {
             EVAL_INTRINSIC.with(std::cell::Cell::get)
         } else {
             FUNCTION_INTRINSIC.with(std::cell::Cell::get)
         };
+        if handle_of(callee).is_some() && handle_of(callee) == intrinsic && kind >= 3 {
+            return run_time_direct_eval(entry, arguments, kind == 4);
+        }
         if handle_of(callee).is_some() && handle_of(callee) == intrinsic {
             // A direct `eval` was lowered inline in its caller (D-387): the hole marker tells the
             // caller to run that code. It is never a JavaScript value, so it cannot be confused
@@ -371,6 +378,43 @@ fn dynamic_eval(source: &str) -> Result<u64, jit::Refusal> {
         Some(code) => (code.eval)(source),
         None => Err(dynamic_code_absent()),
     }
+}
+
+/// A run-time direct `eval` (D-437, kinds 3 and 4 of [`crisol_precompiled_dynamic`]): `pair` is
+/// `[environment, this]` from the call site, `arguments` the call's arguments. A non-string first
+/// argument is the answer, as for any `eval`; a string is compiled with the environment object as
+/// its first scope and run with the caller's `this`.
+fn run_time_direct_eval(pair: u64, arguments: u64, strict: bool) -> u64 {
+    let source = match elements_of(arguments) {
+        Some((array, length)) if length > 0 => element_at(array, 0),
+        _ => Value::UNDEFINED.to_bits(),
+    };
+    if Value::from_bits(source).kind() != crisol_value::Kind::String {
+        return source;
+    }
+    let (environment, this_value) = match elements_of(pair) {
+        Some((array, 2)) => (element_at(array, 0), element_at(array, 1)),
+        _ => return raise("eval: the caller's scope is missing", "EvalError"),
+    };
+    let Some(code) = DYNAMIC_CODE.get() else {
+        return completed(Err(dynamic_code_absent()));
+    };
+    with_rooted(&[environment, this_value, source], || {
+        let outcome = match contents_of(source) {
+            Some(Contents::Text(text)) => {
+                (code.eval_direct)(&text, false, strict, environment, this_value)
+            }
+            Some(Contents::Wtf8(bytes)) => (code.eval_direct)(
+                &wtf8::to_escaped(&bytes),
+                true,
+                strict,
+                environment,
+                this_value,
+            ),
+            None => return raise("eval: the source text is unreadable", "EvalError"),
+        };
+        completed(outcome)
+    })
 }
 
 /// `jit::eval_escaped` through the hook: source that held a lone surrogate, in the escape (D-437).

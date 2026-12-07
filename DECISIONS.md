@@ -11757,7 +11757,28 @@ literal (D-395). Well-formed patterns and sources take the paths they took befor
 `RegExpAlloc`, but `ToString`ed only after `newTarget.prototype` is read, as `RegExpInitialize` does
 (`constructor-ordering-2`, regressed by D-433's reorder); an `undefined` source from a RegExp-like object is `""`.
 
-*Not done.* `staging/sm/Array/species.js` needs a direct `eval` of a *computed* string to see the enclosing function's
-locals (`eval(\`…${funcName}…\`)` naming `funcName`/`args`) — run-time direct eval, D-431's area. `ignoreCase` mappings
-across Latin-1 (`Μ`/`\xB5`) are the regress engine's case folding. `unicode-braced`/`unicode-lead-trail` are parser
-refusals of raw lone surrogates in *source files*, which UTF-8 source cannot hold.
+*Engine workarounds (regress).* In Unicode mode the engine reads `\uD83D\u{DC38}` as a broken pair ("Invalid
+quantifier"), though only two four-digit escapes pair: `separate_lead_escape` puts an empty group between a `\uHHHH`
+lead and a following `\u{` outside a class, in the runtime and in the frontend's literal check alike
+(`unicode-braced`/`unicode-lead-trail` compile now). Outside Unicode mode `\u{41}` is the identity escape `u` and a
+quantifier (Annex B), which the engine read as a code point: `braced_escape_as_u` drops the backslash, except in a
+group name.
+
+*Run-time direct eval.* `eval(code)` with computed text, `eval` being the unshadowed global, used to reach the global
+`eval` — an indirect eval, blind to the caller's locals (`staging/sm/Array/species.js`, the decorators'
+`assertThrowsTypeError = (code) => … eval(code)`). The call now builds `[environment, this]`: a null-prototype object
+with a getter and a setter over every visible binding — lowered from generated source, so they are ordinary closures
+(a dead zone throws, a `const` refuses the write) — and the caller's `this`. `crisol_precompiled_dynamic` kind 3
+(sloppy caller) / 4 (strict) runs `jit::eval_direct` while `eval` is the built-in, else calls the replacement with the
+arguments. `lower_eval_direct` gives function 0 the environment as its one parameter and pushes it as a `with`
+scope (D-405's resolution, no strict-mode restriction), so the code's free names ask it first, then the globals; its
+own declarations shadow it. Escape analysis shares every declared name of a program with such a call, so the
+accessors see the bindings themselves; other programs are unchanged. Not modelled: the eval's `var`s and functions
+stay its own instead of joining the caller's variable environment, and `new.target`/`super`/`arguments` inside it
+are those of global code. Generator class (`const C = class { static m() { return C; } [yield] … }`): fixed by the
+forward-capture rule above — `C` is a cell, so the method reads it after resumption.
+
+*Not done.* `ignoreCase` across Latin-1 (`Μ`/`\xB5`), back-references and classes over lone surrogates in
+Unicode mode (`unicode-back-reference`, `unicode-class-*`, `unicode-ignoreCase-escape`, `unicode-raw`) are the regress
+engine's matching; `split-trace` (an observable `lastIndex` read order in `@@split`) was not reached.
+

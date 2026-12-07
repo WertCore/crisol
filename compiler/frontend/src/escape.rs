@@ -41,6 +41,9 @@ use oxc_ast_visit::Visit;
 pub fn shared_variables(program: &Program<'_>) -> HashSet<String> {
     let mut pass = Escape::default();
     pass.visit_program(program);
+    if pass.computed_eval {
+        return pass.declared.union(&pass.assigned).cloned().collect();
+    }
     pass.assigned
         .intersection(&pass.mentioned_inside_a_function)
         .cloned()
@@ -94,6 +97,10 @@ struct Escape {
     /// The value of `closures` where each enclosing statement list (a lexical scope) began,
     /// innermost last.
     scope_starts: Vec<u32>,
+    /// Every name a declaration binds.
+    declared: HashSet<String>,
+    /// Whether some `eval(…)` call has an argument that is not a string literal (D-437).
+    computed_eval: bool,
 }
 
 impl Escape {
@@ -195,8 +202,20 @@ impl<'a> Visit<'a> for Escape {
             if parsed.diagnostics.is_empty() {
                 Visit::visit_program(self, &parsed.program);
             }
+        } else if let oxc_ast::ast::Expression::Identifier(callee) = &call.callee
+            && callee.name == "eval"
+            && !call.arguments.is_empty()
+        {
+            // **A direct eval of computed text** (D-437) reaches the caller's bindings through
+            // accessors the lowering makes at the call, closures over every visible name, so every
+            // binding the program declares is shared.
+            self.computed_eval = true;
         }
         oxc_ast_visit::walk::walk_call_expression(self, call);
+    }
+
+    fn visit_binding_identifier(&mut self, identifier: &oxc_ast::ast::BindingIdentifier<'a>) {
+        self.declared.insert(identifier.name.to_string());
     }
 
     fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {

@@ -14,6 +14,6 @@ pub use graph::{ModuleGraph, ModuleId};
 pub use loader::{Loader, Request, Unresolved};
 pub use lower::{
     DynamicFunctionKind, Lowered, ModuleError, ParseFailed, Unsupported,
-    begin_run_time_compilation, lower, lower_dynamic_function, lower_eval, lower_eval_escaped,
-    lower_modules, lower_script_graph, uses_dynamic_import,
+    begin_run_time_compilation, lower, lower_dynamic_function, lower_eval, lower_eval_direct,
+    lower_eval_escaped, lower_modules, lower_script_graph, uses_dynamic_import,
 };

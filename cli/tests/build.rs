@@ -1511,6 +1511,19 @@ fn regexp_patterns_keep_lone_surrogates() {
     );
 }
 
+/// D-437: a direct `eval` of computed text sees and writes the caller's bindings — through an
+/// arrow, with a `const` refusing the write and a dead zone throwing — and its `this`.
+#[test]
+fn run_time_direct_eval_sees_the_callers_bindings() {
+    check(
+        "run-time-direct-eval",
+        "let a = 1; const k = 2; let run = (s) => { try { return eval(s); } catch (e) { return e.name; } }; \
+         let o = { m(s) { return eval(s); } }; \
+         return [run('a + k'), run('a = 5'), a, run('k = 3'), run('nope'), o.m('this === o')].join();",
+        "3,5,5,TypeError,ReferenceError,true",
+    );
+}
+
 /// Function declarations inside blocks, `try`/`catch`/`finally` and `switch` cases are hoisted
 /// to the top of their statement list rather than dropped.
 #[test]

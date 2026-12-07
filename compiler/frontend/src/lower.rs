@@ -270,6 +270,56 @@ pub fn lower_eval_escaped(name: &str, source: &str) -> Result<Lowered, ParseFail
     lower_eval_unit(name, source, crate::early::Unit::Global, Vec::new(), true)
 }
 
+/// Lowers the text of a **run-time direct eval** (D-437): function 0 takes one parameter, the
+/// caller's environment object (getters and setters over its visible bindings), and resolves the
+/// code's free names through it first — the machinery of a `with` object (D-405), here with no
+/// strict-mode restriction — then the global scope. Run with the caller's `this`. Strict when the
+/// caller is or the text says so; its `var`s and functions are its own. `escaped` as for
+/// [`lower_eval_escaped`].
+///
+/// # Errors
+///
+/// [`ParseFailed`] when the source does not parse — which the caller throws as a `SyntaxError`.
+pub fn lower_eval_direct(
+    name: &str,
+    source: &str,
+    strict: bool,
+    escaped: bool,
+) -> Result<Lowered, ParseFailed> {
+    let text = if strict {
+        format!("\"use strict\";{source}")
+    } else {
+        source.to_owned()
+    };
+    let allocator = Allocator::default();
+    let parsed = parse_script(&allocator, &text)?;
+    let early = crate::early::early_errors_in_classes(
+        &parsed.program,
+        crate::early::Unit::Global,
+        Vec::new(),
+    );
+    if !early.is_empty() {
+        return Err(ParseFailed { errors: early });
+    }
+    let mut lowering = Lowering::new(name);
+    lowering.strict = strict || has_use_strict(&parsed.program.directives);
+    lowering.shared = crate::escape::shared_variables(&parsed.program);
+    lowering.completion = Some(0);
+    lowering.escaped_source = escaped;
+    let outer = lowering.scope().slots.clone();
+    let slot_name = " env".to_owned();
+    let slot = lowering.declare(&slot_name);
+    lowering.functions[0].parameters = vec![slot];
+    lowering.with_scopes.push(WithScope {
+        slot_name,
+        depth: 0,
+        outer,
+    });
+    lowering.program(&parsed.program);
+    lowering.with_scopes.pop();
+    lowering.finish_checked()
+}
+
 /// [`lower_eval`] for a direct eval inside classes declaring `private_names` (outermost first), whose
 /// source may name them (D-417). A private reference in the unit lowered here throws — only the
 /// inline lowering, inside the class, resolves it.
@@ -6401,6 +6451,75 @@ impl Lowering {
         Some(self.read(result))
     }
 
+    /// **A direct `eval` of text known only at run time** (D-437) — `eval(code)` where `eval` is the
+    /// global and the argument is not a literal. The caller's bindings are handed to the run-time
+    /// compiler as an *environment object*: a null-prototype object with a getter and a setter per
+    /// visible name, closures over the binding (so a dead zone throws and a `const` refuses the
+    /// write). The eval'd code resolves its free names through that object first, as through a
+    /// `with` object, then the global scope; its `this` is the caller's. `crisol_precompiled_dynamic`
+    /// (kind 3, or 4 for a strict caller) runs it while the global `eval` is the built-in, and
+    /// calls whatever replaced it otherwise. Escape analysis shares every binding of a program
+    /// that has such a call (`escape::shared_variables`), so the accessors see and write the
+    /// bindings themselves. The eval's own `var`s stay its own (not the caller's).
+    fn run_time_direct_eval(
+        &mut self,
+        callee: &Expression<'_>,
+        arguments: &[oxc_ast::ast::Argument<'_>],
+    ) -> Option<ValueId> {
+        let Expression::Identifier(identifier) = callee else {
+            return None;
+        };
+        if identifier.name != "eval"
+            || self.resolves("eval")
+            || arguments.is_empty()
+            || arguments.iter().any(oxc_ast::ast::Argument::is_spread)
+        {
+            return None;
+        }
+        let mut names: Vec<String> = self
+            .scopes
+            .iter()
+            .flat_map(|scope| scope.slots.keys().cloned())
+            .filter(|name| is_plain_binding_name(name))
+            .collect();
+        names.sort();
+        names.dedup();
+        let mut parameter = "value".to_owned();
+        while names.contains(&parameter) {
+            parameter.push('_');
+        }
+        let mut text = String::from("[{ __proto__: null");
+        for name in &names {
+            use std::fmt::Write as _;
+            let _ = write!(
+                text,
+                ", get {name}() {{ return {name}; }}, set {name}({parameter}) {{ {name} = {parameter}; }}"
+            );
+        }
+        text.push_str(" }, this]");
+        let allocator = Allocator::default();
+        let parsed = parse_script(&allocator, &text).ok()?;
+        let Some(Statement::ExpressionStatement(statement)) = parsed.program.body.first() else {
+            return None;
+        };
+        let values: Vec<ValueId> = arguments
+            .iter()
+            .filter_map(oxc_ast::ast::Argument::as_expression)
+            .map(|argument| self.value_expression(argument))
+            .collect();
+        let entry = self.value_expression(&statement.expression);
+        let arguments = self.emit(Type::Object(None), Op::CreateArray { elements: values });
+        let result = self.emit(
+            Type::Unknown,
+            Op::PrecompiledDynamic {
+                kind: if self.strict { 4 } else { 3 },
+                entry,
+                arguments,
+            },
+        );
+        Some(self.propagate(result))
+    }
+
     /// Whether assigning to `name` here is an **assignment to an unresolvable reference**: no
     /// binding in any scope, not `arguments` about to be bound, not a module import. Such an
     /// assignment writes the global object's property — in strict code only when it exists, else a
@@ -7722,6 +7841,9 @@ impl Lowering {
             Expression::CallExpression(call) => {
                 if let Some(value) = self.precompiled_dynamic(&call.callee, &call.arguments, false)
                 {
+                    return value;
+                }
+                if let Some(value) = self.run_time_direct_eval(&call.callee, &call.arguments) {
                     return value;
                 }
                 // A method call must pass its receiver. `o.m()` has `this === o` inside `m`,
@@ -14344,6 +14466,36 @@ pub(crate) fn collect_var_names(statements: &[Statement<'_>], into: &mut Vec<Str
 }
 
 /// The names a `for (let/const x of/in …)` head binds — the loop's own lexical environment.
+/// Whether a slot's name is a source binding a run-time direct eval can name (D-437): an
+/// identifier, not one of the lowering's hidden slots (which carry a space or another character no
+/// identifier has), and not `this`/`arguments`/a reserved word, which an accessor cannot spell.
+fn is_plain_binding_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_alphabetic() || first == '_' || first == '$')
+        && chars.all(|ch| ch.is_alphanumeric() || ch == '_' || ch == '$')
+        && !matches!(
+            name,
+            "this"
+                | "arguments"
+                | "eval"
+                | "yield"
+                | "await"
+                | "let"
+                | "static"
+                | "implements"
+                | "interface"
+                | "package"
+                | "private"
+                | "protected"
+                | "public"
+                | "new"
+                | "super"
+        )
+}
+
 fn loop_head_names(left: &oxc_ast::ast::ForStatementLeft<'_>) -> Vec<String> {
     let mut names = Vec::new();
     if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) = left

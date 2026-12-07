@@ -339,6 +339,8 @@ fn reads_dynamic_globals(lowered: &crisol_frontend::Lowered) -> bool {
                     }
                     // `globalThis.eval`, `window.Function`: the value is reached by name.
                     Op::PropertyLoad { key, .. } if dynamic(key.as_str()) => return true,
+                    // A direct `eval` of computed text compiles it at run time (D-437).
+                    Op::PrecompiledDynamic { kind: 3.., .. } => return true,
                     _ => {}
                 }
             }

@@ -333,6 +333,36 @@ pub fn eval_escaped(source: &str) -> Result<u64, Refusal> {
     run(&lowered)
 }
 
+/// A run-time direct eval (D-437): `source` compiled with `environment` — the caller's bindings
+/// as accessors — as its first scope, and run with the caller's `this`.
+///
+/// # Errors
+///
+/// As [`eval`].
+pub fn eval_direct(
+    source: &str,
+    escaped: bool,
+    strict: bool,
+    environment: u64,
+    this_value: u64,
+) -> Result<u64, Refusal> {
+    crisol_frontend::begin_run_time_compilation();
+    let lowered = crisol_frontend::lower_eval_direct("eval", source, strict, escaped)
+        .map_err(|failed| syntax(&failed))?;
+    let entry = compile(&lowered)?;
+    // SAFETY: as in `run` — function 0 of the unit just compiled, with the uniform signature.
+    let program = unsafe { std::mem::transmute::<*const u8, Compiled>(entry) };
+    let mut argv = [Value::UNDEFINED.to_bits(); crisol_codegen::ARGV_MIN_SLOTS];
+    argv[0] = environment;
+    Ok(program(
+        0,
+        this_value,
+        Value::UNDEFINED.to_bits(),
+        1,
+        argv.as_ptr(),
+    ))
+}
+
 /// Compiles the function `new Function(parameters…, body)` describes and answers the closure, in the
 /// global scope.
 ///

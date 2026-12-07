@@ -179,8 +179,13 @@ impl JsRegExp {
         };
         let unicode = flags.unicode || flags.unicode_sets;
         let engine = engine_pattern(pattern, unicode);
-        let engine = match unicode.then(|| separate_lead_escape(&engine)).flatten() {
-            Some(separated) => std::borrow::Cow::Owned(separated),
+        let rewritten = if unicode {
+            separate_lead_escape(&engine)
+        } else {
+            braced_escape_as_u(&engine)
+        };
+        let engine = match rewritten {
+            Some(rewritten) => std::borrow::Cow::Owned(rewritten),
             None => engine,
         };
         let (rewritten, duplicate_names) = rewrite_duplicate_backreferences(&engine, flags);
@@ -597,6 +602,52 @@ pub fn separate_lead_escape(pattern: &str) -> Option<String> {
         index += width;
     }
     if changed { Some(out) } else { None }
+}
+
+/// Outside Unicode mode `\u{…}` is not an escape (Annex B): `\u` not followed by four hex digits
+/// is the identity escape of `u`, so `/\u{41}/` is `u` repeated 41 times. The engine reads the
+/// braces as a code point escape there too, so the backslash is dropped (D-437). `None` when the
+/// pattern has no such escape.
+fn braced_escape_as_u(pattern: &str) -> Option<String> {
+    if !pattern.contains("\\u{") {
+        return None;
+    }
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::with_capacity(pattern.len());
+    let mut changed = false;
+    // A group name (`(?<name>`) may spell `\u{…}` in either mode; it is left alone.
+    let mut in_name = false;
+    let mut index = 0;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch != '\\' {
+            if ch == '('
+                && chars.get(index + 1) == Some(&'?')
+                && chars.get(index + 2) == Some(&'<')
+                && !matches!(chars.get(index + 3), Some('=' | '!'))
+            {
+                in_name = true;
+            } else if ch == '>' {
+                in_name = false;
+            }
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        match chars.get(index + 1) {
+            Some('u') if !in_name && chars.get(index + 2) == Some(&'{') => {
+                out.push('u');
+                changed = true;
+            }
+            Some(&next) => {
+                out.push('\\');
+                out.push(next);
+            }
+            None => out.push('\\'),
+        }
+        index += 2;
+    }
+    changed.then_some(out)
 }
 
 /// Whether `pattern` names a supplementary character, literally or as a `\uHHHH\uHHHH` pair.
