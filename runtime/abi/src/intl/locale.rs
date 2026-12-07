@@ -733,6 +733,11 @@ pub(super) extern "C" fn get_numbering_systems(
             return string_array(&[system]);
         }
         let base = icu::base_name(&record.tag);
+        // `NumberingSystemsOfLocale` matches `%Intl.NumberFormat%`'s available locales by prefix,
+        // without adding likely subtags: no match (`und-BD`) is « "latn" » (D-434).
+        if best_available_locale(&base).is_none() {
+            return string_array(&["latn"]);
+        }
         let default = icu::default_numbering_system(&base);
         let mut list = vec![default];
         if let Some(native) = icu::likely_script(&base)
