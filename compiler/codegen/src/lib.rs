@@ -310,6 +310,10 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
         "crisol_async_from_sync_iterator",
     ),
     (
+        crisol_ir::UnaryOp::IsIntrinsicEval,
+        "crisol_is_intrinsic_eval",
+    ),
+    (
         crisol_ir::UnaryOp::ThrowTypeError,
         "crisol_throw_type_error",
     ),

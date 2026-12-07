@@ -408,6 +408,9 @@ pub enum UnaryOp {
     /// `throw` answer promises, awaiting each value and closing the sync iterator when one rejects.
     /// Reads the iterator's `next`, which may throw.
     AsyncFromSyncIterator,
+    /// Whether the operand is the realm's own `%eval%` (D-437): `eval(x)` with computed text is a
+    /// direct eval only then, and otherwise an ordinary call. A comparison; never fails.
+    IsIntrinsicEval,
 }
 
 impl UnaryOp {
@@ -443,6 +446,7 @@ impl UnaryOp {
             Self::SuperBase => "super-base",
             Self::SuperConstructor => "super-constructor",
             Self::AsyncFromSyncIterator => "async-from-sync-iterator",
+            Self::IsIntrinsicEval => "is-intrinsic-eval",
         }
     }
 }

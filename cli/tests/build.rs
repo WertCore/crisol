@@ -12358,10 +12358,11 @@ fn internal_bookkeeping_is_not_a_property() {
         "return Object.getOwnPropertyNames(new Date(0)).length;",
         "0",
     );
+    // None at all: a Map's entries and `size` are internal slots and a prototype getter (D-435).
     check(
         "internal-map",
         "return Object.getOwnPropertyNames(new Map()).length;",
-        "1",
+        "0",
     );
     // By name rather than by a total: a wrapper owns its characters and its `length`, so the
     // total is three and says nothing about whether the flag is among them.

@@ -11793,3 +11793,10 @@ Unicode mode (`unicode-back-reference`, `unicode-class-*`, `unicode-ignoreCase-e
 engine's matching. `split-trace` now gets past its trace (`@@split`/`@@matchAll` look up the species before
 `flags`) and stops at `@@split` reading a lone-surrogate subject lossily (D-395's deferred list).
 
+*Merge (integrate-r2).* A computed-text `eval(x)` evaluates the callee and the arguments first and asks
+`UnaryOp::IsIntrinsicEval` (`crisol_is_intrinsic_eval`) whether the callee is `%eval%`; only then does it
+build the accessor object over the caller's bindings and run the direct eval. Anything else — `eval = f`,
+the `tco-non-eval-*` cases — is an ordinary compiled call, with no allocation and no runtime frame between
+caller and callee, so a 100,000-deep recursion through a rebound `eval` fits the stack again. Inside `with`
+the call takes the ordinary path, which resolves `eval` through the object (`tco-non-eval-with`); a `with`
+body whose `eval` reaches `%eval%` therefore runs it indirectly — the one direct-eval case left out.

@@ -152,6 +152,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_async_start,
         crisol_async_generator,
         crisol_async_from_sync_iterator,
+        crisol_is_intrinsic_eval,
         crisol_generator_frame,
         crisol_to_object,
         crisol_throw_const_assign,

@@ -144,6 +144,8 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_dispose_async",
     // A `for-in` step skips a name deleted before its turn (D-437).
     "crisol_enumerate_live",
+    // `eval(x)` is direct only when the name resolves to `%eval%` (D-437).
+    "crisol_is_intrinsic_eval",
     "crisol_subtract",
     "crisol_multiply",
     "crisol_divide",
@@ -301,6 +303,19 @@ pub extern "C" fn crisol_enable_dynamic_code() {
         // An agent runs its script through the run-time compiler, so the agent machinery comes
         // with it and with nothing else (D-422).
         install_agents();
+    }
+}
+
+/// Whether `value` is this realm's `%eval%` (`UnaryOp::IsIntrinsicEval`, D-437): a call `eval(x)`
+/// is a direct eval only when the name resolves to it.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_is_intrinsic_eval(value: u64) -> u64 {
+    let intrinsic = EVAL_INTRINSIC.with(std::cell::Cell::get);
+    if handle_of(value).is_some() && handle_of(value) == intrinsic {
+        Value::TRUE.to_bits()
+    } else {
+        Value::FALSE.to_bits()
     }
 }
 

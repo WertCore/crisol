@@ -6491,8 +6491,11 @@ impl Lowering {
         let Expression::Identifier(identifier) = callee else {
             return None;
         };
+        // Inside `with`, `eval` may be the object's (its `this` the object), so the ordinary call
+        // path, which resolves names through `with`, takes it.
         if identifier.name != "eval"
             || self.resolves("eval")
+            || !self.with_scopes.is_empty()
             || arguments.is_empty()
             || arguments.iter().any(oxc_ast::ast::Argument::is_spread)
         {
@@ -6524,11 +6527,56 @@ impl Lowering {
         let Some(Statement::ExpressionStatement(statement)) = parsed.program.body.first() else {
             return None;
         };
+        // `EvaluateCall`: the callee, then the arguments, once — and only then whether this is a
+        // direct eval. The caller's bindings are wrapped in accessors **only when the callee is
+        // `%eval%`**; anything else (`eval = f`) is an ordinary call, at an ordinary call's cost —
+        // no allocation, no runtime frame between the caller and the callee.
+        let callee_value = self.value_expression(callee);
         let values: Vec<ValueId> = arguments
             .iter()
             .filter_map(oxc_ast::ast::Argument::as_expression)
             .map(|argument| self.value_expression(argument))
             .collect();
+        let answer = self.temporary();
+        let is_eval = self.emit(
+            Type::Bool,
+            Op::Unary {
+                op: UnaryOp::IsIntrinsicEval,
+                operand: callee_value,
+            },
+        );
+        let direct_block = self.new_block();
+        let call_block = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: is_eval,
+            then_block: direct_block,
+            then_args: Vec::new(),
+            else_block: call_block,
+            else_args: Vec::new(),
+        });
+
+        self.switch_to(call_block);
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let called = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee: callee_value,
+                this_value: undefined,
+                args: values.clone(),
+            },
+        );
+        let called = self.propagate(called);
+        self.emit_effect(Op::Store {
+            slot: answer,
+            value: called,
+        });
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+
+        self.switch_to(direct_block);
         // The accessors are ranges of the generated text, not of the caller's (D-431).
         let was_text = self
             .source_text
@@ -6550,7 +6598,18 @@ impl Lowering {
                 arguments,
             },
         );
-        Some(self.propagate(result))
+        let result = self.propagate(result);
+        self.emit_effect(Op::Store {
+            slot: answer,
+            value: result,
+        });
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+
+        self.switch_to(join);
+        Some(self.emit(Type::Unknown, Op::Load { slot: answer }))
     }
 
     /// Whether assigning to `name` here is an **assignment to an unresolvable reference**: no
