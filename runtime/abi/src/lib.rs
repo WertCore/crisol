@@ -18854,6 +18854,7 @@ fn string_argument(bits: u64) -> Result<String, u64> {
 }
 
 /// `ToString` of a pattern argument, as pattern text (see [`literal_pattern`], D-437).
+#[inline(always)]
 fn pattern_argument(bits: u64) -> Result<String, u64> {
     argument_contents(bits).map(pattern_text)
 }
@@ -20877,6 +20878,7 @@ fn has_slot(object: u64, slot: Slot) -> bool {
 
 /// Internal slot `slot` of `object` as pattern text (see [`literal_pattern`]): a lone surrogate in
 /// `[[OriginalSource]]` survives, in the escape (D-437).
+#[inline(always)]
 fn slot_pattern(object: u64, slot: Slot) -> Option<String> {
     pattern_of(slot_of(object, slot))
 }
