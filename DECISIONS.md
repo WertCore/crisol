@@ -11617,6 +11617,27 @@ The driver reads the frame by a direct shape lookup (`frame_get`) instead of the
 it with `define` instead of `define_hidden` (no attribute map per frame). A 2,000,000-step `for-of` over a counting
 generator went from 15.0–35.6 s to 10.6–24.8 s over interleaved runs on a loaded machine (about a third faster).
 
+*Internal slots are unforgeable (supersedes `define_hidden`/`INTERNAL_PROPERTIES` as slot storage).* The
+generator's flags were one case of a general hole: every built-in kept its internal slots as string-keyed
+properties (`__target`, `__mapData`, `__time`, `[[IntlTarget]]`, … — 126 of them), hidden from reflection by a
+name list but readable by name, so a program could forge them: `Map.prototype.get.call({ __mapData: true,
+__entries: [] })` passed the brand check, `Date.prototype.getTime.call({ __time: 5 })` answered 5, and a plain
+object could carry any slot the runtime then trusted. A slot is now a `Slot` (a `&'static str` newtype) stored
+under `PropertyKey::internal(name)`: a private-flagged key with its own bit (`INTERNAL`, 1 << 61, beside
+`PRIVATE`) over a 47-bit hash of the name, equal only to the internal key of the same name — never to any string
+(its own spelling included), symbol or private name — so no program value converts to one. Every reflection path
+already skips private keys, so the name list (`INTERNAL_PROPERTIES`, `is_internal_property`) is gone, and an
+ordinary property a program names `__time` or `[[IntlTarget]]` is now just that — listed, writable, and never read
+as state. Reads go through `slot_of`/`own_slot`/`has_slot`/`slot_text`/`slot_number`: the object's *own* slot
+only (an internal slot is not inherited — reading one up the chain was a second forgery route, an object whose
+prototype is a `Map`), never a getter or a proxy trap. Writes go through `Runtime::define_slot`. The `&str`
+helpers (`property_of`, `define_hidden`, `own_property`) still address ordinary properties, and the type system
+keeps a `Slot` out of them; `runtime/abi/tests/slots.rs` checks the source for a `const X: &str = "__…"`/`"[[…"`
+— a slot added (or merged in) as a string — so the convention cannot quietly regress. Ordinary property access is
+untouched: compiled loads and stores go through `crisol_property_load`/`_store` and key comparison exactly as
+before (an internal key differs only in a bit of the field symbols already compare on), and a slot lookup costs
+what the string lookup it replaces did. The generator frame's keys stay strings: the frame is never reachable.
+
 *`GeneratorValidate`.* The *executing* slot is set around each resume, so `next`/`return`/`throw` on a running
 generator is a `TypeError` (it recursed until the process died — `GeneratorPrototype/*/from-state-executing.js`), and
 the sync methods refuse an async generator.
@@ -11642,4 +11663,5 @@ after against 1287–1494 ms before (no measurable change; the machine was loade
 
 Remaining: `JSON.parse` of very deeply nested text recurses in `crisol_builtins::parse` and in dropping the tree,
 outside the guard; the collector's marking of a deep ephemeron chain (`regress-1507322-deep-weakmap.js`) is not a
-stack-limit matter; async-resume callbacks still carry `__async*` hidden properties (never reachable by the program).
+stack-limit matter. Code on `integrate-r2` after this branch's base that names a slot by a string (ShadowRealm's
+`SHADOW_REALM_SLOT` and `WRAPPED_TARGET`, D-433) converts on merge the same way; the source check names each.

@@ -118,9 +118,37 @@ impl PropertyKey {
     }
 
     /// Whether this names a private name — a property every reflection path skips (D-417).
+    /// An [internal slot](PropertyKey::internal) is one too.
     #[must_use]
     pub const fn is_private(&self) -> bool {
         self.is_symbol() && self.symbol & Self::PRIVATE != 0
+    }
+
+    /// The bit an [internal slot](PropertyKey::internal)'s `symbol` field carries, beside
+    /// [`PropertyKey::PRIVATE`]: above every address, so no private name's cell has it.
+    const INTERNAL: u64 = 1 << 61;
+
+    /// A key naming the engine's internal slot `name` (D-435) — `[[BoundTargetFunction]]`, a
+    /// collection's entries, a typed array's buffer. A private key of its own kind: equal only to
+    /// another internal key of the same name, never to the string `name` or to any symbol or
+    /// private name, so **no program can name one** — `o.__target = x`,
+    /// `Object.defineProperty(o, "[[IntlTarget]]", …)` and `"__mapData" in o` all address ordinary
+    /// properties the runtime never reads as state. Every reflection path skips it, as it skips
+    /// every private name.
+    #[must_use]
+    pub fn internal(name: &str) -> Self {
+        let symbol = Self::PRIVATE | Self::INTERNAL | (fnv1a(name.as_bytes()) & Address::MAX);
+        Self {
+            text: Arc::from(name),
+            symbol,
+            hash: fnv1a(&symbol.to_le_bytes()),
+        }
+    }
+
+    /// Whether this names an [internal slot](PropertyKey::internal).
+    #[must_use]
+    pub const fn is_internal(&self) -> bool {
+        self.is_symbol() && self.symbol & Self::INTERNAL != 0
     }
 
     /// The cached hash.

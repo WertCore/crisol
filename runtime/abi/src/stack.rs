@@ -28,6 +28,9 @@ thread_local! {
     /// This thread's limit — what [`exhausted`] compares against, and what code this thread
     /// compiles at run time reads.
     static THREAD_LIMIT: Cell<usize> = const { Cell::new(0) };
+    /// The highest address of this thread's stack, zero when unknown — where the collector's frame
+    /// walk ends at the latest.
+    static THREAD_TOP: Cell<usize> = const { Cell::new(0) };
 }
 
 /// The least room left below the limit, and the most: an eighth of the stack, between the two.
@@ -40,8 +43,9 @@ pub(crate) fn enter_thread() {
     if THREAD_LIMIT.with(Cell::get) != 0 {
         return;
     }
-    if let Some(limit) = compute_limit() {
+    if let Some((limit, top)) = compute_limit() {
         THREAD_LIMIT.with(|cell| cell.set(limit));
+        THREAD_TOP.with(|cell| cell.set(top));
     }
 }
 
@@ -85,7 +89,7 @@ pub(crate) fn overflow() -> u64 {
 
 /// The limit for the current thread: its stack's lowest address plus a margin, or `None` when the
 /// platform cannot say (and then nothing is checked).
-fn compute_limit() -> Option<usize> {
+fn compute_limit() -> Option<(usize, usize)> {
     let (low, high) = stack_bounds()?;
     let probe = 0u8;
     let here = std::hint::black_box(std::ptr::from_ref(&probe)) as usize;
@@ -95,7 +99,15 @@ fn compute_limit() -> Option<usize> {
     }
     let margin = ((high - low) / 8).clamp(MIN_MARGIN, MAX_MARGIN);
     let limit = low.checked_add(margin)?;
-    (limit < here).then_some(limit)
+    (limit < here).then_some((limit, high))
+}
+
+/// The highest address of this thread's stack, when it is known.
+///
+/// A frame pointer above it is not a frame of this stack, so the collector's walk stops there —
+/// which is what lets the walk follow a recursion as deep as the stack allows (D-435).
+pub(crate) fn stack_top() -> Option<usize> {
+    Some(THREAD_TOP.with(Cell::get)).filter(|top| *top != 0)
 }
 
 /// The current thread's stack, as `(lowest address, highest address)`.
@@ -187,6 +199,7 @@ mod tests {
     fn a_thread_has_a_limit_below_where_it_runs() {
         enter_thread();
         let limit = THREAD_LIMIT.with(Cell::get);
+        assert!(stack_top().is_none_or(|top| top > limit));
         if stack_bounds().is_some() {
             assert_ne!(limit, 0);
         }

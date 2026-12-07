@@ -951,7 +951,7 @@ pub(super) fn install(runtime: &Runtime) {
                 .set_internal(holder, slot, prototype.to_value());
         }
     }
-    runtime.define_hidden(globals, TEMPORAL_DATA, holder.to_value());
+    runtime.define_slot(globals, TEMPORAL_DATA, holder.to_value());
 }
 
 /// How many `Temporal` types have a prototype of their own.
@@ -960,7 +960,7 @@ const KINDS: usize = 8;
 /// The realm's `%Temporal.<kind>.prototype%`.
 fn intrinsic_prototype(runtime: &Runtime, kind: Kind) -> Option<GcRef> {
     let globals = GLOBALS.with(std::cell::Cell::get)?;
-    let key = PropertyKey::new(TEMPORAL_DATA);
+    let key = TEMPORAL_DATA.key();
     let slot = runtime
         .heap
         .shape_of(globals)
@@ -1287,7 +1287,7 @@ fn load(object: u64) -> Option<(Kind, Vec<f64>)> {
     if Value::from_bits(object).kind() != crisol_value::Kind::Object {
         return None;
     }
-    let (_, cell) = own_property(object, TEMPORAL_DATA)?;
+    let (_, cell) = own_slot(object, TEMPORAL_DATA)?;
     let cell = cell.as_address().map(GcRef::from_address)?;
     with_runtime(|runtime| {
         if runtime.heap.internal(cell, 0) != Some(DATA_MARKER) {
@@ -1341,7 +1341,7 @@ fn make(kind: Kind, fields: &[f64], target: Option<u64>) -> u64 {
                         .set_internal(cell.handle(), slot, Value::number(*field));
                 }
             }
-            runtime.define_hidden(handle, TEMPORAL_DATA, cell.to_value());
+            runtime.define_slot(handle, TEMPORAL_DATA, cell.to_value());
             if target.is_none() || runtime.heap.prototype_of(handle).is_none() {
                 let prototype = intrinsic_prototype(runtime, kind);
                 if prototype.is_some() {

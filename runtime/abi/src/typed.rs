@@ -1136,7 +1136,7 @@ pub(super) extern "C" fn typed_array_subarray(
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let (start, end) = unsafe { (argument(argc, argv, 0), argument(argc, argv, 1)) };
-    let stored_offset = property_number(this_value, TA_OFFSET).map_or(byte_offset, count_of);
+    let stored_offset = slot_number(this_value, TA_OFFSET).map_or(byte_offset, count_of);
     settle(with_rooted(&[this_value, buffer, end], || {
         let first = relative_index(start, length, 0)?;
         let begin_byte = index_value(stored_offset + first * kind.bytes());

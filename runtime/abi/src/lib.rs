@@ -1124,9 +1124,11 @@ pub struct Frame {
 pub unsafe fn walk_frames(limit: usize) -> Vec<Frame> {
     let mut found = Vec::new();
     let mut frame: *const usize = current_frame_pointer();
+    // A frame pointer past the thread's stack is not a frame of it (D-435).
+    let top = stack::stack_top().unwrap_or(usize::MAX);
 
     for _ in 0..limit {
-        if frame.is_null() || !frame.is_aligned() {
+        if frame.is_null() || !frame.is_aligned() || frame as usize >= top {
             break;
         }
         // SAFETY: `frame` is non-null and aligned and points at a frame built by
@@ -1249,8 +1251,13 @@ pub unsafe fn compiled_roots(limit: usize) -> Vec<Value> {
 ///
 /// A bound rather than "until the stack ends" because the walk follows frame pointers, and a
 /// corrupt one turns an unbounded loop into a hang inside the collector — the single worst
-/// place to hang, since nothing has run yet that could report why.
-pub const FRAME_LIMIT: usize = 1024;
+/// place to hang, since nothing has run yet that could report why. The chain must also rise
+/// strictly and stay below the thread's stack top, so the bound only has to exceed the deepest
+/// real stack: **it was 1024**, and a collection under a recursion deeper than that never reached
+/// the outer frames and freed what they held — harmless while deep recursion crashed anyway, and
+/// wrong once it became a `RangeError` a program catches and carries on from (D-435). A sixteen-
+/// byte frame record per frame bounds a 64 MiB stack at four million.
+pub const FRAME_LIMIT: usize = 1 << 22;
 
 /// Teaches `heap` to find the roots that live only in compiled frames.
 ///
@@ -1658,7 +1665,7 @@ impl RealmRecord {
 /// The hidden slot every `Temporal` object keeps its state in (D-425): a cell of internal slots
 /// the `temporal` module encodes and decodes. Named here, not in that module, so the list of
 /// internal properties holds it whether or not the feature is built.
-const TEMPORAL_DATA: &str = "[[TemporalData]]";
+const TEMPORAL_DATA: Slot = Slot("[[TemporalData]]");
 
 /// What `crisol_enable_temporal` installs (D-425): the natives behind every `Temporal` function,
 /// which of them are constructors, and the builder that hangs `Temporal` off a realm's global
@@ -1991,7 +1998,7 @@ fn function_realm_now(value: u64) -> Result<u32, u64> {
             continue;
         }
         if is_bound_function(value) {
-            value = property_of(value, BOUND_TARGET);
+            value = slot_of(value, BOUND_TARGET);
             continue;
         }
         return Ok(callee_realm(value).unwrap_or_else(current_realm));
@@ -2189,11 +2196,11 @@ const NATIVES: &[(&str, Native)] = &[
 ];
 
 /// What an array iterator walks: its positions, its elements, or both.
-const ITERATOR_KIND: &str = "__kind";
+const ITERATOR_KIND: Slot = Slot("__kind");
 /// What an array iterator walks over.
-const ITERATOR_TARGET: &str = "__target";
+const ITERATOR_TARGET: Slot = Slot("__target");
 /// How far an array iterator has got.
-const ITERATOR_POSITION: &str = "__position";
+const ITERATOR_POSITION: Slot = Slot("__position");
 
 /// Builds an iterator over `target`.
 ///
@@ -2221,9 +2228,9 @@ fn new_array_iterator(target: u64, kind: f64) -> u64 {
                 return;
             };
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, ITERATOR_TARGET, Value::from_bits(target));
-                runtime.define_hidden(handle, ITERATOR_POSITION, Value::number(0.0));
-                runtime.define_hidden(handle, ITERATOR_KIND, Value::number(kind));
+                runtime.define_slot(handle, ITERATOR_TARGET, Value::from_bits(target));
+                runtime.define_slot(handle, ITERATOR_POSITION, Value::number(0.0));
+                runtime.define_slot(handle, ITERATOR_KIND, Value::number(kind));
                 if let Some(prototype) = ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get) {
                     runtime.heap.set_prototype(handle, Some(prototype));
                 }
@@ -2302,17 +2309,13 @@ extern "C" fn array_iterator_next(
     // The iterated object is the receiver's own slot: an object merely inheriting from an array
     // iterator is not one (`non-own-slots`).
     if Value::from_bits(this_value).kind() != crisol_value::Kind::Object
-        || own_property(this_value, ITERATOR_TARGET).is_none()
+        || own_slot(this_value, ITERATOR_TARGET).is_none()
     {
         return raise("this is not an Array Iterator", "TypeError");
     }
-    let target = {
-        let key = ITERATOR_TARGET.to_owned();
-        // SAFETY: `key` is a live Rust string.
-        unsafe { crisol_property_load(this_value, key.as_ptr(), key.len() as u64) }
-    };
-    let position = property_number(this_value, ITERATOR_POSITION).unwrap_or(0.0);
-    let kind = property_number(this_value, ITERATOR_KIND).unwrap_or(1.0);
+    let target = slot_of(this_value, ITERATOR_TARGET);
+    let position = slot_number(this_value, ITERATOR_POSITION).unwrap_or(0.0);
+    let kind = slot_number(this_value, ITERATOR_KIND).unwrap_or(1.0);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -2345,7 +2348,7 @@ extern "C" fn array_iterator_next(
             // grows afterwards does not revive the iterator. A position of +∞ is past any length.
             if let Some(handle) = handle_of(this_value) {
                 with_runtime(|runtime| {
-                    runtime.define_hidden(handle, ITERATOR_POSITION, Value::number(f64::INFINITY));
+                    runtime.define_slot(handle, ITERATOR_POSITION, Value::number(f64::INFINITY));
                 });
             }
             let result = crisol_create_object();
@@ -2389,7 +2392,7 @@ extern "C" fn array_iterator_next(
         let next = (at + 1) as f64;
         if let Some(handle) = handle_of(this_value) {
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, ITERATOR_POSITION, Value::number(next));
+                runtime.define_slot(handle, ITERATOR_POSITION, Value::number(next));
             });
         }
         result
@@ -3713,8 +3716,8 @@ const SYMBOL_DESCRIPTION: &str = "description";
 /// slot the matcher reads so that `defineProperty(re, "source", …)` changes the *view* but not the
 /// match. The names are deliberately unspellable identifiers so ordinary property access cannot name
 /// them, mirroring how the iterator internals are held.
-const REGEXP_ORIGINAL_SOURCE: &str = "[[OriginalSource]]";
-const REGEXP_ORIGINAL_FLAGS: &str = "[[OriginalFlags]]";
+const REGEXP_ORIGINAL_SOURCE: Slot = Slot("[[OriginalSource]]");
+const REGEXP_ORIGINAL_FLAGS: Slot = Slot("[[OriginalFlags]]");
 
 /// `Symbol(description)`.
 ///
@@ -3859,7 +3862,7 @@ fn this_symbol_value(this_value: u64) -> Result<u64, u64> {
         return Ok(this_value);
     }
     if held.kind() == crisol_value::Kind::Object
-        && let Some((_, wrapped)) = own_property(this_value, STRING_PRIMITIVE)
+        && let Some((_, wrapped)) = own_slot(this_value, STRING_PRIMITIVE)
         && wrapped.kind() == crisol_value::Kind::Symbol
     {
         return Ok(wrapped.to_bits());
@@ -3923,7 +3926,7 @@ extern "C" fn error_stack_get(
     if Value::from_bits(this_value).kind() != crisol_value::Kind::Object {
         return raise("Error.prototype.stack getter needs an object", "TypeError");
     }
-    if own_property(this_value, ERROR_DATA).is_none() {
+    if own_slot(this_value, ERROR_DATA).is_none() {
         return Value::UNDEFINED.to_bits();
     }
     let message = own_property(this_value, "message")
@@ -4076,7 +4079,7 @@ fn require_number(this_value: u64) -> Result<f64, u64> {
         return Ok(held.as_number().unwrap_or(f64::NAN));
     }
     if handle_of(this_value).is_some()
-        && let Some(value) = property_number(this_value, STRING_PRIMITIVE)
+        && let Some(value) = slot_number(this_value, STRING_PRIMITIVE)
     {
         return Ok(value);
     }
@@ -4485,7 +4488,7 @@ fn require_boolean(this_value: u64) -> Result<bool, u64> {
     // `Boolean.prototype.toString.call(new Number(1))` reaches the throw rather than reading a
     // number as `false`.
     if handle_of(this_value).is_some()
-        && let Some((_, wrapped)) = own_property(this_value, STRING_PRIMITIVE)
+        && let Some((_, wrapped)) = own_slot(this_value, STRING_PRIMITIVE)
         && let Some(value) = wrapped.as_boolean()
     {
         return Ok(value);
@@ -4546,7 +4549,7 @@ const SYMBOL_NATIVES: &[(&str, Native)] =
 /// across deletions. Every walker skips `EMPTY` keys. When tombstones outnumber the live entries
 /// the survivors move to a fresh array and the old one records a forward link to it
 /// ([`BACKING_FORWARD`]), which a cursor on the old array follows lazily.
-const COLLECTION_ENTRIES: &str = "__entries";
+const COLLECTION_ENTRIES: Slot = Slot("__entries");
 /// The internal slot of a collection's backing array that holds its forward link: `undefined`
 /// while the array is the collection's current one, the newer array once it has been compacted or
 /// cleared away (D-386). A cursor at `index` on a forwarded array moves to `stride ×` (the live
@@ -4566,7 +4569,7 @@ const COMPACT_MIN_ENTRIES: usize = 8;
 /// **An internal slot, not `size` itself.** `size` is an accessor on `Map.prototype` and
 /// `Set.prototype` ([`COLLECTION_GETTER_NATIVES`]) that reads this after checking the brand, so
 /// `getOwnPropertyDescriptor(Set.prototype, "size").get` exists and an own `size` is not shadowing it.
-const COLLECTION_SIZE: &str = "[[Size]]";
+const COLLECTION_SIZE: Slot = Slot("[[Size]]");
 
 /// SameValueZero — the comparison `Map` and `Set` key on.
 ///
@@ -4582,9 +4585,7 @@ fn same_value_zero(left: u64, right: u64) -> bool {
 
 /// The backing array of a `Map` or `Set`.
 fn entries_of(collection: u64) -> Option<(GcRef, usize)> {
-    let key = COLLECTION_ENTRIES.to_owned();
-    // SAFETY: `key` is a live Rust string.
-    let held = unsafe { crisol_property_load(collection, key.as_ptr(), key.len() as u64) };
+    let held = slot_of(collection, COLLECTION_ENTRIES);
     elements_of(held)
 }
 
@@ -4593,13 +4594,13 @@ fn entries_of(collection: u64) -> Option<(GcRef, usize)> {
 /// **Two names rather than one kind number** so the check is a plain presence test (`own_flag`)
 /// with no float comparison, and so `Map.prototype.get.call(new Set())` — a real collection of
 /// the wrong kind — is a `TypeError` as the specification's `thisMapData`/`thisSetData` require.
-const MAP_BRAND: &str = "__mapData";
+const MAP_BRAND: Slot = Slot("__mapData");
 /// The mark a Set carries; see [`MAP_BRAND`].
-const SET_BRAND: &str = "__setData";
+const SET_BRAND: Slot = Slot("__setData");
 
 /// A `TypeError` unless `this` is a Map, returned as the signal to propagate.
 fn require_map(this_value: u64) -> Option<u64> {
-    if own_flag(this_value, MAP_BRAND) {
+    if has_slot(this_value, MAP_BRAND) {
         None
     } else {
         Some(raise("this is not a Map", "TypeError"))
@@ -4608,7 +4609,7 @@ fn require_map(this_value: u64) -> Option<u64> {
 
 /// A `TypeError` unless `this` is a Set.
 fn require_set(this_value: u64) -> Option<u64> {
-    if own_flag(this_value, SET_BRAND) {
+    if has_slot(this_value, SET_BRAND) {
         None
     } else {
         Some(raise("this is not a Set", "TypeError"))
@@ -4620,7 +4621,7 @@ fn set_collection_size(collection: u64, count: usize) {
     if let Some(handle) = handle_of(collection) {
         #[expect(clippy::cast_precision_loss, reason = "a count of heap entries")]
         let size = count as f64;
-        with_runtime(|runtime| runtime.define_hidden(handle, COLLECTION_SIZE, Value::number(size)));
+        with_runtime(|runtime| runtime.define_slot(handle, COLLECTION_SIZE, Value::number(size)));
     }
 }
 
@@ -4631,7 +4632,7 @@ fn collection_count(collection: u64) -> usize {
         clippy::cast_sign_loss,
         reason = "a count this code wrote, always a non-negative whole number"
     )]
-    own_property(collection, COLLECTION_SIZE)
+    own_slot(collection, COLLECTION_SIZE)
         .and_then(|(_, value)| value.as_number())
         .map_or(0, |count| count as usize)
 }
@@ -4803,7 +4804,7 @@ fn install_backing_array(collection: u64, old: GcRef, fresh: u64) {
             .heap
             .set_internal(old, BACKING_FORWARD, Value::from_bits(fresh));
         if let Some(handle) = handle_of(collection) {
-            runtime.define_hidden(handle, COLLECTION_ENTRIES, Value::from_bits(fresh));
+            runtime.define_slot(handle, COLLECTION_ENTRIES, Value::from_bits(fresh));
         }
     });
 }
@@ -4813,10 +4814,10 @@ fn install_backing_array(collection: u64, old: GcRef, fresh: u64) {
 /// `brand`. `None` means build a fresh object — a plain call, or a receiver some earlier
 /// `super()` already initialized. Initializing the receiver is what makes `class M extends Map {}`
 /// instances real collections rather than branded-less objects every method rejects (D-372).
-fn constructed_receiver(this_value: u64, new_target: u64, brand: &str) -> Option<u64> {
+fn constructed_receiver(this_value: u64, new_target: u64, brand: Slot) -> Option<u64> {
     (!Value::from_bits(new_target).is_undefined()
         && Value::from_bits(this_value).kind() == crisol_value::Kind::Object
-        && own_property(this_value, brand).is_none())
+        && own_slot(this_value, brand).is_none())
     .then_some(this_value)
 }
 
@@ -4911,11 +4912,11 @@ fn new_collection_into(target: Option<u64>, prototype: Option<GcRef>, is_set: bo
         // Stored before the size is written, so nothing is unrooted across an allocation.
         let entries = new_backing_array(Vec::new());
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, COLLECTION_ENTRIES, Value::from_bits(entries));
-            runtime.define_hidden(handle, COLLECTION_SIZE, Value::number(0.0));
+            runtime.define_slot(handle, COLLECTION_ENTRIES, Value::from_bits(entries));
+            runtime.define_slot(handle, COLLECTION_SIZE, Value::number(0.0));
             // The brand, so a method can tell a Map from a Set from anything else.
             let brand = if is_set { SET_BRAND } else { MAP_BRAND };
-            runtime.define_hidden(handle, brand, Value::TRUE);
+            runtime.define_slot(handle, brand, Value::TRUE);
             if (fresh || runtime.heap.prototype_of(handle).is_none())
                 && let Some(prototype) = prototype
             {
@@ -5163,15 +5164,15 @@ extern "C" fn make_set(
 // a weak collection does not have.
 
 /// The mark a `WeakMap` carries.
-const WEAKMAP_BRAND: &str = "__weakMap";
+const WEAKMAP_BRAND: Slot = Slot("__weakMap");
 /// The mark a `WeakSet` carries.
-const WEAKSET_BRAND: &str = "__weakSet";
+const WEAKSET_BRAND: Slot = Slot("__weakSet");
 /// The mark a `WeakRef` carries.
-const WEAKREF_BRAND: &str = "__weakRef";
+const WEAKREF_BRAND: Slot = Slot("__weakRef");
 /// The mark a `FinalizationRegistry` carries.
-const FINREG_BRAND: &str = "__finalizationRegistry";
+const FINREG_BRAND: Slot = Slot("__finalizationRegistry");
 /// A `FinalizationRegistry`'s cleanup callback, as a hidden property.
-const FINREG_CALLBACK: &str = "__finRegCallback";
+const FINREG_CALLBACK: Slot = Slot("__finRegCallback");
 
 /// Whether `value` satisfies the specification's *CanBeHeldWeakly*: an object, or a symbol that is
 /// not in the `Symbol.for` registry. A registered symbol is permanent, so holding it weakly would
@@ -5198,7 +5199,7 @@ fn is_registered_symbol(value: u64) -> bool {
 
 /// Builds a weak collection: an object carrying `brand`, an empty backing array, and `prototype`.
 /// Unlike [`new_collection`] it writes no `size`, since no weak collection reports one.
-fn new_weak_collection(target: Option<u64>, prototype: Option<GcRef>, brand: &str) -> u64 {
+fn new_weak_collection(target: Option<u64>, prototype: Option<GcRef>, brand: Slot) -> u64 {
     let object = target.unwrap_or_else(|| crisol_create_object());
     let fresh = target.is_none();
     with_rooted(&[object], || {
@@ -5207,8 +5208,8 @@ fn new_weak_collection(target: Option<u64>, prototype: Option<GcRef>, brand: &st
         };
         let entries = array_of_values(&[]);
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, COLLECTION_ENTRIES, Value::from_bits(entries));
-            runtime.define_hidden(handle, brand, Value::TRUE);
+            runtime.define_slot(handle, COLLECTION_ENTRIES, Value::from_bits(entries));
+            runtime.define_slot(handle, brand, Value::TRUE);
             if (fresh || runtime.heap.prototype_of(handle).is_none())
                 && let Some(prototype) = prototype
             {
@@ -5366,7 +5367,7 @@ extern "C" fn make_finalization_registry(
         with_rooted(&[object, callback], || {
             if let Some(handle) = handle_of(object) {
                 with_runtime(|runtime| {
-                    runtime.define_hidden(handle, FINREG_CALLBACK, Value::from_bits(callback));
+                    runtime.define_slot(handle, FINREG_CALLBACK, Value::from_bits(callback));
                 });
             }
         });
@@ -5538,7 +5539,7 @@ extern "C" fn weakmap_get(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, WEAKMAP_BRAND) {
+    if !has_slot(this_value, WEAKMAP_BRAND) {
         return raise("this is not a WeakMap", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5559,7 +5560,7 @@ extern "C" fn weakmap_set(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, WEAKMAP_BRAND) {
+    if !has_slot(this_value, WEAKMAP_BRAND) {
         return raise("this is not a WeakMap", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5587,7 +5588,7 @@ extern "C" fn weakmap_get_or_insert(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, WEAKMAP_BRAND) {
+    if !has_slot(this_value, WEAKMAP_BRAND) {
         return raise("this is not a WeakMap", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5618,7 +5619,7 @@ extern "C" fn weakmap_get_or_insert_computed(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, WEAKMAP_BRAND) {
+    if !has_slot(this_value, WEAKMAP_BRAND) {
         return raise("this is not a WeakMap", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5657,7 +5658,7 @@ extern "C" fn weakmap_has(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, WEAKMAP_BRAND) {
+    if !has_slot(this_value, WEAKMAP_BRAND) {
         return raise("this is not a WeakMap", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5677,7 +5678,7 @@ extern "C" fn weakmap_delete(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, WEAKMAP_BRAND) {
+    if !has_slot(this_value, WEAKMAP_BRAND) {
         return raise("this is not a WeakMap", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5697,7 +5698,7 @@ extern "C" fn weakset_add(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, WEAKSET_BRAND) {
+    if !has_slot(this_value, WEAKSET_BRAND) {
         return raise("this is not a WeakSet", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5722,7 +5723,7 @@ extern "C" fn weakset_has(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, WEAKSET_BRAND) {
+    if !has_slot(this_value, WEAKSET_BRAND) {
         return raise("this is not a WeakSet", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5742,7 +5743,7 @@ extern "C" fn weakset_delete(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, WEAKSET_BRAND) {
+    if !has_slot(this_value, WEAKSET_BRAND) {
         return raise("this is not a WeakSet", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5762,7 +5763,7 @@ extern "C" fn weakref_deref(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, WEAKREF_BRAND) {
+    if !has_slot(this_value, WEAKREF_BRAND) {
         return raise("this is not a WeakRef", "TypeError");
     }
     entries_of(this_value).map_or_else(
@@ -5783,7 +5784,7 @@ extern "C" fn finreg_register(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, FINREG_BRAND) {
+    if !has_slot(this_value, FINREG_BRAND) {
         return raise("this is not a FinalizationRegistry", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5836,7 +5837,7 @@ extern "C" fn finreg_unregister(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, FINREG_BRAND) {
+    if !has_slot(this_value, FINREG_BRAND) {
         return raise("this is not a FinalizationRegistry", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -5877,9 +5878,9 @@ extern "C" fn finreg_unregister(
 // backing store — so nothing in the value representation had to change.
 
 /// The mark every `ArrayBuffer` carries, so a method can tell one from any other object.
-const ARRAY_BUFFER_BRAND: &str = "__arrayBuffer";
+const ARRAY_BUFFER_BRAND: Slot = Slot("__arrayBuffer");
 /// The mark every typed array carries; see [`ARRAY_BUFFER_BRAND`].
-const TYPED_ARRAY_BRAND: &str = "__typedArray";
+const TYPED_ARRAY_BRAND: Slot = Slot("__typedArray");
 
 thread_local! {
     /// Whether this agent has made a typed array yet. Until it has, no prototype chain can hold
@@ -5892,13 +5893,13 @@ fn typed_arrays_exist() -> bool {
     TYPED_ARRAY_MADE.with(std::cell::Cell::get)
 }
 /// A typed array's backing `ArrayBuffer`, as a hidden property.
-const TA_BUFFER: &str = "__taBuffer";
+const TA_BUFFER: Slot = Slot("__taBuffer");
 /// A typed array's first byte within its buffer.
-const TA_OFFSET: &str = "__taOffset";
+const TA_OFFSET: Slot = Slot("__taOffset");
 /// A typed array's element count.
-const TA_LENGTH: &str = "__taLength";
+const TA_LENGTH: Slot = Slot("__taLength");
 /// A typed array's element kind, as the tag [`ElementKind::tag`] gives.
-const TA_KIND: &str = "__taKind";
+const TA_KIND: Slot = Slot("__taKind");
 /// The [`TA_LENGTH`] (and `DataView` [`DV_LENGTH`]) a *length-tracking* view stores in place of a
 /// count: one built over a resizable buffer without an explicit length, whose length follows the
 /// buffer's as it grows and shrinks. Negative so no real count can be mistaken for it, and so the
@@ -5906,7 +5907,7 @@ const TA_KIND: &str = "__taKind";
 const TA_TRACKING_LENGTH: f64 = -1.0;
 /// A resizable `ArrayBuffer`'s `[[ArrayBufferMaxByteLength]]`, as a hidden property. Its presence
 /// is what makes a buffer resizable; a fixed-length buffer has none.
-const ARRAY_BUFFER_MAX: &str = "__abMaxByteLength";
+const ARRAY_BUFFER_MAX: Slot = Slot("__abMaxByteLength");
 
 /// The nine element kinds a typed array can have. `BigInt64`/`BigUint64` are absent because
 /// BigInt is not implemented.
@@ -6176,17 +6177,17 @@ fn count_of(value: f64) -> usize {
 
 /// Whether `object` is an `ArrayBuffer`.
 fn is_array_buffer(object: u64) -> bool {
-    own_flag(object, ARRAY_BUFFER_BRAND)
+    has_slot(object, ARRAY_BUFFER_BRAND)
 }
 
 /// The mark a detached `ArrayBuffer` carries. Detaching also shrinks the byte store to zero, so
 /// `byteLength` and every element read fall out of that on their own; this flag is what the length
 /// getters consult to report `0` rather than the view's original element count.
-const ARRAY_BUFFER_DETACHED: &str = "__detached";
+const ARRAY_BUFFER_DETACHED: Slot = Slot("__detached");
 
 /// Whether `buffer` has been detached (by `$262.detachArrayBuffer`).
 fn is_detached(buffer: u64) -> bool {
-    own_flag(buffer, ARRAY_BUFFER_DETACHED)
+    has_slot(buffer, ARRAY_BUFFER_DETACHED)
 }
 
 /// A buffer's current byte length — `0` once detached, since detaching empties the store.
@@ -6198,14 +6199,14 @@ fn buffer_byte_length(buffer: u64) -> usize {
 
 /// A resizable buffer's `[[ArrayBufferMaxByteLength]]`, or `None` for a fixed-length one.
 fn buffer_max_byte_length(buffer: u64) -> Option<usize> {
-    own_property(buffer, ARRAY_BUFFER_MAX)
+    own_slot(buffer, ARRAY_BUFFER_MAX)
         .and_then(|(_, value)| value.as_number())
         .map(count_of)
 }
 
 /// Whether `object` is a typed array.
 fn is_typed_array(object: u64) -> bool {
-    own_flag(object, TYPED_ARRAY_BRAND)
+    has_slot(object, TYPED_ARRAY_BRAND)
 }
 
 /// A typed array's buffer, byte offset, *current* element count and kind, or `None` if `object`
@@ -6221,10 +6222,10 @@ fn typed_array_parts(object: u64) -> Option<(u64, usize, usize, ElementKind)> {
 /// [`typed_array_parts`] plus whether the view is out of bounds — detached, or no longer inside
 /// a buffer that shrank. An out-of-bounds view reports a length of `0`.
 fn typed_array_record(object: u64) -> Option<(u64, usize, usize, ElementKind, bool)> {
-    let kind = ElementKind::from_tag(count_of(property_number(object, TA_KIND)?))?;
-    let offset = count_of(property_number(object, TA_OFFSET)?);
-    let stored = property_number(object, TA_LENGTH)?;
-    let buffer = property_of(object, TA_BUFFER);
+    let kind = ElementKind::from_tag(count_of(slot_number(object, TA_KIND)?))?;
+    let offset = count_of(slot_number(object, TA_OFFSET)?);
+    let stored = slot_number(object, TA_LENGTH)?;
+    let buffer = slot_of(object, TA_BUFFER);
     let available = buffer_byte_length(buffer);
     // A detached buffer's store is empty, so the arithmetic below already answers "out of
     // bounds" for any view with a byte to cover; the flag settles the zero-length ones.
@@ -6266,12 +6267,12 @@ fn validate_typed_array(object: u64) -> Result<(u64, usize, usize, ElementKind),
 /// `IsTypedArrayFixedLength`: neither length-tracking nor over a resizable buffer.
 fn typed_array_is_fixed_length(object: u64) -> bool {
     !typed_array_tracks_length(object)
-        && buffer_max_byte_length(property_of(object, TA_BUFFER)).is_none()
+        && buffer_max_byte_length(slot_of(object, TA_BUFFER)).is_none()
 }
 
 /// Whether a typed array tracks its buffer's length rather than holding a fixed one.
 fn typed_array_tracks_length(object: u64) -> bool {
-    property_number(object, TA_LENGTH).is_some_and(|stored| stored < 0.0)
+    slot_number(object, TA_LENGTH).is_some_and(|stored| stored < 0.0)
 }
 
 /// `ToIndex(value)` — a non-negative integer no larger than `2**53 - 1`, or the `RangeError` it
@@ -6419,7 +6420,7 @@ fn new_array_buffer_into(target: Option<u64>, length: usize) -> u64 {
         if let Some(handle) = handle_of(object) {
             with_runtime(|runtime| {
                 runtime.heap.attach_bytes(handle, length);
-                runtime.define_hidden(handle, ARRAY_BUFFER_BRAND, Value::TRUE);
+                runtime.define_slot(handle, ARRAY_BUFFER_BRAND, Value::TRUE);
                 if (fresh || runtime.heap.prototype_of(handle).is_none())
                     && let Some(prototype) = ARRAY_BUFFER_PROTOTYPE.with(std::cell::Cell::get)
                 {
@@ -6461,7 +6462,7 @@ fn allocate_array_buffer_into(
     {
         with_rooted(&[buffer], || {
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, ARRAY_BUFFER_MAX, Value::number(index_number(max)));
+                runtime.define_slot(handle, ARRAY_BUFFER_MAX, Value::number(index_number(max)));
             });
         });
     }
@@ -6672,7 +6673,7 @@ unsafe fn array_buffer_copy_and_detach(
                 with_runtime(|runtime| {
                     runtime.heap.write_bytes(into, 0, &bytes);
                     runtime.heap.attach_bytes(from, 0);
-                    runtime.define_hidden(from, ARRAY_BUFFER_DETACHED, Value::TRUE);
+                    runtime.define_slot(from, ARRAY_BUFFER_DETACHED, Value::TRUE);
                 });
             }
         });
@@ -6715,7 +6716,7 @@ enum Preserve {
 
 /// The mark an immutable `ArrayBuffer` carries (D-422): its bytes never change, it cannot be
 /// detached or resized, and every view over it rejects writes.
-const ARRAY_BUFFER_IMMUTABLE: &str = "__abImmutable";
+const ARRAY_BUFFER_IMMUTABLE: Slot = Slot("__abImmutable");
 
 thread_local! {
     /// Whether this agent has made an immutable buffer yet — until it has, every write path's
@@ -6725,14 +6726,14 @@ thread_local! {
 
 /// `IsImmutableBuffer(buffer)`.
 fn is_immutable_buffer(buffer: u64) -> bool {
-    IMMUTABLE_MADE.with(std::cell::Cell::get) && own_flag(buffer, ARRAY_BUFFER_IMMUTABLE)
+    IMMUTABLE_MADE.with(std::cell::Cell::get) && has_slot(buffer, ARRAY_BUFFER_IMMUTABLE)
 }
 
 /// Makes the fresh fixed-length `buffer` immutable.
 fn mark_immutable(buffer: u64) {
     IMMUTABLE_MADE.with(|made| made.set(true));
     if let Some(handle) = handle_of(buffer) {
-        with_runtime(|runtime| runtime.define_hidden(handle, ARRAY_BUFFER_IMMUTABLE, Value::TRUE));
+        with_runtime(|runtime| runtime.define_slot(handle, ARRAY_BUFFER_IMMUTABLE, Value::TRUE));
     }
 }
 
@@ -6740,7 +6741,7 @@ fn mark_immutable(buffer: u64) {
 fn typed_array_is_immutable(object: u64) -> bool {
     IMMUTABLE_MADE.with(std::cell::Cell::get)
         && is_typed_array(object)
-        && is_immutable_buffer(property_of(object, TA_BUFFER))
+        && is_immutable_buffer(slot_of(object, TA_BUFFER))
 }
 
 /// `ValidateTypedArray(O, order, write)`: [`validate_typed_array`], then the `TypeError` for a view
@@ -6872,7 +6873,7 @@ extern "C" fn host_detach_array_buffer(
     {
         with_runtime(|runtime| {
             runtime.heap.attach_bytes(handle, 0);
-            runtime.define_hidden(handle, ARRAY_BUFFER_DETACHED, Value::TRUE);
+            runtime.define_slot(handle, ARRAY_BUFFER_DETACHED, Value::TRUE);
         });
     }
     Value::NULL.to_bits()
@@ -7046,12 +7047,12 @@ fn make_typed_array_into(
     with_rooted(&[object, buffer], || {
         if let Some(handle) = handle_of(object) {
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, TYPED_ARRAY_BRAND, Value::TRUE);
+                runtime.define_slot(handle, TYPED_ARRAY_BRAND, Value::TRUE);
                 TYPED_ARRAY_MADE.with(|made| made.set(true));
-                runtime.define_hidden(handle, TA_BUFFER, Value::from_bits(buffer));
-                runtime.define_hidden(handle, TA_OFFSET, Value::number(index_number(offset)));
-                runtime.define_hidden(handle, TA_LENGTH, Value::number(stored));
-                runtime.define_hidden(handle, TA_KIND, Value::number(index_number(kind.tag())));
+                runtime.define_slot(handle, TA_BUFFER, Value::from_bits(buffer));
+                runtime.define_slot(handle, TA_OFFSET, Value::number(index_number(offset)));
+                runtime.define_slot(handle, TA_LENGTH, Value::number(stored));
+                runtime.define_slot(handle, TA_KIND, Value::number(index_number(kind.tag())));
                 if (fresh || runtime.heap.prototype_of(handle).is_none())
                     && let Some(prototype) = typed_array_prototype(kind)
                 {
@@ -7238,7 +7239,7 @@ extern "C" fn typed_array_buffer_getter(
     if !is_typed_array(this_value) {
         return raise("this is not a typed array", "TypeError");
     }
-    property_of(this_value, TA_BUFFER)
+    slot_of(this_value, TA_BUFFER)
 }
 
 /// `get %TypedArray%.prototype[Symbol.toStringTag]` — the kind's name, or `undefined` for a
@@ -7482,15 +7483,15 @@ typed_array_constructor!(make_biguint64_array, ElementKind::U64);
 // endian-aware `read_ordered`/`to_bytes_ordered`.
 
 /// The mark every `DataView` carries.
-const DATA_VIEW_BRAND: &str = "__dataView";
+const DATA_VIEW_BRAND: Slot = Slot("__dataView");
 /// A `DataView`'s backing `ArrayBuffer`, first byte, and byte length, as hidden properties.
-const DV_BUFFER: &str = "__dvBuffer";
-const DV_OFFSET: &str = "__dvOffset";
-const DV_LENGTH: &str = "__dvByteLength";
+const DV_BUFFER: Slot = Slot("__dvBuffer");
+const DV_OFFSET: Slot = Slot("__dvOffset");
+const DV_LENGTH: Slot = Slot("__dvByteLength");
 
 /// Whether `object` is a `DataView`.
 fn is_data_view(object: u64) -> bool {
-    own_flag(object, DATA_VIEW_BRAND)
+    has_slot(object, DATA_VIEW_BRAND)
 }
 
 /// A `DataView`'s buffer, byte offset and *current* byte length (`GetViewByteLength`), or `None`
@@ -7500,9 +7501,9 @@ fn data_view_record(object: u64) -> Option<(u64, usize, Option<usize>)> {
     if !is_data_view(object) {
         return None;
     }
-    let offset = count_of(property_number(object, DV_OFFSET)?);
-    let stored = property_number(object, DV_LENGTH)?;
-    let buffer = property_of(object, DV_BUFFER);
+    let offset = count_of(slot_number(object, DV_OFFSET)?);
+    let stored = slot_number(object, DV_LENGTH)?;
+    let buffer = slot_of(object, DV_BUFFER);
     if is_detached(buffer) {
         return Some((buffer, offset, None));
     }
@@ -7606,14 +7607,14 @@ extern "C" fn make_data_view(
         with_rooted(&[object, buffer], || {
             if let Some(handle) = handle_of(object) {
                 with_runtime(|runtime| {
-                    runtime.define_hidden(handle, DATA_VIEW_BRAND, Value::TRUE);
-                    runtime.define_hidden(handle, DV_BUFFER, Value::from_bits(buffer));
-                    runtime.define_hidden(
+                    runtime.define_slot(handle, DATA_VIEW_BRAND, Value::TRUE);
+                    runtime.define_slot(handle, DV_BUFFER, Value::from_bits(buffer));
+                    runtime.define_slot(
                         handle,
                         DV_OFFSET,
                         Value::number(index_number(byte_offset)),
                     );
-                    runtime.define_hidden(handle, DV_LENGTH, Value::number(byte_length));
+                    runtime.define_slot(handle, DV_LENGTH, Value::number(byte_length));
                     if (fresh || runtime.heap.prototype_of(handle).is_none())
                         && let Some(prototype) = DATA_VIEW_PROTOTYPE.with(std::cell::Cell::get)
                     {
@@ -7637,7 +7638,7 @@ extern "C" fn data_view_buffer(
     if !is_data_view(this_value) {
         return raise("this is not a DataView", "TypeError");
     }
-    property_of(this_value, DV_BUFFER)
+    slot_of(this_value, DV_BUFFER)
 }
 
 /// `get DataView.prototype.byteLength`.
@@ -7713,7 +7714,7 @@ unsafe fn data_view_set(this_value: u64, codec: DvCodec, argc: u64, argv: *const
     if !is_data_view(this_value) {
         return raise("this is not a DataView", "TypeError");
     }
-    if is_immutable_buffer(property_of(this_value, DV_BUFFER)) {
+    if is_immutable_buffer(slot_of(this_value, DV_BUFFER)) {
         return raise("the DataView's buffer is immutable", "TypeError");
     }
     // SAFETY: the caller promises `argc` readable values at `argv`.
@@ -7982,7 +7983,7 @@ unsafe fn data_view_set_bigint(
     if !is_data_view(this_value) {
         return raise("this is not a DataView", "TypeError");
     }
-    if is_immutable_buffer(property_of(this_value, DV_BUFFER)) {
+    if is_immutable_buffer(slot_of(this_value, DV_BUFFER)) {
         return raise("the DataView's buffer is immutable", "TypeError");
     }
     // SAFETY: the caller promises `argc` readable values at `argv`.
@@ -8310,7 +8311,13 @@ pub extern "C" fn crisol_make_generator(body: u64, this_value: u64, function: u6
     // which the collector does not scan (D-208), and the caller holds the body closure only in an
     // SSA value, which is not on the stack map either — so allocating first collects the closure
     // under stress, and the generator ends up carrying a plain object it cannot call.
-    with_rooted(&[body, this_value], || {
+    // **The prototype is rooted too**, and the function with it: an immediately-called generator
+    // function expression is held by nothing else, so the allocations below collected it and its
+    // `prototype`, and the generator inherited a freed object (no `next` under GC stress).
+    let prototype_bits = inherited.map_or(Value::UNDEFINED.to_bits(), |handle| {
+        handle.to_value().to_bits()
+    });
+    with_rooted(&[body, this_value, function, prototype_bits], || {
         // The frame: no prototype, so nothing it lacks is looked up anywhere else, and no
         // attributes, so every key is a plain writable slot (D-435).
         let frame = crisol_create_object();
@@ -8493,16 +8500,16 @@ extern "C" fn generator_throw(
 
 /// The hidden keys an async resume callback carries: the generator it steps, the promise it
 /// settles, and whether it runs on the awaited value's rejection.
-const ASYNC_GEN: &str = "__asyncGen";
-const ASYNC_PROMISE: &str = "__asyncPromise";
-const ASYNC_REJECTS: &str = "__asyncRejects";
+const ASYNC_GEN: Slot = Slot("__asyncGen");
+const ASYNC_PROMISE: Slot = Slot("__asyncPromise");
+const ASYNC_REJECTS: Slot = Slot("__asyncRejects");
 /// Set on an async generator's await-resume callback that finishes an `AsyncGeneratorAwaitReturn`
 /// rather than resuming the body (D-423).
-const ASYNC_GEN_AWAIT_RETURN: &str = "__asyncGenAwaitReturn";
+const ASYNC_GEN_AWAIT_RETURN: Slot = Slot("__asyncGenAwaitReturn");
 /// Set on an async generator's await-resume callback for a `return(value)` at a `yield`, once
 /// `value` is awaited: a fulfilment resumes the body as a `return` of it, a rejection as a throw
 /// (D-423).
-const ASYNC_GEN_RETURNING: &str = "__asyncGenReturning";
+const ASYNC_GEN_RETURNING: Slot = Slot("__asyncGenReturning");
 
 /// `crisol_async_start(generator)` — the promise an async function returns.
 ///
@@ -8600,9 +8607,9 @@ fn async_resume_function(generator: u64, promise: u64, rejects: bool) -> u64 {
     with_rooted(&[function, generator, promise], || {
         if let Some(handle) = handle_of(function) {
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, ASYNC_GEN, Value::from_bits(generator));
-                runtime.define_hidden(handle, ASYNC_PROMISE, Value::from_bits(promise));
-                runtime.define_hidden(handle, ASYNC_REJECTS, boolean(rejects));
+                runtime.define_slot(handle, ASYNC_GEN, Value::from_bits(generator));
+                runtime.define_slot(handle, ASYNC_PROMISE, Value::from_bits(promise));
+                runtime.define_slot(handle, ASYNC_REJECTS, boolean(rejects));
             });
         }
     });
@@ -8618,9 +8625,9 @@ extern "C" fn async_resume_call(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let generator = property_of(closure, ASYNC_GEN);
-    let promise = property_of(closure, ASYNC_PROMISE);
-    let rejects = is_truthy(Value::from_bits(property_of(closure, ASYNC_REJECTS)));
+    let generator = slot_of(closure, ASYNC_GEN);
+    let promise = slot_of(closure, ASYNC_PROMISE);
+    let rejects = is_truthy(Value::from_bits(slot_of(closure, ASYNC_REJECTS)));
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let settled = unsafe { argument(argc, argv, 0) };
     with_rooted(&[generator, promise, settled], || {
@@ -8878,9 +8885,9 @@ fn async_gen_start_return(generator: u64, promise: u64, value: u64) {
 
 /// Marks an await-resume callback with `flag` — [`ASYNC_GEN_AWAIT_RETURN`] or
 /// [`ASYNC_GEN_RETURNING`] — for what it does when the awaited value settles (D-423).
-fn mark_resume(function: u64, flag: &str) {
+fn mark_resume(function: u64, flag: Slot) {
     if let Some(handle) = handle_of(function) {
-        with_runtime(|runtime| runtime.define_hidden(handle, flag, Value::TRUE));
+        with_runtime(|runtime| runtime.define_slot(handle, flag, Value::TRUE));
     }
 }
 
@@ -8974,9 +8981,9 @@ fn async_gen_resume_function(generator: u64, promise: u64, rejects: bool) -> u64
     with_rooted(&[function, generator, promise], || {
         if let Some(handle) = handle_of(function) {
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, ASYNC_GEN, Value::from_bits(generator));
-                runtime.define_hidden(handle, ASYNC_PROMISE, Value::from_bits(promise));
-                runtime.define_hidden(handle, ASYNC_REJECTS, boolean(rejects));
+                runtime.define_slot(handle, ASYNC_GEN, Value::from_bits(generator));
+                runtime.define_slot(handle, ASYNC_PROMISE, Value::from_bits(promise));
+                runtime.define_slot(handle, ASYNC_REJECTS, boolean(rejects));
             });
         }
     });
@@ -8992,14 +8999,11 @@ extern "C" fn async_gen_resume_call(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let generator = property_of(closure, ASYNC_GEN);
-    let promise = property_of(closure, ASYNC_PROMISE);
-    let rejects = is_truthy(Value::from_bits(property_of(closure, ASYNC_REJECTS)));
-    let await_return = is_truthy(Value::from_bits(property_of(
-        closure,
-        ASYNC_GEN_AWAIT_RETURN,
-    )));
-    let returning = is_truthy(Value::from_bits(property_of(closure, ASYNC_GEN_RETURNING)));
+    let generator = slot_of(closure, ASYNC_GEN);
+    let promise = slot_of(closure, ASYNC_PROMISE);
+    let rejects = is_truthy(Value::from_bits(slot_of(closure, ASYNC_REJECTS)));
+    let await_return = is_truthy(Value::from_bits(slot_of(closure, ASYNC_GEN_AWAIT_RETURN)));
+    let returning = is_truthy(Value::from_bits(slot_of(closure, ASYNC_GEN_RETURNING)));
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let settled = unsafe { argument(argc, argv, 0) };
     with_rooted(&[generator, promise, settled], || {
@@ -9177,11 +9181,11 @@ fn make_regexp_inner(
     // overridable `source`/`flags`); a RegExp-*like* object is asked for `source`/`flags` with the
     // reads propagating (`from-regexp-like-get-source-err`/`-get-flags-err`, source before flags);
     // anything else is `ToString`'d, with `undefined` spelled as `""`.
-    let has_matcher = own_property(first, REGEXP_ORIGINAL_SOURCE).is_some();
+    let has_matcher = own_slot(first, REGEXP_ORIGINAL_SOURCE).is_some();
     let (source, flags_text) = if has_matcher {
-        let source = property_text(first, REGEXP_ORIGINAL_SOURCE).unwrap_or_default();
+        let source = slot_text(first, REGEXP_ORIGINAL_SOURCE).unwrap_or_default();
         let flags_text = if flags_undefined {
-            property_text(first, REGEXP_ORIGINAL_FLAGS).unwrap_or_default()
+            slot_text(first, REGEXP_ORIGINAL_FLAGS).unwrap_or_default()
         } else {
             match string_argument(given) {
                 Ok(text) => text,
@@ -9240,7 +9244,7 @@ fn make_regexp_inner(
     // re-used; it gets a fresh object as before.
     let receiver = (!Value::from_bits(new_target).is_undefined()
         && Value::from_bits(this_value).kind() == crisol_value::Kind::Object
-        && own_property(this_value, REGEXP_ORIGINAL_SOURCE).is_none())
+        && own_slot(this_value, REGEXP_ORIGINAL_SOURCE).is_none())
     .then_some(this_value);
     // `RegExpAlloc(newTarget)` reads `newTarget.prototype` only now, after the pattern and flags
     // were read — a `prototype` getter that recompiles the pattern does not change this one.
@@ -9365,7 +9369,7 @@ fn build_error_object(closure: u64, this_value: u64, message: u64) -> u64 {
                 return Value::UNDEFINED.to_bits();
             };
             with_runtime(|runtime| {
-                runtime.define_hidden(target, ERROR_DATA, Value::number(1.0));
+                runtime.define_slot(target, ERROR_DATA, Value::number(1.0));
             });
             if plain {
                 let prototype = handle_of(closure).and_then(|closure| {
@@ -9536,7 +9540,7 @@ extern "C" fn to_string_global(
         if let Some(handle) = receiver {
             let wrapped = text.clone().into_value();
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, STRING_PRIMITIVE, Value::from_bits(wrapped));
+                runtime.define_slot(handle, STRING_PRIMITIVE, Value::from_bits(wrapped));
             });
             // **`length` has to be a real property here**, and a fixed one: a wrapper's `length` is
             // `{ writable: false, enumerable: false, configurable: false }` (§10.4.3), because the
@@ -9584,7 +9588,7 @@ extern "C" fn to_number_global(
         && let Some(handle) = handle_of(this_value)
     {
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, STRING_PRIMITIVE, Value::number(number));
+            runtime.define_slot(handle, STRING_PRIMITIVE, Value::number(number));
         });
     }
     from_number(number)
@@ -9794,7 +9798,7 @@ fn require_bigint(this_value: u64) -> Result<BigInt, u64> {
         return Ok(value);
     }
     if handle_of(this_value).is_some()
-        && let Some((_, boxed)) = own_property(this_value, STRING_PRIMITIVE)
+        && let Some((_, boxed)) = own_slot(this_value, STRING_PRIMITIVE)
         && boxed.is_bigint()
         && let Some(value) = bigint_of(boxed.to_bits())
     {
@@ -9889,7 +9893,7 @@ extern "C" fn to_boolean_global(
         && let Some(handle) = handle_of(this_value)
     {
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, STRING_PRIMITIVE, Value::from_bits(truth));
+            runtime.define_slot(handle, STRING_PRIMITIVE, Value::from_bits(truth));
         });
     }
     truth
@@ -10434,6 +10438,9 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("Async Iterator Helper", "return", 0),
     ("Map Iterator", "next", 0),
     ("Set Iterator", "next", 0),
+    ("Generator", "next", 1),
+    ("Generator", "return", 1),
+    ("Generator", "throw", 1),
     ("AsyncGenerator", "next", 1),
     ("AsyncGenerator", "return", 1),
     ("AsyncGenerator", "throw", 1),
@@ -10569,10 +10576,10 @@ const CATCH_FINALLY_CALL: usize = 22;
 const THUNK_CALL: usize = 23;
 
 /// Where a `resolve`/`reject` function keeps the promise it settles.
-const PROMISE_SETTLES: &str = "__settles";
+const PROMISE_SETTLES: Slot = Slot("__settles");
 
 /// Whether a settling function rejects rather than fulfils.
-const PROMISE_REJECTS: &str = "__promiseRejects";
+const PROMISE_REJECTS: Slot = Slot("__promiseRejects");
 
 /// What internal slot zero holds on a promise.
 ///
@@ -10738,7 +10745,7 @@ const REGEXP_STRING_ITERATOR_NEXT: usize = 19;
 ///
 /// A length is derived from the element count rather than stored, so there is no slot to carry
 /// its attributes — the flag has to live beside it.
-const FIXED_LENGTH: &str = "__fixedLength";
+const FIXED_LENGTH: Slot = Slot("__fixedLength");
 
 /// The logical `length` of an array whose length runs past what it holds densely (D-329).
 ///
@@ -10747,7 +10754,7 @@ const FIXED_LENGTH: &str = "__fixedLength";
 /// here instead, and [`indexed_length`] reports the larger of this and the dense count, so the array
 /// claims the right length while holding only what was actually written (high indices land in slots).
 /// Set only when the length exceeds the dense part, so an ordinary array never carries it.
-const SPARSE_LENGTH: &str = "__sparseLength";
+const SPARSE_LENGTH: Slot = Slot("__sparseLength");
 
 /// The longest string this engine will build.
 ///
@@ -10858,11 +10865,11 @@ fn relink_now(made: u64, new_target: u64, cell: &'static IntrinsicCell) -> Resul
 ///
 /// Hidden rather than internal for the same reason a date's time value is (D-126): internal
 /// slot zero already means "callable", and a bound function is exactly a callable.
-const BOUND_TARGET: &str = "__target";
+const BOUND_TARGET: Slot = Slot("__target");
 /// The receiver a bound function supplies.
-const BOUND_THIS: &str = "__boundThis";
+const BOUND_THIS: Slot = Slot("__boundThis");
 /// The leading arguments a bound function supplies.
-const BOUND_ARGS: &str = "__boundArgs";
+const BOUND_ARGS: Slot = Slot("__boundArgs");
 
 /// What a namespace object does when called: give back an object.
 extern "C" fn construct_plain_object(
@@ -10922,7 +10929,7 @@ fn to_object(value: u64) -> Option<u64> {
             };
             with_runtime(|runtime| {
                 runtime.heap.set_prototype(handle, prototype);
-                runtime.define_hidden(handle, STRING_PRIMITIVE, held);
+                runtime.define_slot(handle, STRING_PRIMITIVE, held);
             });
             // A string wrapper's `length` is a real property, because nothing else would
             // find it — the same reason `String` defines one at construction.
@@ -10951,11 +10958,11 @@ fn to_object(value: u64) -> Option<u64> {
 /// keys it on an internal slot the constructor installs, so `Object.create(Error.prototype)`
 /// is `[object Object]` — inheritance is not the test, and using it would have been right
 /// about every error and wrong about the one case that distinguishes the two.
-const ERROR_DATA: &str = "__errorData";
+const ERROR_DATA: Slot = Slot("__errorData");
 
 /// Marks an `arguments` object — the `[[ParameterMap]]` slot's stand-in, which is what makes
 /// `Object.prototype.toString` answer `[object Arguments]`.
-const ARGUMENTS_BRAND: &str = "__arguments";
+const ARGUMENTS_BRAND: Slot = Slot("__arguments");
 
 /// Where a date keeps its time value.
 ///
@@ -10964,7 +10971,7 @@ const ARGUMENTS_BRAND: &str = "__arguments";
 /// function. The property is non-enumerable and non-configurable, so `Object.keys` and
 /// `for-in` do not see it and a program cannot delete it — but it is still readable by name,
 /// which a real internal slot would not be.
-const DATE_TIME: &str = "__time";
+const DATE_TIME: Slot = Slot("__time");
 
 /// Where a `new String(…)` wrapper keeps the text it wraps.
 ///
@@ -10972,7 +10979,7 @@ const DATE_TIME: &str = "__time";
 /// asks the object for text, which calls `String.prototype.toString`, which asks again — and
 /// `new String("x").slice(0, 1)` overflows the stack instead of answering. Hidden for the same
 /// reason a date's time value is (D-126): internal slot zero already means "callable".
-const STRING_PRIMITIVE: &str = "__primitive";
+const STRING_PRIMITIVE: Slot = Slot("__primitive");
 
 /// Methods on `Date.prototype`.
 ///
@@ -11070,7 +11077,7 @@ fn make_day(year: f64, month: f64, day: f64) -> f64 {
 /// Writes a date's time value and answers it, which is what every setter returns.
 fn store_time(handle: GcRef, time: f64) -> u64 {
     with_runtime(|runtime| {
-        runtime.define_hidden(handle, DATE_TIME, Value::number(time));
+        runtime.define_slot(handle, DATE_TIME, Value::number(time));
     });
     from_number(time)
 }
@@ -11098,7 +11105,7 @@ fn date_set(this_value: u64, argc: u64, argv: *const u64, first: usize, count: u
     // **The receiver is checked before a single argument is converted**, which is the
     // specification's order and is observable: `Date.prototype.setDate.call({}, o)` must
     // throw without ever reaching `o.valueOf`.
-    if own_property(this_value, DATE_TIME).is_none() {
+    if own_slot(this_value, DATE_TIME).is_none() {
         return raise("not a date", "TypeError");
     }
     let time = time_of(this_value);
@@ -11175,7 +11182,7 @@ extern "C" fn date_set_time(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if own_property(this_value, DATE_TIME).is_none() {
+    if own_slot(this_value, DATE_TIME).is_none() {
         return raise("not a date", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -11273,7 +11280,7 @@ extern "C" fn date_set_milliseconds(
 
 /// The time value a date holds, or `NaN` if it is not a date.
 fn time_of(this_value: u64) -> f64 {
-    property_number(this_value, DATE_TIME).unwrap_or(f64::NAN)
+    slot_number(this_value, DATE_TIME).unwrap_or(f64::NAN)
 }
 
 /// The time value of `this`, or a `TypeError` when `this` is not a Date.
@@ -11283,7 +11290,7 @@ fn time_of(this_value: u64) -> f64 {
 /// not `NaN`: the two are different answers, and `NaN` is reserved for a real Date that holds
 /// an invalid time. The mark is the hidden `__time` slot, which only a real Date carries.
 fn require_time(this_value: u64) -> Result<f64, u64> {
-    if own_property(this_value, DATE_TIME).is_none() {
+    if own_slot(this_value, DATE_TIME).is_none() {
         return Err(raise("this is not a Date", "TypeError"));
     }
     Ok(time_of(this_value))
@@ -11326,7 +11333,7 @@ extern "C" fn date_set_year(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if own_property(this_value, DATE_TIME).is_none() {
+    if own_slot(this_value, DATE_TIME).is_none() {
         return raise("not a date", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -11877,7 +11884,7 @@ extern "C" fn promise_finally(
 /// `thenFinally`/`catchFinally`'s shared body: run `onFinally`, `PromiseResolve(C, result)`, and
 /// `then` a thunk that returns the value (or throws the reason) once that settles.
 fn finally_step(closure: u64, argc: u64, argv: *const u64, rejects: bool) -> u64 {
-    let read = |name: &str| own_property(closure, name).map(|(_, value)| value.to_bits());
+    let read = |slot: Slot| own_slot(closure, slot).map(|(_, value)| value.to_bits());
     let (Some(on_finally), Some(constructor)) = (read(FINALLY_ON), read(FINALLY_CONSTRUCTOR))
     else {
         return Value::UNDEFINED.to_bits();
@@ -11936,8 +11943,8 @@ extern "C" fn promise_thunk_call(
     _argv: *const u64,
 ) -> u64 {
     let value =
-        own_property(closure, THUNK_VALUE).map_or(Value::UNDEFINED.to_bits(), |(_, v)| v.to_bits());
-    let throws = own_property(closure, PROMISE_REJECTS)
+        own_slot(closure, THUNK_VALUE).map_or(Value::UNDEFINED.to_bits(), |(_, v)| v.to_bits());
+    let throws = own_slot(closure, PROMISE_REJECTS)
         .and_then(|(_, flag)| flag.as_boolean())
         .unwrap_or(false);
     if throws {
@@ -12467,15 +12474,15 @@ fn new_combiner_function(
 }
 
 /// Where a combiner keeps the capability it is filling in.
-const COMBINE_RESULT: &str = "[[CombineCapability]]";
+const COMBINE_RESULT: Slot = Slot("[[CombineCapability]]");
 /// Where a combiner keeps the array of collected values (or `any`'s errors).
-const COMBINE_VALUES: &str = "[[CombineValues]]";
+const COMBINE_VALUES: Slot = Slot("[[CombineValues]]");
 /// Where a combiner keeps the outstanding count.
-const COMBINE_PENDING: &str = "[[CombineRemaining]]";
+const COMBINE_PENDING: Slot = Slot("[[CombineRemaining]]");
 /// Where a combiner keeps its slot in the result.
-const COMBINE_INDEX: &str = "[[CombineIndex]]";
+const COMBINE_INDEX: Slot = Slot("[[CombineIndex]]");
 /// Where a combiner keeps whether it runs on rejection, and which combinator made it.
-const COMBINE_SHAPE: &str = "[[CombineShape]]";
+const COMBINE_SHAPE: Slot = Slot("[[CombineShape]]");
 
 /// The body every combinator element function runs.
 extern "C" fn combine_call(
@@ -12485,7 +12492,7 @@ extern "C" fn combine_call(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let read = |name: &str| own_property(closure, name).map(|(_, value)| value.to_bits());
+    let read = |slot: Slot| own_slot(closure, slot).map(|(_, value)| value.to_bits());
     let (Some(capability), Some(values), Some(remaining), Some(already)) = (
         read(COMBINE_RESULT),
         read(COMBINE_VALUES),
@@ -12506,13 +12513,13 @@ extern "C" fn combine_call(
         clippy::cast_sign_loss,
         reason = "values this code wrote"
     )]
-    let index = property_number(closure, COMBINE_INDEX).unwrap_or(0.0) as usize;
+    let index = slot_number(closure, COMBINE_INDEX).unwrap_or(0.0) as usize;
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "as above"
     )]
-    let shape = property_number(closure, COMBINE_SHAPE).unwrap_or(0.0) as u8;
+    let shape = slot_number(closure, COMBINE_SHAPE).unwrap_or(0.0) as u8;
     let rejects = shape & 1 != 0;
     let how = match shape >> 1 {
         1 => Combine::AllSettled,
@@ -12966,7 +12973,7 @@ extern "C" fn string_iterator(
         if let Some(handle) = handle_of(iterator) {
             with_rooted(&[iterator], || {
                 with_runtime(|runtime| {
-                    runtime.define_hidden(handle, STRING_ITERATOR_BRAND, Value::TRUE);
+                    runtime.define_slot(handle, STRING_ITERATOR_BRAND, Value::TRUE);
                     if let Some(prototype) = STRING_ITERATOR_PROTOTYPE.with(std::cell::Cell::get) {
                         runtime.heap.set_prototype(handle, Some(prototype));
                     }
@@ -12978,7 +12985,7 @@ extern "C" fn string_iterator(
 }
 
 /// The mark a string iterator carries, which `%StringIteratorPrototype%.next` requires (D-402).
-const STRING_ITERATOR_BRAND: &str = "[[IteratedString]]";
+const STRING_ITERATOR_BRAND: Slot = Slot("[[IteratedString]]");
 
 /// `%StringIteratorPrototype%.next` — the next code point; a `TypeError` for anything that is not a
 /// string iterator (D-402).
@@ -12989,7 +12996,7 @@ extern "C" fn string_iterator_next(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, STRING_ITERATOR_BRAND) {
+    if !has_slot(this_value, STRING_ITERATOR_BRAND) {
         return raise("this is not a string iterator", "TypeError");
     }
     array_iterator_next(closure, this_value, new_target, argc, argv)
@@ -13316,7 +13323,7 @@ const COLLECTION_GETTER_NATIVES: &[(&str, Native)] =
 
 /// A collection's recorded entry count.
 fn collection_size(collection: u64) -> u64 {
-    own_property(collection, COLLECTION_SIZE).map_or_else(
+    own_slot(collection, COLLECTION_SIZE).map_or_else(
         || Value::number(0.0).to_bits(),
         |(_, value)| value.to_bits(),
     )
@@ -14508,7 +14515,7 @@ extern "C" fn error_is_error(
         return Value::FALSE.to_bits();
     }
     let marked = with_runtime(|runtime| {
-        let key = PropertyKey::new(ERROR_DATA);
+        let key = ERROR_DATA.key();
         runtime
             .heap
             .shape_of(handle)
@@ -14770,20 +14777,19 @@ extern "C" fn object_to_text(
             _ => {
                 if is_callable(this_value) {
                     "Function"
-                } else if own_flag(this_value, DATE_TIME) {
+                } else if has_slot(this_value, DATE_TIME) {
                     "Date"
-                } else if own_flag(this_value, ERROR_DATA) {
+                } else if has_slot(this_value, ERROR_DATA) {
                     "Error"
-                } else if own_flag(this_value, ARGUMENTS_BRAND) {
+                } else if has_slot(this_value, ARGUMENTS_BRAND) {
                     "Arguments"
-                } else if own_property(this_value, REGEXP_ORIGINAL_FLAGS).is_some() {
+                } else if own_slot(this_value, REGEXP_ORIGINAL_FLAGS).is_some() {
                     // A RegExp instance (its immutable `[[OriginalFlags]]` slot, D-370) stands in for
                     // the specification's `[[RegExpMatcher]]`, so `Object.prototype.toString` answers
                     // `[object RegExp]`. `RegExp.prototype` itself has no such slot and stays `Object`.
                     "RegExp"
                 } else {
-                    match own_property(this_value, STRING_PRIMITIVE).map(|(_, value)| value.kind())
-                    {
+                    match own_slot(this_value, STRING_PRIMITIVE).map(|(_, value)| value.kind()) {
                         Some(crisol_value::Kind::String) => "String",
                         Some(crisol_value::Kind::Number) => "Number",
                         Some(crisol_value::Kind::Boolean) => "Boolean",
@@ -15471,7 +15477,7 @@ extern "C" fn make_date_object(
             // can throw — a `@@toPrimitive` getter, one that answers an object, a `valueOf` that throws,
             // a symbol — and the throw is the answer. `given` and the receiver are rooted across it.
             if handle_of(given).is_some()
-                && let Some((_, time)) = own_property(given, DATE_TIME)
+                && let Some((_, time)) = own_slot(given, DATE_TIME)
             {
                 time.as_number().unwrap_or(f64::NAN)
             } else {
@@ -15505,7 +15511,7 @@ extern "C" fn make_date_object(
         && let Some(handle) = handle_of(receiver)
     {
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, DATE_TIME, Value::number(time));
+            runtime.define_slot(handle, DATE_TIME, Value::number(time));
             // A `new.target` whose `prototype` is not an object leaves the receiver without one;
             // the specification falls back to the realm's `Date.prototype` there.
             if runtime.heap.prototype_of(handle).is_none()
@@ -15521,7 +15527,7 @@ extern "C" fn make_date_object(
     with_rooted(&[object], || {
         if let Some(handle) = handle_of(object) {
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, DATE_TIME, Value::number(time));
+                runtime.define_slot(handle, DATE_TIME, Value::number(time));
                 if let Some(prototype) = DATE_PROTOTYPE.with(std::cell::Cell::get) {
                     runtime.heap.set_prototype(handle, Some(prototype));
                 }
@@ -15569,7 +15575,7 @@ fn regexp_is_prototype(this_value: u64) -> bool {
 /// lacks it is not a RegExp. Read straight from the slot (no `[[Get]]`) so an instance whose own flag
 /// getters are shadowed cannot recurse.
 fn regexp_instance_flags(this_value: u64) -> Option<String> {
-    own_property(this_value, REGEXP_ORIGINAL_FLAGS).and_then(|(_, value)| text_of(value.to_bits()))
+    own_slot(this_value, REGEXP_ORIGINAL_FLAGS).and_then(|(_, value)| text_of(value.to_bits()))
 }
 
 /// One flag bit of `get RegExp.prototype.<flag>` (D-345). Not an object → `TypeError`; the prototype
@@ -15604,7 +15610,7 @@ extern "C" fn regexp_source_getter(
         // so the specification gives the prototype's source as `(?:)` rather than `""`.
         return new_string("(?:)");
     }
-    match own_property(this_value, REGEXP_ORIGINAL_SOURCE) {
+    match own_slot(this_value, REGEXP_ORIGINAL_SOURCE) {
         Some((_, source)) => {
             let Some(text) = text_of(source.to_bits()) else {
                 return source.to_bits();
@@ -15822,7 +15828,7 @@ fn with_pattern<T>(
     // The fallback keeps a receiver built some other way working.
     // `[[RegExpMatcher]]` is the receiver's own: an object merely inheriting from a RegExp, or one
     // with `source`/`flags` properties, is not a pattern.
-    own_property(this_value, REGEXP_ORIGINAL_SOURCE)?;
+    own_slot(this_value, REGEXP_ORIGINAL_SOURCE)?;
     // `ToLength(? Get(rx, "lastIndex"))` comes first — a throwing `lastIndex` getter or a value
     // whose coercion throws aborts the call (the `coerce-lastindex-err` cases), and a `valueOf`
     // that recompiles the pattern is seen by the match that follows.
@@ -15834,8 +15840,8 @@ fn with_pattern<T>(
         Ok(index) => index,
         Err(thrown) => return Some(Err(thrown)),
     };
-    let source = property_text(this_value, REGEXP_ORIGINAL_SOURCE)?;
-    let flags_text = property_text(this_value, REGEXP_ORIGINAL_FLAGS)?;
+    let source = slot_text(this_value, REGEXP_ORIGINAL_SOURCE)?;
+    let flags_text = slot_text(this_value, REGEXP_ORIGINAL_FLAGS)?;
     // **Only a global or sticky match consults and updates `lastIndex`** (`RegExpBuiltinExec`): one
     // that is neither always starts at zero and leaves `lastIndex` untouched. `Some(Err)` is the
     // thrown value from a failing write-back, `Some(Ok)` the body's outcome, `None` a receiver that
@@ -15891,20 +15897,12 @@ fn property_text(object: u64, name: &str) -> Option<String> {
 /// accessor; routing the hot paths through it collected the receiver mid-read under GC stress). A
 /// RegExp-*like* object with no slot falls back to its observable `source`.
 fn original_source(object: u64) -> Option<String> {
-    property_text(object, REGEXP_ORIGINAL_SOURCE).or_else(|| property_text(object, "source"))
+    slot_text(object, REGEXP_ORIGINAL_SOURCE).or_else(|| property_text(object, "source"))
 }
 
 /// A RegExp's **fixed** flags, read from its `[[OriginalFlags]]` slot (see [`original_source`]).
 fn original_flags(object: u64) -> Option<String> {
-    property_text(object, REGEXP_ORIGINAL_FLAGS).or_else(|| property_text(object, "flags"))
-}
-
-/// A named property of `object`, as a number.
-fn property_number(object: u64, name: &str) -> Option<f64> {
-    let key = name.to_owned();
-    // SAFETY: `key` is a live Rust string.
-    let bits = unsafe { crisol_property_load(object, key.as_ptr(), key.len() as u64) };
-    Value::from_bits(bits).as_number()
+    slot_text(object, REGEXP_ORIGINAL_FLAGS).or_else(|| property_text(object, "flags"))
 }
 
 /// `RegExp.prototype.test`.
@@ -17835,14 +17833,14 @@ extern "C" fn regexp_symbol_split(
 }
 
 /// The matcher a RegExp String Iterator walks.
-const REGEXP_ITER_MATCHER: &str = "__matcher";
+const REGEXP_ITER_MATCHER: Slot = Slot("__matcher");
 /// The subject it walks over.
-const REGEXP_ITER_SUBJECT: &str = "__subject";
+const REGEXP_ITER_SUBJECT: Slot = Slot("__subject");
 /// Whether the walk is global — `1` for every match, `0` for the first and then done. Kept as a
 /// number so [`property_number`] reads it, the way the array iterator keeps its `__kind`.
-const REGEXP_ITER_GLOBAL: &str = "__global";
+const REGEXP_ITER_GLOBAL: Slot = Slot("__global");
 /// Whether the walk has ended; latches to `1` so an exhausted iterator keeps answering `done`.
-const REGEXP_ITER_DONE: &str = "__done";
+const REGEXP_ITER_DONE: Slot = Slot("__done");
 
 /// `RegExp.prototype[Symbol.matchAll]` — a lazy iterator over every match, each shaped as `exec`
 /// produces it.
@@ -17925,14 +17923,14 @@ fn make_regexp_string_iterator(matcher: u64, subject: u64, global: bool) -> u64 
                 return;
             };
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, REGEXP_ITER_MATCHER, Value::from_bits(matcher));
-                runtime.define_hidden(handle, REGEXP_ITER_SUBJECT, Value::from_bits(subject));
-                runtime.define_hidden(
+                runtime.define_slot(handle, REGEXP_ITER_MATCHER, Value::from_bits(matcher));
+                runtime.define_slot(handle, REGEXP_ITER_SUBJECT, Value::from_bits(subject));
+                runtime.define_slot(
                     handle,
                     REGEXP_ITER_GLOBAL,
                     Value::number(if global { 1.0 } else { 0.0 }),
                 );
-                runtime.define_hidden(handle, REGEXP_ITER_DONE, Value::number(0.0));
+                runtime.define_slot(handle, REGEXP_ITER_DONE, Value::number(0.0));
                 if let Some(prototype) = REGEXP_STRING_ITERATOR_PROTOTYPE.with(std::cell::Cell::get)
                 {
                     runtime.heap.set_prototype(handle, Some(prototype));
@@ -17959,25 +17957,17 @@ extern "C" fn regexp_string_iterator_next(
     // The state is the receiver's own: an object merely inheriting from an iterator has none of
     // its internal slots (`next-missing-internal-slots`).
     if Value::from_bits(this_value).kind() != crisol_value::Kind::Object
-        || own_property(this_value, REGEXP_ITER_MATCHER).is_none()
+        || own_slot(this_value, REGEXP_ITER_MATCHER).is_none()
     {
         return raise("this is not a RegExp String Iterator", "TypeError");
     }
-    if property_number(this_value, REGEXP_ITER_DONE).unwrap_or(0.0) != 0.0 {
+    if slot_number(this_value, REGEXP_ITER_DONE).unwrap_or(0.0) != 0.0 {
         return regexp_iter_result_done();
     }
     // Read like the array iterator reads `__target`: hidden object slots are not named lookups.
-    let matcher = {
-        let key = REGEXP_ITER_MATCHER.to_owned();
-        // SAFETY: `key` is a live Rust string.
-        unsafe { crisol_property_load(this_value, key.as_ptr(), key.len() as u64) }
-    };
-    let subject = {
-        let key = REGEXP_ITER_SUBJECT.to_owned();
-        // SAFETY: `key` is a live Rust string.
-        unsafe { crisol_property_load(this_value, key.as_ptr(), key.len() as u64) }
-    };
-    let global = property_number(this_value, REGEXP_ITER_GLOBAL).unwrap_or(0.0) != 0.0;
+    let matcher = slot_of(this_value, REGEXP_ITER_MATCHER);
+    let subject = slot_of(this_value, REGEXP_ITER_SUBJECT);
+    let global = slot_number(this_value, REGEXP_ITER_GLOBAL).unwrap_or(0.0) != 0.0;
     with_rooted(&[this_value, matcher, subject], || {
         let result = regexp_exec_value(matcher, subject);
         if Value::from_bits(result).is_exception() {
@@ -18053,7 +18043,7 @@ fn regexp_iter_result_value(value: u64) -> u64 {
 fn regexp_iter_mark_done(iterator: u64) {
     if let Some(handle) = handle_of(iterator) {
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, REGEXP_ITER_DONE, Value::number(1.0));
+            runtime.define_slot(handle, REGEXP_ITER_DONE, Value::number(1.0));
         });
     }
 }
@@ -18771,7 +18761,7 @@ fn is_regexp(value: u64) -> Result<bool, u64> {
     }
     // No `@@match`: the fallback is whether the value has a `[[RegExpMatcher]]`, which crisol marks
     // with the `[[OriginalSource]]` slot — read directly, not through the `source` accessor.
-    Ok(own_property(value, REGEXP_ORIGINAL_SOURCE).is_some())
+    Ok(own_slot(value, REGEXP_ORIGINAL_SOURCE).is_some())
 }
 
 /// Whether `needle` sits at `haystack[at..]`, both in UTF-16 code units.
@@ -18790,7 +18780,7 @@ fn this_text(this_value: u64) -> Option<String> {
     if handle_of(this_value).is_some()
         && Value::from_bits(this_value).kind() != crisol_value::Kind::String
     {
-        return property_text(this_value, STRING_PRIMITIVE);
+        return slot_text(this_value, STRING_PRIMITIVE);
     }
     // `String.prototype.slice.call(5)` coerces, which is why this is `to_text` and not a
     // string-only read.
@@ -19485,7 +19475,7 @@ extern "C" fn string_to_string(
         return this_value;
     }
     if held.kind() == crisol_value::Kind::Object
-        && let Some((_, data)) = own_property(this_value, STRING_PRIMITIVE)
+        && let Some((_, data)) = own_slot(this_value, STRING_PRIMITIVE)
         && data.kind() == crisol_value::Kind::String
     {
         return data.to_bits();
@@ -19541,12 +19531,12 @@ extern "C" fn function_bind(
             // Each piece is stored before the next is made, so nothing sits unrooted while an
             // allocation runs (D-127).
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, BOUND_TARGET, Value::from_bits(this_value));
+                runtime.define_slot(handle, BOUND_TARGET, Value::from_bits(this_value));
             });
             // SAFETY: the convention guarantees `argc` readable values at `argv`.
             let receiver = unsafe { argument(argc, argv, 0) };
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, BOUND_THIS, Value::from_bits(receiver));
+                runtime.define_slot(handle, BOUND_THIS, Value::from_bits(receiver));
             });
             let leading: Vec<u64> = (1..argc as usize)
                 // SAFETY: as above.
@@ -19554,7 +19544,7 @@ extern "C" fn function_bind(
                 .collect();
             let held = array_of_values(&leading);
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, BOUND_ARGS, Value::from_bits(held));
+                runtime.define_slot(handle, BOUND_ARGS, Value::from_bits(held));
             });
             // **A bound function is named and sized** (D-321). Its `length` is the target's own
             // less the bound arguments, never below zero; its `name` is `"bound "` before the
@@ -19630,11 +19620,7 @@ extern "C" fn bound_call(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let read = |name: &str| {
-        let key = name.to_owned();
-        // SAFETY: `key` is a live Rust string.
-        unsafe { crisol_property_load(closure, key.as_ptr(), key.len() as u64) }
-    };
+    let read = |slot: Slot| slot_of(closure, slot);
     let target = read(BOUND_TARGET);
     let receiver = read(BOUND_THIS);
     let held = read(BOUND_ARGS);
@@ -20715,6 +20701,56 @@ fn define_keyed_ignoring_writability(handle: GcRef, key: &PropertyKey, value: u6
 }
 
 /// Reads a property of `object` by name, without walking the prototype chain.
+/// The name of one of the engine's internal slots (D-435): `[[BoundTargetFunction]]`, a
+/// collection's entries, a typed array's buffer, and every other piece of state a built-in keeps
+/// on an object the program can hold.
+///
+/// **Not a property name.** A slot lives under [`PropertyKey::internal`], a key kind no program
+/// value converts to, so script can neither read, forge, overwrite, delete nor freeze it: a plain
+/// object carrying a property spelled `__target` is not a bound function. The type keeps the two
+/// apart in the runtime as well — a `Slot` cannot be handed to the `&str` property helpers, which
+/// address ordinary properties, and reads go through [`slot_of`]/[`own_slot`]/[`has_slot`], which
+/// look at the object's own slots only (an internal slot is never inherited) and never run a
+/// getter or a proxy trap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Slot(pub(crate) &'static str);
+
+impl Slot {
+    /// The key the slot lives under.
+    fn key(self) -> PropertyKey {
+        PropertyKey::internal(self.0)
+    }
+}
+
+/// Internal slot `slot` of `object` and its storage index, if `object` has it.
+fn own_slot(object: u64, slot: Slot) -> Option<(u32, Value)> {
+    own_property_keyed(object, &slot.key())
+}
+
+/// Internal slot `slot` of `object`, `undefined` when it has none.
+fn slot_of(object: u64, slot: Slot) -> u64 {
+    own_slot(object, slot).map_or(Value::UNDEFINED.to_bits(), |(_, value)| value.to_bits())
+}
+
+/// Whether `object` has internal slot `slot` — the brand check `RequireInternalSlot` is.
+fn has_slot(object: u64, slot: Slot) -> bool {
+    own_slot(object, slot).is_some()
+}
+
+/// Internal slot `slot` of `object` as text, `None` when absent or `undefined`.
+fn slot_text(object: u64, slot: Slot) -> Option<String> {
+    let bits = slot_of(object, slot);
+    if Value::from_bits(bits).kind() == crisol_value::Kind::Undefined {
+        return None;
+    }
+    to_text(bits)
+}
+
+/// Internal slot `slot` of `object` as a number.
+fn slot_number(object: u64, slot: Slot) -> Option<f64> {
+    Value::from_bits(slot_of(object, slot)).as_number()
+}
+
 fn own_property(object: u64, name: &str) -> Option<(u32, Value)> {
     own_property_keyed(object, &PropertyKey::new(name))
 }
@@ -20762,7 +20798,7 @@ fn derived_own_property(object: u64, name: &str) -> Option<(u64, crisol_value::A
                 crisol_value::Attributes {
                     // **Writable, and neither enumerable nor configurable** — the one
                     // attribute set no ordinary property has.
-                    writable: !own_flag(object, FIXED_LENGTH),
+                    writable: !has_slot(object, FIXED_LENGTH),
                     enumerable: false,
                     configurable: false,
                     accessor: false,
@@ -20847,7 +20883,7 @@ fn store_element(object: u64, index: usize, value: u64) -> ElementStore {
         // just as a non-extensible object does — `[1,2,3]` with its length pinned does not become
         // `[1,2,3,,,9]` on `a[5] = 9`. Silently here; `push`, which writes `length` with the
         // Throw flag, raises instead (see `set_length_or_throw`).
-        !is_extensible(object) || own_flag(object, FIXED_LENGTH)
+        !is_extensible(object) || has_slot(object, FIXED_LENGTH)
     };
     if refused {
         // Handled: silently outside strict mode, as every other refused write is, and a
@@ -21202,7 +21238,7 @@ fn get_own_property(
     if let Some((target, handler)) = proxy_parts(object) {
         return proxy_get_own_property(target, handler, key, holder);
     }
-    if handle_of(object).is_none() || (!key.is_symbol() && is_internal_property(key.as_str())) {
+    if handle_of(object).is_none() {
         return Ok(None);
     }
     let found = crisol_builtins::Target::own_property(&HeapTarget(object), key);
@@ -21769,7 +21805,7 @@ fn ordinary_define_own_property_unmapped(
     let index = count.and(if named { canonical_index(&name) } else { None });
     if let Some(index) = index
         && index >= indexed_length(target).unwrap_or(0)
-        && own_flag(target, FIXED_LENGTH)
+        && has_slot(target, FIXED_LENGTH)
     {
         // An index at or past a non-writable `length` would have to grow it.
         return Ok(false);
@@ -21890,7 +21926,7 @@ fn ordinary_define_own_property_unmapped(
         && index >= indexed_length(target).unwrap_or(0)
     {
         with_runtime(|runtime| {
-            runtime.define_hidden(
+            runtime.define_slot(
                 handle,
                 SPARSE_LENGTH,
                 Value::number(index_as_f64(index + 1)),
@@ -21923,7 +21959,7 @@ fn array_set_length(
     };
     let count = with_runtime(|runtime| runtime.heap.element_count(handle)).unwrap_or(count);
     let old_length = indexed_length(target).unwrap_or(count);
-    let writable_now = !own_flag(target, FIXED_LENGTH);
+    let writable_now = !has_slot(target, FIXED_LENGTH);
     let current = crisol_builtins::Property::Data {
         value: Value::number(index_as_f64(old_length)),
         writable: writable_now,
@@ -21932,7 +21968,7 @@ fn array_set_length(
     };
     let fix_length = || {
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, FIXED_LENGTH, Value::number(1.0));
+            runtime.define_slot(handle, FIXED_LENGTH, Value::number(1.0));
         });
     };
     let Some(new_length) = converted else {
@@ -22434,89 +22470,11 @@ fn names_as_array(names: &[String]) -> u64 {
     })
 }
 
-/// The properties this engine keeps on an object because it has no internal slots.
-///
-/// **They are not the program's properties and must not be reported as such.** Each stands in
-/// for something the specification puts in an internal slot — a date's time, a wrapper's
-/// primitive, whether an object is extensible — and every one of them was visible to
-/// `Object.getOwnPropertyNames` and, worse, to `Object.isFrozen`, which asks whether *every*
-/// own property is non-writable and found this bookkeeping among them.
-const INTERNAL_PROPERTIES: &[&str] = &[
-    DATE_TIME,
-    STRING_PRIMITIVE,
-    NOT_EXTENSIBLE,
-    FIXED_LENGTH,
-    ELEMENT_RULES,
-    ERROR_DATA,
-    ARGUMENTS_BRAND,
-    PROMISE_SETTLES,
-    PROMISE_REJECTS,
-    COMBINE_RESULT,
-    COMBINE_VALUES,
-    COMBINE_PENDING,
-    COMBINE_INDEX,
-    COMBINE_SHAPE,
-    PROXY_REVOKE_TARGET,
-    COLLECTION_ENTRIES,
-    MAP_BRAND,
-    SET_BRAND,
-    WEAKMAP_BRAND,
-    WEAKSET_BRAND,
-    WEAKREF_BRAND,
-    FINREG_BRAND,
-    FINREG_CALLBACK,
-    shadow_realm::SHADOW_REALM_SLOT,
-    legacy_regexp::LEGACY_DISABLED,
-    legacy_regexp::REGEXP_REALM,
-    legacy_regexp::REGEXP_CONSTRUCTOR,
-    shadow_realm::WRAPPED_TARGET,
-    BOUND_TARGET,
-    BOUND_THIS,
-    BOUND_ARGS,
-    ITERATOR_TARGET,
-    ITERATOR_POSITION,
-    ITERATOR_KIND,
-    // A RegExp's matcher slots: `Object.getOwnPropertyNames(/a/)` is `["lastIndex"]`.
-    REGEXP_ORIGINAL_SOURCE,
-    REGEXP_ORIGINAL_FLAGS,
-    // The buffer and view slots (D-415): `Reflect.ownKeys(new Int8Array(2))` is `["0", "1"]`.
-    ARRAY_BUFFER_BRAND,
-    ARRAY_BUFFER_MAX,
-    ARRAY_BUFFER_DETACHED,
-    SHARED_ARRAY_BUFFER_BRAND,
-    TYPED_ARRAY_BRAND,
-    TA_BUFFER,
-    TA_OFFSET,
-    TA_LENGTH,
-    TA_KIND,
-    DATA_VIEW_BRAND,
-    DV_BUFFER,
-    DV_OFFSET,
-    DV_LENGTH,
-    // The resource-management slots (D-419).
-    DISPOSABLE_BRAND,
-    ASYNC_DISPOSABLE_BRAND,
-    DISPOSABLE_RESOURCES,
-    DISPOSABLE_DISPOSED,
-    DISPOSABLE_PROTOTYPE_SLOT,
-    // `Intl` (D-426): a bound `format`/`compare`'s formatter, and the bound function a formatter
-    // caches.
-    INTL_TARGET,
-    INTL_BOUND,
-    // A `Temporal` object's state (D-425).
-    TEMPORAL_DATA,
-];
-
 /// The `Intl` object a bound `format`/`compare` function closes over (D-426).
-const INTL_TARGET: &str = "[[IntlTarget]]";
+const INTL_TARGET: Slot = Slot("[[IntlTarget]]");
 /// The bound function an `Intl` formatter hands out from its `format`/`compare` getter, cached
 /// so every read answers the same function (D-426).
-const INTL_BOUND: &str = "[[IntlBound]]";
-
-/// Whether `name` is one of this engine's stand-ins for an internal slot.
-fn is_internal_property(name: &str) -> bool {
-    INTERNAL_PROPERTIES.contains(&name)
-}
+const INTL_BOUND: Slot = Slot("[[IntlBound]]");
 
 /// The text a string wrapper holds, if `object` is one.
 ///
@@ -22534,7 +22492,7 @@ fn wrapped_units(object: u64) -> Option<Vec<u16>> {
     }
     // An own lookup rather than a property read: a wrapper's primitive is its own, and this
     // is asked once per `for-in`, where a chain walk that nearly always misses is not free.
-    string_units(own_property(object, STRING_PRIMITIVE)?.1.to_bits())
+    string_units(own_slot(object, STRING_PRIMITIVE)?.1.to_bits())
 }
 
 /// The own property names of `this`'s first argument.
@@ -22604,10 +22562,7 @@ fn own_keys(object: u64) -> Vec<String> {
             for (key, slot) in runtime.shapes.borrow().properties(shape) {
                 // **A symbol-keyed property is not an own *name*** — `getOwnPropertySymbols`
                 // reports those.
-                if runtime.heap.is_deleted(handle, slot.index())
-                    || key.is_symbol()
-                    || is_internal_property(key.as_str())
-                {
+                if runtime.heap.is_deleted(handle, slot.index()) || key.is_symbol() {
                     continue;
                 }
                 let name = key.as_str().to_owned();
@@ -23797,7 +23752,7 @@ const PROTO_ACCESSOR: &str = "__proto__";
 /// **Absent means extensible**, so an object nobody has frozen carries nothing. The flag is a
 /// hidden property for the same reason a date's time is (D-126): there is nowhere else to put
 /// one that `Object.keys` will not find.
-const NOT_EXTENSIBLE: &str = "__sealed";
+const NOT_EXTENSIBLE: Slot = Slot("__sealed");
 
 /// What an element permits, for the elements that do not permit everything.
 ///
@@ -23815,20 +23770,10 @@ const NOT_EXTENSIBLE: &str = "__sealed";
 ///
 /// **Absent means ordinary**, so an array nobody restricts carries nothing at all and the
 /// write path pays one shape lookup that misses — which is what it paid before this existed.
-const ELEMENT_RULES: &str = "__elementRules";
+const ELEMENT_RULES: Slot = Slot("__elementRules");
 
 /// What an element permits unless a rule says otherwise.
 const ORDINARY_ELEMENT: crisol_value::Attributes = crisol_value::Attributes::DATA;
-
-/// Whether `object` itself carries the bookkeeping flag `name`.
-///
-/// **Own, not inherited**, which a plain property read is not. These flags stand in for
-/// internal slots, and an internal slot belongs to one object — reading one up the chain made
-/// `Object.freeze(proto)` freeze every object created from it afterwards, which is a
-/// prototype doing something only its own instances should be able to do to themselves.
-fn own_flag(object: u64, name: &str) -> bool {
-    own_property(object, name).is_some()
-}
 
 /// The three attribute bits, as the number a rule position holds.
 fn pack_attributes(attributes: crisol_value::Attributes) -> f64 {
@@ -23857,7 +23802,7 @@ fn unpack_attributes(bits: f64) -> crisol_value::Attributes {
 
 /// What element `index` of `object` permits. See [`ELEMENT_RULES`].
 fn element_rule(object: u64, index: usize) -> crisol_value::Attributes {
-    let Some((_, rules)) = own_property(object, ELEMENT_RULES) else {
+    let Some((_, rules)) = own_slot(object, ELEMENT_RULES) else {
         return ORDINARY_ELEMENT;
     };
     let Some((array, length)) = elements_of(rules.to_bits()) else {
@@ -23879,7 +23824,7 @@ fn set_element_rule(object: u64, index: Option<usize>, attributes: crisol_value:
     let Some(handle) = handle_of(object) else {
         return;
     };
-    let existing = own_property(object, ELEMENT_RULES)
+    let existing = own_slot(object, ELEMENT_RULES)
         .map(|(_, value)| value.to_bits())
         .filter(|rules| elements_of(*rules).is_some());
     let rules = match existing {
@@ -23891,7 +23836,7 @@ fn set_element_rule(object: u64, index: Option<usize>, attributes: crisol_value:
             let made = with_rooted(&[object], || crisol_create_array(0));
             with_rooted(&[object, made], || {
                 with_runtime(|runtime| {
-                    runtime.define_hidden(handle, ELEMENT_RULES, Value::from_bits(made));
+                    runtime.define_slot(handle, ELEMENT_RULES, Value::from_bits(made));
                 });
             });
             made
@@ -23915,14 +23860,14 @@ fn set_element_rule(object: u64, index: Option<usize>, attributes: crisol_value:
 
 /// Whether `object` still accepts new properties.
 fn is_extensible(object: u64) -> bool {
-    !own_flag(object, NOT_EXTENSIBLE)
+    !has_slot(object, NOT_EXTENSIBLE)
 }
 
 /// Stops `object` accepting new properties.
 fn prevent_extensions(object: u64) {
     if let Some(handle) = handle_of(object) {
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, NOT_EXTENSIBLE, Value::number(1.0));
+            runtime.define_slot(handle, NOT_EXTENSIBLE, Value::number(1.0));
         });
     }
 }
@@ -23957,7 +23902,7 @@ fn restrict_own_properties_rooted(object: u64, handle: GcRef, writable: bool) {
         // an array with no rules has ordinary elements, which the whole-run rule already
         // describes, so the common case costs one lookup and no loop at all.
         let previous: Option<Vec<crisol_value::Attributes>> =
-            own_flag(object, ELEMENT_RULES).then(|| {
+            has_slot(object, ELEMENT_RULES).then(|| {
                 (0..count)
                     .map(|index| element_rule(object, index))
                     .collect()
@@ -23980,7 +23925,7 @@ fn restrict_own_properties_rooted(object: u64, handle: GcRef, writable: bool) {
             // A frozen array's `length` is not writable either, and that flag already exists
             // for the one place a length's permissions can live.
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, FIXED_LENGTH, Value::number(1.0));
+                runtime.define_slot(handle, FIXED_LENGTH, Value::number(1.0));
             });
         }
     }
@@ -25396,7 +25341,7 @@ impl Runtime {
         let empty = self.string("");
         self.define_frozen(thrower, "length", Value::number(0.0));
         self.define_frozen(thrower, "name", empty);
-        self.define_hidden(thrower, NOT_EXTENSIBLE, Value::number(1.0));
+        self.define_slot(thrower, NOT_EXTENSIBLE, Value::number(1.0));
         // `AddRestrictedFunctionProperties(%Function.prototype%)` (§10.2.4, D-431): `caller` and
         // `arguments` are accessors whose getter and setter are both `%ThrowTypeError%`.
         if let Some(functions) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) {
@@ -25520,7 +25465,18 @@ impl Runtime {
     /// The same three steps `crisol_property_store` takes, without going through a raw pointer
     /// — the runtime knows its own keys.
     fn define(&self, object: GcRef, name: &str, value: Value) {
-        let key = PropertyKey::new(name);
+        self.define_key(object, &PropertyKey::new(name), value);
+    }
+
+    /// Writes internal slot `slot` of `object` (D-435) — a property under a key no program can
+    /// name, so nothing but the runtime reads or writes it.
+    fn define_slot(&self, object: GcRef, slot: Slot, value: Value) {
+        self.define_key(object, &slot.key(), value);
+    }
+
+    /// [`Runtime::define`] for a key already made.
+    fn define_key(&self, object: GcRef, key: &PropertyKey, value: Value) {
+        let key = key.clone();
         let Some(current) = self.heap.shape_of(object) else {
             return;
         };
@@ -26205,10 +26161,10 @@ impl Runtime {
         // `Boolean.prototype` a Boolean object holding `false` — so `Number.prototype.toString()` is
         // `"0"` and `Object.prototype.toString.call(Number.prototype)` is `"[object Number]"`.
         if let Some(prototype) = NUMBER_PROTOTYPE.with(std::cell::Cell::get) {
-            self.define_hidden(prototype, STRING_PRIMITIVE, Value::number(0.0));
+            self.define_slot(prototype, STRING_PRIMITIVE, Value::number(0.0));
         }
         if let Some(prototype) = BOOLEAN_PROTOTYPE.with(std::cell::Cell::get) {
-            self.define_hidden(prototype, STRING_PRIMITIVE, Value::FALSE);
+            self.define_slot(prototype, STRING_PRIMITIVE, Value::FALSE);
         }
         self.install_late_accessors(globals);
         // **The global object inherits from `Object.prototype`**, as it does in every host: its
@@ -26241,7 +26197,7 @@ impl Runtime {
             self.heap.make_string(cell.handle(), "");
             self.heap.set_prototype(cell.handle(), Some(prototype));
             if let Some(address) = cell.handle().to_value().as_address() {
-                self.define_hidden(prototype, STRING_PRIMITIVE, Value::string(address));
+                self.define_slot(prototype, STRING_PRIMITIVE, Value::string(address));
             }
             self.define_internal(prototype, "length", Value::number(0.0));
         }
@@ -27633,7 +27589,7 @@ unsafe fn property_store<const STRICT: bool>(
         // **A length made non-writable ignores an assignment**, silently outside strict mode,
         // exactly as a non-writable property does. Checked here because the length has no slot
         // whose attributes the ordinary path could consult.
-        if own_flag(object, FIXED_LENGTH) {
+        if has_slot(object, FIXED_LENGTH) {
             return refused::<STRICT>(|| {
                 "cannot assign to the read-only length of an array".into()
             });
@@ -27667,7 +27623,7 @@ unsafe fn property_store<const STRICT: bool>(
             return raise("invalid array length", "RangeError");
         }
         // A conversion can run code that froze the length meanwhile.
-        if own_flag(object, FIXED_LENGTH) {
+        if has_slot(object, FIXED_LENGTH) {
             return refused::<STRICT>(|| {
                 "cannot assign to the read-only length of an array".into()
             });
@@ -27799,11 +27755,11 @@ unsafe fn property_store<const STRICT: bool>(
                 {
                     let logical = indexed_length(object).unwrap_or(count);
                     if index >= logical {
-                        if own_flag(object, FIXED_LENGTH) || !is_extensible(object) {
+                        if has_slot(object, FIXED_LENGTH) || !is_extensible(object) {
                             return refused::<STRICT>(|| format!("cannot add element {name}"));
                         }
                         with_runtime(|runtime| {
-                            runtime.define_hidden(
+                            runtime.define_slot(
                                 handle,
                                 SPARSE_LENGTH,
                                 Value::number(index_as_f64(index + 1)),
@@ -28120,12 +28076,7 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
             let recorded = runtime
                 .heap
                 .shape_of(handle)
-                .and_then(|shape| {
-                    runtime
-                        .shapes
-                        .borrow()
-                        .lookup(shape, &PropertyKey::new(SPARSE_LENGTH))
-                })
+                .and_then(|shape| runtime.shapes.borrow().lookup(shape, &SPARSE_LENGTH.key()))
                 .filter(|slot| !runtime.heap.is_deleted(handle, slot.index()))
                 .and_then(|slot| runtime.heap.get(handle, slot.index()))
                 .and_then(|value| value.as_number());
@@ -28163,7 +28114,7 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
                 .heap
                 .shape_of(handle)
                 .and_then(|shape| {
-                    let key = PropertyKey::new(STRING_PRIMITIVE);
+                    let key = STRING_PRIMITIVE.key();
                     runtime.shapes.borrow().lookup(shape, &key)
                 })
                 .and_then(|slot| runtime.heap.get(handle, slot.index()))
@@ -29213,10 +29164,10 @@ fn species_create(original: u64, length: f64) -> Result<u64, u64> {
 fn plain_array(object: u64) -> Option<(GcRef, usize)> {
     let (handle, count) = elements_of(object)?;
     if proxy_parts(object).is_some()
-        || own_property(object, ELEMENT_RULES).is_some()
+        || own_slot(object, ELEMENT_RULES).is_some()
         || !is_extensible(object)
-        || own_flag(object, FIXED_LENGTH)
-        || own_property(object, SPARSE_LENGTH)
+        || has_slot(object, FIXED_LENGTH)
+        || own_slot(object, SPARSE_LENGTH)
             .and_then(|(_, logical)| logical.as_number())
             .is_some_and(|logical| logical > wanted_as_f64(count))
     {
@@ -29394,7 +29345,7 @@ fn set_plan(object: u64, name: &str) -> SetPlan {
     }
     let refused = !is_extensible(object)
         || (elements_of(object).is_some()
-            && own_flag(object, FIXED_LENGTH)
+            && has_slot(object, FIXED_LENGTH)
             && canonical_index(name)
                 .is_some_and(|index| index >= indexed_length(object).unwrap_or(0)));
     if refused {
@@ -29429,7 +29380,7 @@ fn set_index_or_throw(object: u64, index: usize, value: u64) -> Result<(), u64> 
         && index < count
         && element_present(handle, index)
         && proxy_parts(object).is_none()
-        && own_property(object, ELEMENT_RULES).is_none()
+        && own_slot(object, ELEMENT_RULES).is_none()
     {
         with_runtime(|runtime| {
             runtime
@@ -29481,7 +29432,7 @@ fn set_length_or_throw(object: u64, length: usize) -> Result<(), u64> {
     if proxy_parts(object).is_none()
         && let Some((handle, count)) = elements_of(object)
     {
-        if own_flag(object, FIXED_LENGTH) {
+        if has_slot(object, FIXED_LENGTH) {
             return Err(raise(
                 "cannot assign to the non-writable length of an array",
                 "TypeError",
@@ -29636,7 +29587,7 @@ fn indexed_length(value: u64) -> Result<usize, u64> {
         // A length recorded past the dense part (D-329) wins when it is the larger — the one place the
         // dense count and a `SPARSE_LENGTH` record are reconciled, so the array reports a single length.
         // An ordinary array carries no record and reads its dense count, exactly as before.
-        if let Some((_, logical)) = own_property(value, SPARSE_LENGTH)
+        if let Some((_, logical)) = own_slot(value, SPARSE_LENGTH)
             && let Some(logical) = logical.as_number()
             && logical > wanted_as_f64(length)
         {
@@ -30118,7 +30069,7 @@ fn truncate_respecting_rules(object: u64, handle: GcRef, count: usize, wanted: u
     if wanted >= count {
         return count;
     }
-    if own_property(object, ELEMENT_RULES).is_none() {
+    if own_slot(object, ELEMENT_RULES).is_none() {
         with_runtime(|runtime| runtime.heap.truncate_elements(handle, wanted));
         return wanted;
     }
@@ -30167,10 +30118,10 @@ fn named_index_floor(handle: GcRef, wanted: usize, count: usize) -> Option<usize
 /// carries it) keeps its shape untouched. "Forgotten" is a stored zero, which [`indexed_length`] never
 /// prefers over the real dense count (it takes the larger), rather than a slot deletion.
 fn clear_sparse_length(object: u64) {
-    if own_property(object, SPARSE_LENGTH).is_some()
+    if own_slot(object, SPARSE_LENGTH).is_some()
         && let Some(handle) = handle_of(object)
     {
-        with_runtime(|runtime| runtime.define_hidden(handle, SPARSE_LENGTH, Value::number(0.0)));
+        with_runtime(|runtime| runtime.define_slot(handle, SPARSE_LENGTH, Value::number(0.0)));
     }
 }
 
@@ -30185,7 +30136,7 @@ fn resize_array(object: u64, handle: GcRef, count: usize, wanted: usize) -> usiz
         // shrink from one huge length to another smaller-but-still-huge one lands here too, and only
         // the record changes — the high elements that exist are slots, pruned by their own writes.
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, SPARSE_LENGTH, Value::number(wanted_as_f64(wanted)));
+            runtime.define_slot(handle, SPARSE_LENGTH, Value::number(wanted_as_f64(wanted)));
         });
         drop_named_indices(handle, wanted);
         return wanted;
@@ -31288,7 +31239,7 @@ extern "C" fn array_fill(
             && end <= DENSE_ELEMENT_LIMIT
             && let Some((array, _)) = elements_of(object)
             && proxy_parts(object).is_none()
-            && own_property(object, ELEMENT_RULES).is_none()
+            && own_slot(object, ELEMENT_RULES).is_none()
             && is_extensible(object)
             && chain_free_of_indices(object)
         {
@@ -32162,7 +32113,7 @@ fn ordinary_has_instance(constructor: u64, object: u64) -> u64 {
         if stack::exhausted() {
             return stack::overflow();
         }
-        let target = property_of(constructor, BOUND_TARGET);
+        let target = slot_of(constructor, BOUND_TARGET);
         return with_rooted(&[target], || crisol_instanceof(object, target));
     }
     if Value::from_bits(object).kind() != crisol_value::Kind::Object {
@@ -33042,7 +32993,7 @@ fn raise(message: &str, kind: &str) -> u64 {
             with_runtime(|runtime| runtime.heap.set_prototype(handle, Some(prototype)));
         }
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, ERROR_DATA, Value::number(1.0));
+            runtime.define_slot(handle, ERROR_DATA, Value::number(1.0));
         });
         // Stored one at a time. Creating both and then storing them leaves the first reachable
         // only from a Rust local while the second allocates — and under stress that allocation
@@ -33139,7 +33090,7 @@ pub unsafe extern "C" fn crisol_global_store(name: *const u8, length: u64, value
 }
 
 /// Where a script binding's accessor functions keep the binding's cell (D-406).
-const BINDING_CELL: &str = "[[BindingCell]]";
+const BINDING_CELL: Slot = Slot("[[BindingCell]]");
 /// The cell's own property holding the binding's value — the frontend's `CELL_KEY`.
 const BINDING_VALUE: &str = "value";
 
@@ -33162,7 +33113,7 @@ extern "C" fn global_binding_get(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    let cell = property_of(closure, BINDING_CELL);
+    let cell = slot_of(closure, BINDING_CELL);
     property_of(cell, BINDING_VALUE)
 }
 
@@ -33181,7 +33132,7 @@ extern "C" fn global_binding_set(
         unsafe { *argv }
     };
     with_rooted(&[closure, value], || {
-        let cell = property_of(closure, BINDING_CELL);
+        let cell = slot_of(closure, BINDING_CELL);
         with_rooted(&[cell], || {
             store_with_key(cell, &PropertyKey::new(BINDING_VALUE), value)
         });
@@ -33674,9 +33625,9 @@ pub extern "C" fn crisol_iterate(value: u64) -> u64 {
 }
 
 /// Marks a `for-of` iteration record (D-392); holds the iterator.
-const ITERATION_RECORD_ITERATOR: &str = "[[Iterator]]";
+const ITERATION_RECORD_ITERATOR: Slot = Slot("[[Iterator]]");
 /// The `next` method `GetIterator` read once, as the specification caches it.
-const ITERATION_RECORD_NEXT: &str = "[[NextMethod]]";
+const ITERATION_RECORD_NEXT: Slot = Slot("[[NextMethod]]");
 
 /// `for-of`'s `GetIterator` (D-392). **Lazy**: the loop asks for one value per turn through
 /// [`crisol_iterate_step`], so a generator's side effects interleave with the body, an endless one
@@ -33723,16 +33674,12 @@ pub extern "C" fn crisol_iterate_open(value: u64) -> u64 {
                 let record = crisol_create_object();
                 if let Some(handle) = handle_of(record) {
                     with_runtime(|runtime| {
-                        runtime.define_hidden(
+                        runtime.define_slot(
                             handle,
                             ITERATION_RECORD_ITERATOR,
                             Value::from_bits(iterator),
                         );
-                        runtime.define_hidden(
-                            handle,
-                            ITERATION_RECORD_NEXT,
-                            Value::from_bits(next),
-                        );
+                        runtime.define_slot(handle, ITERATION_RECORD_NEXT, Value::from_bits(next));
                     });
                 }
                 record
@@ -33881,9 +33828,8 @@ pub extern "C" fn crisol_iterate_close(record: u64, suppress: u64) -> u64 {
 
 /// The iterator and cached `next` of a `for-of` iteration record, or `None` for an array walk.
 fn iteration_record(record: u64) -> Option<(u64, u64)> {
-    let (_, iterator) = own_property(record, ITERATION_RECORD_ITERATOR)?;
-    let next =
-        own_property(record, ITERATION_RECORD_NEXT).map_or(Value::UNDEFINED, |(_, next)| next);
+    let (_, iterator) = own_slot(record, ITERATION_RECORD_ITERATOR)?;
+    let next = own_slot(record, ITERATION_RECORD_NEXT).map_or(Value::UNDEFINED, |(_, next)| next);
     Some((iterator.to_bits(), next.to_bits()))
 }
 
@@ -34812,7 +34758,7 @@ extern "C" fn proxy_revocable(
                             with_runtime(|runtime| {
                                 runtime.define_named(handle, "length", Value::number(0.0));
                                 runtime.define_named(handle, "name", Value::from_bits(empty));
-                                runtime.define_hidden(
+                                runtime.define_slot(
                                     handle,
                                     PROXY_REVOKE_TARGET,
                                     Value::from_bits(proxy),
@@ -34834,7 +34780,7 @@ extern "C" fn proxy_revocable(
 }
 
 /// Where a revoker keeps the proxy it revokes.
-const PROXY_REVOKE_TARGET: &str = "__revokes";
+const PROXY_REVOKE_TARGET: Slot = Slot("__revokes");
 
 /// The body a `revoke` function runs: clear the handler, which is what revocation *is*.
 extern "C" fn proxy_revoke_call(
@@ -34844,7 +34790,7 @@ extern "C" fn proxy_revoke_call(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    if let Some((_, proxy)) = own_property(closure, PROXY_REVOKE_TARGET)
+    if let Some((_, proxy)) = own_slot(closure, PROXY_REVOKE_TARGET)
         && let Some(handle) = handle_of(proxy.to_bits())
     {
         with_runtime(|runtime| {
@@ -35171,7 +35117,7 @@ fn new_promise_capability(constructor: u64) -> Result<u64, u64> {
 /// A built-in closure for the promise machinery: one of the `ANONYMOUS_NATIVES` bodies, with
 /// `length` and an empty `name` (as the specification's anonymous built-ins have), carrying its
 /// state in internal slots a script cannot overwrite.
-fn promise_closure(native: usize, length: u32, slots: &[(&str, u64)]) -> u64 {
+fn promise_closure(native: usize, length: u32, slots: &[(Slot, u64)]) -> u64 {
     let held: Vec<u64> = slots.iter().map(|(_, value)| *value).collect();
     let function = with_rooted(&held, || {
         with_runtime(|runtime| {
@@ -35194,25 +35140,25 @@ fn promise_closure(native: usize, length: u32, slots: &[(&str, u64)]) -> u64 {
             runtime.define_named(handle, "length", Value::number(f64::from(length)));
             runtime.define_named(handle, "name", Value::from_bits(empty));
         });
-        for (name, value) in slots {
-            with_runtime(|runtime| runtime.define_internal(handle, name, Value::from_bits(*value)));
+        for (slot, value) in slots {
+            with_runtime(|runtime| runtime.define_slot(handle, *slot, Value::from_bits(*value)));
         }
     });
     function
 }
 
 /// Where a capability executor keeps the `[resolve, reject]` it was handed.
-const CAPABILITY_SLOTS: &str = "[[CapabilitySlots]]";
+const CAPABILITY_SLOTS: Slot = Slot("[[CapabilitySlots]]");
 /// Where a resolving-function pair keeps its shared `[[AlreadyResolved]]` cell.
-const PROMISE_ALREADY: &str = "[[AlreadyResolved]]";
+const PROMISE_ALREADY: Slot = Slot("[[AlreadyResolved]]");
 /// A `finally` closure's `onFinally`.
-const FINALLY_ON: &str = "[[OnFinally]]";
+const FINALLY_ON: Slot = Slot("[[OnFinally]]");
 /// A `finally` closure's species constructor.
-const FINALLY_CONSTRUCTOR: &str = "[[FinallyConstructor]]";
+const FINALLY_CONSTRUCTOR: Slot = Slot("[[FinallyConstructor]]");
 /// A value thunk's value, or a thrower's reason.
-const THUNK_VALUE: &str = "[[ThunkValue]]";
+const THUNK_VALUE: Slot = Slot("[[ThunkValue]]");
 /// A combinator element function's `[[AlreadyCalled]]` cell.
-const COMBINE_ALREADY: &str = "[[CombineAlreadyCalled]]";
+const COMBINE_ALREADY: Slot = Slot("[[CombineAlreadyCalled]]");
 
 /// `GetCapabilitiesExecutor` — stores the `resolve`/`reject` the constructor hands it, once.
 extern "C" fn capability_executor_call(
@@ -35222,7 +35168,7 @@ extern "C" fn capability_executor_call(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((_, cell)) = own_property(closure, CAPABILITY_SLOTS) else {
+    let Some((_, cell)) = own_slot(closure, CAPABILITY_SLOTS) else {
         return Value::UNDEFINED.to_bits();
     };
     let cell = cell.to_bits();
@@ -35334,17 +35280,17 @@ extern "C" fn promise_settle_call(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let Some((_, promise)) = own_property(closure, PROMISE_SETTLES) else {
+    let Some((_, promise)) = own_slot(closure, PROMISE_SETTLES) else {
         return Value::UNDEFINED.to_bits();
     };
     let promise = promise.to_bits();
-    let rejects = own_property(closure, PROMISE_REJECTS)
+    let rejects = own_slot(closure, PROMISE_REJECTS)
         .and_then(|(_, value)| value.as_boolean())
         .unwrap_or(false);
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
     // `[[AlreadyResolved]]`, shared with the pair's other half: the first call wins.
-    if let Some((_, cell)) = own_property(closure, PROMISE_ALREADY) {
+    if let Some((_, cell)) = own_slot(closure, PROMISE_ALREADY) {
         let cell = cell.to_bits();
         if is_truthy(Value::from_bits(indexed_get(cell, 0))) {
             return Value::UNDEFINED.to_bits();
@@ -35526,28 +35472,28 @@ const IH_CONCAT: u8 = 8;
 const IH_ZIP: u8 = 9;
 
 /// Which transform a helper applies.
-const IH_KIND: &str = "__ihKind";
+const IH_KIND: Slot = Slot("__ihKind");
 /// The iterator a helper pulls from (`concat`: the current inner one; `zip`: the array of open
 /// iterators, `null` where one finished). `undefined` once a `chunks`/`windows` source ran dry.
-const IH_SOURCE: &str = "__ihSource";
+const IH_SOURCE: Slot = Slot("__ihSource");
 /// The source's `next`, read once when the helper was made (`zip`: an array of them).
-const IH_NEXT: &str = "__ihNext";
+const IH_NEXT: Slot = Slot("__ihNext");
 /// The callback a `map`/`filter`/`flatMap` helper runs; `windows`' allow-partial flag; `concat`'s
 /// `[method, iterable, …]` list; `zip`'s padding array.
-const IH_FUNC: &str = "__ihFunc";
+const IH_FUNC: Slot = Slot("__ihFunc");
 /// The remaining count for `take`/`drop`, the size for `chunks`/`windows`, the mode for `zip`.
-const IH_LIMIT: &str = "__ihLimit";
+const IH_LIMIT: Slot = Slot("__ihLimit");
 /// The zero-based index handed to the callback (`windows`: the ring buffer's head; `concat`: the
 /// next iterable to open).
-const IH_COUNTER: &str = "__ihCounter";
+const IH_COUNTER: Slot = Slot("__ihCounter");
 /// A `flatMap` helper's current inner iterator, or `undefined` between inners.
-const IH_INNER: &str = "__ihInner";
+const IH_INNER: Slot = Slot("__ihInner");
 /// The inner iterator's `next`.
-const IH_INNER_NEXT: &str = "__ihInnerNext";
+const IH_INNER_NEXT: Slot = Slot("__ihInnerNext");
 /// The generator state: one of the `HS_*` numbers.
-const IH_STATE: &str = "__ihState";
+const IH_STATE: Slot = Slot("__ihState");
 /// `windows`' ring buffer; `zipKeyed`'s keys.
-const IH_BUFFER: &str = "__ihBuffer";
+const IH_BUFFER: Slot = Slot("__ihBuffer");
 
 /// Not started: `return` closes the underlying iterators without resuming.
 const HS_START: f64 = 0.0;
@@ -35810,33 +35756,33 @@ fn receiver_with_callback(this_value: u64, callback: u64, method: &str) -> Resul
 }
 
 /// One of a helper's own hidden slots, `undefined` when absent.
-fn helper_slot(helper: u64, name: &str) -> u64 {
-    own_property(helper, name).map_or(Value::UNDEFINED.to_bits(), |(_, value)| value.to_bits())
+fn helper_slot(helper: u64, name: Slot) -> u64 {
+    own_slot(helper, name).map_or(Value::UNDEFINED.to_bits(), |(_, value)| value.to_bits())
 }
 
 /// A numeric helper slot.
-fn helper_number(helper: u64, name: &str) -> f64 {
+fn helper_number(helper: u64, name: Slot) -> f64 {
     Value::from_bits(helper_slot(helper, name))
         .as_number()
         .unwrap_or(0.0)
 }
 
 /// Sets one of a helper's non-enumerable state slots, overwriting in place.
-fn set_helper_slot(helper: u64, name: &str, value: u64) {
+fn set_helper_slot(helper: u64, name: Slot, value: u64) {
     let Some(handle) = handle_of(helper) else {
         return;
     };
-    if let Some((index, _)) = own_property(helper, name) {
+    if let Some((index, _)) = own_slot(helper, name) {
         with_runtime(|runtime| runtime.heap.set(handle, index, Value::from_bits(value)));
     } else {
-        with_runtime(|runtime| runtime.define_hidden(handle, name, Value::from_bits(value)));
+        with_runtime(|runtime| runtime.define_slot(handle, name, Value::from_bits(value)));
     }
 }
 
 /// A helper's kind, when `object` is one this engine made — the brand check standing in for
 /// `RequireInternalSlot` (D-412).
 fn helper_kind(object: u64) -> Option<u8> {
-    let (_, kind) = own_property(object, IH_KIND)?;
+    let (_, kind) = own_slot(object, IH_KIND)?;
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -35862,19 +35808,19 @@ fn make_iterator_helper(kind: u8, source: u64, next: u64, func: u64, limit: f64)
                     if let Some(prototype) = prototype {
                         runtime.heap.set_prototype(handle, Some(prototype));
                     }
-                    runtime.define_hidden(handle, IH_KIND, Value::number(f64::from(kind)));
-                    runtime.define_hidden(handle, IH_SOURCE, Value::from_bits(source));
-                    runtime.define_hidden(handle, IH_NEXT, Value::from_bits(next));
+                    runtime.define_slot(handle, IH_KIND, Value::number(f64::from(kind)));
+                    runtime.define_slot(handle, IH_SOURCE, Value::from_bits(source));
+                    runtime.define_slot(handle, IH_NEXT, Value::from_bits(next));
                     if kind == IH_WRAP {
                         return;
                     }
-                    runtime.define_hidden(handle, IH_STATE, Value::number(HS_START));
-                    runtime.define_hidden(handle, IH_FUNC, Value::from_bits(func));
-                    runtime.define_hidden(handle, IH_LIMIT, Value::number(limit));
-                    runtime.define_hidden(handle, IH_COUNTER, Value::number(0.0));
-                    runtime.define_hidden(handle, IH_INNER, Value::UNDEFINED);
-                    runtime.define_hidden(handle, IH_INNER_NEXT, Value::UNDEFINED);
-                    runtime.define_hidden(handle, IH_BUFFER, Value::UNDEFINED);
+                    runtime.define_slot(handle, IH_STATE, Value::number(HS_START));
+                    runtime.define_slot(handle, IH_FUNC, Value::from_bits(func));
+                    runtime.define_slot(handle, IH_LIMIT, Value::number(limit));
+                    runtime.define_slot(handle, IH_COUNTER, Value::number(0.0));
+                    runtime.define_slot(handle, IH_INNER, Value::UNDEFINED);
+                    runtime.define_slot(handle, IH_INNER_NEXT, Value::UNDEFINED);
+                    runtime.define_slot(handle, IH_BUFFER, Value::UNDEFINED);
                 });
             }
             helper
@@ -37640,13 +37586,13 @@ fn inherits_iterator_prototype(object: u64) -> bool {
 // helpers and the awaiting callback terminals are a follow-up.)
 
 /// The async iterator a drain pulls from.
-const AD_ITER: &str = "__adIter";
+const AD_ITER: Slot = Slot("__adIter");
 /// The array a drain collects into.
-const AD_ACC: &str = "__adAcc";
+const AD_ACC: Slot = Slot("__adAcc");
 /// The promise a drain settles when the source is exhausted or faults.
-const AD_RESULT: &str = "__adResult";
+const AD_RESULT: Slot = Slot("__adResult");
 /// The paired rejection reaction a drain re-attaches on each step.
-const AD_REJECT: &str = "__adReject";
+const AD_REJECT: Slot = Slot("__adReject");
 
 /// Normalises `value` to a promise — itself if it already is one, else a promise fulfilled with it.
 fn as_promise(value: u64) -> u64 {
@@ -37661,9 +37607,9 @@ fn as_promise(value: u64) -> u64 {
 /// Pulls the next value and re-arms the drain: `iterator.next()` → a promise whose fulfilment lands
 /// back here and whose rejection lands on the paired reject reaction.
 fn drain_pull(step_closure: u64) {
-    let iterator = property_of(step_closure, AD_ITER);
-    let result = property_of(step_closure, AD_RESULT);
-    let reject = property_of(step_closure, AD_REJECT);
+    let iterator = slot_of(step_closure, AD_ITER);
+    let result = slot_of(step_closure, AD_RESULT);
+    let reject = slot_of(step_closure, AD_REJECT);
     with_rooted(&[step_closure, iterator, result, reject], || {
         let advance = property_of(iterator, "next");
         if !is_callable(advance) {
@@ -37697,7 +37643,7 @@ extern "C" fn async_drain_step(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let step = unsafe { argument(argc, argv, 0) };
-    let result = property_of(closure, AD_RESULT);
+    let result = slot_of(closure, AD_RESULT);
     with_rooted(&[closure, step, result], || {
         if handle_of(step).is_none() {
             let reason = raise_value("an async iterator step must be an object", "TypeError");
@@ -37705,7 +37651,7 @@ extern "C" fn async_drain_step(
             return Value::UNDEFINED.to_bits();
         }
         if is_truthy(Value::from_bits(property_of(step, "done"))) {
-            let acc = property_of(closure, AD_ACC);
+            let acc = slot_of(closure, AD_ACC);
             with_rooted(&[result, acc], || settle_promise(result, acc, false));
             return Value::UNDEFINED.to_bits();
         }
@@ -37714,7 +37660,7 @@ extern "C" fn async_drain_step(
             with_rooted(&[result, value], || settle_promise(result, value, true));
             return Value::UNDEFINED.to_bits();
         }
-        let acc = property_of(closure, AD_ACC);
+        let acc = slot_of(closure, AD_ACC);
         with_rooted(&[closure, acc, value], || {
             if let Some(handle) = handle_of(acc) {
                 let count = indexed_length(acc).unwrap_or(0);
@@ -37740,7 +37686,7 @@ extern "C" fn async_drain_reject(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let reason = unsafe { argument(argc, argv, 0) };
-    let result = property_of(closure, AD_RESULT);
+    let result = slot_of(closure, AD_RESULT);
     with_rooted(&[result, reason], || settle_promise(result, reason, true));
     Value::UNDEFINED.to_bits()
 }
@@ -37770,15 +37716,15 @@ fn async_drain(iterator: u64) -> u64 {
             with_rooted(&[iterator, result, acc, reject, step], || {
                 if let Some(reject_handle) = handle_of(reject) {
                     with_runtime(|runtime| {
-                        runtime.define_hidden(reject_handle, AD_RESULT, Value::from_bits(result));
+                        runtime.define_slot(reject_handle, AD_RESULT, Value::from_bits(result));
                     });
                 }
                 if let Some(step_handle) = handle_of(step) {
                     with_runtime(|runtime| {
-                        runtime.define_hidden(step_handle, AD_ITER, Value::from_bits(iterator));
-                        runtime.define_hidden(step_handle, AD_ACC, Value::from_bits(acc));
-                        runtime.define_hidden(step_handle, AD_RESULT, Value::from_bits(result));
-                        runtime.define_hidden(step_handle, AD_REJECT, Value::from_bits(reject));
+                        runtime.define_slot(step_handle, AD_ITER, Value::from_bits(iterator));
+                        runtime.define_slot(step_handle, AD_ACC, Value::from_bits(acc));
+                        runtime.define_slot(step_handle, AD_RESULT, Value::from_bits(result));
+                        runtime.define_slot(step_handle, AD_REJECT, Value::from_bits(reject));
                     });
                 }
                 drain_pull(step);
@@ -37898,10 +37844,10 @@ extern "C" fn async_iterator_dispose(
 }
 
 /// The user callback a drain-result processor carries.
-const AT_CALLBACK: &str = "__atCallback";
+const AT_CALLBACK: Slot = Slot("__atCallback");
 /// Whether `reduce` was given an initial value, and that value.
-const AT_HAS_INIT: &str = "__atHasInit";
-const AT_INIT: &str = "__atInit";
+const AT_HAS_INIT: Slot = Slot("__atHasInit");
+const AT_INIT: Slot = Slot("__atInit");
 
 /// Builds a drain-result `.then` reaction at `index` in [`ASYNC_ITERATOR_INTERNAL_NATIVES`] carrying
 /// `callback` (D-310).
@@ -37917,7 +37863,7 @@ fn async_terminal_processor(index: usize, callback: u64) -> u64 {
     with_rooted(&[function, callback], || {
         if let Some(handle) = handle_of(function) {
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, AT_CALLBACK, Value::from_bits(callback));
+                runtime.define_slot(handle, AT_CALLBACK, Value::from_bits(callback));
             });
         }
     });
@@ -37934,7 +37880,7 @@ extern "C" fn async_foreach_processor(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let array = unsafe { argument(argc, argv, 0) };
-    let callback = property_of(closure, AT_CALLBACK);
+    let callback = slot_of(closure, AT_CALLBACK);
     with_rooted(&[array, callback], || {
         let length = indexed_length(array).unwrap_or(0);
         for index in 0..length {
@@ -37961,9 +37907,9 @@ extern "C" fn async_reduce_processor(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let array = unsafe { argument(argc, argv, 0) };
-    let reducer = property_of(closure, AT_CALLBACK);
-    let has_initial = is_truthy(Value::from_bits(property_of(closure, AT_HAS_INIT)));
-    let initial = property_of(closure, AT_INIT);
+    let reducer = slot_of(closure, AT_CALLBACK);
+    let has_initial = is_truthy(Value::from_bits(slot_of(closure, AT_HAS_INIT)));
+    let initial = slot_of(closure, AT_INIT);
     with_rooted(&[array, reducer, initial], || {
         let length = indexed_length(array).unwrap_or(0);
         let mut index = 0usize;
@@ -38060,8 +38006,8 @@ extern "C" fn async_iterator_reduce(
             with_rooted(&[processor, initial], || {
                 if let Some(handle) = handle_of(processor) {
                     with_runtime(|runtime| {
-                        runtime.define_hidden(handle, AT_HAS_INIT, boolean(has_initial));
-                        runtime.define_hidden(handle, AT_INIT, Value::from_bits(initial));
+                        runtime.define_slot(handle, AT_HAS_INIT, boolean(has_initial));
+                        runtime.define_slot(handle, AT_INIT, Value::from_bits(initial));
                     });
                 }
             });
@@ -38077,35 +38023,35 @@ extern "C" fn async_iterator_reduce(
 // state lives in a bag object the three reactions share (D-311).
 
 /// The `some`/`every`/`find` state bag's slots.
-const AS_ITER: &str = "__asIter";
-const AS_PRED: &str = "__asPred";
-const AS_KIND: &str = "__asKind";
-const AS_INDEX: &str = "__asIndex";
-const AS_RESULT: &str = "__asResult";
-const AS_VALUE: &str = "__asValue";
-const AS_STEP: &str = "__asStep";
-const AS_VERDICT: &str = "__asVerdict";
-const AS_REJECT: &str = "__asReject";
+const AS_ITER: Slot = Slot("__asIter");
+const AS_PRED: Slot = Slot("__asPred");
+const AS_KIND: Slot = Slot("__asKind");
+const AS_INDEX: Slot = Slot("__asIndex");
+const AS_RESULT: Slot = Slot("__asResult");
+const AS_VALUE: Slot = Slot("__asValue");
+const AS_STEP: Slot = Slot("__asStep");
+const AS_VERDICT: Slot = Slot("__asVerdict");
+const AS_REJECT: Slot = Slot("__asReject");
 /// The bag a search reaction carries.
-const AS_STATE: &str = "__asState";
+const AS_STATE: Slot = Slot("__asState");
 /// `some`/`every`/`find` as the `AS_KIND` tag, stored as a number but compared as a small integer.
 const AS_SOME: u8 = 0;
 const AS_EVERY: u8 = 1;
 const AS_FIND: u8 = 2;
 
 /// Writes one slot of a search bag.
-fn set_bag(bag: u64, name: &str, value: u64) {
+fn set_bag(bag: u64, name: Slot, value: u64) {
     if let Some(handle) = handle_of(bag) {
-        with_runtime(|runtime| runtime.define_hidden(handle, name, Value::from_bits(value)));
+        with_runtime(|runtime| runtime.define_slot(handle, name, Value::from_bits(value)));
     }
 }
 
 /// Pulls the next value and routes it to the step reaction (or a fault to the reject reaction).
 fn async_search_pull(bag: u64) {
-    let iterator = property_of(bag, AS_ITER);
-    let result = property_of(bag, AS_RESULT);
-    let step = property_of(bag, AS_STEP);
-    let reject = property_of(bag, AS_REJECT);
+    let iterator = slot_of(bag, AS_ITER);
+    let result = slot_of(bag, AS_RESULT);
+    let step = slot_of(bag, AS_STEP);
+    let reject = slot_of(bag, AS_REJECT);
     with_rooted(&[bag, iterator, result, step, reject], || {
         let advance = property_of(iterator, "next");
         if !is_callable(advance) {
@@ -38144,7 +38090,7 @@ fn async_search_kind(bag: u64) -> u8 {
         clippy::cast_sign_loss,
         reason = "the kind is a 0-2 tag this engine wrote"
     )]
-    let kind = Value::from_bits(property_of(bag, AS_KIND))
+    let kind = Value::from_bits(slot_of(bag, AS_KIND))
         .as_number()
         .unwrap_or(0.0) as u8;
     kind
@@ -38161,8 +38107,8 @@ extern "C" fn async_search_step(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let step = unsafe { argument(argc, argv, 0) };
-    let bag = property_of(closure, AS_STATE);
-    let result = property_of(bag, AS_RESULT);
+    let bag = slot_of(closure, AS_STATE);
+    let result = slot_of(bag, AS_RESULT);
     with_rooted(&[bag, step, result], || {
         if handle_of(step).is_none() {
             let reason = raise_value("an async iterator step must be an object", "TypeError");
@@ -38176,8 +38122,8 @@ extern "C" fn async_search_step(
         }
         let value = with_rooted(&[bag, step], || property_of(step, "value"));
         set_bag(bag, AS_VALUE, value);
-        let predicate = property_of(bag, AS_PRED);
-        let index = Value::from_bits(property_of(bag, AS_INDEX))
+        let predicate = slot_of(bag, AS_PRED);
+        let index = Value::from_bits(slot_of(bag, AS_INDEX))
             .as_number()
             .unwrap_or(0.0);
         #[expect(
@@ -38193,13 +38139,13 @@ extern "C" fn async_search_step(
         if Value::from_bits(verdict).is_exception() {
             let reason = crisol_pending_exception();
             with_rooted(&[bag, result, reason], || {
-                iterator_close(property_of(bag, AS_ITER));
+                iterator_close(slot_of(bag, AS_ITER));
                 settle_promise(result, reason, true);
             });
             return Value::UNDEFINED.to_bits();
         }
-        let on_verdict = property_of(bag, AS_VERDICT);
-        let reject = property_of(bag, AS_REJECT);
+        let on_verdict = slot_of(bag, AS_VERDICT);
+        let reject = slot_of(bag, AS_REJECT);
         with_rooted(&[bag, verdict, on_verdict, reject], || {
             let awaited = as_promise(verdict);
             with_rooted(&[awaited, on_verdict, reject], || {
@@ -38220,20 +38166,20 @@ extern "C" fn async_search_verdict(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let verdict = unsafe { argument(argc, argv, 0) };
-    let bag = property_of(closure, AS_STATE);
+    let bag = slot_of(closure, AS_STATE);
     with_rooted(&[bag, verdict], || {
         let kind = async_search_kind(bag);
         let truthy = is_truthy(Value::from_bits(verdict));
         let hit = if kind == AS_EVERY { !truthy } else { truthy };
         if hit {
-            let result = property_of(bag, AS_RESULT);
+            let result = slot_of(bag, AS_RESULT);
             let answer = match kind {
                 AS_SOME => Value::TRUE.to_bits(),
                 AS_EVERY => Value::FALSE.to_bits(),
-                _ => property_of(bag, AS_VALUE),
+                _ => slot_of(bag, AS_VALUE),
             };
             with_rooted(&[bag, result, answer], || {
-                iterator_close(property_of(bag, AS_ITER));
+                iterator_close(slot_of(bag, AS_ITER));
                 settle_promise(result, answer, false);
             });
         } else {
@@ -38253,8 +38199,8 @@ extern "C" fn async_search_reject(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let reason = unsafe { argument(argc, argv, 0) };
-    let bag = property_of(closure, AS_STATE);
-    let result = property_of(bag, AS_RESULT);
+    let bag = slot_of(closure, AS_STATE);
+    let result = slot_of(bag, AS_RESULT);
     with_rooted(&[result, reason], || settle_promise(result, reason, true));
     Value::UNDEFINED.to_bits()
 }
@@ -38316,7 +38262,7 @@ fn async_iterator_search(this_value: u64, predicate: u64, kind: u8, method: &str
                     for reaction in [step, verdict, reject] {
                         if let Some(handle) = handle_of(reaction) {
                             with_runtime(|runtime| {
-                                runtime.define_hidden(handle, AS_STATE, Value::from_bits(bag));
+                                runtime.define_slot(handle, AS_STATE, Value::from_bits(bag));
                             });
                         }
                     }
@@ -38381,19 +38327,19 @@ const AH_FLATMAP: u8 = 4;
 /// A passthrough wrapper — `AsyncIterator.from` over a foreign iterator yields values unchanged.
 const AH_WRAP: u8 = 5;
 /// A lazy async helper's recorded state.
-const AH_KIND: &str = "__ahKind";
-const AH_SOURCE: &str = "__ahSource";
-const AH_FUNC: &str = "__ahFunc";
-const AH_LIMIT: &str = "__ahLimit";
-const AH_COUNTER: &str = "__ahCounter";
-const AH_DONE: &str = "__ahDone";
+const AH_KIND: Slot = Slot("__ahKind");
+const AH_SOURCE: Slot = Slot("__ahSource");
+const AH_FUNC: Slot = Slot("__ahFunc");
+const AH_LIMIT: Slot = Slot("__ahLimit");
+const AH_COUNTER: Slot = Slot("__ahCounter");
+const AH_DONE: Slot = Slot("__ahDone");
 /// Carried on an async-helper `next` reaction.
-const AH_HELPER: &str = "__ahHelper";
-const AH_RESULT: &str = "__ahResult";
+const AH_HELPER: Slot = Slot("__ahHelper");
+const AH_RESULT: Slot = Slot("__ahResult");
 /// Carried on a `filter` verdict reaction: the value to yield if the predicate kept it.
-const AH_VALUE: &str = "__ahValue";
+const AH_VALUE: Slot = Slot("__ahValue");
 /// A `flatMap` helper's current inner iterator, or `undefined` between inners.
-const AH_INNER: &str = "__ahInner";
+const AH_INNER: Slot = Slot("__ahInner");
 
 /// Reads a lazy async helper's `AH_KIND` tag as a small integer.
 fn async_helper_kind(helper: u64) -> u8 {
@@ -38402,7 +38348,7 @@ fn async_helper_kind(helper: u64) -> u8 {
         clippy::cast_sign_loss,
         reason = "the kind is a small tag this engine wrote"
     )]
-    let kind = Value::from_bits(property_of(helper, AH_KIND))
+    let kind = Value::from_bits(slot_of(helper, AH_KIND))
         .as_number()
         .unwrap_or(0.0) as u8;
     kind
@@ -38420,13 +38366,13 @@ fn make_async_iterator_helper(source: u64, kind: u8, func: u64, limit: f64) -> u
                     {
                         runtime.heap.set_prototype(handle, Some(prototype));
                     }
-                    runtime.define_hidden(handle, AH_KIND, Value::number(f64::from(kind)));
-                    runtime.define_hidden(handle, AH_SOURCE, Value::from_bits(source));
-                    runtime.define_hidden(handle, AH_FUNC, Value::from_bits(func));
-                    runtime.define_hidden(handle, AH_LIMIT, Value::number(limit));
-                    runtime.define_hidden(handle, AH_COUNTER, Value::number(0.0));
-                    runtime.define_hidden(handle, AH_INNER, Value::UNDEFINED);
-                    runtime.define_hidden(handle, AH_DONE, Value::FALSE);
+                    runtime.define_slot(handle, AH_KIND, Value::number(f64::from(kind)));
+                    runtime.define_slot(handle, AH_SOURCE, Value::from_bits(source));
+                    runtime.define_slot(handle, AH_FUNC, Value::from_bits(func));
+                    runtime.define_slot(handle, AH_LIMIT, Value::number(limit));
+                    runtime.define_slot(handle, AH_COUNTER, Value::number(0.0));
+                    runtime.define_slot(handle, AH_INNER, Value::UNDEFINED);
+                    runtime.define_slot(handle, AH_DONE, Value::FALSE);
                 });
             }
             helper
@@ -38479,13 +38425,13 @@ extern "C" fn async_helper_next(
         return rejected_promise("not an Async Iterator Helper", "TypeError");
     }
     with_rooted(&[this_value], || {
-        if is_truthy(Value::from_bits(property_of(this_value, AH_DONE))) {
+        if is_truthy(Value::from_bits(slot_of(this_value, AH_DONE))) {
             return async_done_result();
         }
         let kind = async_helper_kind(this_value);
-        let source = property_of(this_value, AH_SOURCE);
+        let source = slot_of(this_value, AH_SOURCE);
         if kind == AH_TAKE {
-            let remaining = Value::from_bits(property_of(this_value, AH_LIMIT))
+            let remaining = Value::from_bits(slot_of(this_value, AH_LIMIT))
                 .as_number()
                 .unwrap_or(0.0);
             if remaining <= 0.0 {
@@ -38496,8 +38442,7 @@ extern "C" fn async_helper_next(
         }
         let result = new_promise_object();
         // `flatMap` drains the current inner iterator before pulling the outer source again.
-        if kind == AH_FLATMAP && !Value::from_bits(property_of(this_value, AH_INNER)).is_undefined()
-        {
+        if kind == AH_FLATMAP && !Value::from_bits(slot_of(this_value, AH_INNER)).is_undefined() {
             with_rooted(&[this_value, result], || {
                 async_helper_inner_pull(this_value, result)
             });
@@ -38512,7 +38457,7 @@ extern "C" fn async_helper_next(
 
 /// Pulls `inner.next()` for a `flatMap` helper, routing the step to its inner-step reaction (D-314).
 fn async_helper_inner_pull(helper: u64, result: u64) {
-    let inner = property_of(helper, AH_INNER);
+    let inner = slot_of(helper, AH_INNER);
     with_rooted(&[helper, inner, result], || {
         let base = async_iterator_internal_natives_base();
         let step = with_rooted(&[helper, inner, result], || {
@@ -38560,7 +38505,7 @@ fn async_helper_inner_pull(helper: u64, result: u64) {
 /// Pulls `source.next()` and routes the resolved step to the helper's step reaction (or a fault to
 /// its reject reaction). Shared by `next` and the `filter`/`drop` re-pull across async hops (D-313).
 fn async_helper_pull(helper: u64, result: u64) {
-    let source = property_of(helper, AH_SOURCE);
+    let source = slot_of(helper, AH_SOURCE);
     with_rooted(&[helper, source, result], || {
         let (step, reject) = async_helper_reactions(helper, result);
         with_rooted(&[helper, source, result, step, reject], || {
@@ -38597,8 +38542,8 @@ extern "C" fn async_helper_step(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let step = unsafe { argument(argc, argv, 0) };
-    let helper = property_of(closure, AH_HELPER);
-    let result = property_of(closure, AH_RESULT);
+    let helper = slot_of(closure, AH_HELPER);
+    let result = slot_of(closure, AH_RESULT);
     with_rooted(&[helper, step, result], || {
         if handle_of(step).is_none() {
             let reason = raise_value("an async iterator step must be an object", "TypeError");
@@ -38621,7 +38566,7 @@ extern "C" fn async_helper_step(
             return Value::UNDEFINED.to_bits();
         }
         if async_helper_kind(helper) == AH_TAKE {
-            let remaining = Value::from_bits(property_of(helper, AH_LIMIT))
+            let remaining = Value::from_bits(slot_of(helper, AH_LIMIT))
                 .as_number()
                 .unwrap_or(0.0);
             set_bag(helper, AH_LIMIT, Value::number(remaining - 1.0).to_bits());
@@ -38633,7 +38578,7 @@ extern "C" fn async_helper_step(
         }
         if async_helper_kind(helper) == AH_DROP {
             // Skip the first `limit` values by re-pulling; yield the rest.
-            let remaining = Value::from_bits(property_of(helper, AH_LIMIT))
+            let remaining = Value::from_bits(slot_of(helper, AH_LIMIT))
                 .as_number()
                 .unwrap_or(0.0);
             if remaining > 0.0 {
@@ -38649,8 +38594,8 @@ extern "C" fn async_helper_step(
         }
         if async_helper_kind(helper) == AH_FILTER {
             // Await the predicate, then keep the value or re-pull.
-            let predicate = property_of(helper, AH_FUNC);
-            let counter = Value::from_bits(property_of(helper, AH_COUNTER))
+            let predicate = slot_of(helper, AH_FUNC);
+            let counter = Value::from_bits(slot_of(helper, AH_COUNTER))
                 .as_number()
                 .unwrap_or(0.0);
             set_bag(helper, AH_COUNTER, Value::number(counter + 1.0).to_bits());
@@ -38667,7 +38612,7 @@ extern "C" fn async_helper_step(
                 let reason = crisol_pending_exception();
                 set_bag(helper, AH_DONE, Value::TRUE.to_bits());
                 with_rooted(&[helper, result, reason], || {
-                    iterator_close(property_of(helper, AH_SOURCE));
+                    iterator_close(slot_of(helper, AH_SOURCE));
                     settle_promise(result, reason, true);
                 });
                 return Value::UNDEFINED.to_bits();
@@ -38707,8 +38652,8 @@ extern "C" fn async_helper_step(
         if async_helper_kind(helper) == AH_FLATMAP {
             // Await the mapper, then flatten its result: the mapped value's iterator becomes the
             // inner the helper drains before pulling the outer source again.
-            let mapper = property_of(helper, AH_FUNC);
-            let counter = Value::from_bits(property_of(helper, AH_COUNTER))
+            let mapper = slot_of(helper, AH_FUNC);
+            let counter = Value::from_bits(slot_of(helper, AH_COUNTER))
                 .as_number()
                 .unwrap_or(0.0);
             set_bag(helper, AH_COUNTER, Value::number(counter + 1.0).to_bits());
@@ -38725,7 +38670,7 @@ extern "C" fn async_helper_step(
                 let reason = crisol_pending_exception();
                 set_bag(helper, AH_DONE, Value::TRUE.to_bits());
                 with_rooted(&[helper, result, reason], || {
-                    iterator_close(property_of(helper, AH_SOURCE));
+                    iterator_close(slot_of(helper, AH_SOURCE));
                     settle_promise(result, reason, true);
                 });
                 return Value::UNDEFINED.to_bits();
@@ -38759,8 +38704,8 @@ extern "C" fn async_helper_step(
             return Value::UNDEFINED.to_bits();
         }
         // `map`: await the mapper's result, then yield it.
-        let func = property_of(helper, AH_FUNC);
-        let counter = Value::from_bits(property_of(helper, AH_COUNTER))
+        let func = slot_of(helper, AH_FUNC);
+        let counter = Value::from_bits(slot_of(helper, AH_COUNTER))
             .as_number()
             .unwrap_or(0.0);
         set_bag(helper, AH_COUNTER, Value::number(counter + 1.0).to_bits());
@@ -38777,7 +38722,7 @@ extern "C" fn async_helper_step(
             let reason = crisol_pending_exception();
             set_bag(helper, AH_DONE, Value::TRUE.to_bits());
             with_rooted(&[helper, result, reason], || {
-                iterator_close(property_of(helper, AH_SOURCE));
+                iterator_close(slot_of(helper, AH_SOURCE));
                 settle_promise(result, reason, true);
             });
             return Value::UNDEFINED.to_bits();
@@ -38821,7 +38766,7 @@ extern "C" fn async_helper_map_applied(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let mapped = unsafe { argument(argc, argv, 0) };
-    let result = property_of(closure, AH_RESULT);
+    let result = slot_of(closure, AH_RESULT);
     with_rooted(&[result, mapped], || {
         let produced = iterator_result(mapped, false);
         with_rooted(&[result, produced], || {
@@ -38841,7 +38786,7 @@ extern "C" fn async_helper_reject(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let reason = unsafe { argument(argc, argv, 0) };
-    let result = property_of(closure, AH_RESULT);
+    let result = slot_of(closure, AH_RESULT);
     with_rooted(&[result, reason], || settle_promise(result, reason, true));
     Value::UNDEFINED.to_bits()
 }
@@ -38858,9 +38803,9 @@ extern "C" fn async_helper_return(
         return rejected_promise("not an Async Iterator Helper", "TypeError");
     }
     with_rooted(&[this_value], || {
-        if !is_truthy(Value::from_bits(property_of(this_value, AH_DONE))) {
+        if !is_truthy(Value::from_bits(slot_of(this_value, AH_DONE))) {
             set_bag(this_value, AH_DONE, Value::TRUE.to_bits());
-            let source = property_of(this_value, AH_SOURCE);
+            let source = slot_of(this_value, AH_SOURCE);
             with_rooted(&[this_value, source], || iterator_close(source));
         }
         async_done_result()
@@ -38922,9 +38867,9 @@ extern "C" fn async_helper_filter_verdict(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let keep = unsafe { argument(argc, argv, 0) };
-    let helper = property_of(closure, AH_HELPER);
-    let result = property_of(closure, AH_RESULT);
-    let value = property_of(closure, AH_VALUE);
+    let helper = slot_of(closure, AH_HELPER);
+    let result = slot_of(closure, AH_RESULT);
+    let value = slot_of(closure, AH_VALUE);
     with_rooted(&[helper, result, value], || {
         if is_truthy(Value::from_bits(keep)) {
             let produced = with_rooted(&[result, value], || iterator_result(value, false));
@@ -39036,8 +38981,8 @@ extern "C" fn async_helper_flatmap_mapped(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let mapped = unsafe { argument(argc, argv, 0) };
-    let helper = property_of(closure, AH_HELPER);
-    let result = property_of(closure, AH_RESULT);
+    let helper = slot_of(closure, AH_HELPER);
+    let result = slot_of(closure, AH_RESULT);
     with_rooted(&[helper, result, mapped], || {
         match get_async_flattenable(mapped) {
             Ok(inner) => {
@@ -39049,7 +38994,7 @@ extern "C" fn async_helper_flatmap_mapped(
             Err(reason) => {
                 set_bag(helper, AH_DONE, Value::TRUE.to_bits());
                 with_rooted(&[helper, result, reason], || {
-                    iterator_close(property_of(helper, AH_SOURCE));
+                    iterator_close(slot_of(helper, AH_SOURCE));
                     settle_promise(result, reason, true);
                 });
             }
@@ -39068,8 +39013,8 @@ extern "C" fn async_helper_inner_step(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let step = unsafe { argument(argc, argv, 0) };
-    let helper = property_of(closure, AH_HELPER);
-    let result = property_of(closure, AH_RESULT);
+    let helper = slot_of(closure, AH_HELPER);
+    let result = slot_of(closure, AH_RESULT);
     with_rooted(&[helper, step, result], || {
         if handle_of(step).is_none() {
             let reason = raise_value("an async iterator step must be an object", "TypeError");
@@ -39217,27 +39162,27 @@ extern "C" fn async_iterator_from(
 // `return()` result is awaited before the original error rejects the promise).
 
 /// `Array.fromAsync` state-bag slots.
-const AF_ITER: &str = "__afIter";
-const AF_NEXT: &str = "__afNext";
+const AF_ITER: Slot = Slot("__afIter");
+const AF_NEXT: Slot = Slot("__afNext");
 /// Whether `AF_ITER` is a sync iterator, wrapped as `CreateAsyncFromSyncIterator` would.
-const AF_SYNC: &str = "__afSync";
+const AF_SYNC: Slot = Slot("__afSync");
 /// The array-like source (absent for an iterator source).
-const AF_SOURCE: &str = "__afSource";
-const AF_LEN: &str = "__afLen";
-const AF_MAP: &str = "__afMap";
-const AF_THIS_ARG: &str = "__afThisArg";
+const AF_SOURCE: Slot = Slot("__afSource");
+const AF_LEN: Slot = Slot("__afLen");
+const AF_MAP: Slot = Slot("__afMap");
+const AF_THIS_ARG: Slot = Slot("__afThisArg");
 /// The object being filled (`A`).
-const AF_TARGET: &str = "__afTarget";
-const AF_INDEX: &str = "__afIndex";
+const AF_TARGET: Slot = Slot("__afTarget");
+const AF_INDEX: Slot = Slot("__afIndex");
 /// The promise `Array.fromAsync` returned.
-const AF_RESULT: &str = "__afResult";
+const AF_RESULT: Slot = Slot("__afResult");
 /// The error an `AsyncIteratorClose` in flight will reject with once `return()` settles.
-const AF_ERROR: &str = "__afError";
+const AF_ERROR: Slot = Slot("__afError");
 /// The bag a `fromAsync` reaction carries, and which of the `AF_K_*` steps it runs.
-const AF_STATE: &str = "__afState";
-const AF_KIND: &str = "__afKind";
+const AF_STATE: Slot = Slot("__afState");
+const AF_KIND: Slot = Slot("__afKind");
 /// An async-from-sync `onFulfilled`'s `done`, and an `onRejected`'s sync iterator.
-const AF_DONE: &str = "__afDone";
+const AF_DONE: Slot = Slot("__afDone");
 
 /// `nextResult` was awaited: inspect it.
 const AF_K_STEP: u8 = 0;
@@ -39254,7 +39199,7 @@ const AF_K_CLOSED: u8 = 5;
 
 /// A `fromAsync` reaction: the native at `index` in [`ASYNC_ITERATOR_INTERNAL_NATIVES`] carrying
 /// `slots`.
-fn from_async_closure(index: usize, slots: &[(&str, u64)]) -> u64 {
+fn from_async_closure(index: usize, slots: &[(Slot, u64)]) -> u64 {
     let held: Vec<u64> = slots.iter().map(|(_, value)| *value).collect();
     let base = async_iterator_internal_natives_base();
     let function = with_rooted(&held, || {
@@ -39264,7 +39209,7 @@ fn from_async_closure(index: usize, slots: &[(&str, u64)]) -> u64 {
     live.push(function);
     with_rooted(&live, || {
         for (name, value) in slots {
-            set_bag(function, name, *value);
+            set_bag(function, *name, *value);
         }
     });
     function
@@ -39288,7 +39233,7 @@ fn from_async_index(bag: u64) -> usize {
         clippy::cast_sign_loss,
         reason = "a count this code wrote"
     )]
-    let index = Value::from_bits(property_of(bag, AF_INDEX))
+    let index = Value::from_bits(slot_of(bag, AF_INDEX))
         .as_number()
         .unwrap_or(0.0) as usize;
     index
@@ -39296,7 +39241,7 @@ fn from_async_index(bag: u64) -> usize {
 
 /// Rejects the result promise with `reason`.
 fn from_async_reject(bag: u64, reason: u64) {
-    let result = property_of(bag, AF_RESULT);
+    let result = slot_of(bag, AF_RESULT);
     with_rooted(&[result, reason], || settle_promise(result, reason, true));
 }
 
@@ -39335,15 +39280,15 @@ fn from_async_await(bag: u64, value: u64, fulfilled: u8, rejected: u8) {
 /// iterator result whose value has been awaited — a rejection closing the sync iterator when not
 /// done.
 fn from_async_next(bag: u64) {
-    let iterator = property_of(bag, AF_ITER);
-    let next = property_of(bag, AF_NEXT);
+    let iterator = slot_of(bag, AF_ITER);
+    let next = slot_of(bag, AF_NEXT);
     with_rooted(&[bag, iterator, next], || {
         let result = call_value(next, iterator, &[]);
         if Value::from_bits(result).is_exception() {
             from_async_reject_pending(bag);
             return;
         }
-        if !is_truthy(Value::from_bits(property_of(bag, AF_SYNC))) {
+        if !is_truthy(Value::from_bits(slot_of(bag, AF_SYNC))) {
             with_rooted(&[result], || {
                 from_async_await(bag, result, AF_K_STEP, AF_K_REJECT);
             });
@@ -39420,7 +39365,7 @@ fn async_from_sync_continuation(iterator: u64, result: u64, capability: u64, clo
 
 /// `CreateDataPropertyOrThrow(A, k, value)`, `k += 1`, then the next element.
 fn from_async_define(bag: u64, value: u64) {
-    let target = property_of(bag, AF_TARGET);
+    let target = slot_of(bag, AF_TARGET);
     let index = from_async_index(bag);
     with_rooted(&[bag, value, target], || {
         if create_index_or_throw(target, index, value).is_err() {
@@ -39436,7 +39381,7 @@ fn from_async_define(bag: u64, value: u64) {
 /// The next element: `IteratorNext` for an iterator source, `Get(arrayLike, k)` for an array-like
 /// one — or, past its length, the final `Set(A, "length", len, true)` and resolution.
 fn from_async_continue(bag: u64) {
-    let source = property_of(bag, AF_SOURCE);
+    let source = slot_of(bag, AF_SOURCE);
     if Value::from_bits(source).is_undefined() {
         from_async_next(bag);
         return;
@@ -39448,7 +39393,7 @@ fn from_async_continue(bag: u64) {
             clippy::cast_sign_loss,
             reason = "a length this code wrote"
         )]
-        let length = Value::from_bits(property_of(bag, AF_LEN))
+        let length = Value::from_bits(slot_of(bag, AF_LEN))
             .as_number()
             .unwrap_or(0.0) as usize;
         if index >= length {
@@ -39464,8 +39409,8 @@ fn from_async_continue(bag: u64) {
 
 /// `Set(A, "length", len, true)` and resolve with `A`.
 fn from_async_finish(bag: u64, length: usize) {
-    let target = property_of(bag, AF_TARGET);
-    let result = property_of(bag, AF_RESULT);
+    let target = slot_of(bag, AF_TARGET);
+    let result = slot_of(bag, AF_RESULT);
     with_rooted(&[bag, target, result], || {
         if set_length_or_throw(target, length).is_err() {
             from_async_reject_pending(bag);
@@ -39479,12 +39424,12 @@ fn from_async_finish(bag: u64, length: usize) {
 /// rejects once `return()` has been awaited), a plain rejection for an array-like one.
 fn from_async_abrupt(bag: u64, reason: u64) {
     with_rooted(&[bag, reason], || {
-        if !Value::from_bits(property_of(bag, AF_SOURCE)).is_undefined() {
+        if !Value::from_bits(slot_of(bag, AF_SOURCE)).is_undefined() {
             from_async_reject(bag, reason);
             return;
         }
         set_bag(bag, AF_ERROR, reason);
-        let iterator = property_of(bag, AF_ITER);
+        let iterator = slot_of(bag, AF_ITER);
         with_rooted(&[iterator], || {
             let ret = property_of(iterator, "return");
             if Value::from_bits(ret).is_exception() {
@@ -39493,7 +39438,7 @@ fn from_async_abrupt(bag: u64, reason: u64) {
                 return;
             }
             if Value::from_bits(ret).is_nullish() {
-                if is_truthy(Value::from_bits(property_of(bag, AF_SYNC))) {
+                if is_truthy(Value::from_bits(slot_of(bag, AF_SYNC))) {
                     // `%AsyncFromSyncIteratorPrototype%.return` with no `return`: a promise for a
                     // done result, awaited.
                     let settled = new_promise_object();
@@ -39518,7 +39463,7 @@ fn from_async_abrupt(bag: u64, reason: u64) {
                 return;
             }
             with_rooted(&[inner], || {
-                if is_truthy(Value::from_bits(property_of(bag, AF_SYNC))) {
+                if is_truthy(Value::from_bits(slot_of(bag, AF_SYNC))) {
                     // The wrapper's `return` settles its own promise from the sync result (not
                     // closing on rejection), and `AsyncIteratorClose` awaits that.
                     let wrapped = new_promise_object();
@@ -39536,8 +39481,8 @@ fn from_async_abrupt(bag: u64, reason: u64) {
 
 /// `Call(mapfn, thisArg, « value, k »)`, its result awaited before `fulfilled` defines it.
 fn from_async_map(bag: u64, value: u64, rejected: u8) {
-    let mapper = property_of(bag, AF_MAP);
-    let this_arg = property_of(bag, AF_THIS_ARG);
+    let mapper = slot_of(bag, AF_MAP);
+    let this_arg = slot_of(bag, AF_THIS_ARG);
     let index = from_async_index(bag);
     with_rooted(&[bag, value, mapper, this_arg], || {
         let mapped = call_value(mapper, this_arg, &[value, index_value(index)]);
@@ -39582,7 +39527,7 @@ fn from_async_run(bag: u64, kind: u8, argument: u64) {
                 return;
             }
             with_rooted(&[value], || {
-                if is_callable(property_of(bag, AF_MAP)) {
+                if is_callable(slot_of(bag, AF_MAP)) {
                     from_async_map(bag, value, AF_K_REJECT_CLOSE);
                 } else {
                     from_async_define(bag, value);
@@ -39590,7 +39535,7 @@ fn from_async_run(bag: u64, kind: u8, argument: u64) {
             });
         }
         AF_K_VALUE => {
-            if is_callable(property_of(bag, AF_MAP)) {
+            if is_callable(slot_of(bag, AF_MAP)) {
                 from_async_map(bag, argument, AF_K_REJECT);
             } else {
                 from_async_define(bag, argument);
@@ -39599,7 +39544,7 @@ fn from_async_run(bag: u64, kind: u8, argument: u64) {
         AF_K_MAPPED => from_async_define(bag, argument),
         AF_K_REJECT_CLOSE => from_async_abrupt(bag, argument),
         AF_K_CLOSED => {
-            let reason = property_of(bag, AF_ERROR);
+            let reason = slot_of(bag, AF_ERROR);
             with_rooted(&[reason], || from_async_reject(bag, reason));
         }
         _ => from_async_reject(bag, argument),
@@ -39616,13 +39561,13 @@ extern "C" fn from_async_step(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let argument = unsafe { argument(argc, argv, 0) };
-    let bag = property_of(closure, AF_STATE);
+    let bag = slot_of(closure, AF_STATE);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         reason = "a step tag this code wrote"
     )]
-    let kind = Value::from_bits(property_of(closure, AF_KIND))
+    let kind = Value::from_bits(slot_of(closure, AF_KIND))
         .as_number()
         .unwrap_or(0.0) as u8;
     from_async_run(bag, kind, argument);
@@ -39639,7 +39584,7 @@ extern "C" fn from_async_sync_fulfilled(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    let done = is_truthy(Value::from_bits(property_of(closure, AF_DONE)));
+    let done = is_truthy(Value::from_bits(slot_of(closure, AF_DONE)));
     iterator_result(value, done)
 }
 
@@ -39654,7 +39599,7 @@ extern "C" fn from_async_sync_rejected(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let reason = unsafe { argument(argc, argv, 0) };
-    let iterator = property_of(closure, AF_DONE);
+    let iterator = slot_of(closure, AF_DONE);
     with_rooted(&[reason, iterator], || {
         let _ = iterator_close(iterator);
         crisol_throw(reason)
@@ -40016,7 +39961,7 @@ fn initialize_regexp(
             // only this immutable slot, so `re.source` resolves to the getter (non-writable, as the
             // descriptor tests require) and a `defineProperty(re, "source", …)` cannot change what the
             // pattern matches. All internal reads go through `original_source`, which reads this slot.
-            runtime.define_internal(
+            runtime.define_slot(
                 handle,
                 REGEXP_ORIGINAL_SOURCE,
                 Value::from_bits(source_value),
@@ -40035,7 +39980,7 @@ fn initialize_regexp(
             // it. That makes them non-writable (`S15.10.7.*_A10`), lets a program install a throwing
             // `global` getter the `flags` getter then runs (`get-global-err`), and keeps `re.flags`
             // reflecting a reassigned `re.global` (`coerce-global`). Internal reads use `original_flags`.
-            runtime.define_internal(handle, REGEXP_ORIGINAL_FLAGS, Value::from_bits(flags_value));
+            runtime.define_slot(handle, REGEXP_ORIGINAL_FLAGS, Value::from_bits(flags_value));
             // `lastIndex` is the cursor, and it is a property because a program may assign to it — the
             // compiled pattern is set from it rather than owning it. It is **writable but not
             // enumerable or configurable** (`RegExpAlloc`), which `define_hidden` gives.
@@ -40223,7 +40168,7 @@ fn is_constructor(value: u64) -> bool {
     // so the question has to be passed along rather than answered from the wrapper — which
     // looks the same in both cases.
     if anonymous == BOUND_CALL {
-        return is_constructor(property_of(value, BOUND_TARGET));
+        return is_constructor(slot_of(value, BOUND_TARGET));
     }
     false
 }
@@ -40590,7 +40535,7 @@ impl JsonSerializer {
             if let Some(raw) = raw_json_text(value) {
                 return Ok(Some(raw));
             }
-            if let Some((_, primitive)) = own_property(value, STRING_PRIMITIVE) {
+            if let Some((_, primitive)) = own_slot(value, STRING_PRIMITIVE) {
                 let live = self.live(&[value]);
                 value = match primitive.kind() {
                     crisol_value::Kind::Number => {
@@ -40829,7 +40774,7 @@ fn json_stringify_inner(
             let item = match held.kind() {
                 crisol_value::Kind::String => text_of(element),
                 crisol_value::Kind::Number => held.as_number().map(number_text),
-                crisol_value::Kind::Object => match own_property(element, STRING_PRIMITIVE)
+                crisol_value::Kind::Object => match own_slot(element, STRING_PRIMITIVE)
                     .map(|(_, primitive)| primitive.kind())
                 {
                     Some(crisol_value::Kind::String | crisol_value::Kind::Number) => {
@@ -40853,7 +40798,7 @@ fn json_stringify_inner(
     // gives up to ten spaces, a string its first ten characters.
     let mut space = space_arg;
     if Value::from_bits(space).kind() == crisol_value::Kind::Object
-        && let Some((_, primitive)) = own_property(space, STRING_PRIMITIVE)
+        && let Some((_, primitive)) = own_slot(space, STRING_PRIMITIVE)
     {
         match primitive.kind() {
             crisol_value::Kind::Number => {
@@ -41199,7 +41144,7 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
     // them. Gated on the wrapper's primitive being a string, so a boxed number or a plain object does
     // not match.
     if let Some(index) = index
-        && let Some((_, primitive)) = own_property(object, STRING_PRIMITIVE)
+        && let Some((_, primitive)) = own_slot(object, STRING_PRIMITIVE)
         && let Some(text) = text_of(primitive.to_bits())
         && index < text.encode_utf16().count()
     {
@@ -41239,8 +41184,7 @@ pub extern "C" fn crisol_in(key: u64, object: u64) -> u64 {
             return with_rooted(&[key, object, current], || crisol_in(key, current));
         }
         // An element, an array's `length` or a string wrapper's character has no slot.
-        if own_property(current, &name).is_some()
-            || (!is_internal_property(&name) && derived_own_property(current, &name).is_some())
+        if own_property(current, &name).is_some() || derived_own_property(current, &name).is_some()
         {
             return Value::TRUE.to_bits();
         }
@@ -41760,7 +41704,7 @@ pub unsafe extern "C" fn crisol_create_arguments(
             }
             if let Some(handle) = handle_of(object) {
                 with_runtime(|runtime| {
-                    runtime.define_hidden(handle, ARGUMENTS_BRAND, Value::number(1.0));
+                    runtime.define_slot(handle, ARGUMENTS_BRAND, Value::number(1.0));
                 });
                 if mode >= 2 {
                     start_mapping(handle, mapped, argc);

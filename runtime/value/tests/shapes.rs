@@ -207,3 +207,25 @@ fn an_empty_name_is_a_name() {
     assert!(shapes.lookup(shape, &key("")).is_some());
     assert!(shapes.lookup(shapes.root(), &key("")).is_none());
 }
+
+/// An internal slot's key (D-435) is a property of its own: no string — its own spelling included —
+/// and no symbol or private name addresses it, and two slots of the same name are one property.
+#[test]
+fn an_internal_slot_is_not_the_property_its_name_spells() {
+    let slot = PropertyKey::internal("__target");
+    assert_eq!(slot, PropertyKey::internal("__target"));
+    assert_ne!(slot, key("__target"));
+    assert_ne!(slot, PropertyKey::internal("__boundThis"));
+    assert!(slot.is_internal() && slot.is_private() && slot.is_symbol());
+    assert!(slot.symbol_address().is_none());
+    assert!(!key("__target").is_internal());
+
+    let mut shapes = Shapes::new();
+    let with_slot = shapes.add(shapes.root(), &slot);
+    assert!(shapes.lookup(with_slot, &key("__target")).is_none());
+    let both = shapes.add(with_slot, &key("__target"));
+    assert_ne!(
+        shapes.lookup(both, &slot),
+        shapes.lookup(both, &key("__target"))
+    );
+}

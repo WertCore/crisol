@@ -12,9 +12,9 @@
 use super::*;
 
 /// The wrapped sync iterator.
-const SYNC_ITERATOR: &str = "[[SyncIterator]]";
+const SYNC_ITERATOR: Slot = Slot("[[SyncIterator]]");
 /// Its `next` method, read once when the wrapper is made.
-const SYNC_NEXT: &str = "[[SyncNextMethod]]";
+const SYNC_NEXT: Slot = Slot("[[SyncNextMethod]]");
 
 /// The wrapper's methods, in [`METHODS`] order.
 static NATIVES: &[Native] = &[afs_next, afs_return, afs_throw];
@@ -44,8 +44,8 @@ pub extern "C" fn crisol_async_from_sync_iterator(iterator: u64) -> u64 {
                 return;
             };
             with_runtime(|runtime| {
-                runtime.define_internal(handle, SYNC_ITERATOR, Value::from_bits(iterator));
-                runtime.define_internal(handle, SYNC_NEXT, Value::from_bits(next));
+                runtime.define_slot(handle, SYNC_ITERATOR, Value::from_bits(iterator));
+                runtime.define_slot(handle, SYNC_NEXT, Value::from_bits(next));
                 for (index, name) in METHODS.iter().enumerate() {
                     let method = extensions::function(runtime, extensions::ASYNC_FROM_SYNC, index);
                     runtime.define_hidden(handle, name, method.to_value());
@@ -70,8 +70,8 @@ extern "C" fn afs_next(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let iterator = property_of(this_value, SYNC_ITERATOR);
-    let next = property_of(this_value, SYNC_NEXT);
+    let iterator = slot_of(this_value, SYNC_ITERATOR);
+    let next = slot_of(this_value, SYNC_NEXT);
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
     with_rooted(&[iterator, next, value], || {
@@ -121,7 +121,7 @@ extern "C" fn afs_throw(
 /// answers `{ value, done: true }`; a missing `throw` closes the iterator and rejects with a
 /// `TypeError`.
 fn afs_resume(this_value: u64, argc: u64, argv: *const u64, name: &str) -> u64 {
-    let iterator = property_of(this_value, SYNC_ITERATOR);
+    let iterator = slot_of(this_value, SYNC_ITERATOR);
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
     with_rooted(&[iterator, value], || {

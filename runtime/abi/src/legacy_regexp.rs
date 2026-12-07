@@ -50,11 +50,11 @@ fn with_statics<R>(body: impl FnOnce(&mut Statics) -> R) -> R {
 /// Marks a RegExp made by something other than the current realm's `%RegExp%` itself — a subclass,
 /// or `Reflect.construct` with another `new.target` — whose matches invalidate the statics rather
 /// than update them (`[[LegacyFeaturesEnabled]]` false).
-pub(super) const LEGACY_DISABLED: &str = "[[LegacyFeaturesDisabled]]";
+pub(super) const LEGACY_DISABLED: Slot = Slot("[[LegacyFeaturesDisabled]]");
 /// The realm a RegExp was made in, recorded only outside the first realm.
-pub(super) const REGEXP_REALM: &str = "[[RegExpRealm]]";
+pub(super) const REGEXP_REALM: Slot = Slot("[[RegExpRealm]]");
 /// `%RegExp%` itself, kept on `%RegExp.prototype%` where a program cannot replace it.
-pub(super) const REGEXP_CONSTRUCTOR: &str = "[[RegExpConstructor]]";
+pub(super) const REGEXP_CONSTRUCTOR: Slot = Slot("[[RegExpConstructor]]");
 
 /// Marks a new RegExp: not made by `%RegExp%` itself (`legacy` false), and its realm outside the
 /// first. Reached from the RegExp constructor and `RegExpInitialize` through the extension hook.
@@ -62,10 +62,10 @@ pub(super) fn mark(regexp: GcRef, legacy: bool) {
     let realm = current_realm();
     with_runtime(|runtime| {
         if !legacy {
-            runtime.define_internal(regexp, LEGACY_DISABLED, Value::TRUE);
+            runtime.define_slot(regexp, LEGACY_DISABLED, Value::TRUE);
         }
         if realm != 0 {
-            runtime.define_internal(regexp, REGEXP_REALM, Value::number(f64::from(realm)));
+            runtime.define_slot(regexp, REGEXP_REALM, Value::number(f64::from(realm)));
         }
     });
 }
@@ -77,14 +77,14 @@ fn realm_of(regexp: u64) -> u32 {
         clippy::cast_sign_loss,
         reason = "a realm number this module wrote"
     )]
-    own_property(regexp, REGEXP_REALM)
+    own_slot(regexp, REGEXP_REALM)
         .and_then(|(_, value)| value.as_number())
         .map_or(0, |realm| realm as u32)
 }
 
 /// Whether `regexp` updates the statics: legacy features enabled, and made in the current realm.
 fn legacy_enabled(regexp: u64) -> bool {
-    own_property(regexp, LEGACY_DISABLED).is_none()
+    own_slot(regexp, LEGACY_DISABLED).is_none()
         && (!multi_realm() || realm_of(regexp) == current_realm())
 }
 
@@ -112,7 +112,7 @@ pub(super) fn record_match(
 
 /// Which slot an accessor reads.
 #[derive(Clone, Copy)]
-enum Slot {
+enum Static {
     Input,
     LastMatch,
     LastParen,
@@ -128,14 +128,14 @@ enum Piece {
 }
 
 /// `GetLegacyRegExpStaticProperty(%RegExp%, this, slot)`.
-fn get_static(this_value: u64, slot: Slot) -> u64 {
+fn get_static(this_value: u64, slot: Static) -> u64 {
     if let Err(thrown) = require_regexp_constructor(this_value) {
         return thrown;
     }
     // The value is sliced out while the record is borrowed, as a Rust string; the JavaScript string
     // is made after, since making it allocates.
     let text = with_statics(|statics| -> Option<Piece> {
-        if let Slot::Input = slot {
+        if let Static::Input = slot {
             return statics.input.clone().map(Piece::Contents);
         }
         if !statics.valid {
@@ -145,17 +145,17 @@ fn get_static(this_value: u64, slot: Slot) -> u64 {
             return Some(Piece::Contents(Contents::Text(String::new())));
         };
         let (start, end) = match slot {
-            Slot::LastMatch => Some((found.start, found.end)),
-            Slot::LeftContext => Some((0, found.start)),
-            Slot::RightContext => Some((
+            Static::LastMatch => Some((found.start, found.end)),
+            Static::LeftContext => Some((0, found.start)),
+            Static::RightContext => Some((
                 found.end,
                 units
                     .as_ref()
                     .map_or_else(|| subject.as_text().map_or(0, str::len), Vec::len),
             )),
-            Slot::LastParen => found.groups.last().copied().flatten(),
-            Slot::Paren(index) => found.groups.get(index - 1).copied().flatten(),
-            Slot::Input => None,
+            Static::LastParen => found.groups.last().copied().flatten(),
+            Static::Paren(index) => found.groups.get(index - 1).copied().flatten(),
+            Static::Input => None,
         }
         .unwrap_or((0, 0));
         Some(match units {
@@ -185,7 +185,7 @@ fn get_static(this_value: u64, slot: Slot) -> u64 {
 fn require_regexp_constructor(this_value: u64) -> Result<(), u64> {
     let constructor = REGEXP_PROTOTYPE
         .with(std::cell::Cell::get)
-        .and_then(|prototype| own_property(prototype.to_value().to_bits(), REGEXP_CONSTRUCTOR))
+        .and_then(|prototype| own_slot(prototype.to_value().to_bits(), REGEXP_CONSTRUCTOR))
         .map(|(_, value)| value.to_bits());
     if constructor.is_some_and(|constructor| constructor == this_value) {
         Ok(())
@@ -236,20 +236,20 @@ macro_rules! getters {
 }
 
 getters! {
-    get_input => Slot::Input,
-    get_last_match => Slot::LastMatch,
-    get_last_paren => Slot::LastParen,
-    get_left_context => Slot::LeftContext,
-    get_right_context => Slot::RightContext,
-    get_paren_1 => Slot::Paren(1),
-    get_paren_2 => Slot::Paren(2),
-    get_paren_3 => Slot::Paren(3),
-    get_paren_4 => Slot::Paren(4),
-    get_paren_5 => Slot::Paren(5),
-    get_paren_6 => Slot::Paren(6),
-    get_paren_7 => Slot::Paren(7),
-    get_paren_8 => Slot::Paren(8),
-    get_paren_9 => Slot::Paren(9),
+    get_input => Static::Input,
+    get_last_match => Static::LastMatch,
+    get_last_paren => Static::LastParen,
+    get_left_context => Static::LeftContext,
+    get_right_context => Static::RightContext,
+    get_paren_1 => Static::Paren(1),
+    get_paren_2 => Static::Paren(2),
+    get_paren_3 => Static::Paren(3),
+    get_paren_4 => Static::Paren(4),
+    get_paren_5 => Static::Paren(5),
+    get_paren_6 => Static::Paren(6),
+    get_paren_7 => Static::Paren(7),
+    get_paren_8 => Static::Paren(8),
+    get_paren_9 => Static::Paren(9),
 }
 
 /// The natives, addressed from the extension's base: the setter, then one getter per accessor in
@@ -305,7 +305,7 @@ pub(super) fn install_into(runtime: &Runtime) {
     ) else {
         return;
     };
-    runtime.define_internal(prototype, REGEXP_CONSTRUCTOR, constructor.to_value());
+    runtime.define_slot(prototype, REGEXP_CONSTRUCTOR, constructor.to_value());
     let base = extensions::extension_base(extensions::LEGACY_REGEXP);
     let method = runtime.native_function(base + COMPILE);
     runtime.define_method(prototype, "RegExp.prototype", "compile", method.to_value());
@@ -347,7 +347,7 @@ pub(super) extern "C" fn compile(
     argv: *const u64,
 ) -> u64 {
     if Value::from_bits(this_value).kind() != crisol_value::Kind::Object
-        || own_property(this_value, REGEXP_ORIGINAL_SOURCE).is_none()
+        || own_slot(this_value, REGEXP_ORIGINAL_SOURCE).is_none()
     {
         return raise(
             "RegExp.prototype.compile needs a RegExp receiver",
@@ -357,7 +357,7 @@ pub(super) extern "C" fn compile(
     if multi_realm() && realm_of(this_value) != current_realm() {
         return raise("cannot compile a RegExp of another realm", "TypeError");
     }
-    if own_property(this_value, LEGACY_DISABLED).is_some() {
+    if own_slot(this_value, LEGACY_DISABLED).is_some() {
         return raise(
             "cannot compile a RegExp without legacy features (a subclass instance)",
             "TypeError",
@@ -367,7 +367,7 @@ pub(super) extern "C" fn compile(
     let (pattern, flags) = unsafe { (argument(argc, argv, 0), argument(argc, argv, 1)) };
     settle(with_rooted(&[this_value, pattern, flags], || {
         let (source, flags_text) = if Value::from_bits(pattern).kind() == crisol_value::Kind::Object
-            && own_property(pattern, REGEXP_ORIGINAL_SOURCE).is_some()
+            && own_slot(pattern, REGEXP_ORIGINAL_SOURCE).is_some()
         {
             if !Value::from_bits(flags).is_undefined() {
                 return Err(raise(
@@ -376,8 +376,8 @@ pub(super) extern "C" fn compile(
                 ));
             }
             (
-                property_text(pattern, REGEXP_ORIGINAL_SOURCE).unwrap_or_default(),
-                property_text(pattern, REGEXP_ORIGINAL_FLAGS).unwrap_or_default(),
+                slot_text(pattern, REGEXP_ORIGINAL_SOURCE).unwrap_or_default(),
+                slot_text(pattern, REGEXP_ORIGINAL_FLAGS).unwrap_or_default(),
             )
         } else {
             let source = if Value::from_bits(pattern).is_undefined() {

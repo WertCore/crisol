@@ -481,15 +481,9 @@ impl Builder<'_> {
 
     /// A prototype for an object the runtime makes itself (no constructor), rooted under the
     /// hidden `holder[slot]` so the collector keeps it.
-    pub(super) fn hidden_prototype(
-        &self,
-        holder: GcRef,
-        slot: &'static str,
-        name: &'static str,
-    ) -> GcRef {
+    pub(super) fn hidden_prototype(&self, holder: GcRef, slot: Slot, name: &'static str) -> GcRef {
         let prototype = self.object();
-        self.runtime
-            .define_internal(holder, slot, prototype.to_value());
+        self.runtime.define_slot(holder, slot, prototype.to_value());
         PROTOTYPES.with(|map| map.borrow_mut().insert((current_realm(), name), prototype));
         prototype
     }
@@ -1006,7 +1000,7 @@ pub(super) fn supported_locales(locales: u64, options: u64) -> u64 {
 
 /// The bound function `object` caches for its `format`/`compare` getter, made on first read.
 pub(super) fn bound_function(object: u64, native: N, length: u32) -> u64 {
-    if let Some((_, bound)) = own_property(object, INTL_BOUND) {
+    if let Some((_, bound)) = own_slot(object, INTL_BOUND) {
         return bound.to_bits();
     }
     let Some(handle) = handle_of(object) else {
@@ -1015,8 +1009,8 @@ pub(super) fn bound_function(object: u64, native: N, length: u32) -> u64 {
     with_rooted(&[object], || {
         let function = with_runtime(|runtime| {
             let function = runtime.native_function(INTL_NATIVES_BASE + native as usize);
-            runtime.define_internal(handle, INTL_BOUND, function.to_value());
-            runtime.define_internal(function, INTL_TARGET, handle.to_value());
+            runtime.define_slot(handle, INTL_BOUND, function.to_value());
+            runtime.define_slot(function, INTL_TARGET, handle.to_value());
             runtime.define_named(function, "length", Value::number(f64::from(length)));
             function
         });
@@ -1030,7 +1024,7 @@ pub(super) fn bound_function(object: u64, native: N, length: u32) -> u64 {
 
 /// The `Intl` object a bound function closes over.
 pub(super) fn bound_target(closure: u64) -> u64 {
-    own_property(closure, INTL_TARGET).map_or(undefined(), |(_, value)| value.to_bits())
+    own_slot(closure, INTL_TARGET).map_or(undefined(), |(_, value)| value.to_bits())
 }
 
 // ---- the legacy constructed symbol ---------------------------------------------------------------

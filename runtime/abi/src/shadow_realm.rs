@@ -23,9 +23,9 @@ const IMPORT_VALUE: usize = 2;
 const WRAPPED_CALL: usize = 3;
 
 /// A `ShadowRealm`'s `[[ShadowRealm]]`: the number of the realm it evaluates in.
-pub(super) const SHADOW_REALM_SLOT: &str = "__shadowRealm";
+pub(super) const SHADOW_REALM_SLOT: Slot = Slot("__shadowRealm");
 /// A wrapped function's `[[WrappedTargetFunction]]`.
-pub(super) const WRAPPED_TARGET: &str = "__wrappedTarget";
+pub(super) const WRAPPED_TARGET: Slot = Slot("__wrappedTarget");
 
 /// Builds `ShadowRealm` and its prototype into the realm being built.
 pub(super) fn install(runtime: &Runtime) {
@@ -104,7 +104,7 @@ fn shadow_realm_of(object: u64) -> Result<u32, u64> {
         clippy::cast_sign_loss,
         reason = "a realm number this module wrote"
     )]
-    own_property(object, SHADOW_REALM_SLOT)
+    own_slot(object, SHADOW_REALM_SLOT)
         .and_then(|(_, value)| value.as_number())
         .map(|realm| realm as u32)
         .ok_or_else(|| raise("this is not a ShadowRealm", "TypeError"))
@@ -129,7 +129,7 @@ extern "C" fn construct(
             return raise("cannot create a realm", "TypeError");
         };
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, SHADOW_REALM_SLOT, Value::number(f64::from(realm)));
+            runtime.define_slot(handle, SHADOW_REALM_SLOT, Value::number(f64::from(realm)));
         });
         this_value
     })
@@ -226,7 +226,7 @@ fn wrapped_function_create(caller: u32, target: u64) -> Result<u64, u64> {
             let wrapper = runtime.native_function(
                 extensions::extension_base(extensions::SHADOW_REALM) + WRAPPED_CALL,
             );
-            runtime.define_hidden(wrapper, WRAPPED_TARGET, Value::from_bits(target));
+            runtime.define_slot(wrapper, WRAPPED_TARGET, Value::from_bits(target));
             wrapper.to_value().to_bits()
         });
         let copied = with_rooted(&[wrapper], || copy_name_and_length(wrapper, target));
@@ -293,7 +293,7 @@ extern "C" fn wrapped_call(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    let target = property_of(closure, WRAPPED_TARGET);
+    let target = slot_of(closure, WRAPPED_TARGET);
     let caller = current_realm();
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let mut live = unsafe { live_values(this_value, argc, argv) };

@@ -16,18 +16,18 @@
 use super::*;
 
 /// The mark every `DisposableStack` carries.
-pub(super) const DISPOSABLE_BRAND: &str = "__disposableStack";
+pub(super) const DISPOSABLE_BRAND: Slot = Slot("__disposableStack");
 /// The mark every `AsyncDisposableStack` carries.
-pub(super) const ASYNC_DISPOSABLE_BRAND: &str = "__asyncDisposableStack";
+pub(super) const ASYNC_DISPOSABLE_BRAND: Slot = Slot("__asyncDisposableStack");
 /// A stack object's resource array (`undefined` while empty).
-pub(super) const DISPOSABLE_RESOURCES: &str = "__disposableResources";
+pub(super) const DISPOSABLE_RESOURCES: Slot = Slot("__disposableResources");
 /// Whether a stack object has been disposed (`[[DisposableState]]`).
-pub(super) const DISPOSABLE_DISPOSED: &str = "__disposableDisposed";
+pub(super) const DISPOSABLE_DISPOSED: Slot = Slot("__disposableDisposed");
 /// On each `move` method: the realm's own `%DisposableStack.prototype%` (or the async one), which
 /// the moved-to stack takes whatever the global constructor now says.
-pub(super) const DISPOSABLE_PROTOTYPE_SLOT: &str = "[[DisposablePrototype]]";
+pub(super) const DISPOSABLE_PROTOTYPE_SLOT: Slot = Slot("[[DisposablePrototype]]");
 /// On an async disposal's two reactions: the state array they resume.
-const DISPOSE_STATE: &str = "[[DisposeState]]";
+const DISPOSE_STATE: Slot = Slot("[[DisposeState]]");
 
 /// A resource's hint is `async-dispose`.
 const HINT_ASYNC: u32 = 1;
@@ -222,7 +222,7 @@ fn new_suppressed_error(error: u64, suppressed: u64) -> u64 {
                 if let Some(prototype) = prototype {
                     runtime.heap.set_prototype(handle, Some(prototype));
                 }
-                runtime.define_hidden(handle, ERROR_DATA, Value::number(1.0));
+                runtime.define_slot(handle, ERROR_DATA, Value::number(1.0));
                 runtime.define_linking(handle, "error", Value::from_bits(error));
                 runtime.define_linking(handle, "suppressed", Value::from_bits(suppressed));
             });
@@ -370,7 +370,7 @@ fn dispose_reaction(index: usize, state: u64) -> u64 {
     with_rooted(&[function, state], || {
         if let Some(handle) = handle_of(function) {
             with_runtime(|runtime| {
-                runtime.define_internal(handle, DISPOSE_STATE, Value::from_bits(state));
+                runtime.define_slot(handle, DISPOSE_STATE, Value::from_bits(state));
             });
         }
     });
@@ -508,7 +508,7 @@ fn finish_async(state: u64) {
 
 /// Resumes the loop after an await and settles its promise once it finishes.
 fn resume_async(closure: u64) -> u64 {
-    let Some((_, state)) = own_property(closure, DISPOSE_STATE) else {
+    let Some((_, state)) = own_slot(closure, DISPOSE_STATE) else {
         return Value::UNDEFINED.to_bits();
     };
     let state = state.to_bits();
@@ -539,7 +539,7 @@ extern "C" fn dispose_rejected(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let reason = unsafe { argument(argc, argv, 0) };
-    if let Some((_, state)) = own_property(closure, DISPOSE_STATE) {
+    if let Some((_, state)) = own_slot(closure, DISPOSE_STATE) {
         let state = state.to_bits();
         with_rooted(&[closure, reason, state], || record_error(state, reason));
     }
@@ -575,7 +575,7 @@ pub extern "C" fn crisol_dispose_async(stack: u64, error: u64) -> u64 {
 // ---- DisposableStack and AsyncDisposableStack ---------------------------------------------------
 
 /// The brand of the stack kind.
-const fn brand_of(is_async: bool) -> &'static str {
+const fn brand_of(is_async: bool) -> Slot {
     if is_async {
         ASYNC_DISPOSABLE_BRAND
     } else {
@@ -596,9 +596,9 @@ const fn class_of(is_async: bool) -> &'static str {
 fn initialize_stack(object: u64, is_async: bool, resources: u64) {
     if let Some(handle) = handle_of(object) {
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, brand_of(is_async), Value::TRUE);
-            runtime.define_hidden(handle, DISPOSABLE_RESOURCES, Value::from_bits(resources));
-            runtime.define_hidden(handle, DISPOSABLE_DISPOSED, Value::FALSE);
+            runtime.define_slot(handle, brand_of(is_async), Value::TRUE);
+            runtime.define_slot(handle, DISPOSABLE_RESOURCES, Value::from_bits(resources));
+            runtime.define_slot(handle, DISPOSABLE_DISPOSED, Value::FALSE);
         });
     }
 }
@@ -654,7 +654,7 @@ pub(super) extern "C" fn make_async_disposable_stack(
 /// `RequireInternalSlot(this, [[DisposableState]])`, and with `pending` also that it is not yet
 /// disposed (a `ReferenceError`). `Ok` carries the resource array.
 fn checked_stack(this_value: u64, is_async: bool, pending: bool) -> Result<u64, u64> {
-    if !own_flag(this_value, brand_of(is_async)) {
+    if !has_slot(this_value, brand_of(is_async)) {
         return Err(raise(
             &format!("this is not a {}", class_of(is_async)),
             "TypeError",
@@ -666,12 +666,12 @@ fn checked_stack(this_value: u64, is_async: bool, pending: bool) -> Result<u64, 
             "ReferenceError",
         ));
     }
-    Ok(own_property(this_value, DISPOSABLE_RESOURCES)
+    Ok(own_slot(this_value, DISPOSABLE_RESOURCES)
         .map_or(Value::UNDEFINED.to_bits(), |(_, value)| value.to_bits()))
 }
 
 fn is_disposed(stack: u64) -> bool {
-    own_property(stack, DISPOSABLE_DISPOSED)
+    own_slot(stack, DISPOSABLE_DISPOSED)
         .and_then(|(_, value)| value.as_boolean())
         .unwrap_or(false)
 }
@@ -680,19 +680,19 @@ fn is_disposed(stack: u64) -> bool {
 fn set_resources(object: u64, resources: u64) {
     if let Some(handle) = handle_of(object) {
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, DISPOSABLE_RESOURCES, Value::from_bits(resources));
+            runtime.define_slot(handle, DISPOSABLE_RESOURCES, Value::from_bits(resources));
         });
     }
 }
 
 /// Marks a stack object disposed and empties it, answering what it held.
 fn take_for_disposal(object: u64) -> u64 {
-    let resources = own_property(object, DISPOSABLE_RESOURCES)
+    let resources = own_slot(object, DISPOSABLE_RESOURCES)
         .map_or(Value::UNDEFINED.to_bits(), |(_, value)| value.to_bits());
     if let Some(handle) = handle_of(object) {
         with_runtime(|runtime| {
-            runtime.define_hidden(handle, DISPOSABLE_DISPOSED, Value::TRUE);
-            runtime.define_hidden(handle, DISPOSABLE_RESOURCES, Value::UNDEFINED);
+            runtime.define_slot(handle, DISPOSABLE_DISPOSED, Value::TRUE);
+            runtime.define_slot(handle, DISPOSABLE_RESOURCES, Value::UNDEFINED);
         });
     }
     resources
@@ -754,7 +754,7 @@ fn stack_move(closure: u64, this_value: u64, is_async: bool) -> u64 {
         if let Err(thrown) = checked_stack(this_value, is_async, true) {
             return thrown;
         }
-        let prototype = own_property(closure, DISPOSABLE_PROTOTYPE_SLOT)
+        let prototype = own_slot(closure, DISPOSABLE_PROTOTYPE_SLOT)
             .and_then(|(_, value)| value.as_address())
             .map(GcRef::from_address);
         let moved = crisol_create_object();
@@ -969,7 +969,7 @@ impl Runtime {
                 let method = self.native_function(base + offset + index);
                 self.define_method(prototype, &owner, member, method.to_value());
                 if index == DS_MOVE {
-                    self.define_internal(method, DISPOSABLE_PROTOTYPE_SLOT, prototype.to_value());
+                    self.define_slot(method, DISPOSABLE_PROTOTYPE_SLOT, prototype.to_value());
                 }
                 if index == DS_DISPOSE
                     && let Some(symbol_key) = key(dispose_symbol)

@@ -14,11 +14,11 @@
 use super::*;
 
 /// The mark every `SharedArrayBuffer` carries in place of [`ARRAY_BUFFER_BRAND`].
-pub(super) const SHARED_ARRAY_BUFFER_BRAND: &str = "__sharedArrayBuffer";
+pub(super) const SHARED_ARRAY_BUFFER_BRAND: Slot = Slot("__sharedArrayBuffer");
 
 /// Whether `object` is a `SharedArrayBuffer`.
 pub(super) fn is_shared_array_buffer(object: u64) -> bool {
-    own_flag(object, SHARED_ARRAY_BUFFER_BRAND)
+    has_slot(object, SHARED_ARRAY_BUFFER_BRAND)
 }
 
 /// Whether `object` is either kind of buffer — what a view may be built over.
@@ -49,13 +49,9 @@ pub(super) fn allocate_shared_array_buffer(
         if let Some(handle) = handle_of(object) {
             with_runtime(|runtime| {
                 runtime.heap.attach_bytes(handle, length);
-                runtime.define_hidden(handle, SHARED_ARRAY_BUFFER_BRAND, Value::TRUE);
+                runtime.define_slot(handle, SHARED_ARRAY_BUFFER_BRAND, Value::TRUE);
                 if let Some(max) = max {
-                    runtime.define_hidden(
-                        handle,
-                        ARRAY_BUFFER_MAX,
-                        Value::number(index_number(max)),
-                    );
+                    runtime.define_slot(handle, ARRAY_BUFFER_MAX, Value::number(index_number(max)));
                 }
                 if (fresh || runtime.heap.prototype_of(handle).is_none())
                     && let Some(prototype) =
