@@ -276,7 +276,7 @@ extern "C" fn global_eval(
 struct DynamicCode {
     eval: fn(&str) -> Result<u64, jit::Refusal>,
     eval_escaped: fn(&str) -> Result<u64, jit::Refusal>,
-    eval_direct: fn(&str, bool, bool, u64, u64) -> Result<u64, jit::Refusal>,
+    eval_direct: fn(&str, bool, bool, bool, u64, u64) -> Result<u64, jit::Refusal>,
     function: fn(u8, &str, &str) -> Result<u64, jit::Refusal>,
 }
 
@@ -327,7 +327,7 @@ pub extern "C" fn crisol_precompiled_dynamic(kind: u64, entry: u64, arguments: u
             FUNCTION_INTRINSIC.with(std::cell::Cell::get)
         };
         if handle_of(callee).is_some() && handle_of(callee) == intrinsic && kind >= 3 {
-            return run_time_direct_eval(entry, arguments, kind == 4);
+            return run_time_direct_eval(entry, arguments, kind == 4, kind == 5);
         }
         if handle_of(callee).is_some() && handle_of(callee) == intrinsic {
             // A direct `eval` was lowered inline in its caller (D-387): the hole marker tells the
@@ -384,7 +384,7 @@ fn dynamic_eval(source: &str) -> Result<u64, jit::Refusal> {
 /// `[environment, this]` from the call site, `arguments` the call's arguments. A non-string first
 /// argument is the answer, as for any `eval`; a string is compiled with the environment object as
 /// its first scope and run with the caller's `this`.
-fn run_time_direct_eval(pair: u64, arguments: u64, strict: bool) -> u64 {
+fn run_time_direct_eval(pair: u64, arguments: u64, strict: bool, global: bool) -> u64 {
     let source = match elements_of(arguments) {
         Some((array, length)) if length > 0 => element_at(array, 0),
         _ => Value::UNDEFINED.to_bits(),
@@ -402,12 +402,13 @@ fn run_time_direct_eval(pair: u64, arguments: u64, strict: bool) -> u64 {
     with_rooted(&[environment, this_value, source], || {
         let outcome = match contents_of(source) {
             Some(Contents::Text(text)) => {
-                (code.eval_direct)(&text, false, strict, environment, this_value)
+                (code.eval_direct)(&text, false, strict, global, environment, this_value)
             }
             Some(Contents::Wtf8(bytes)) => (code.eval_direct)(
                 &wtf8::to_escaped(&bytes),
                 true,
                 strict,
+                global,
                 environment,
                 this_value,
             ),

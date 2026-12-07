@@ -274,7 +274,8 @@ pub fn lower_eval_escaped(name: &str, source: &str) -> Result<Lowered, ParseFail
 /// caller's environment object (getters and setters over its visible bindings), and resolves the
 /// code's free names through it first — the machinery of a `with` object (D-405), here with no
 /// strict-mode restriction — then the global scope. Run with the caller's `this`. Strict when the
-/// caller is or the text says so; its `var`s and functions are its own. `escaped` as for
+/// caller is or the text says so; its `var`s and functions are its own — on the global object when
+/// `global` (a sloppy caller in global code). `escaped` as for
 /// [`lower_eval_escaped`].
 ///
 /// # Errors
@@ -285,6 +286,7 @@ pub fn lower_eval_direct(
     source: &str,
     strict: bool,
     escaped: bool,
+    global: bool,
 ) -> Result<Lowered, ParseFailed> {
     let text = if strict {
         format!("\"use strict\";{source}")
@@ -306,6 +308,11 @@ pub fn lower_eval_direct(
     lowering.shared = crate::escape::shared_variables(&parsed.program);
     lowering.completion = Some(0);
     lowering.escaped_source = escaped;
+    // A sloppy eval called from global code declares its `var`s and functions on the global object,
+    // as `EvalDeclarationInstantiation` does there (D-431); one called from a function keeps them.
+    lowering.publish_vars = global && !lowering.strict;
+    // The eval's functions are ranges of its own text (D-431).
+    lowering.source_text = Some(std::sync::Arc::from(text.as_str()));
     let outer = lowering.scope().slots.clone();
     let slot_name = " env".to_owned();
     let slot = lowering.declare(&slot_name);
@@ -6522,12 +6529,23 @@ impl Lowering {
             .filter_map(oxc_ast::ast::Argument::as_expression)
             .map(|argument| self.value_expression(argument))
             .collect();
+        // The accessors are ranges of the generated text, not of the caller's (D-431).
+        let was_text = self
+            .source_text
+            .replace(std::sync::Arc::from(text.as_str()));
         let entry = self.value_expression(&statement.expression);
+        self.source_text = was_text;
         let arguments = self.emit(Type::Object(None), Op::CreateArray { elements: values });
         let result = self.emit(
             Type::Unknown,
             Op::PrecompiledDynamic {
-                kind: if self.strict { 4 } else { 3 },
+                kind: if self.strict {
+                    4
+                } else if self.scopes.len() == 1 {
+                    5
+                } else {
+                    3
+                },
                 entry,
                 arguments,
             },

@@ -343,11 +343,12 @@ pub fn eval_direct(
     source: &str,
     escaped: bool,
     strict: bool,
+    global: bool,
     environment: u64,
     this_value: u64,
 ) -> Result<u64, Refusal> {
     crisol_frontend::begin_run_time_compilation();
-    let lowered = crisol_frontend::lower_eval_direct("eval", source, strict, escaped)
+    let lowered = crisol_frontend::lower_eval_direct("eval", source, strict, escaped, global)
         .map_err(|failed| syntax(&failed))?;
     // Literals only — the per-code-point lexer loops' `eval("/" + c + "/")` — need no compiling.
     if let Some(value) = run_straight_line(&lowered) {

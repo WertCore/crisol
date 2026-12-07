@@ -924,7 +924,9 @@ pub enum Op {
     /// the built-in — then it runs `entry` — and otherwise calls or constructs whatever the global now
     /// is with `arguments`, the original strings.
     PrecompiledDynamic {
-        /// 0 `Function(…)`, 1 `new Function(…)`, 2 `eval(…)`.
+        /// 0 `Function(…)`, 1 `new Function(…)`, 2 `eval(…)` of literal text (inlined); a direct
+        /// `eval` of computed text (D-437) is 3 from a sloppy function, 4 from strict code, 5 from
+        /// sloppy global code, with `entry` the `[environment, this]` pair.
         kind: u8,
         /// A closure over the precompiled unit's entry function.
         entry: ValueId,

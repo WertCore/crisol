@@ -11731,8 +11731,8 @@ visited name.
 *Sparse `length` truncation.* Elements past the dense part are index-named slots with a recorded logical length
 (D-329). Shrinking `length` below it now deletes those slots from the top down and stops above the first
 non-configurable one, leaving the dense part untouched when the floor is above it — `[0,…]` with a non-configurable
-`a[27182818]` reads 27182819 after `a.length = 1` (and a strict assignment throws). The `__sparseLength` record is an
-internal property, so `getOwnPropertyNames` no longer lists it.
+`a[27182818]` reads 27182819 after `a.length = 1` (and a strict assignment throws). The record is a `Slot` (D-435), so
+`getOwnPropertyNames` does not list it.
 
 *Source-phase imports.* `import source x from 'm'` is an import of the export name `"\0source"` — the specification's
 `[[BindingName]]: source`, a name no source binding can spell — so `export { x }` re-exports resolve to the same module
@@ -11753,9 +11753,8 @@ neighbour). `eval` of a string with a lone surrogate hands the escaped text to `
 literals; a regexp literal carries `CreateRegExp { escaped }`, set as the length's top bit like an escaped string
 literal (D-395). Well-formed patterns and sources take the paths they took before.
 
-*`RegExp(pattern, flags)` ordering.* `P` and `F` are read (slots, or a RegExp-like object's `source`/`flags`) before
-`RegExpAlloc`, but `ToString`ed only after `newTarget.prototype` is read, as `RegExpInitialize` does
-(`constructor-ordering-2`, regressed by D-433's reorder); an `undefined` source from a RegExp-like object is `""`.
+*`RegExp(pattern, flags)` ordering.* D-433's follow-up (`P`/`F` read before `RegExpAlloc`, converted after) is kept
+as is; `P` is now read from `[[OriginalSource]]` and converted as pattern text, so a lone surrogate survives the copy.
 
 *The engine pattern, linked on use.* `crisol_builtins::engine_pattern` turns pattern text into what regress compiles,
 in one pass that returns `None` for every pattern with neither a U+FFFD nor a `\u{`: an escaped unit becomes `\uHHHH`
@@ -11782,9 +11781,11 @@ with a getter and a setter over every visible binding — lowered from generated
 arguments. `lower_eval_direct` gives function 0 the environment as its one parameter and pushes it as a `with`
 scope (D-405's resolution, no strict-mode restriction), so the code's free names ask it first, then the globals; its
 own declarations shadow it. Escape analysis shares every declared name of a program with such a call, so the
-accessors see the bindings themselves; other programs are unchanged. Not modelled: the eval's `var`s and functions
-stay its own instead of joining the caller's variable environment, and `new.target`/`super`/`arguments` inside it
-are those of global code. Generator class (`const C = class { static m() { return C; } [yield] … }`): fixed by the
+accessors see the bindings themselves; other programs are unchanged. From sloppy global code (kind 5) the eval's
+`var`s and functions are global bindings, made by D-431's `EvalDeclarationInstantiation` path (`publish_vars`), as an
+indirect eval's are; its functions' `[[SourceText]]` is its own text, and the accessors are stamped from the generated
+text, never the caller's. Not modelled: from a function, the eval's `var`s and functions stay its own instead of
+joining the caller's variable environment, and `new.target`/`super`/`arguments` inside it are those of global code. Generator class (`const C = class { static m() { return C; } [yield] … }`): fixed by the
 forward-capture rule above — `C` is a cell, so the method reads it after resumption.
 
 *Not done.* `ignoreCase` across Latin-1 (`Μ`/`\xB5`), back-references and classes over lone surrogates in
