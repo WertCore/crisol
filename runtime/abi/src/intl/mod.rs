@@ -13,6 +13,7 @@
 use super::*;
 
 mod collator;
+mod data;
 mod datetime;
 mod icu;
 mod icu_date;

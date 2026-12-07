@@ -683,10 +683,88 @@ pub(in crate::intl) fn apply_pattern(
     out
 }
 
-/// The plural rules of a locale.
+/// CLDR plural rules ICU4X's compiled data does not carry (D-441), served as ICU4X data: the
+/// five rule slots (zero, one, two, few, many) of one locale, from `data/plurals.rs`.
+struct AddedPluralRules(&'static [&'static [u8]; 5]);
+
+impl AddedPluralRules {
+    /// The added rules for `locale`'s language, if it has any.
+    fn find(locale: &Locale, ordinal: bool) -> Option<Self> {
+        use super::data::plurals::{CARDINAL, ORDINAL};
+        let table = if ordinal { ORDINAL } else { CARDINAL };
+        let language = locale.id.language.as_str();
+        table
+            .binary_search_by(|(key, _)| (*key).cmp(language))
+            .ok()
+            .map(|index| Self(&table[index].1))
+    }
+
+    fn data(
+        &self,
+    ) -> Result<icu_plurals::provider::PluralRulesData<'static>, icu_provider::DataError> {
+        use icu_plurals::provider::rules::runtime::ast::Rule;
+        let rule =
+            |bytes: &'static [u8]| -> Result<Option<Rule<'static>>, icu_provider::DataError> {
+                if bytes.is_empty() {
+                    return Ok(None);
+                }
+                zerovec::VarZeroVec::parse_bytes(bytes)
+                    .map(|rule| Some(Rule(rule)))
+                    .map_err(|_| icu_provider::DataError::custom("plural rule"))
+            };
+        let [zero, one, two, few, many] = *self.0;
+        Ok(icu_plurals::provider::PluralRulesData {
+            zero: rule(zero)?,
+            one: rule(one)?,
+            two: rule(two)?,
+            few: rule(few)?,
+            many: rule(many)?,
+        })
+    }
+}
+
+impl icu_provider::DataProvider<icu_plurals::provider::PluralsCardinalV1> for AddedPluralRules {
+    fn load(
+        &self,
+        _: icu_provider::DataRequest<'_>,
+    ) -> Result<
+        icu_provider::DataResponse<icu_plurals::provider::PluralsCardinalV1>,
+        icu_provider::DataError,
+    > {
+        Ok(icu_provider::DataResponse {
+            metadata: icu_provider::DataResponseMetadata::default(),
+            payload: icu_provider::DataPayload::from_owned(self.data()?),
+        })
+    }
+}
+
+impl icu_provider::DataProvider<icu_plurals::provider::PluralsOrdinalV1> for AddedPluralRules {
+    fn load(
+        &self,
+        _: icu_provider::DataRequest<'_>,
+    ) -> Result<
+        icu_provider::DataResponse<icu_plurals::provider::PluralsOrdinalV1>,
+        icu_provider::DataError,
+    > {
+        Ok(icu_provider::DataResponse {
+            metadata: icu_provider::DataResponseMetadata::default(),
+            payload: icu_provider::DataPayload::from_owned(self.data()?),
+        })
+    }
+}
+
+/// The plural rules of a locale: ICU4X's, or CLDR's for a language ICU4X's data leaves out
+/// (`gv`, D-441).
 fn plural_rules(locale: &str, ordinal: bool) -> Option<icu_plurals::PluralRules> {
     let locale = Locale::try_from_str(locale).unwrap_or(Locale::UNKNOWN);
     let prefs = (&locale).into();
+    if let Some(added) = AddedPluralRules::find(&locale, ordinal) {
+        return if ordinal {
+            icu_plurals::PluralRules::try_new_ordinal_unstable(&added, prefs).ok()
+        } else {
+            icu_plurals::PluralRules::try_new_cardinal_unstable(&added, prefs).ok()
+        };
+    }
     if ordinal {
         icu_plurals::PluralRules::try_new_ordinal(prefs).ok()
     } else {

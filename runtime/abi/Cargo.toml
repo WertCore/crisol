@@ -39,6 +39,8 @@ intl = [
   "dep:icu_experimental",
   "dep:fixed_decimal",
   "dep:writeable",
+  "dep:icu_collections",
+  "dep:zerovec",
 ]
 # `Temporal` through `temporal_rs` (D-425). Reached only through `crisol_enable_temporal`, which a
 # program's entry point calls only when the program can reach `Temporal`, so every other program
@@ -76,4 +78,6 @@ icu_provider = { workspace = true, optional = true }
 icu_experimental = { workspace = true, optional = true }
 fixed_decimal = { workspace = true, optional = true }
 writeable = { workspace = true, optional = true }
+icu_collections = { workspace = true, optional = true }
+zerovec = { workspace = true, optional = true }
 temporal_rs = { workspace = true, optional = true }

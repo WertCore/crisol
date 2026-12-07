@@ -105,7 +105,11 @@ fn initialize_collator(locales: u64, options: u64) -> Result<CollatorRecord, u64
             boolean_option(options, "ignorePunctuation")?.unwrap_or(default_ignore);
         // The data locale with the keywords the comparison honours.
         let mut keywords: Vec<(String, String)> = Vec::new();
-        if collation != "default" {
+        if usage == "search" {
+            // `usage: "search"` is the locale's `search` collation (UTS #35's `co=search`, which
+            // the `collation` option itself may not name); a locale without one sorts.
+            keywords.push(("co".to_owned(), "search".to_owned()));
+        } else if collation != "default" {
             keywords.push(("co".to_owned(), collation.clone()));
         }
         if case_first != "false" {
