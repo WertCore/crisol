@@ -591,6 +591,10 @@ const fn host_triple() -> &'static str {
 }
 
 /// Links the object, a C entry point and the runtime into an executable.
+/// The stack the program's thread is made with (D-435): eight times a usual main thread's, and
+/// as deep as an agent's.
+const PROGRAM_STACK: usize = 64 << 20;
+
 fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(), BuildError> {
     let Entry {
         print_result,
@@ -655,7 +659,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
              {intl_decl}\
              {temporal_decl}\
              {shadow_decl}\
-             int main(void) {{\n\
+             static int crisol_main(void) {{\n\
                  unsigned long long argv[{slots}] = {{ {undefined}ULL }};\n\
                  {intl_call}\
                  {temporal_call}\
@@ -675,7 +679,35 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
                  }}\n\
                  {print}\
                  return 0;\n\
-             }}\n",
+             }}\n\
+             #ifdef _WIN32\n\
+             int main(void) {{ return crisol_main(); }}\n\
+             #else\n\
+             #include <pthread.h>\n\
+             static void *crisol_thread(void *status) {{\n\
+                 *(int *)status = crisol_main();\n\
+                 return 0;\n\
+             }}\n\
+             int main(void) {{\n\
+                 int status = 1;\n\
+                 pthread_attr_t attributes;\n\
+                 pthread_t thread;\n\
+                 if (pthread_attr_init(&attributes) == 0\n\
+                     && pthread_attr_setstacksize(&attributes, {stack}ULL) == 0\n\
+                     && pthread_create(&thread, &attributes, crisol_thread, &status) == 0) {{\n\
+                     pthread_join(thread, 0);\n\
+                     return status;\n\
+                 }}\n\
+                 return crisol_main();\n\
+             }}\n\
+             #endif\n",
+            // **The program runs on a thread of its own, with a 64 MiB stack** (D-435): reserved, not
+            // committed, so it costs address space rather than memory. A process's main thread gets
+            // what the shell's limit says — 8 MiB, usually — and once deep recursion became a
+            // catchable `RangeError` at a limit just above the stack's end, whatever that limit
+            // left was all a program could recurse. Agents' threads are as deep (`AGENT_STACK`). If
+            // the thread cannot be made the program runs on the main thread, as it always did.
+            stack = PROGRAM_STACK,
             undefined = crisol_value::Value::UNDEFINED.to_bits(),
             slots = crisol_codegen::ARGV_MIN_SLOTS,
             // **The run-time compiler is referenced only from here, and only when needed** (D-382):

@@ -33,9 +33,17 @@ thread_local! {
     static THREAD_TOP: Cell<usize> = const { Cell::new(0) };
 }
 
-/// The least room left below the limit, and the most: an eighth of the stack, between the two.
-const MIN_MARGIN: usize = 64 << 10;
-const MAX_MARGIN: usize = 1 << 20;
+/// The least room left below the limit, and the most: a hundred-and-twenty-eighth of the stack,
+/// between the two.
+///
+/// The margin is what the native code below the deepest compiled frame runs in — a runtime call,
+/// the `RangeError`'s construction, a collection (whose walk and marking use the heap, not the
+/// stack) — and every native recursion the program controls checks the same limit. **It is stack
+/// the program loses**: an eighth (a megabyte of a main thread's eight) cut the depth a recursion
+/// reached by an eighth, and `tco-*` tests that ran 100,000 frames deep before the guard existed
+/// threw instead. 64 KiB of 8 MiB keeps all but 0.8 % of it.
+const MIN_MARGIN: usize = 32 << 10;
+const MAX_MARGIN: usize = 256 << 10;
 
 /// Sets this thread's limit from its stack, unless it already has one. Called when a thread's
 /// runtime is made — the main thread's, an agent's, a test's.
@@ -97,7 +105,7 @@ fn compute_limit() -> Option<(usize, usize)> {
     if !(low < here && here <= high) {
         return None;
     }
-    let margin = ((high - low) / 8).clamp(MIN_MARGIN, MAX_MARGIN);
+    let margin = ((high - low) / 128).clamp(MIN_MARGIN, MAX_MARGIN);
     let limit = low.checked_add(margin)?;
     (limit < here).then_some((limit, high))
 }

@@ -993,6 +993,14 @@ pub struct StackMapRow {
 /// program in it. Passing the address keeps the dependency pointing the way it actually runs.
 pub struct StackMaps {
     rows: &'static [StackMapRow],
+    /// Every row as `(return address, frame_offset, frame_size)`, sorted by address, so the
+    /// collector finds a frame's live slots by binary search.
+    ///
+    /// **A search, not a scan.** The collector asks once per frame per collection, and a scan of
+    /// the whole table each time made a collection under a deep recursion cost frames × rows —
+    /// harmless while the walk stopped at 1024 frames, and a hang once it follows a recursion to
+    /// the stack's end: a `RangeError` 100,000 frames down collected for minutes (D-435).
+    index: Vec<(usize, u32, u32)>,
 }
 
 impl StackMaps {
@@ -1005,7 +1013,31 @@ impl StackMaps {
     /// Every `(frame_offset, frame_size)` live at `return_address`, if it is a safepoint.
     #[must_use]
     pub fn live_at(&self, return_address: *const u8) -> Vec<(u32, u32)> {
-        live_at(self.rows, return_address)
+        let address = return_address as usize;
+        let start = self.index.partition_point(|(at, _, _)| *at < address);
+        self.index[start..]
+            .iter()
+            .take_while(|(at, _, _)| *at == address)
+            .map(|(_, offset, size)| (*offset, *size))
+            .collect()
+    }
+
+    /// The table over `rows`, indexed for [`StackMaps::live_at`].
+    #[must_use]
+    pub fn new(rows: &'static [StackMapRow]) -> Self {
+        let mut index: Vec<(usize, u32, u32)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.function.wrapping_add(row.code_offset as usize) as usize,
+                    row.frame_offset,
+                    row.frame_size,
+                )
+            })
+            .collect();
+        // Stable, so the slots of one safepoint keep the order the compiler emitted them in.
+        index.sort_by_key(|(at, _, _)| *at);
+        Self { rows, index }
     }
 }
 
@@ -1065,7 +1097,7 @@ pub unsafe extern "C" fn crisol_register_stack_maps(table: *const StackMapRow, c
     let rows = unsafe { std::slice::from_raw_parts(table, len) };
     // SAFETY: called once, from the entry point, before any other thread exists.
     unsafe {
-        STACK_MAPS = Some(StackMaps { rows });
+        STACK_MAPS = Some(StackMaps::new(rows));
     }
 
     // Registration is otherwise invisible: a program that never registered its table runs

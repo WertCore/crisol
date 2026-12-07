@@ -11644,8 +11644,16 @@ the sync methods refuse an async generator.
 
 *The stack limit.* Each thread computes, when its runtime is made, the lowest address its stack reaches from the
 OS — `pthread_get_stackaddr_np`/`pthread_get_stacksize_np` (macOS), `pthread_getattr_np` (Linux glibc),
-`GetCurrentThreadStackLimits` (Windows); elsewhere nothing is checked — and sets a limit an eighth of the stack
-above it (between 64 KiB and 1 MiB), the room native code between two checks, the throw and a collection run in.
+`GetCurrentThreadStackLimits` (Windows); elsewhere nothing is checked — and sets a limit a hundred-and-twenty-eighth of the
+stack above it (between 32 KiB and 256 KiB — 64 KiB of a main thread's 8 MiB), the room native code between two
+checks, the throw and a collection run in. The margin is depth the program loses, so it is kept small: it was an
+eighth at first (1 MiB of 8), which made `tco-*` cases that recurse 100,000 frames throw where they had run; the
+collector's marking is iterative and its frame walk heap-allocated, so neither needs it. And the program no longer runs on the
+process's main thread, whose stack is whatever the shell's limit gives (8 MiB, usually): the C entry point runs it on
+a thread made with a 64 MiB stack (`PROGRAM_STACK`, reserved rather than committed — the agents' `AGENT_STACK`), and
+falls back to the main thread if that thread cannot be made; Windows keeps the main thread. A 96-byte frame
+(`tco-lhs-body.js`'s function on aarch64) recursed about 87,000 deep in 8 MiB; it now reaches 100,000 with room
+to spare (a minimal recursion reaches about 835,000 before the `RangeError`).
 Every compiled function's prologue, right after Cranelift's frame setup, loads the limit, compares the stack
 pointer with it and branches to a cold block that calls `crisol_stack_overflow` (a `RangeError`, "Maximum call stack
 size exceeded") and returns its exception signal, so the caller propagates it like any throw. Nothing is live there,
@@ -11679,4 +11687,7 @@ never reached the outer frames and freed what they held; it now walks to the thr
 (`stack::stack_top`, recorded with the limit) with a bound of 2^22 frames. And `crisol_make_generator` roots the
 generator function and its `prototype` across its two allocations: an immediately-called generator expression is
 held by nothing else, and its generator inherited a freed object (no `next`) under GC stress. Collecting on every
-allocation under a deep recursion that allocates per level is now quadratic in the depth, as the walk is honest.
+allocation under a deep recursion that allocates per level is now quadratic in the depth, as the walk is honest. The walk
+also looked each frame up by scanning the whole stack-map table (`live_at`), so a collection 100,000 frames down
+cost frames × rows and a `RangeError` there seemed to hang; the registered table is now indexed by return address
+and searched (`StackMaps::new`).
