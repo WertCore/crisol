@@ -68,6 +68,9 @@ const SINGLETON_EXCEPTION: u64 = 4;
 /// `undefined`, and the questions that distinguish an absent slot from one holding `undefined`
 /// (`in`, `hasOwnProperty`, enumeration) check for it first (D-282).
 const SINGLETON_EMPTY: u64 = 5;
+/// Not a JavaScript value: the tag in internal slot zero of a generator object. See
+/// [`Value::GENERATOR_MARKER`].
+const SINGLETON_GENERATOR: u64 = 6;
 
 /// The NaN every value that is not a number canonicalises to.
 ///
@@ -174,6 +177,14 @@ impl Value {
     /// from one holding `undefined` — `in`, `hasOwnProperty`, enumeration, the array methods that
     /// skip holes — ask [`Value::is_empty`] before deciding.
     pub const EMPTY: Self = Self::singleton(SINGLETON_EMPTY);
+
+    /// **Not a JavaScript value.** What a generator object keeps in internal slot zero (D-435).
+    ///
+    /// Internal slot zero tells the runtime's object kinds apart — a number is a function, `null`
+    /// a proxy, `true` a promise — and none of those values could mark a generator without being
+    /// mistaken for one of them. It lives only in that slot, so no program ever sees it; like
+    /// [`Value::EMPTY`], [`Value::kind`] reports it as `Undefined`.
+    pub const GENERATOR_MARKER: Self = Self::singleton(SINGLETON_GENERATOR);
 
     /// Whether this is the [`Value::EMPTY`] hole marker.
     #[must_use]

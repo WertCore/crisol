@@ -748,7 +748,7 @@ impl Lowering {
     }
 
     /// The cell object itself behind the cell slot `slot` (not its value), so the runtime can
-    /// publish into it — from the generator object for a generator local, as a capture reads it.
+    /// publish into it — from the generator's frame for a generator local, as a capture reads it.
     fn cell_object(&mut self, slot: u32) -> ValueId {
         if let Some(key) = self.gen_local_key(slot) {
             let this_slot = self.this_slot();

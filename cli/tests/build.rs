@@ -17282,6 +17282,69 @@ fn generator_result_roots_a_fresh_heap_value() {
     );
 }
 
+/// A generator's locals, spills and resume state are engine-owned (D-435): no own property shows,
+/// freezing the object stops nothing, an arrow's `this` is the caller's, and a resume from inside
+/// the running body is a `TypeError`.
+#[test]
+fn generator_state_is_not_a_property() {
+    check(
+        "generator-has-no-own-properties",
+        "function* g(a) { let b = a + 1; const x = yield b; yield x + (yield 2); } \
+         async function* h(p) { yield p; } \
+         var it = g(1); var before = Reflect.ownKeys(it).length; it.next(); it.next(3); \
+         return before + ',' + Reflect.ownKeys(it).length + ',' + Reflect.ownKeys(h(1)).length;",
+        "0,0,0",
+    );
+    check(
+        "generator-frozen-still-runs",
+        "function* g() { let i = 0; yield i++; yield i++; } var it = g(); Object.freeze(it); \
+         return it.next().value + it.next().value;",
+        "1",
+    );
+    check(
+        "generator-arrow-this-is-the-callers",
+        "function* g() { yield (() => this)(); yield this; } var o = {}; var it = g.call(o); \
+         return (it.next().value === o) + ',' + (it.next().value === o);",
+        "true,true",
+    );
+    check(
+        "generator-reentry-is-a-type-error",
+        "function* g() { yield it.next(); } var it = g(); \
+         try { it.next(); return 'no'; } catch (e) { return e instanceof TypeError; }",
+        "true",
+    );
+}
+
+/// Deep recursion is a catchable `RangeError` (D-435): compiled recursion through the prologue's
+/// stack guard, and the runtime's own recursion — a generator resuming one more, a proxy chain,
+/// nested arrays stringified — through the same limit.
+#[test]
+fn deep_recursion_throws_a_range_error() {
+    check(
+        "recursion-range-error",
+        "var depth = 0; function f() { depth++; return f() + 1; } \
+         try { f(); return 'no'; } catch (e) { return (e instanceof RangeError) + ',' + (depth > 1000); }",
+        "true,true",
+    );
+    check(
+        "recursion-through-generators",
+        "function* g() { for (const x of g()) yield x; } \
+         try { for (const x of g()) {} return 'no'; } catch (e) { return e instanceof RangeError; }",
+        "true",
+    );
+    check(
+        "recursion-native-chains",
+        "var p = {}; for (var i = 0; i < 300000; i++) p = new Proxy(p, {}); \
+         var a = []; for (var j = 0; j < 300000; j++) a = [a]; var r = []; \
+         try { p.x; r.push('no'); } catch (e) { r.push(e instanceof RangeError); } \
+         try { JSON.stringify(a); r.push('no'); } catch (e) { r.push(e instanceof RangeError); } \
+         function again() { return again(); } \
+         try { again(); } catch (e) { r.push(e instanceof RangeError); } \
+         return r.join(',');",
+        "true,true,true",
+    );
+}
+
 /// `new.target` — the constructor for a `new` call, undefined for a plain call; undefined in a
 /// generator (never constructed) and inherited by an arrow (D-279).
 #[test]

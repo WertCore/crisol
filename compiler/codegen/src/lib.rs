@@ -258,6 +258,11 @@ const PRIVATE_ADD_SYMBOL: &str = "crisol_private_add";
 const SUPER_LOAD_SYMBOL: &str = "crisol_super_load";
 const SUPER_STORE_SYMBOL: &str = "crisol_super_store";
 const SUPER_STORE_STRICT_SYMBOL: &str = "crisol_super_store_strict";
+// The stack guard every compiled function's prologue runs (D-435): the lowest stack address the
+// thread's compiled code may run at — a data symbol, a `usize` — and the call that raises the
+// `RangeError` when the stack pointer is below it.
+const STACK_LIMIT_SYMBOL: &str = "crisol_stack_limit";
+const STACK_OVERFLOW_SYMBOL: &str = "crisol_stack_overflow";
 
 /// The runtime symbol each unary operator calls when its operand's type is not known.
 ///
@@ -271,6 +276,7 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
     (crisol_ir::UnaryOp::TypeOf, "crisol_typeof"),
     (crisol_ir::UnaryOp::AsyncStart, "crisol_async_start"),
     (crisol_ir::UnaryOp::AsyncGenerator, "crisol_async_generator"),
+    (crisol_ir::UnaryOp::GeneratorFrame, "crisol_generator_frame"),
     (crisol_ir::UnaryOp::ToObject, "crisol_to_object"),
     (
         crisol_ir::UnaryOp::ThrowConstAssign,
@@ -453,6 +459,8 @@ struct ObjectHelpers<T> {
     bind_global_function: T,
     /// `crisol_with_has(object, name, length) -> boolean` — a `with` body's identifier (D-405)
     with_has: T,
+    /// `crisol_stack_overflow() -> exception signal` — the stack guard's cold path (D-435)
+    stack_overflow: T,
 }
 
 /// Declares the object helpers as imports in `module`.
@@ -798,8 +806,21 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         bind_global_function: declare(BIND_GLOBAL_FUNCTION_SYMBOL, &global_store)?,
         // (object, name, length) -> boolean: the property load's shape.
         with_has: declare(WITH_HAS_SYMBOL, &load)?,
+        // () -> exception signal: the allocation helper's shape.
+        stack_overflow: declare(STACK_OVERFLOW_SYMBOL, &create)?,
         unary,
     })
+}
+
+/// Declares the stack limit (D-435) as an imported data symbol in `module`.
+fn declare_stack_limit<M: cranelift_module::Module>(
+    module: &mut M,
+) -> Result<cranelift_module::DataId, CodegenError> {
+    module
+        .declare_data(STACK_LIMIT_SYMBOL, Linkage::Import, true, false)
+        .map_err(|error| CodegenError::Backend {
+            message: error.to_string(),
+        })
 }
 
 /// Appends the five operands every compiled function takes.
@@ -1125,6 +1146,8 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         SUPER_LOAD_SYMBOL,
         SUPER_STORE_SYMBOL,
         SUPER_STORE_STRICT_SYMBOL,
+        STACK_LIMIT_SYMBOL,
+        STACK_OVERFLOW_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -1152,6 +1175,8 @@ pub struct Cranelift {
     objects: ObjectHelpers<cranelift_module::FuncId>,
     /// Property keys already emitted as data, so a key used twice is one constant.
     keys: HashMap<String, cranelift_module::DataId>,
+    /// The stack limit every prologue compares against (D-435).
+    stack_limit: cranelift_module::DataId,
     /// Each compiled function against the `FunctionId` it answers to.
     ///
     /// Kept by id rather than by compile order: `finish` writes them into a table the runtime
@@ -1241,6 +1266,7 @@ impl Cranelift {
             helpers.insert(*op, id);
         }
         let objects = declare_object_helpers(&mut module)?;
+        let stack_limit = declare_stack_limit(&mut module)?;
 
         Ok(Self {
             triple: triple.to_owned(),
@@ -1250,6 +1276,7 @@ impl Cranelift {
             helpers,
             objects,
             keys: HashMap::new(),
+            stack_limit,
             functions: Vec::new(),
             sources: Vec::new(),
         })
@@ -1442,6 +1469,9 @@ impl Backend for Cranelift {
                 )
             })
             .collect();
+        let stack_limit = self
+            .module
+            .declare_data_in_func(self.stack_limit, &mut context.func);
         let objects = ObjectHelpers {
             create: self
                 .module
@@ -1635,6 +1665,9 @@ impl Backend for Cranelift {
             with_has: self
                 .module
                 .declare_func_in_func(self.objects.with_has, &mut context.func),
+            stack_overflow: self
+                .module
+                .declare_func_in_func(self.objects.stack_overflow, &mut context.func),
             unary: self
                 .objects
                 .unary
@@ -1666,6 +1699,7 @@ impl Backend for Cranelift {
             helpers,
             objects,
             keys,
+            stack_limit,
             pointer,
             uniform,
             // Ahead of time a closure names its function by its own id: the table the program
@@ -1755,6 +1789,8 @@ struct Lowering<'a> {
     objects: ObjectHelpers<cranelift_codegen::ir::FuncRef>,
     /// Each property key this function names, as the address of its constant.
     keys: HashMap<String, cranelift_codegen::ir::GlobalValue>,
+    /// The address of the stack limit the prologue compares the stack pointer against (D-435).
+    stack_limit: cranelift_codegen::ir::GlobalValue,
     /// The target's pointer type, for materialising those addresses.
     pointer: cranelift_codegen::ir::Type,
     /// The signature every indirect call goes through.
@@ -1766,6 +1802,41 @@ struct Lowering<'a> {
 }
 
 impl Lowering<'_> {
+    /// The stack guard (D-435): one load, one compare and a branch to a cold block that raises the
+    /// `RangeError` and returns its exception signal, so deep recursion throws instead of running
+    /// off the end of the stack.
+    ///
+    /// The stack pointer is read once Cranelift's own prologue has set up the frame — this frame
+    /// included — and compared with the thread's limit, which the runtime places far enough above
+    /// the real end of the stack for the native code a call reaches (and the throw itself) to run.
+    /// A limit of zero, which a thread the runtime never set up has, never trips. Nothing is live
+    /// yet, so the cold call carries no stack map and the frame walk passes it like any other.
+    fn stack_guard(&mut self) {
+        let address = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.stack_limit);
+        let limit = self
+            .builder
+            .ins()
+            .load(self.pointer, MemFlagsData::trusted(), address, 0);
+        let stack = self.builder.ins().get_stack_pointer(self.pointer);
+        let exhausted = self.builder.ins().icmp(
+            cranelift_codegen::ir::condcodes::IntCC::UnsignedLessThan,
+            stack,
+            limit,
+        );
+        let overflow = self.builder.create_block();
+        let body = self.builder.create_block();
+        self.builder.ins().brif(exhausted, overflow, &[], body, &[]);
+        self.builder.set_cold_block(overflow);
+        self.builder.switch_to_block(overflow);
+        let call = self.builder.ins().call(self.objects.stack_overflow, &[]);
+        let signal = self.builder.inst_results(call)[0];
+        self.builder.ins().return_(&[signal]);
+        self.builder.switch_to_block(body);
+    }
+
     fn lower(&mut self, function: &Function) -> Result<(), CodegenError> {
         // Every IR block gets a Cranelift block up front, because a jump may target a block
         // that has not been lowered yet.
@@ -1785,6 +1856,7 @@ impl Lowering<'_> {
         self.builder
             .append_block_params_for_function_params(prologue);
         self.builder.switch_to_block(prologue);
+        self.stack_guard();
 
         // The five fixed operands arrive as block parameters; everything else is unpacked.
         let incoming: Vec<ClifValue> = self.builder.block_params(prologue).to_vec();
@@ -3171,6 +3243,8 @@ pub struct Jit {
     helpers: HashMap<BinaryOp, cranelift_module::FuncId>,
     objects: ObjectHelpers<cranelift_module::FuncId>,
     keys: HashMap<String, cranelift_module::DataId>,
+    /// The stack limit every prologue compares against (D-435).
+    stack_limit: cranelift_module::DataId,
     compiled: HashMap<String, *const u8>,
     /// How many units [`Jit::compile_unit`] has compiled, which keeps their symbols distinct: every
     /// unit has a function 0, and the module outlives all of them.
@@ -3240,6 +3314,7 @@ impl Jit {
             helpers.insert(*op, id);
         }
         let objects = declare_object_helpers(&mut module)?;
+        let stack_limit = declare_stack_limit(&mut module)?;
 
         Ok(Self {
             module,
@@ -3247,6 +3322,7 @@ impl Jit {
             helpers,
             objects,
             keys: HashMap::new(),
+            stack_limit,
             compiled: HashMap::new(),
             units: 0,
         })
@@ -3354,6 +3430,9 @@ impl Jit {
                 )
             })
             .collect();
+        let stack_limit = self
+            .module
+            .declare_data_in_func(self.stack_limit, &mut context.func);
         let objects = ObjectHelpers {
             create: self
                 .module
@@ -3547,6 +3626,9 @@ impl Jit {
             with_has: self
                 .module
                 .declare_func_in_func(self.objects.with_has, &mut context.func),
+            stack_overflow: self
+                .module
+                .declare_func_in_func(self.objects.stack_overflow, &mut context.func),
             unary: self
                 .objects
                 .unary
@@ -3578,6 +3660,7 @@ impl Jit {
             helpers,
             objects,
             keys,
+            stack_limit,
             pointer,
             uniform,
             function_base,

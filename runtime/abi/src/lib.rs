@@ -98,6 +98,7 @@ mod extensions;
 mod intl;
 mod legacy_regexp;
 mod shadow_realm;
+mod stack;
 #[cfg(feature = "temporal")]
 mod temporal;
 mod typed;
@@ -110,6 +111,7 @@ pub use extensions::{
     crisol_enable_abstract_module_source, crisol_enable_host_gc, crisol_enable_legacy_regexp,
     crisol_enable_sum_precise, crisol_enable_weak_collections,
 };
+pub use stack::{STACK_LIMIT, crisol_stack_overflow};
 use typed::*;
 
 /// Every symbol this crate provides to generated code.
@@ -1044,6 +1046,8 @@ static mut STACK_MAPS: Option<StackMaps> = None;
 /// else.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn crisol_register_stack_maps(table: *const StackMapRow, count: u64) {
+    // The program's main thread, before it runs anything: the limit its compiled code checks.
+    stack::enter_main_thread();
     let len = usize::try_from(count).unwrap_or(0);
     // A zero-row table is registered, not skipped. Returning early here would make "the
     // program never registered its table" and "the program has no safepoints" indistinguishable
@@ -8027,44 +8031,58 @@ data_view_accessor!(dv_set_biguint64, ElementKind::U64, data_view_set_bigint);
 //
 // A generator cannot be a suspended native stack — crisol is ahead-of-time, and locals are
 // registers that do not survive a return. Instead, `function*` lowers to a plain function whose
-// `this` is a *generator object*: its locals, parameters, resume-state and the caller's `this`
-// live on that object as hidden properties, so they persist across suspension, and `yield` stores
-// the value and the next state and returns a signal. The object here holds that state and drives
-// the body; the state-machine shape is the frontend's (D-246). A finite generator is drained by
-// the existing iterator protocol (`iterate_by_protocol`), so `for-of`/spread over one work without
-// any change to iteration; `next()` is what steps it lazily.
+// `this` is the generator's *frame*: its locals, parameters, suspension spills, resume state and
+// the caller's `this` are properties of that frame, so they persist across suspension, and `yield`
+// stores the value and the next state and returns a signal. The state-machine shape is the
+// frontend's (D-246). A finite generator is drained by the existing iterator protocol
+// (`iterate_by_protocol`), so `for-of`/spread over one work without any change to iteration;
+// `next()` is what steps it lazily.
+//
+// **The frame is not the generator object** (D-435). The object a program holds is an ordinary
+// object with no own properties, its prototype `g.prototype`; the frame, the body closure and the
+// driver's flags live in its *internal slots*, which no property operation reaches. The frame is
+// a plain object with no prototype that only the body (as its `this`) and this driver ever hold,
+// so script can neither see a generator's internals nor overwrite, delete or freeze them.
 
-/// The mark every generator object carries.
-const GENERATOR_BRAND: &str = "__generator";
+/// A generator object's internal slots (D-435). Slot zero holds [`Value::GENERATOR_MARKER`], which
+/// is what makes it one.
+const GEN_SLOT_FRAME: u32 = 1;
+/// The body closure the driver calls with the frame as its `this`.
+const GEN_SLOT_BODY: u32 = 2;
+/// `true` once the generator has completed (`[[GeneratorState]]` *completed*).
+const GEN_SLOT_DONE: u32 = 3;
+/// `true` while the body runs (*executing*): a `next`/`return`/`throw` from inside it is a
+/// `TypeError` rather than a re-entry.
+const GEN_SLOT_RUNNING: u32 = 4;
+/// `true` for an async generator, whose `next`/`return`/`throw` answer promises (D-267).
+const GEN_SLOT_ASYNC: u32 = 5;
+/// An async generator's pending requests (D-423): an engine array of `(kind, value, promise)`
+/// triples, `kind` 0 `next`, 1 `return`, 2 `throw` — `AsyncGeneratorRequest`s, in call order.
+const GEN_SLOT_QUEUE: u32 = 6;
+/// Set while an async generator works on a request — from its start until that request's promise
+/// settles, awaits included — so a request made meanwhile waits in [`GEN_SLOT_QUEUE`] (D-423).
+const GEN_SLOT_BUSY: u32 = 7;
+/// How many internal slots a generator object has.
+const GEN_SLOTS: usize = 8;
+
+// The frame's keys the body reads and writes by name — each must match its `GEN_*_KEY` in the
+// frontend. The body's locals (`$g_…`) and suspension spills (`$v…`) live beside them.
 const GEN_STATE: &str = "__genState";
-const GEN_DONE: &str = "__genDone";
 const GEN_SENT: &str = "__genSent";
 /// Set before a resume that is a *throw* rather than a value: a rejected `await` or
 /// `generator.throw()`. The body's resume point reads it, raises `GEN_SENT`, and clears it, so an
-/// inner `try`/`catch` catches the throw (D-293). Must match `GEN_THROW_KEY` in the frontend.
+/// inner `try`/`catch` catches the throw (D-293).
 const GEN_THROW: &str = "__genThrow";
 /// Set around the resume a generator's `return(v)` makes: the suspended `yield` becomes `return v`,
-/// so the body's `finally` blocks run (D-392). Must match `GEN_RETURNING_KEY` in the frontend.
+/// so the body's `finally` blocks run (D-392).
 const GEN_RETURNING: &str = "__genReturning";
 const GEN_YIELDED: &str = "__genYielded";
 const GEN_RETURN: &str = "__genReturn";
 const GEN_THIS: &str = "__genThis";
-const GEN_BODY: &str = "__genBody";
-/// Set while the body runs: `GeneratorValidate`'s *executing* state, in which a re-entrant
-/// `next`/`return`/`throw` is a `TypeError` (D-433).
-const GEN_EXECUTING: &str = "__genExecuting";
-/// The mark an async generator carries, so its `next`/`return`/`throw` answer promises (D-267).
-const ASYNC_GENERATOR_BRAND: &str = "__asyncGenerator";
 /// Set on each suspension: `true` when the body stopped on an `await`, `false` on a `yield`. Only
 /// the async-generator driver reads it — a plain generator's suspensions are all yields and an async
 /// function's all awaits, so each ignores it (D-267).
 const GEN_AWAITING: &str = "__genAwaiting";
-/// An async generator's pending requests (D-423): an engine array of `(kind, value, promise)`
-/// triples, `kind` 0 `next`, 1 `return`, 2 `throw` — `AsyncGeneratorRequest`s, in call order.
-const GEN_QUEUE: &str = "__genQueue";
-/// Set while an async generator works on a request — from its start until that request's promise
-/// settles, awaits included — so a request made meanwhile waits in [`GEN_QUEUE`] (D-423).
-const GEN_BUSY: &str = "__genBusy";
 
 /// What the body returns to report what it did: `1` for a return or fall-off, anything else for a
 /// `yield` (the frontend uses `0`). A thrown exception is the exception signal, handled first.
@@ -8072,9 +8090,74 @@ const GEN_SIGNAL_DONE: f64 = 1.0;
 /// The body suspended in a sync `yield*` on the inner result object itself (D-432).
 const GEN_SIGNAL_YIELD_RAW: f64 = 2.0;
 
-/// Whether `value` is a generator object.
+/// Whether `value` is a generator object (sync or async).
 fn is_generator(value: u64) -> bool {
-    own_flag(value, GENERATOR_BRAND)
+    handle_of(value).is_some_and(|handle| {
+        with_runtime(|runtime| runtime.heap.internal(handle, 0) == Some(Value::GENERATOR_MARKER))
+    })
+}
+
+/// Whether `value` is an async generator object.
+fn is_async_generator(value: u64) -> bool {
+    is_generator(value) && generator_slot(value, GEN_SLOT_ASYNC) == Value::TRUE
+}
+
+/// One of a generator object's internal slots — `undefined` for anything else.
+fn generator_slot(generator: u64, slot: u32) -> Value {
+    handle_of(generator)
+        .and_then(|handle| with_runtime(|runtime| runtime.heap.internal(handle, slot)))
+        .unwrap_or(Value::UNDEFINED)
+}
+
+/// Writes one of a generator object's internal slots.
+fn set_generator_slot(generator: u64, slot: u32, value: Value) {
+    if let Some(handle) = handle_of(generator) {
+        with_runtime(|runtime| runtime.heap.set_internal(handle, slot, value));
+    }
+}
+
+/// A generator's frame — the object its body runs on.
+fn generator_frame(generator: u64) -> u64 {
+    generator_slot(generator, GEN_SLOT_FRAME).to_bits()
+}
+
+/// Reads `key` from a generator's frame: an own data property of an object with no prototype, so
+/// a shape lookup answers it without the general property path.
+fn frame_get(generator: u64, key: &str) -> u64 {
+    let Some(frame) = handle_of(generator_frame(generator)) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    with_runtime(|runtime| {
+        let key = PropertyKey::new(key);
+        runtime
+            .heap
+            .shape_of(frame)
+            .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key))
+            .and_then(|slot| runtime.heap.get(frame, slot.index()))
+            .unwrap_or(Value::UNDEFINED)
+            .to_bits()
+    })
+}
+
+/// Writes `key` on a generator's frame. Never allocates on the collected heap (a new key only
+/// grows the frame's slots), so `value` needs no rooting here.
+fn frame_set(generator: u64, key: &str, value: u64) {
+    if let Some(frame) = handle_of(generator_frame(generator)) {
+        with_runtime(|runtime| runtime.define(frame, key, Value::from_bits(value)));
+    }
+}
+
+/// Whether the generator has been resumed past its start — `[[GeneratorState]]` is not
+/// *suspendedStart*.
+fn generator_started(generator: u64) -> bool {
+    Value::from_bits(frame_get(generator, GEN_STATE))
+        .as_number()
+        .is_some_and(|state| state != 0.0)
+}
+
+/// Whether the generator has completed.
+fn generator_done(generator: u64) -> bool {
+    generator_slot(generator, GEN_SLOT_DONE) == Value::TRUE
 }
 
 /// An iterator result `{ value, done }`.
@@ -8207,7 +8290,8 @@ pub extern "C" fn crisol_function_kind(closure: u64, kind: u64) -> u64 {
 }
 
 /// `crisol_make_generator(body, this)` — the object a `function*` returns. The outer function
-/// stores the parameters on it and returns it; the body runs only on the first `next`.
+/// stores the parameters on its frame ([`crisol_generator_frame`]) and returns it; the body runs
+/// only on the first `next`.
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_make_generator(body: u64, this_value: u64, function: u64) -> u64 {
@@ -8222,74 +8306,95 @@ pub extern "C" fn crisol_make_generator(body: u64, this_value: u64, function: u6
         handle_of(prototype)
             .filter(|_| Value::from_bits(prototype).kind() == crisol_value::Kind::Object)
     });
-    // **`body` and `this_value` are rooted before the allocation below.** They arrive in registers,
+    // **`body` and `this_value` are rooted before the allocations below.** They arrive in registers,
     // which the collector does not scan (D-208), and the caller holds the body closure only in an
-    // SSA value, which is not on the stack map either — so allocating the object first collects the
-    // closure under stress, and the generator ends up carrying a plain object it cannot call.
+    // SSA value, which is not on the stack map either — so allocating first collects the closure
+    // under stress, and the generator ends up carrying a plain object it cannot call.
     with_rooted(&[body, this_value], || {
-        let object = crisol_create_object();
-        with_rooted(&[object], || {
-            if let Some(handle) = handle_of(object) {
-                with_runtime(|runtime| {
-                    runtime.define_hidden(handle, GENERATOR_BRAND, Value::TRUE);
-                    runtime.define_hidden(handle, GEN_STATE, Value::number(0.0));
-                    runtime.define_hidden(handle, GEN_DONE, Value::FALSE);
-                    runtime.define_hidden(handle, GEN_BODY, Value::from_bits(body));
-                    runtime.define_hidden(handle, GEN_THIS, Value::from_bits(this_value));
-                    if let Some(prototype) =
-                        inherited.or_else(|| GENERATOR_PROTOTYPE.with(std::cell::Cell::get))
-                    {
-                        runtime.heap.set_prototype(handle, Some(prototype));
-                    }
-                });
-            }
-        });
-        object
+        // The frame: no prototype, so nothing it lacks is looked up anywhere else, and no
+        // attributes, so every key is a plain writable slot (D-435).
+        let frame = crisol_create_object();
+        with_rooted(&[frame], || {
+            with_runtime(|runtime| {
+                let shape = runtime.shapes.borrow().root();
+                let scope = runtime.heap.scope();
+                let generator = scope.alloc_with_internals(shape, 0, GEN_SLOTS);
+                let handle = generator.handle();
+                let heap = &runtime.heap;
+                heap.set_internal(handle, 0, Value::GENERATOR_MARKER);
+                heap.set_internal(handle, GEN_SLOT_FRAME, Value::from_bits(frame));
+                heap.set_internal(handle, GEN_SLOT_BODY, Value::from_bits(body));
+                heap.set_internal(handle, GEN_SLOT_DONE, Value::FALSE);
+                heap.set_internal(handle, GEN_SLOT_RUNNING, Value::FALSE);
+                heap.set_internal(handle, GEN_SLOT_ASYNC, Value::FALSE);
+                heap.set_internal(handle, GEN_SLOT_BUSY, Value::FALSE);
+                if let Some(prototype) =
+                    inherited.or_else(|| GENERATOR_PROTOTYPE.with(std::cell::Cell::get))
+                {
+                    heap.set_prototype(handle, Some(prototype));
+                }
+                if let Some(frame) = handle_of(frame) {
+                    heap.set_prototype(frame, None);
+                    runtime.define(frame, GEN_STATE, Value::number(0.0));
+                    runtime.define(frame, GEN_THIS, Value::from_bits(this_value));
+                }
+                generator.to_value().to_bits()
+            })
+        })
     })
 }
 
-/// `GeneratorValidate`'s check for the *executing* state: a generator reached again from inside
-/// its own body.
-fn generator_executing(generator: u64) -> bool {
-    is_truthy(Value::from_bits(property_of(generator, GEN_EXECUTING)))
+/// `crisol_generator_frame(generator)` — the frame of a generator `crisol_make_generator` just made,
+/// which its outer function stores the parameters on (D-435). Engine-internal: the program never
+/// holds a generator's frame.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_generator_frame(generator: u64) -> u64 {
+    generator_frame(generator)
 }
 
 /// Marks a generator finished, so every later `next` answers `{ value: undefined, done: true }`.
 fn set_generator_done(generator: u64) {
-    if let Some(handle) = handle_of(generator) {
-        with_runtime(|runtime| runtime.define_hidden(handle, GEN_DONE, Value::TRUE));
-    }
+    set_generator_slot(generator, GEN_SLOT_DONE, Value::TRUE);
 }
 
 /// Runs the body once from its stored resume state and turns the signal into an iterator result.
 fn generator_resume(generator: u64) -> u64 {
-    let body = property_of(generator, GEN_BODY);
-    // The body is called with the generator object as its `this` — that is how it reaches its own
-    // locals and resume state.
-    let handle = handle_of(generator);
-    let executing = |flag: bool| {
-        if let Some(handle) = handle {
-            with_runtime(|runtime| runtime.define_hidden(handle, GEN_EXECUTING, boolean(flag)));
-        }
-    };
-    executing(true);
-    let signal = with_rooted(&[generator, body], || call_value(body, generator, &[]));
-    executing(false);
+    let body = generator_slot(generator, GEN_SLOT_BODY).to_bits();
+    let frame = generator_frame(generator);
+    // The body is called with the frame as its `this` — that is how it reaches its own locals and
+    // resume state. It is *executing* until it returns, so a `next` from inside it throws.
+    set_generator_slot(generator, GEN_SLOT_RUNNING, Value::TRUE);
+    let signal = with_rooted(&[generator, frame, body], || call_value(body, frame, &[]));
+    set_generator_slot(generator, GEN_SLOT_RUNNING, Value::FALSE);
     if Value::from_bits(signal).is_exception() {
         set_generator_done(generator);
         return signal;
     }
     if Value::from_bits(signal).as_number() == Some(GEN_SIGNAL_DONE) {
         set_generator_done(generator);
-        let returned = property_of(generator, GEN_RETURN);
+        let returned = frame_get(generator, GEN_RETURN);
         return iterator_result(returned, true);
     }
-    let yielded = property_of(generator, GEN_YIELDED);
+    let yielded = frame_get(generator, GEN_YIELDED);
     // A sync `yield*` passes the inner iterator's result object through as it is (D-432).
     if Value::from_bits(signal).as_number() == Some(GEN_SIGNAL_YIELD_RAW) {
         return yielded;
     }
     iterator_result(yielded, false)
+}
+
+/// `GeneratorValidate`: `this` must be a generator that is not running. `Err` carries the
+/// exception signal of the `TypeError` otherwise.
+fn generator_validate(this_value: u64) -> Result<(), u64> {
+    // An async generator has no `[[GeneratorState]]`: the sync methods refuse it.
+    if !is_generator(this_value) || generator_slot(this_value, GEN_SLOT_ASYNC) == Value::TRUE {
+        return Err(raise("this is not a generator", "TypeError"));
+    }
+    if generator_slot(this_value, GEN_SLOT_RUNNING) == Value::TRUE {
+        return Err(raise("the generator is already running", "TypeError"));
+    }
+    Ok(())
 }
 
 /// `%GeneratorPrototype%.next(value)`.
@@ -8300,22 +8405,15 @@ extern "C" fn generator_next(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !is_generator(this_value) {
-        return raise("this is not a generator", "TypeError");
+    if let Err(signal) = generator_validate(this_value) {
+        return signal;
     }
-    if generator_executing(this_value) {
-        return raise("the generator is already running", "TypeError");
-    }
-    if is_truthy(Value::from_bits(property_of(this_value, GEN_DONE))) {
+    if generator_done(this_value) {
         return iterator_result(Value::UNDEFINED.to_bits(), true);
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let sent = unsafe { argument(argc, argv, 0) };
-    if let Some(handle) = handle_of(this_value) {
-        with_rooted(&[this_value, sent], || {
-            with_runtime(|runtime| runtime.define_hidden(handle, GEN_SENT, Value::from_bits(sent)));
-        });
-    }
+    frame_set(this_value, GEN_SENT, sent);
     generator_resume(this_value)
 }
 
@@ -8330,41 +8428,28 @@ extern "C" fn generator_return(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !is_generator(this_value) {
-        return raise("this is not a generator", "TypeError");
-    }
-    if generator_executing(this_value) {
-        return raise("the generator is already running", "TypeError");
+    if let Err(signal) = generator_validate(this_value) {
+        return signal;
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    let done = is_truthy(Value::from_bits(property_of(this_value, GEN_DONE)));
-    let started = Value::from_bits(property_of(this_value, GEN_STATE))
-        .as_number()
-        .is_some_and(|state| state != 0.0);
-    if done || !started {
+    if generator_done(this_value) || !generator_started(this_value) {
         set_generator_done(this_value);
         return iterator_result(value, true);
     }
     with_rooted(&[this_value, value], || {
         set_generator_returning(this_value, value, true);
         let result = generator_resume(this_value);
-        with_rooted(&[result], || {
-            set_generator_returning(this_value, Value::UNDEFINED.to_bits(), false)
-        });
+        set_generator_returning(this_value, Value::UNDEFINED.to_bits(), false);
         result
     })
 }
 
 /// Flags (or unflags) the next resume of `generator` as a `return`, handing it `value`.
 fn set_generator_returning(generator: u64, value: u64, returning: bool) {
-    if let Some(handle) = handle_of(generator) {
-        with_runtime(|runtime| {
-            runtime.define_hidden(handle, GEN_RETURNING, boolean(returning));
-            if returning {
-                runtime.define_hidden(handle, GEN_SENT, Value::from_bits(value));
-            }
-        });
+    frame_set(generator, GEN_RETURNING, boolean(returning).to_bits());
+    if returning {
+        frame_set(generator, GEN_SENT, value);
     }
 }
 
@@ -8381,33 +8466,20 @@ extern "C" fn generator_throw(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !is_generator(this_value) {
-        return raise("this is not a generator", "TypeError");
-    }
-    if generator_executing(this_value) {
-        return raise("the generator is already running", "TypeError");
+    if let Err(signal) = generator_validate(this_value) {
+        return signal;
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    let done = is_truthy(Value::from_bits(property_of(this_value, GEN_DONE)));
-    let started = Value::from_bits(property_of(this_value, GEN_STATE))
-        .as_number()
-        .is_some_and(|state| state != 0.0);
-    if done || !started {
+    if generator_done(this_value) || !generator_started(this_value) {
         set_generator_done(this_value);
         return crisol_throw(value);
     }
     // Suspended at a `yield`: flag the resume as a throw and hand it the value, then step the body. Its
     // resume point raises the value where its own handlers can catch it; `generator_resume` turns an
     // uncaught throw into a finished generator and the exception signal.
-    if let Some(handle) = handle_of(this_value) {
-        with_rooted(&[this_value, value], || {
-            with_runtime(|runtime| {
-                runtime.define_hidden(handle, GEN_THROW, boolean(true));
-                runtime.define_hidden(handle, GEN_SENT, Value::from_bits(value));
-            });
-        });
-    }
+    frame_set(this_value, GEN_THROW, Value::TRUE.to_bits());
+    frame_set(this_value, GEN_SENT, value);
     generator_resume(this_value)
 }
 
@@ -8452,11 +8524,7 @@ pub extern "C" fn crisol_async_start(generator: u64) -> u64 {
 /// return or an uncaught throw) or chains the next `await`.
 fn async_drive(generator: u64, promise: u64, sent: u64) {
     // Hand the settled value to the body as the result of the `await` that suspended it.
-    if let Some(handle) = handle_of(generator) {
-        with_rooted(&[generator, sent], || {
-            with_runtime(|runtime| runtime.define_hidden(handle, GEN_SENT, Value::from_bits(sent)));
-        });
-    }
+    frame_set(generator, GEN_SENT, sent);
     let result = with_rooted(&[generator, promise], || generator_resume(generator));
     // The body threw and nothing in it caught it — reject with the thrown value.
     if Value::from_bits(result).is_exception() {
@@ -8562,11 +8630,7 @@ extern "C" fn async_resume_call(
             // the sent value and steps the body; its resume point raises it. If the body catches it,
             // driving continues to the next await or the return; if nothing catches it the body
             // finishes with an exception and `async_drive` rejects the result promise with it.
-            if let Some(handle) = handle_of(generator) {
-                with_rooted(&[generator], || {
-                    with_runtime(|runtime| runtime.define_hidden(handle, GEN_THROW, boolean(true)));
-                });
-            }
+            frame_set(generator, GEN_THROW, Value::TRUE.to_bits());
         }
         async_drive(generator, promise, settled);
     });
@@ -8585,14 +8649,16 @@ extern "C" fn async_resume_call(
 
 /// `crisol_async_generator(generator)` — turns the generator a `function*` outer stub made into an
 /// async one: its brand and async prototype, so its methods answer promises. It keeps the generator
-/// machinery (`GENERATOR_BRAND`, `GEN_BODY`, …) the driver resumes.
+/// machinery (the frame and body in its internal slots) the driver resumes.
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_async_generator(generator: u64) -> u64 {
     if let Some(handle) = handle_of(generator) {
         with_rooted(&[generator], || {
             with_runtime(|runtime| {
-                runtime.define_hidden(handle, ASYNC_GENERATOR_BRAND, Value::TRUE);
+                runtime
+                    .heap
+                    .set_internal(handle, GEN_SLOT_ASYNC, Value::TRUE);
                 // Only the default is replaced: an async generator function's own `prototype`, which
                 // `crisol_make_generator` already linked, inherits `%AsyncGeneratorPrototype%` (D-401).
                 let default = GENERATOR_PROTOTYPE.with(std::cell::Cell::get);
@@ -8615,7 +8681,7 @@ extern "C" fn async_gen_next(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, ASYNC_GENERATOR_BRAND) {
+    if !is_async_generator(this_value) {
         return rejected_promise("this is not an async generator", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -8632,7 +8698,7 @@ extern "C" fn async_gen_return(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, ASYNC_GENERATOR_BRAND) {
+    if !is_async_generator(this_value) {
         return rejected_promise("this is not an async generator", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -8649,7 +8715,7 @@ extern "C" fn async_gen_throw(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if !own_flag(this_value, ASYNC_GENERATOR_BRAND) {
+    if !is_async_generator(this_value) {
         return rejected_promise("this is not an async generator", "TypeError");
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
@@ -8664,16 +8730,10 @@ fn async_gen_enqueue(generator: u64, kind: f64, value: u64) -> u64 {
     with_rooted(&[generator, value], || {
         let promise = new_promise_object();
         with_rooted(&[promise], || {
-            let mut queue = property_of(generator, GEN_QUEUE);
+            let mut queue = generator_slot(generator, GEN_SLOT_QUEUE).to_bits();
             if handle_of(queue).is_none() {
                 queue = with_new_array(0, |array| array.to_value().to_bits());
-                with_rooted(&[queue], || {
-                    if let Some(handle) = handle_of(generator) {
-                        with_runtime(|runtime| {
-                            runtime.define_hidden(handle, GEN_QUEUE, Value::from_bits(queue));
-                        });
-                    }
-                });
+                set_generator_slot(generator, GEN_SLOT_QUEUE, Value::from_bits(queue));
             }
             if let Some(queue) = handle_of(queue) {
                 with_runtime(|runtime| {
@@ -8700,10 +8760,10 @@ fn async_gen_enqueue(generator: u64, kind: f64, value: u64) -> u64 {
 fn async_gen_resume_next(generator: u64) {
     with_rooted(&[generator], || {
         loop {
-            if is_truthy(Value::from_bits(property_of(generator, GEN_BUSY))) {
+            if generator_slot(generator, GEN_SLOT_BUSY) == Value::TRUE {
                 return;
             }
-            let Some(queue) = handle_of(property_of(generator, GEN_QUEUE)) else {
+            let Some(queue) = handle_of(generator_slot(generator, GEN_SLOT_QUEUE).to_bits()) else {
                 return;
             };
             let request = with_runtime(|runtime| {
@@ -8736,9 +8796,7 @@ fn async_gen_resume_next(generator: u64) {
 }
 
 fn set_async_gen_busy(generator: u64, busy: bool) {
-    if let Some(handle) = handle_of(generator) {
-        with_runtime(|runtime| runtime.define_hidden(handle, GEN_BUSY, boolean(busy)));
-    }
+    set_generator_slot(generator, GEN_SLOT_BUSY, boolean(busy));
 }
 
 /// Settles a request's promise — `{ value, done }` or a rejection — and frees the generator for the
@@ -8759,10 +8817,8 @@ fn async_gen_settle(generator: u64, promise: u64, value: u64, rejects: bool) {
 /// body returns the fulfilment, or the rejection — or `PromiseResolve`'s own throw — is raised at
 /// the `yield`, where the body's `catch` sees it.
 fn async_gen_start_return(generator: u64, promise: u64, value: u64) {
-    let done = is_truthy(Value::from_bits(property_of(generator, GEN_DONE)));
-    let started = Value::from_bits(property_of(generator, GEN_STATE))
-        .as_number()
-        .is_some_and(|state| state != 0.0);
+    let done = generator_done(generator);
+    let started = generator_started(generator);
     if started && !done {
         with_rooted(&[generator, promise, value], || match promise_resolve_with(
             promise_intrinsic(),
@@ -8784,11 +8840,7 @@ fn async_gen_start_return(generator: u64, promise: u64, value: u64) {
             Err(_) => {
                 let reason = crisol_pending_exception();
                 with_rooted(&[reason], || {
-                    if let Some(handle) = handle_of(generator) {
-                        with_runtime(|runtime| {
-                            runtime.define_hidden(handle, GEN_THROW, boolean(true));
-                        });
-                    }
+                    frame_set(generator, GEN_THROW, Value::TRUE.to_bits());
                     async_gen_drive(generator, promise, reason);
                 });
             }
@@ -8836,14 +8888,10 @@ fn mark_resume(function: u64, flag: &str) {
 /// `catch` — or a `yield*` forwarding it to its inner iterator — runs, as the sync `throw` does
 /// (D-423); one not started, or finished, finishes and rejects.
 fn async_gen_start_throw(generator: u64, promise: u64, value: u64) {
-    let done = is_truthy(Value::from_bits(property_of(generator, GEN_DONE)));
-    let started = Value::from_bits(property_of(generator, GEN_STATE))
-        .as_number()
-        .is_some_and(|state| state != 0.0);
+    let done = generator_done(generator);
+    let started = generator_started(generator);
     if started && !done {
-        if let Some(handle) = handle_of(generator) {
-            with_runtime(|runtime| runtime.define_hidden(handle, GEN_THROW, boolean(true)));
-        }
+        frame_set(generator, GEN_THROW, Value::TRUE.to_bits());
         async_gen_drive(generator, promise, value);
         return;
     }
@@ -8855,7 +8903,7 @@ fn async_gen_start_throw(generator: u64, promise: u64, value: u64) {
 /// `{ value, done: true }` on return (or rejects it on an uncaught throw), with `{ value, done:
 /// false }` on a yield, and chains `.then` to resume on an await (D-267).
 fn async_gen_drive(generator: u64, promise: u64, sent: u64) {
-    if is_truthy(Value::from_bits(property_of(generator, GEN_DONE))) {
+    if generator_done(generator) {
         let result = with_rooted(&[generator, promise], || {
             iterator_result(Value::UNDEFINED.to_bits(), true)
         });
@@ -8864,11 +8912,7 @@ fn async_gen_drive(generator: u64, promise: u64, sent: u64) {
         });
         return;
     }
-    if let Some(handle) = handle_of(generator) {
-        with_rooted(&[generator, sent], || {
-            with_runtime(|runtime| runtime.define_hidden(handle, GEN_SENT, Value::from_bits(sent)));
-        });
-    }
+    frame_set(generator, GEN_SENT, sent);
     let stepped = with_rooted(&[generator, promise], || generator_resume(generator));
     if Value::from_bits(stepped).is_exception() {
         let reason = crisol_pending_exception();
@@ -8886,7 +8930,7 @@ fn async_gen_drive(generator: u64, promise: u64, sent: u64) {
         });
         return;
     }
-    if !is_truthy(Value::from_bits(property_of(generator, GEN_AWAITING))) {
+    if !is_truthy(Value::from_bits(frame_get(generator, GEN_AWAITING))) {
         // A yield surfaces to the consumer: resolve with `{ value, done: false }`.
         let result = with_rooted(&[generator, promise, value], || {
             iterator_result(value, false)
@@ -8978,8 +9022,8 @@ extern "C" fn async_gen_resume_call(
             async_gen_drive(generator, promise, settled);
             set_generator_returning(generator, Value::UNDEFINED.to_bits(), false);
         } else {
-            if rejects && let Some(handle) = handle_of(generator) {
-                with_runtime(|runtime| runtime.define_hidden(handle, GEN_THROW, boolean(true)));
+            if rejects {
+                frame_set(generator, GEN_THROW, Value::TRUE.to_bits());
             }
             async_gen_drive(generator, promise, settled);
         }
@@ -22426,7 +22470,6 @@ const INTERNAL_PROPERTIES: &[&str] = &[
     legacy_regexp::REGEXP_REALM,
     legacy_regexp::REGEXP_CONSTRUCTOR,
     shadow_realm::WRAPPED_TARGET,
-    GEN_EXECUTING,
     BOUND_TARGET,
     BOUND_THIS,
     BOUND_ARGS,
@@ -24410,6 +24453,12 @@ unsafe fn argument(argc: u64, argv: *const u64, index: usize) -> u64 {
 /// compiled call site uses, so a native calling `f` and compiled code calling `f` go to the
 /// same place by construction.
 fn call_value(callee: u64, this_value: u64, args: &[u64]) -> u64 {
+    // Every call the runtime makes on the program's behalf — a callback, a getter, a trap, a
+    // bound function's target, a generator's body — so a native recursion through calls is bounded
+    // as compiled recursion is (D-435).
+    if stack::exhausted() {
+        return stack::overflow();
+    }
     let code = crisol_closure_code(callee);
     if code.is_null() {
         return Value::UNDEFINED.to_bits();
@@ -27366,7 +27415,12 @@ impl Runtime {
 }
 
 thread_local! {
-    static RUNTIME: Runtime = Runtime::new();
+    // A thread's stack limit is set as its runtime is made: every thread that runs JavaScript
+    // makes one first (D-435).
+    static RUNTIME: Runtime = {
+        stack::enter_thread();
+        Runtime::new()
+    };
 }
 
 /// Runs `f` against this thread's runtime.
@@ -32104,6 +32158,10 @@ fn ordinary_has_instance(constructor: u64, object: u64) -> u64 {
         return Value::FALSE.to_bits();
     }
     if is_bound_function(constructor) {
+        // A chain of bound functions is as long as the program made it (D-435).
+        if stack::exhausted() {
+            return stack::overflow();
+        }
         let target = property_of(constructor, BOUND_TARGET);
         return with_rooted(&[target], || crisol_instanceof(object, target));
     }
@@ -33958,6 +34016,11 @@ impl crisol_builtins::Target for HeapTarget {
 /// wrote `{ get: 5 }` named something the proxy can never call, which is a `TypeError`, not another
 /// spelling of absent), or a `[[Get]]` on the handler that itself threw (a handler that is a proxy).
 fn proxy_trap(handler: u64, trap: crisol_builtins::Trap) -> Result<Option<u64>, u64> {
+    // Every proxy operation asks here first, and one without a trap forwards to its target — which
+    // may be another proxy, as deep as the program nested them (D-435).
+    if stack::exhausted() {
+        return Err(stack::overflow());
+    }
     let method = property_of(handler, trap.name());
     let value = Value::from_bits(method);
     if value.is_exception() {
@@ -40412,6 +40475,9 @@ extern "C" fn json_parse(
 /// recursively). A revoked proxy throws, as the specification's `IsArray` does.
 fn is_array_checked(value: u64) -> Result<bool, u64> {
     if let Some((target, handler)) = proxy_parts(value) {
+        if stack::exhausted() {
+            return Err(stack::overflow());
+        }
         if proxy_of(target, handler).is_revoked() {
             return Err(raise(
                 &crisol_builtins::ProxyError::Revoked.to_string(),
@@ -40483,6 +40549,10 @@ impl JsonSerializer {
 
     /// `SerializeJSONProperty(state, key, holder)` — `None` is `undefined` (nothing to write).
     fn property(&mut self, holder: u64, key: &str) -> Result<Option<String>, u64> {
+        // One level per nesting of the value, which the program decides (D-435).
+        if stack::exhausted() {
+            return Err(stack::overflow());
+        }
         let key_value = with_rooted(&self.live(&[holder]), || name_value(key));
         let live = self.live(&[holder, key_value]);
         let mut value = with_rooted(&live, || crisol_computed_load(holder, key_value));

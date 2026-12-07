@@ -331,6 +331,10 @@ pub enum UnaryOp {
     /// Turns a freshly-made generator into an async generator (D-267): sets its brand and async
     /// prototype, then returns it. Internal, like [`UnaryOp::AsyncStart`].
     AsyncGenerator,
+    /// The frame of a freshly-made generator (D-435): the engine-owned object its body runs on,
+    /// where a generator function's outer stub stores the parameters. Never reaches the program.
+    /// A slot read; never fails.
+    GeneratorFrame,
     /// `ToObject` — the object a `with` statement binds (D-405): an object unchanged, a primitive
     /// wrapped, `null`/`undefined` a `TypeError` (the exception signal). Internal, like
     /// [`UnaryOp::AsyncStart`].
@@ -411,6 +415,7 @@ impl UnaryOp {
             Self::IsException => "is-exception",
             Self::AsyncStart => "async-start",
             Self::AsyncGenerator => "async-generator",
+            Self::GeneratorFrame => "generator-frame",
             Self::ToObject => "to-object",
             Self::ThrowConstAssign => "throw-const-assign",
             Self::ThrowUninitialized => "throw-uninitialized",

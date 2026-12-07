@@ -38,6 +38,16 @@ fn helpers() -> Vec<(&'static str, *const u8)> {
             "crisol_unsigned_shift_right",
             crisol_abi::crisol_unsigned_shift_right as *const u8,
         ),
+        // Every prologue's stack guard (D-435). Zero on a thread the runtime never set up, so it
+        // never trips here.
+        (
+            "crisol_stack_limit",
+            std::ptr::from_ref(&crisol_abi::STACK_LIMIT).cast::<u8>(),
+        ),
+        (
+            "crisol_stack_overflow",
+            crisol_abi::crisol_stack_overflow as *const u8,
+        ),
     ]
 }
 

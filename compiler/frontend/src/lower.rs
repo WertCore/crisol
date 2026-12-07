@@ -1136,14 +1136,14 @@ enum Immutable {
 }
 
 /// What a generator body accumulates as it lowers: one resume point per `yield`, and which slots
-/// are the body's own locals (kept on the generator object so they survive a suspension).
+/// are the body's own locals (kept on the generator's frame so they survive a suspension).
 struct GenState {
     /// The next resume-state number to hand out; `0` is the body's start.
     next_state: u32,
     /// `(state, block)` for each `yield`'s resume point, for the entry dispatch.
     resumes: Vec<(u32, BlockId)>,
     /// Slots that are the body's own locals or parameters, with the hidden key they live under on
-    /// the generator object. A `Variable` would be lost on suspension; a property on the object is
+    /// the generator's frame. A `Variable` would be lost on suspension; a property on the object is
     /// not — which is what lets a loop counter survive a `yield`. Captures are **not** in here:
     /// they are re-loaded from the closure at every resume, so they persist on their own.
     locals: HashMap<u32, String>,
@@ -1445,7 +1445,8 @@ const MODULE_REGISTRY: &str = " registry";
 /// and a measurement before inventing machinery to make it faster.
 const CELL_KEY: &str = "value";
 
-/// The hidden keys the generator lowering and the runtime's `crisol_make_generator` share: the
+/// The keys the generator lowering and the runtime's driver share on a generator's *frame* — the
+/// engine-owned object the body runs on as its `this`, which the program never holds (D-435): the
 /// resume state, the value passed to `next`, the value `yield` produced, and the return value.
 const GEN_STATE_KEY: &str = "__genState";
 const GEN_SENT_KEY: &str = "__genSent";
@@ -1458,7 +1459,7 @@ const GEN_THROW_KEY: &str = "__genThrow";
 const GEN_RETURNING_KEY: &str = "__genReturning";
 const GEN_YIELDED_KEY: &str = "__genYielded";
 const GEN_RETURN_KEY: &str = "__genReturn";
-/// The caller's `this`, kept on the generator object because the body's own `this` is the object.
+/// The caller's `this`, kept on the frame because the body's own `this` is the frame.
 const GEN_THIS_KEY: &str = "__genThis";
 /// Set on each suspension of an async generator: `true` for an `await`, `false` for a `yield`, so the
 /// async-generator driver can tell them apart (D-267).
@@ -3286,7 +3287,7 @@ impl Lowering {
 
     /// Every identifier a binding pattern introduces, left to right. A generator's outer stub and
     /// its body both walk the parameters this way, so they agree on which names to stash on and
-    /// read back from the generator object (D-259).
+    /// read back from the generator's frame (D-259).
     fn collect_binding_names(
         &self,
         pattern: &oxc_ast::ast::BindingPattern<'_>,
@@ -4107,7 +4108,7 @@ impl Lowering {
         }
         // `self.write`/`self.read` throughout, not raw slot access: the iterator and the awaited
         // result have to survive the `await` in the loop header, so inside the generator they live on
-        // the generator object. With raw slots the iterator was lost at the first `await` and the loop
+        // the generator's frame. With raw slots the iterator was lost at the first `await` and the loop
         // ran zero turns (D-292).
         let iterable = self.loop_head_subject(&statement.left, &statement.right);
         let iterable_slot = self.temporary();
@@ -4372,7 +4373,7 @@ impl Lowering {
         body_statement: &Statement<'_>,
     ) {
         // `self.write`/`self.read`, not a raw `Op::Store`/`Op::Load`: inside a generator the loop's
-        // list and position then live on the generator object and survive a suspension in the body,
+        // list and position then live on the generator's frame and survive a suspension in the body,
         // so `for (x of xs) { await … }` keeps its place and keeps iterating rather than losing the
         // list at the first `await` and stopping after one turn (D-292). Outside a generator both
         // lower to exactly the raw slot access they replace.
@@ -4918,7 +4919,7 @@ impl Lowering {
         });
 
         // The disposal is told the exception in flight, or the hole marker. Two calls rather than
-        // one through a slot: a slot of a suspended body lives on its generator object, where the
+        // one through a slot: a slot of a suspended body lives on its generator's frame, where the
         // hole marker would not survive.
         self.switch_to(finally_entry);
         let thrown = self.new_block();
@@ -5359,7 +5360,7 @@ impl Lowering {
     ) {
         let slot = self.temporary();
         // `write`/`read`, not a bare slot: a case test may suspend (`case (yield):`), and in a
-        // generator the discriminant must outlive that on the generator object.
+        // generator the discriminant must outlive that on the generator's frame.
         self.write(slot, discriminant);
 
         // The cases share one block scope, so their declarations are hoisted before any test runs.
@@ -5693,7 +5694,7 @@ impl Lowering {
                 },
             );
         }
-        // A generator local is a property of the generator object (`this`), read fresh each time so
+        // A generator local is a property of the generator's frame (`this`), read fresh each time so
         // a value stored before a suspension is seen after it.
         if let Some(key) = self.gen_local_key(slot) {
             let this_slot = self.this_slot();
@@ -5705,7 +5706,7 @@ impl Lowering {
                     key: PropertyKey::new(&key),
                 },
             );
-            // A *shared* generator local keeps its cell on the generator object — so the reference
+            // A *shared* generator local keeps its cell on the generator's frame — so the reference
             // survives a suspension and a nested closure can capture it — and is read through the
             // cell. A plain one keeps its value there directly (D-291).
             if self.scope().cells.contains(&slot) {
@@ -5732,7 +5733,7 @@ impl Lowering {
         held
     }
 
-    /// Writes a variable, through its cell when it has one, or onto the generator object when it is
+    /// Writes a variable, through its cell when it has one, or onto the generator's frame when it is
     /// a generator local.
     fn write(&mut self, slot: u32, value: ValueId) {
         if let Some((arguments, index)) = self.mapped_parameter(slot) {
@@ -5747,7 +5748,7 @@ impl Lowering {
         if let Some(key) = self.gen_local_key(slot) {
             let this_slot = self.this_slot();
             let this = self.emit(Type::Unknown, Op::Load { slot: this_slot });
-            // A shared generator local stores through the cell kept on the generator object, so the
+            // A shared generator local stores through the cell kept on the generator's frame, so the
             // write is seen by every closure holding that cell; a plain one stores its value there
             // directly (D-291).
             if self.scope().cells.contains(&slot) {
@@ -5796,13 +5797,13 @@ impl Lowering {
         Some((mapped.arguments, u32::try_from(index).ok()?))
     }
 
-    /// The hidden key a slot's value lives under on the generator object, or `None` when the slot is
+    /// The hidden key a slot's value lives under on the generator's frame, or `None` when the slot is
     /// not a generator local (an ordinary function, `this`, or a capture).
     fn gen_local_key(&self, slot: u32) -> Option<String> {
         self.scope().generator.as_ref()?.locals.get(&slot).cloned()
     }
 
-    /// The slot holding the current function's `this` — the generator object, in a generator body.
+    /// The slot holding the current function's `this` — the generator's frame, in a generator body.
     fn this_slot(&self) -> u32 {
         self.functions[self.scope().function]
             .this_slot
@@ -5832,7 +5833,7 @@ impl Lowering {
     fn make_cell(&mut self, slot: u32) {
         let shape = crisol_value::Shapes::new().root();
         let cell = self.emit(Type::Object(None), Op::CreateObject { shape });
-        // A generator local lives on the generator object, not the raw slot — a cell kept in the slot
+        // A generator local lives on the generator's frame, not the raw slot — a cell kept in the slot
         // would be lost at the first suspension. Put it where the local lives so it survives and a
         // captured write through it stays visible (D-291). `gen_local_key` is set here already: the
         // slot was `declare`d (which marks it) before this runs.
@@ -6379,7 +6380,7 @@ impl Lowering {
         let slot = self.declare(name);
         if captured {
             // A capture is not a generator local: it re-loads from the closure at every resume, so
-            // it must not be redirected onto the generator object (where nothing stores it).
+            // it must not be redirected onto the generator's frame (where nothing stores it).
             if let Some(generator) = self.scope_mut().generator.as_mut() {
                 generator.locals.remove(&slot);
             }
@@ -6756,7 +6757,7 @@ impl Lowering {
                 let slot = scope.next_slot;
                 scope.next_slot += 1;
                 scope.slots.insert(name.clone(), slot);
-                // A generator local lives on the generator object under a key; the shadowing slot
+                // A generator local lives on the generator's frame under a key; the shadowing slot
                 // needs a key of its own or the two bindings would share the property.
                 if let Some(generator) = scope.generator.as_mut() {
                     generator.locals.insert(slot, format!("$g_{name}#{slot}"));
@@ -7089,7 +7090,7 @@ impl Lowering {
         let slot = scope.next_slot;
         scope.next_slot += 1;
         scope.slots.insert(name.to_owned(), slot);
-        // In a generator body a newly declared local lives on the generator object, so it survives
+        // In a generator body a newly declared local lives on the generator's frame, so it survives
         // a suspension. `this` is the object itself and is never redirected; captures are removed
         // from this set again in `slot`, since they re-load from the closure on their own.
         if name != "this"
@@ -8065,13 +8066,13 @@ impl Lowering {
                 // surrounding scope already holds — a fresh one, always (D-273).
                 self.class(class, &name, None, true)
             }
-            // In a generator body the `this` slot is the generator object, and in a derived
+            // In a generator body the `this` slot is the generator's frame, and in a derived
             // constructor `this` is unbound until `super()` (D-430) — `this_value` knows both.
             Expression::ThisExpression(_) => self.this_value(),
             // A `yield` (or `await`) anywhere in an expression: whatever the surrounding expression
             // computed before it and still needs after is an SSA value the resume no longer
             // dominates, and `suspend::spill_across_suspensions` parks exactly those on the
-            // generator object once the body is lowered (D-432).
+            // generator frame once the body is lowered (D-432).
             Expression::YieldExpression(_) | Expression::AwaitExpression(_)
                 if self.scope().generator.is_some()
                     && (matches!(expression, Expression::YieldExpression(_))
@@ -9499,7 +9500,7 @@ impl Lowering {
         self.function_kinds.insert(lowered.0.0, kind);
         self.non_constructors.insert(lowered.0.0);
         self.stamp_source(lowered.0, source);
-        // The outer stub binds the caller's `this`; the body's `this` is the generator object.
+        // The outer stub binds the caller's `this`; the body's `this` is the generator's frame.
         if binds_this && !strict {
             self.functions[lowered.0.0 as usize].sloppy_this = true;
         }
@@ -9575,13 +9576,13 @@ impl Lowering {
                             oxc_ast::ast::BindingPattern::BindingIdentifier(_)
                         )
                 });
-            // Unmapped either way: the parameters live on the generator object, so a mapped
+            // Unmapped either way: the parameters live on the generator's frame, so a mapped
             // object's aliasing could not be kept; a sloppy simple list keeps a callable `callee`.
             self.functions[index].strict_arguments = self.strict || !simple;
         }
         // The outer stub binds its parameters exactly as an ordinary function does — defaults
         // applied, patterns destructured, the rest gathered — into its own locals, then copies each
-        // resulting binding onto the generator object for the body to read (D-259).
+        // resulting binding onto the generator's frame for the body to read (D-259).
         let mut parameter_slots = Vec::with_capacity(params.items.len());
         let mut parameter_names = Vec::new();
         // An async function's parameters are evaluated as part of its body: a default or a pattern
@@ -9656,11 +9657,23 @@ impl Lowering {
                 this_value,
             },
         );
+        // The parameters go on the generator's frame, the engine-owned object the body runs on —
+        // never on the generator object the program holds (D-435).
+        let frame = (!parameter_names.is_empty()).then(|| {
+            self.emit(
+                Type::Object(None),
+                Op::Unary {
+                    op: UnaryOp::GeneratorFrame,
+                    operand: generator,
+                },
+            )
+        });
         for name in &parameter_names {
+            let Some(frame) = frame else { break };
             let slot = self.slot(name);
             let value = self.read(slot);
             self.emit_effect(Op::PropertyStore {
-                object: generator,
+                object: frame,
                 key: PropertyKey::new(&format!("$g_{name}")),
                 value,
                 strict: false,
@@ -9736,7 +9749,7 @@ impl Lowering {
         )
     }
 
-    /// The state-machine body of a generator. Its `this` is the generator object; `yield` stores
+    /// The state-machine body of a generator. Its `this` is the generator's frame (D-435); `yield` stores
     /// the value and the next state on it and returns a signal; the entry dispatches on the stored
     /// state to the block after the `yield` that suspended.
     #[expect(clippy::too_many_arguments, reason = "mirrors lower_generator")]
@@ -9771,7 +9784,7 @@ impl Lowering {
                     // before its declaration is `undefined`, a nested `function` is visible above its
                     // own line, and — the reason this was missing mattered — a *shared* local is given
                     // its cell now, on the start path so it is made once. `make_cell` stores that cell
-                    // on the generator object, so it survives a suspension and a closure can capture
+                    // on the generator's frame, so it survives a suspension and a closure can capture
                     // it; without the hoist a captured `var` read `undefined`. Runs in the start block,
                     // not the entry dispatch, so a resume skips it.
                     lowering.hoist(&body.statements);
@@ -9838,13 +9851,13 @@ impl Lowering {
             predeclared: std::collections::HashSet::new(),
             returns_this: false,
         });
-        // The body's `this` is the generator object — how it reaches its resume state and its
-        // locals.
+        // The body's `this` is the generator's frame — how it reaches its resume state and its
+        // locals. The runtime keeps the frame in the generator object's internal slots (D-435).
         let this_slot = self.declare("this");
         self.functions[index].this_slot = Some(this_slot);
         self.generator_bodies.push((index, this_slot));
         // Declare every name the parameters introduce as a generator local (`declare` marks them,
-        // so reads redirect to the generator object). The outer stub stores each incoming value
+        // so reads redirect to the generator's frame). The outer stub stores each incoming value
         // under the matching key, so the body sees them and they survive suspension. Destructuring
         // and rest parameters contribute every name they bind, not just a single identifier
         // (D-259).
@@ -10038,7 +10051,7 @@ impl Lowering {
             },
         );
         // A resume may be a *throw* rather than a value — a rejected `await` or `generator.throw()`
-        // sets the flag on the generator object (D-293). Read and clear it; when it was set, raise the
+        // sets the flag on the generator's frame (D-293). Read and clear it; when it was set, raise the
         // sent value *here*, at the suspension point, so the body's own `try`/`catch` catches it (and
         // when nothing does, route it out as the body's result exactly as `propagate` would). A normal
         // resume falls through to `cont` and returns the sent value, as before.
@@ -10895,7 +10908,7 @@ impl Lowering {
                 .is_some_and(|generator| generator.is_async)
     }
 
-    /// Parks `value` in a generator-local slot — a property of the generator object — so it
+    /// Parks `value` in a generator-local slot — a property of the generator's frame — so it
     /// survives a suspension, returning the slot to read it back with [`Self::reload`]. A `yield`
     /// in expression position leaves the operands evaluated before it live across the return the
     /// suspension compiles to; as compiler temporaries they would be gone when the generator is
@@ -11493,7 +11506,7 @@ impl Lowering {
                 // chain of closures work.
                 let slot = self.slot(name);
                 // Capture from where the variable actually lives: a generator local is on the
-                // generator object (its raw slot holds nothing), everything else in its slot. Either
+                // generator frame (its raw slot holds nothing), everything else in its slot. Either
                 // way this yields the value for a plain variable and the *cell* for a shared one, so a
                 // write through the capture stays visible and a capture of a generator's local reads
                 // the value it holds rather than `undefined` (D-291).

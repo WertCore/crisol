@@ -70,7 +70,7 @@ impl Lowering {
 
     /// The current `this`: in a derived constructor the binding `super()` initialises, a
     /// `ReferenceError` while it has not (D-430); in a generator body the caller's `this`, which the
-    /// generator object keeps; elsewhere the incoming receiver.
+    /// generator's frame keeps; elsewhere the incoming receiver.
     pub(super) fn this_value(&mut self) -> ValueId {
         if self.this_is_derived() {
             let slot = self.slot(DERIVED_THIS);
@@ -78,9 +78,16 @@ impl Lowering {
             self.derived_this_check(value, false);
             return value;
         }
+        // A generator body's own `this` slot holds its frame (D-435), and so does that of every
+        // arrow that captures it from there: the program's `this` is the one the frame keeps.
+        let in_generator = self.binding_owner("this").is_some_and(|(function, _)| {
+            self.scopes
+                .iter()
+                .any(|scope| scope.function == function && scope.generator.is_some())
+        });
         let slot = self.slot("this");
         let this = self.read(slot);
-        if self.scope().generator.is_some() {
+        if in_generator || self.scope().generator.is_some() {
             return self.emit(
                 Type::Unknown,
                 Op::PropertyLoad {

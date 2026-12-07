@@ -11590,3 +11590,56 @@ pass. `staging/decorators/public-auto-accessor.js` still fails: a direct `eval` 
 enclosing `let` class binding (`ReferenceError`), which is not a decorator question. `language/*/class` samples and the
 `accessor` filter are unchanged. Also seen, not decorator-related and left: a `const C = class { … }` in a generator,
 whose static method names `C` after a `yield` in the class body, reads `C` in its dead zone.
+## D-435
+
+**A generator's state lives in engine-owned storage; deep recursion is a catchable `RangeError`.**
+
+Status: Accepted
+
+*The generator frame (supersedes the hidden-property storage of D-246/D-291/D-432).* A generator kept its resume
+state, the caller's `this`, its locals (`$g_…`), its suspension spills (`$v…`, D-432) and the driver's flags as
+own properties of the generator object itself — non-enumerable, but listed by `Object.getOwnPropertyNames`, and
+writable, deletable and freezable by the program (`Object.freeze(gen)` stopped it resuming). Now
+`crisol_make_generator` makes two objects: the **generator object** the program holds — no own properties, its
+prototype `g.prototype` — with eight internal slots (zero holds the new `Value::GENERATOR_MARKER` singleton, which
+no other object kind uses; then the frame, the body closure, *done*, *executing*, *async*, the async request queue,
+*busy*), and the **frame**, a plain object with no prototype that is the body's `this`. Every key the body reads
+and writes by name (`__genState`, `__genSent`, `__genThrow`, `__genReturning`, `__genYielded`, `__genReturn`,
+`__genThis`, `__genAwaiting`, locals, spills) is a frame property; the frontend did not change how it addresses
+them, only what `this` is. Nothing hands the frame to the program: the outer stub stores the parameters on it
+through the new `UnaryOp::GeneratorFrame` (`crisol_generator_frame`, emitted only when there are parameters), the
+driver calls the body with it, and `this` in the body reads `__genThis`. An arrow inside a generator body that read
+`this` used to get the raw `this` slot it captured — the generator object, now the frame; `this_value` now asks
+which function owns the `this` binding and reads `__genThis` when that is a generator body. Spill reloads stay
+untyped. The collector traces it all through internal slots and properties as before.
+
+The driver reads the frame by a direct shape lookup (`frame_get`) instead of the general property path, and writes
+it with `define` instead of `define_hidden` (no attribute map per frame). A 2,000,000-step `for-of` over a counting
+generator went from 15.0–35.6 s to 10.6–24.8 s over interleaved runs on a loaded machine (about a third faster).
+
+*`GeneratorValidate`.* The *executing* slot is set around each resume, so `next`/`return`/`throw` on a running
+generator is a `TypeError` (it recursed until the process died — `GeneratorPrototype/*/from-state-executing.js`), and
+the sync methods refuse an async generator.
+
+*The stack limit.* Each thread computes, when its runtime is made, the lowest address its stack reaches from the
+OS — `pthread_get_stackaddr_np`/`pthread_get_stacksize_np` (macOS), `pthread_getattr_np` (Linux glibc),
+`GetCurrentThreadStackLimits` (Windows); elsewhere nothing is checked — and sets a limit an eighth of the stack
+above it (between 64 KiB and 1 MiB), the room native code between two checks, the throw and a collection run in.
+Every compiled function's prologue, right after Cranelift's frame setup, loads the limit, compares the stack
+pointer with it and branches to a cold block that calls `crisol_stack_overflow` (a `RangeError`, "Maximum call stack
+size exceeded") and returns its exception signal, so the caller propagates it like any throw. Nothing is live there,
+so the call has no stack-map row and the frame walk (D-144, D-371) is unaffected. Ahead-of-time code runs only on the
+main thread and reads the exported `crisol_stack_limit` (`STACK_LIMIT`), set by `crisol_register_stack_maps` before
+the program runs; the JIT is per thread, so for run-time code (eval, `Function`, agents) the same symbol is resolved
+to the compiling thread's own cell. A limit of zero — a thread nobody set up — never trips.
+
+The runtime's own recursion that the program controls the depth of asks `stack::exhausted()` (the address of a
+local against the thread's limit): `call_value` (every callback, getter, trap, bound target and generator resume the
+runtime makes — so `toString`/`join` chains and generators resuming generators are bounded), `proxy_trap` (every
+proxy operation, including trap-less forwarding through a chain of proxies), `IsArray` through proxies,
+`OrdinaryHasInstance` through bound functions, and `JSON.stringify`'s serializer. `fib(30)` measured 1270–1544 ms
+after against 1287–1494 ms before (no measurable change; the machine was loaded).
+
+Remaining: `JSON.parse` of very deeply nested text recurses in `crisol_builtins::parse` and in dropping the tree,
+outside the guard; the collector's marking of a deep ephemeron chain (`regress-1507322-deep-weakmap.js`) is not a
+stack-limit matter; async-resume callbacks still carry `__async*` hidden properties (never reachable by the program).

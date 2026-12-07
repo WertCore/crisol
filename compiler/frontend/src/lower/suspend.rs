@@ -1,4 +1,4 @@
-//! Values live across a suspension, kept on the generator object (D-432).
+//! Values live across a suspension, kept on the generator's frame (D-432, D-435).
 //!
 //! A generator (or async) body is one function the driver re-enters at every resume: the entry
 //! block dispatches on the stored state straight to the block after the `yield` that suspended.
@@ -11,7 +11,7 @@
 //!
 //! **The rule is dominance.** Lowered as if each `yield` fell through to its resume block, the body
 //! is well-formed SSA; with the real edges, the only uses a definition fails to dominate are those
-//! reached through a resume. Each such value is stored on the generator object right after it is
+//! reached through a resume. Each such value is stored on the generator's frame right after it is
 //! defined, under a key of its own, and read back from there in every block that uses it without
 //! being dominated by it. The store always ran before the use in the same activation of the code
 //! (that is what the lowering-as-fallthrough guarantees), so the reload sees exactly the value the
@@ -24,8 +24,8 @@ use std::collections::{HashMap, HashSet};
 use crisol_ir::{Function, Instruction, Op, Safepoint, Terminator, Type, UnaryOp, ValueId};
 use crisol_value::PropertyKey;
 
-/// The generator-object key a spilled value lives under — distinct from a generator local's
-/// `$g_…` and from every hidden key the runtime uses.
+/// The frame key a spilled value lives under — distinct from a generator local's `$g_…` and from
+/// every key the runtime uses. The frame is engine-owned (D-435); reloads stay untyped all the same.
 fn spill_key(value: ValueId) -> PropertyKey {
     PropertyKey::new(&format!("$v{}", value.index()))
 }
@@ -135,7 +135,7 @@ fn dominates(idom: &[Option<usize>], entry: usize, over: usize, block: usize) ->
 }
 
 /// Spills every value of a generator body that is used where its definition does not dominate —
-/// that is, across a suspension — onto the generator object held in `this_slot`.
+/// that is, across a suspension — onto the generator's frame held in `this_slot`.
 pub(super) fn spill_across_suspensions(function: &mut Function, this_slot: u32) {
     let count = function.blocks.len();
     let entry = function.entry.index() as usize;
@@ -185,7 +185,7 @@ pub(super) fn spill_across_suspensions(function: &mut Function, this_slot: u32) 
     // Where each spilled value is stored: right after its definition — except a value that is
     // tested for an exception straight after (a call's result, checked by `propagate`), which is
     // stored at the start of the normal continuation, so the exception signal itself is never
-    // written to the generator object.
+    // written to the generator's frame.
     let mut at_start: Vec<Vec<ValueId>> = vec![Vec::new(); count];
     let mut deferred: HashSet<ValueId> = HashSet::new();
     for (raw, block) in function.blocks.iter().enumerate() {

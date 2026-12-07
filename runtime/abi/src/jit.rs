@@ -64,7 +64,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
             vec![$((stringify!($name), super::$name as *const u8)),*]
         };
     }
-    table![
+    let mut table = table![
         crisol_add,
         crisol_concat,
         crisol_subtract,
@@ -152,6 +152,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_async_start,
         crisol_async_generator,
         crisol_async_from_sync_iterator,
+        crisol_generator_frame,
         crisol_to_object,
         crisol_throw_const_assign,
         crisol_throw_uninitialized,
@@ -176,7 +177,11 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_super_load,
         crisol_super_store,
         crisol_super_store_strict,
-    ]
+        crisol_stack_overflow,
+    ];
+    // Data, not a function: this thread's stack limit, which the code it compiles runs on (D-435).
+    table.push(("crisol_stack_limit", super::stack::thread_limit_address()));
+    table
 }
 
 /// The names generated code calls that `runtime_symbols` has no address for — empty unless the
