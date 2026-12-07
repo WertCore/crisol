@@ -44,7 +44,7 @@ use oxc_span::SourceType;
 use super::{Held, Lowering, Scope, unparenthesized_reference};
 
 /// The decorator runtime: a factory answering `apply(C, proto, hasParent, parent, members,
-/// classDecorators, className)`. A member is `[decorators, kind, isStatic, isPrivate, name, value,
+/// classDecorators, className, cell)`. A member is `[decorators, kind, isStatic, isPrivate, name, value,
 /// setter, get, set, has]` (`get`/`set`/`has` only for a private element, whose access the lowering
 /// builds as closures over the private name); decorators are `[receiver, decorator, …]` pairs in
 /// source order. Prototype methods are never called on values the program can reach — a program's
@@ -188,7 +188,7 @@ const HELPER: &str = r#"(function () {
     result[base + 2] = value;
     result[base + 3] = setter;
   }
-  return function (C, proto, hasParent, parent, members, classDecorators, className) {
+  return function (C, proto, hasParent, parent, members, classDecorators, className, cell) {
     var parentMetadata = hasParent && parent !== null ? parent[symbolMetadata] : undefined;
     var metadata = create(parentMetadata === undefined || parentMetadata === null ? null : parentMetadata);
     var result = [C, undefined, undefined, undefined];
@@ -208,6 +208,9 @@ const HELPER: &str = r#"(function () {
     }
     result[2] = extraRunner(staticExtras);
     result[3] = extraRunner(protoExtras);
+    // Published before the class decorators run: one may construct the class, whose fields then
+    // need their initialisers.
+    cell.value = result;
     var classExtras = [];
     var decorated = C;
     for (var j = classDecorators.length - 2; j >= 0; j -= 2) {
@@ -707,6 +710,7 @@ impl Lowering {
             Type::String,
             Op::Const(Constant::String(class_name.to_owned())),
         );
+        let cell_object = self.cell_object(cell);
         let apply = self.fetch(runtime);
         let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
         let result = self.emit(
@@ -722,12 +726,30 @@ impl Lowering {
                     members,
                     class_decorators,
                     class_name,
+                    cell_object,
                 ],
             },
         );
         let result = self.propagate(result);
         self.write(cell, result);
         result
+    }
+
+    /// The cell object itself behind the cell slot `slot` (not its value), so the runtime can
+    /// publish into it — from the generator object for a generator local, as a capture reads it.
+    fn cell_object(&mut self, slot: u32) -> ValueId {
+        if let Some(key) = self.gen_local_key(slot) {
+            let this_slot = self.this_slot();
+            let this = self.emit(Type::Unknown, Op::Load { slot: this_slot });
+            return self.emit(
+                Type::Unknown,
+                Op::PropertyLoad {
+                    object: this,
+                    key: crisol_value::PropertyKey::new(&key),
+                },
+            );
+        }
+        self.emit(Type::Unknown, Op::Load { slot })
     }
 
     /// Entry `index` of the runtime's answer `result`.
