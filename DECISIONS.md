@@ -11659,7 +11659,11 @@ local against the thread's limit): `call_value` (every callback, getter, trap, b
 runtime makes — so `toString`/`join` chains and generators resuming generators are bounded), `proxy_trap` (every
 proxy operation, including trap-less forwarding through a chain of proxies), `IsArray` through proxies,
 `OrdinaryHasInstance` through bound functions, and `JSON.stringify`'s serializer. `fib(30)` measured 1270–1544 ms
-after against 1287–1494 ms before (no measurable change; the machine was loaded).
+after against 1287–1494 ms before (no measurable change; the machine was loaded). Release builds, interleaved: `fib(30)` 497–539
+ms after against 472–572 ms before; a 1,000,000-step generator loop 3.28–3.37 s against 4.04–4.08 s. A release
+hello-world binary is 2,822,664 bytes against 2,820,824 (+1,840, the stack module and slot helpers in the runtime;
+its `__text` is 6.6 KB *smaller*, the slot reads having replaced string-keyed loads); each compiled function grows by
+the guard's load, compare, branch and cold call.
 
 Remaining: `JSON.parse` of very deeply nested text recurses in `crisol_builtins::parse` and in dropping the tree,
 outside the guard; the collector's marking of a deep ephemeron chain (`regress-1507322-deep-weakmap.js`) is not a
