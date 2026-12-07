@@ -17344,7 +17344,9 @@ fn deep_recursion_throws_a_range_error() {
          try { f(); return 'no'; } catch (e) { return (e instanceof RangeError) + ',' + (depth > 1000); }",
         "true,true",
     );
-    check(
+    // A generator per level: under GC stress every one of those allocations walks every frame
+    // below it, which is quadratic in a depth of tens of thousands.
+    check_once(
         "recursion-through-generators",
         "function* g() { for (const x of g()) yield x; } \
          try { for (const x of g()) {} return 'no'; } catch (e) { return e instanceof RangeError; }",
