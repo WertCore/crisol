@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The main thread's limit, which every ahead-of-time compiled function's prologue reads.
 ///
-/// Zero until [`enter_main_thread`] runs, and zero never trips: an embedder that calls compiled
+/// Zero until the program registers its stack maps (`crisol_register_stack_maps`), and zero never trips: an embedder that calls compiled
 /// code without setting it up loses the guard, not correctness.
 #[unsafe(export_name = "crisol_stack_limit")]
 pub static STACK_LIMIT: AtomicUsize = AtomicUsize::new(0);
