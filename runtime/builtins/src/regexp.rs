@@ -156,10 +156,6 @@ pub struct JsRegExp {
     duplicate_names: Option<GroupNames>,
     /// `regexp.lastIndex` — mutable, and public in JavaScript, so a program may set it.
     last_index: usize,
-    /// A non-Unicode pattern naming a supplementary character (`/𠮷/`, `/\uD842\uDFB7/`). The
-    /// engine reads it as one code point, which a one-unit-at-a-time matcher can never meet, so such
-    /// a pattern keeps code-point matching (D-395).
-    astral: bool,
 }
 
 impl JsRegExp {
@@ -169,29 +165,31 @@ impl JsRegExp {
     ///
     /// The message from the underlying engine, which is a `SyntaxError` in JavaScript terms.
     pub fn new(pattern: &str, flags: Flags) -> Result<Self, String> {
+        // `v` is a Unicode mode too: code points, simple case folding (D-440).
+        let unicode = flags.unicode || flags.unicode_sets;
         let regress_flags = RegressFlags {
             icase: flags.ignore_case,
             multiline: flags.multiline,
             dot_all: flags.dot_all,
-            unicode: flags.unicode,
+            unicode,
             unicode_sets: flags.unicode_sets,
             ..RegressFlags::default()
         };
-        let engine = PATTERN_REWRITE
+        let (rewritten, duplicate_names) = rewrite_duplicate_backreferences(pattern, flags);
+        let regex = match PATTERN_REWRITE
             .get()
-            .and_then(|rewrite| rewrite(pattern, flags.unicode || flags.unicode_sets));
-        let (rewritten, duplicate_names) =
-            rewrite_duplicate_backreferences(engine.as_deref().unwrap_or(pattern), flags);
-        let regex =
-            Regex::with_flags(&rewritten, regress_flags).map_err(|error| error.to_string())?;
+            .and_then(|rewrite| rewrite(&rewritten, unicode))
+        {
+            Some(points) => Regex::from_unicode(points.iter().copied(), regress_flags),
+            None => Regex::with_flags(&rewritten, regress_flags),
+        }
+        .map_err(|error| error.to_string())?;
         Ok(Self {
             regex,
             source: pattern.to_owned(),
             flags,
             duplicate_names,
             last_index: 0,
-            astral: !(flags.unicode || flags.unicode_sets)
-                && names_astral(engine.as_deref().unwrap_or(pattern)),
         })
     }
 
@@ -308,11 +306,12 @@ impl JsRegExp {
     /// Two cases: the subject holds a lone surrogate, which a `str` cannot; or the pattern is not
     /// in Unicode mode and the subject has a supplementary character, which such a pattern sees as
     /// two units (`/./.exec("𝌆")` matches only the leading surrogate). Every other subject matches
-    /// the same either way, so ASCII and BMP text keep the byte path at the cost of one scan.
+    /// the same either way, so ASCII and BMP text keep the byte path at the cost of one scan. (A
+    /// non-Unicode pattern is code units too — `/𠮷/` is two — so it never needs code points, D-440.)
     #[must_use]
     pub fn wants_units(&self, bytes: &[u8], well_formed: bool) -> bool {
         !well_formed
-            || (!(self.flags.unicode || self.flags.unicode_sets || self.astral)
+            || (!(self.flags.unicode || self.flags.unicode_sets)
                 && bytes.iter().any(|&byte| byte >= 0xF0))
     }
 
@@ -331,7 +330,7 @@ impl JsRegExp {
             }
             return None;
         }
-        let found = if self.flags.unicode || self.flags.unicode_sets || self.astral {
+        let found = if self.flags.unicode || self.flags.unicode_sets {
             self.regex.find_from_utf16(units, start).next()
         } else {
             self.regex.find_from_ucs2(units, start).next()
@@ -498,114 +497,36 @@ fn rewrite_duplicate_backreferences(pattern: &str, flags: Flags) -> (String, Opt
 }
 
 /// [`engine_pattern`], once a program that makes regular expressions has installed it (D-437).
-pub static PATTERN_REWRITE: std::sync::OnceLock<fn(&str, bool) -> Option<String>> =
+pub static PATTERN_REWRITE: std::sync::OnceLock<fn(&str, bool) -> Option<Vec<u32>>> =
     std::sync::OnceLock::new();
 
-/// The pattern the engine compiles, when it differs from the pattern text (D-437) — one pass,
-/// `None` for every pattern with neither a U+FFFD nor a `\u{` (all but a few):
+/// The pattern the engine parses, as the sequence the specification parses it as, when the pattern
+/// text cannot say it itself — `None` for every pattern without a U+FFFD (all but a few).
 ///
-/// - **Lone surrogates.** The runtime carries a pattern holding a lone surrogate (or a real
-///   U+FFFD) in the parser's escape — U+FFFD and four hex digits, `wtf8::to_escaped` — and the
-///   engine takes Rust text, so each such unit is spelled `\uHHHH` (`\u{HHHH}` in Unicode mode, so
-///   it never pairs with a neighbour). A backslash in front of it — the identity escape of the
-///   character — is dropped.
-/// - **`\uHHHH` lead then `\u{…}`, Unicode mode.** The engine expects a four-digit trail after a
-///   four-digit lead and calls a brace there an invalid quantifier, though only two four-digit
-///   escapes pair: an empty group between them, outside a class, keeps them apart. The frontend's
-///   literal check applies the same rule (`separate_lead_escape` in `crisol-frontend`).
-/// - **`\u{…}` outside Unicode mode** is the identity escape `u` and a quantifier (Annex B), which
-///   the engine reads as a code point: the backslash is dropped, except inside a group name.
+/// The runtime carries a pattern holding a lone surrogate (or a real U+FFFD) in the parser's
+/// escape — U+FFFD and four hex digits, `wtf8::to_escaped` (D-437). This decodes it: in Unicode
+/// mode to code points (a lone surrogate is one of its own), otherwise to code units. The engine
+/// (crisol's patched `regress`, D-440) then reads `\u{…}`, `\uLEAD\uTRAIL` pairs and a
+/// supplementary character outside Unicode mode as the specification does, so nothing else in the
+/// text needs rewriting.
 ///
 /// **Linked on use** (D-433's extensions): [`JsRegExp::new`] calls it through [`PATTERN_REWRITE`],
 /// which the runtime fills only for a program that can make a regular expression — one with a
 /// literal, or naming `RegExp` or a string method that builds one — so every other program
 /// dead-strips it.
 #[must_use]
-pub fn engine_pattern(pattern: &str, unicode: bool) -> Option<String> {
-    const MARK: &[u8] = "\u{FFFD}".as_bytes();
-    let bytes = pattern.as_bytes();
-    if !bytes.contains(&MARK[0]) && !pattern.contains("\\u{") {
+pub fn engine_pattern(pattern: &str, unicode: bool) -> Option<Vec<u32>> {
+    if !pattern.contains('\u{FFFD}') {
         return None;
     }
-    // An escaped unit at `at`: the mark and four hex digits.
-    let unit = |at: usize| {
-        bytes[at..].starts_with(MARK)
-            && bytes
-                .get(at + 3..at + 7)
-                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
-    };
-    let mut out = Vec::with_capacity(bytes.len() + 8);
-    let (mut in_class, mut in_name) = (false, false);
-    let mut index = 0;
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if unit(index) {
-            out.extend_from_slice(if unicode { b"\\u{" } else { b"\\u" });
-            out.extend_from_slice(&bytes[index + 3..index + 7]);
-            if unicode {
-                out.push(b'}');
-            }
-            index += 7;
-            continue;
-        }
-        if byte == b'\\' && index + 1 < bytes.len() {
-            let rest = &bytes[index + 1..];
-            if unit(index + 1) {
-                // The identity escape of an escaped unit is the unit itself.
-                index += 1;
-                continue;
-            }
-            if rest.starts_with(b"u{") && !unicode && !in_name {
-                out.push(b'u');
-                index += 2;
-                continue;
-            }
-            // `uD800`–`uDBFF`: `d`, then `8`–`b`, then two hex digits.
-            let lead = matches!(rest.get(..5), Some([b'u', d, high, low @ ..])
-                if d.eq_ignore_ascii_case(&b'd')
-                    && matches!(high.to_ascii_lowercase(), b'8'..=b'9' | b'a'..=b'b')
-                    && low.iter().all(u8::is_ascii_hexdigit));
-            if unicode && lead && !in_class && (rest.get(5..8) == Some(b"\\u{") || unit(index + 6))
-            {
-                out.extend_from_slice(&bytes[index..index + 6]);
-                out.extend_from_slice(b"(?:)");
-                index += 6;
-                continue;
-            }
-            out.extend_from_slice(&bytes[index..index + 2]);
-            index += 2;
-            continue;
-        }
-        match byte {
-            b'[' => in_class = true,
-            b']' => in_class = false,
-            b'>' => in_name = false,
-            b'(' => {
-                in_name = bytes[index..].starts_with(b"(?<")
-                    && !matches!(bytes.get(index + 3), Some(b'=' | b'!'))
-            }
-            _ => {}
-        }
-        out.push(byte);
-        index += 1;
-    }
-    String::from_utf8(out).ok()
-}
-
-/// Whether `pattern` names a supplementary character, literally or as a `\uHHHH\uHHHH` pair.
-fn names_astral(pattern: &str) -> bool {
-    if pattern.chars().any(|ch| u32::from(ch) >= 0x1_0000) {
-        return true;
-    }
-    let hex = |at: usize| {
-        pattern
-            .get(at..at + 6)
-            .and_then(|escape| escape.strip_prefix("\\u"))
-            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
-    };
-    pattern.match_indices("\\u").any(|(at, _)| {
-        hex(at).is_some_and(|unit| (0xD800..0xDC00).contains(&unit))
-            && hex(at + 6).is_some_and(|unit| (0xDC00..0xE000).contains(&unit))
+    let bytes = crate::wtf8::from_escaped(pattern);
+    Some(if unicode {
+        crate::wtf8::code_points(&bytes).collect()
+    } else {
+        crate::wtf8::utf16_units(&bytes)
+            .into_iter()
+            .map(u32::from)
+            .collect()
     })
 }
 

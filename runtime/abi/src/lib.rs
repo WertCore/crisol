@@ -17136,19 +17136,14 @@ fn call_user_exec(rx: u64, exec: u64, subject: u64) -> u64 {
 /// **Two shapes from one method.** A global pattern answers the matched text and nothing
 /// else; a non-global one answers what `exec` answers, groups and `index` included. A program
 /// written for one and handed the other reads `undefined` where it expected a group.
-/// `ToString(string)` for a RegExp-protocol method's subject (D-356).
+/// `ToString(string)` for a RegExp-protocol method's subject (D-356), faithfully: the subject as a
+/// string value with any lone surrogate kept (D-395), for the methods that only hand it on to
+/// `exec`.
 ///
 /// **The throw propagates** — the `*-coerce-*-err` and `string-tostring-throws` cases hand these
 /// methods an argument whose `toString` throws or a symbol, and the specification's `ToString` is
-/// `?`-prefixed, so the exception is the answer. `to_text(...).unwrap_or_default()` swallowed it to
-/// `""` and matched on the empty string. `roots` are held live across the coercion, since a user
-/// `toString` allocates.
-fn subject_text(roots: &[u64], given: u64) -> Result<String, u64> {
-    with_rooted(roots, || string_argument(given))
-}
-
-/// [`subject_text`], faithfully: the subject as a string value with any lone surrogate kept
-/// (D-395), for the methods that only hand it on to `exec`.
+/// `?`-prefixed, so the exception is the answer. `roots` are held live across the coercion, since
+/// a user `toString` allocates.
 fn subject_value(roots: &[u64], given: u64) -> Result<u64, u64> {
     let text = with_rooted(roots, || argument_contents(given))?;
     Ok(with_rooted(roots, || text.into_value()))
@@ -17235,8 +17230,8 @@ extern "C" fn regexp_symbol_match(
                     Ok(at) => at,
                     Err(thrown) => return thrown,
                 };
-                let subject_chars = text_of(subject).unwrap_or_default();
-                let next = advance_string_index(&subject_chars, at, unicode);
+                let subject_units = contents_of(subject).unwrap_or_default().units();
+                let next = advance_unit_index(&subject_units, at, unicode);
                 #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
                 let next = Value::number(next as f64).to_bits();
                 // Also a throwing `Set` (the specification advances `lastIndex` with `Throw`).
@@ -17321,37 +17316,6 @@ extern "C" fn regexp_symbol_search(
         }
         property_of(result, "index")
     })
-}
-
-/// Byte offset in `text` of UTF-16 code-unit index `units` (clamped to the end).
-///
-/// Linear, but a replace already walks the string, so the cost is the same order as the work
-/// around it. A `units` that falls inside a surrogate pair resolves to the pair's start.
-fn byte_offset_of_code_unit(text: &str, units: usize) -> usize {
-    if units == 0 {
-        return 0;
-    }
-    let mut seen = 0;
-    for (byte, ch) in text.char_indices() {
-        if seen >= units {
-            return byte;
-        }
-        seen += ch.len_utf16();
-    }
-    text.len()
-}
-
-/// `AdvanceStringIndex` — the index after an empty match: one code unit, or a whole surrogate pair
-/// under a Unicode flag so it does not land inside an astral character.
-fn advance_string_index(text: &str, units: usize, unicode: bool) -> usize {
-    if !unicode {
-        return units + 1;
-    }
-    let byte = byte_offset_of_code_unit(text, units);
-    match text.get(byte..).and_then(|rest| rest.chars().next()) {
-        Some(ch) => units + ch.len_utf16(),
-        None => units + 1,
-    }
 }
 
 /// `Set(object, name, value)` honouring a setter — the thrown value if one throws (what
@@ -17925,7 +17889,7 @@ fn make_splitter(rx: u64, species: Option<u64>, new_flags: &str) -> Result<u64, 
 /// (`u-lastindex-adv-thru-failure`). Captures are appended **as `exec` yielded them**, not coerced,
 /// so a group that did not participate stays `undefined`. `cap` is the already-computed limit and is
 /// at least one (the zero case returns before here).
-fn split_via_exec(text: &str, rx: u64, limit: u64) -> u64 {
+fn split_via_exec(text: &Contents, rx: u64, limit: u64) -> u64 {
     let species = match regexp_species(rx) {
         Ok(species) => species,
         Err(thrown) => return thrown,
@@ -17937,7 +17901,7 @@ fn split_via_exec(text: &str, rx: u64, limit: u64) -> u64 {
 
 /// [`split_via_exec`] once `SpeciesConstructor(rx, %RegExp%)` is known — looked up before
 /// `flags` (D-437).
-fn split_from(text: &str, rx: u64, limit: u64, species: Option<u64>) -> u64 {
+fn split_from(text: &Contents, rx: u64, limit: u64, species: Option<u64>) -> u64 {
     let flags = property_of(rx, "flags");
     if Value::from_bits(flags).is_exception() {
         return flags;
@@ -17966,8 +17930,10 @@ fn split_from(text: &str, rx: u64, limit: u64, species: Option<u64>) -> u64 {
     if cap == 0 {
         return with_new_array(0, |array| array.to_value().to_bits());
     }
-    let subject = with_rooted(&[rx, splitter], || new_string(text));
-    let size = text.encode_utf16().count();
+    // The subject is matched and cut as WTF-16, so a lone surrogate survives (D-440).
+    let subject = with_rooted(&[rx, splitter], || text.clone().into_value());
+    let units = text.units();
+    let size = units.len();
     let mut pieces: Vec<u64> = Vec::new();
 
     if size == 0 {
@@ -17978,7 +17944,7 @@ fn split_from(text: &str, rx: u64, limit: u64, species: Option<u64>) -> u64 {
             return matched;
         }
         if Value::from_bits(matched).kind() == crisol_value::Kind::Null {
-            return one_piece_array(text);
+            return one_piece_array("");
         }
         return with_new_array(0, |array| array.to_value().to_bits());
     }
@@ -18004,7 +17970,7 @@ fn split_from(text: &str, rx: u64, limit: u64, species: Option<u64>) -> u64 {
             return matched;
         }
         if Value::from_bits(matched).kind() == crisol_value::Kind::Null {
-            q = advance_string_index(text, q, unicode);
+            q = advance_unit_index(&units, q, unicode);
             continue;
         }
         let last = with_rooted(&pieces, || {
@@ -18020,14 +17986,12 @@ fn split_from(text: &str, rx: u64, limit: u64, species: Option<u64>) -> u64 {
             Err(thrown) => return thrown,
         };
         if end == p {
-            q = advance_string_index(text, q, unicode);
+            q = advance_unit_index(&units, q, unicode);
             continue;
         }
-        let from = byte_offset_of_code_unit(text, p);
-        let to = byte_offset_of_code_unit(text, q);
         let piece = with_rooted(&pieces, || {
             with_rooted(&[splitter, subject, matched], || {
-                new_string(text.get(from..to).unwrap_or_default())
+                new_string_units(units.get(p..q).unwrap_or_default())
             })
         });
         pieces.push(piece);
@@ -18064,10 +18028,9 @@ fn split_from(text: &str, rx: u64, limit: u64, species: Option<u64>) -> u64 {
         }
         q = p;
     }
-    let from = byte_offset_of_code_unit(text, p);
     let piece = with_rooted(&pieces, || {
         with_rooted(&[splitter, subject], || {
-            new_string(text.get(from..).unwrap_or_default())
+            new_string_units(units.get(p..).unwrap_or_default())
         })
     });
     pieces.push(piece);
@@ -18090,7 +18053,7 @@ extern "C" fn regexp_symbol_split(
     // SAFETY: as above.
     let limit = unsafe { argument(argc, argv, 1) };
     // `ToString(string)`, then the species copy, and `ToUint32(limit)` last (in `split_via_exec`).
-    let text = match subject_text(&[this_value, given, limit], given) {
+    let text = match with_rooted(&[this_value, given, limit], || argument_contents(given)) {
         Ok(text) => text,
         Err(thrown) => return thrown,
     };

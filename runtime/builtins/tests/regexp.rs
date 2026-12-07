@@ -224,3 +224,73 @@ fn duplicate_named_groups_backreference_the_participating_group() {
     assert!(twice.exec("aabb").is_some());
     assert!(twice.exec("abab").is_none());
 }
+
+// ---- the engine's pattern semantics (D-440) ----------------------------------------------------
+
+#[test]
+fn ignore_case_outside_unicode_mode_never_canonicalizes_into_ascii() {
+    // `Canonicalize` is the simple uppercase, except a character at or above U+0080 never maps
+    // into ASCII: `ſ` uppercases to `S` but stays itself, so `/ſ/i` does not match `s`.
+    assert!(!re("\u{17F}", "i").test("s"));
+    assert!(!re("s", "i").test("\u{17F}"));
+    assert!(!re("[\u{212A}]", "i").test("k"));
+    assert!(
+        re("\u{39C}", "i").test("\u{B5}"),
+        "Μ and µ share an uppercase"
+    );
+    assert!(re("\u{FF}", "i").test("\u{178}"));
+    // In Unicode mode it is simple case folding, which does pair them.
+    assert!(re("\u{17F}", "iu").test("s"));
+    assert!(re("[\u{212A}]", "iu").test("k"));
+}
+
+#[test]
+fn word_classes_under_unicode_ignore_case_include_what_folds_into_them() {
+    assert!(re(r"\w", "iu").test("\u{17F}"));
+    assert!(re(r"[^\W]", "iu").test("\u{17F}"));
+    assert!(!re(r"\W", "iu").test("S"));
+    assert!(!re(r"[^\w]", "iu").test("\u{212A}"));
+    assert!(!re(r"\w", "i").test("\u{17F}"), "not outside Unicode mode");
+}
+
+#[test]
+fn a_non_unicode_pattern_is_code_units() {
+    // A quantifier after a pair, or after a supplementary character, binds the trail alone.
+    let mut quantified = re(r"🐸?", "");
+    let found = quantified.exec_units(&[0xD83D]).expect("the lead alone");
+    assert_eq!((found.start, found.end), (0, 1));
+    let mut class = re("[\u{1F438}]", "");
+    let found = class.exec_units(&[0xD83D, 0xDC38]).expect("one unit");
+    assert_eq!((found.start, found.end), (0, 1));
+    // `\u{…}` outside Unicode mode is `u` repeated.
+    assert!(re(r"\u{2}", "").test("uu"));
+}
+
+#[test]
+fn a_unicode_back_reference_does_not_split_a_pair() {
+    let mut back = re(r"foo(.+)bar\1", "u");
+    let subject = [
+        u16::from(b'f'),
+        u16::from(b'o'),
+        u16::from(b'o'),
+        0xD834,
+        u16::from(b'b'),
+        u16::from(b'a'),
+        u16::from(b'r'),
+        0xD834,
+        0xDC00,
+    ];
+    assert!(back.exec_units(&subject).is_none());
+    let mut lone = subject;
+    lone[8] = u16::from(b'A');
+    assert!(back.exec_units(&lone).is_some());
+}
+
+#[test]
+fn a_lead_escape_then_a_braced_escape_do_not_pair() {
+    // `\uD83D\u{DC38}` is two code points in Unicode mode, so it cannot match the pair.
+    let mut apart = re(r"\uD83D\u{DC38}", "u");
+    assert!(apart.exec_units(&[0xD83D, 0xDC38]).is_none());
+    let mut pair = re(r"🐸", "u");
+    assert!(pair.exec_units(&[0xD83D, 0xDC38]).is_some());
+}

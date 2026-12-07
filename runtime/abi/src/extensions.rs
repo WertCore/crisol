@@ -429,8 +429,8 @@ fn install_has_instance(runtime: &Runtime) {
 
 // ---- RegExp pattern rewrite (D-437) --------------------------------------------------------------
 
-/// Installs the engine-pattern rewrite (`crisol_builtins::engine_pattern`: lone surrogates, braced
-/// escapes) for a program that can make a regular expression; idempotent. Every other program
+/// Installs the engine-pattern decoder (`crisol_builtins::engine_pattern`: pattern text holding a
+/// lone surrogate, D-437/D-440) for a program that can make a regular expression; idempotent. Every other program
 /// leaves it unreferenced, and the linker drops it.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_enable_regexp_rewrite() {

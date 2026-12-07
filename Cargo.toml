@@ -1,5 +1,7 @@
 [workspace]
 resolver = "3"
+# Vendored third-party crates (patched; see D-440) are path dependencies, not members.
+exclude = ["vendor"]
 members = [
     "ui/tree",
     "ui/html",
@@ -108,7 +110,7 @@ oxc_resolver = "11.13.1"
 # deliberately omits backreferences and lookaround — which real code uses, so a "close enough"
 # engine would reject patterns that work everywhere else.
 # `utf16` for matching a subject that holds a lone surrogate as code units (D-395).
-regress = { version = "0.12", features = ["utf16"] }
+regress = { path = "vendor/regress", version = "0.12.0", features = ["utf16"] }
 
 # Arbitrary-precision integers for BigInt (D-248). JavaScript's `BigInt` is unbounded, so it
 # cannot be a machine word; `num-bigint` owns the representation and the arithmetic, and
