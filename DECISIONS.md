@@ -11768,9 +11768,9 @@ the names `RegExp`/`match`/`matchAll`/`search`/`compile` — so a hello world do
 supplementary-character check reads the engine spelling, so an escaped lead and a raw trail still match `🐸` as units.
 A direct `eval` of a literal holding a lone surrogate is lowered inline in the escape too.
 
-*Size.* Release hello world, both linked from the same archive path: 2,820,680 bytes at integrate-r2 and now; every
-segment's page count is unchanged (`__TEXT` 2,195,456; its sections 2,189,979 → 2,192,583 bytes of the page's 3.5 KB
-slack). The pattern helpers are forced inline and `@@split`'s body renamed shorter so the symbol table does not grow.
+*Size.* Release hello world, both linked from the same archive path: 2,841,288 bytes at deccec6, 2,841,224 now; every
+segment's page count is unchanged (`__TEXT` 2,211,840). The pattern helpers are forced inline and `@@split`'s body
+renamed shorter so the symbol table does not grow.
 
 *Run-time direct eval.* `eval(code)` with computed text, `eval` being the unshadowed global, used to reach the global
 `eval` — an indirect eval, blind to the caller's locals (`staging/sm/Array/species.js`, the decorators'
