@@ -17737,9 +17737,11 @@ fn regexp_species(rx: u64) -> Result<Option<u64>, u64> {
 }
 
 /// The sticky splitter `@@split` matches with — a clone of `rx` whose flags include `y`, built
-/// through the species constructor, or directly as a `RegExp` for the default.
-fn make_splitter(rx: u64, new_flags: &str) -> Result<u64, u64> {
-    match regexp_species(rx)? {
+/// through the species constructor, or directly as a `RegExp` for the default. `species` is
+/// [`regexp_species`]'s answer, looked up by the caller *before* it reads `flags`, as
+/// `SpeciesConstructor` precedes `Get(rx, "flags")` in `@@split` and `@@matchAll` (D-437).
+fn make_splitter(rx: u64, species: Option<u64>, new_flags: &str) -> Result<u64, u64> {
+    match species {
         None => {
             // The default species is `%RegExp%` itself, so the clone is `Construct(%RegExp%, « rx,
             // new_flags »)`. That runs `IsRegExp(rx)` and, for a receiver that is *not* a RegExp, takes
@@ -17749,16 +17751,11 @@ fn make_splitter(rx: u64, new_flags: &str) -> Result<u64, u64> {
             let source = if is_regexp(rx)? {
                 original_source(rx).unwrap_or_default()
             } else {
-                string_argument(rx)?
+                pattern_argument(rx)?
             };
-            // SAFETY: both strings are live for the call.
-            Ok(with_rooted(&[rx], || unsafe {
-                crisol_create_regexp(
-                    source.as_ptr(),
-                    source.len() as u64,
-                    new_flags.as_ptr(),
-                    new_flags.len() as u64,
-                )
+            // Pattern text already (D-437), so straight to `RegExpInitialize`.
+            Ok(with_rooted(&[rx], || {
+                initialize_regexp(None, source, new_flags.to_owned(), true)
             }))
         }
         Some(constructor) => {
@@ -17786,6 +17783,16 @@ fn make_splitter(rx: u64, new_flags: &str) -> Result<u64, u64> {
 /// so a group that did not participate stays `undefined`. `cap` is the already-computed limit and is
 /// at least one (the zero case returns before here).
 fn split_via_exec(text: &str, rx: u64, limit: u64) -> u64 {
+    let species = match regexp_species(rx) {
+        Ok(species) => species,
+        Err(thrown) => return thrown,
+    };
+    let rooted: Vec<u64> = species.into_iter().collect();
+    with_rooted(&rooted, || split_with_species(text, rx, limit, species))
+}
+
+/// [`split_via_exec`] once `SpeciesConstructor(rx, %RegExp%)` is known.
+fn split_with_species(text: &str, rx: u64, limit: u64, species: Option<u64>) -> u64 {
     let flags = property_of(rx, "flags");
     if Value::from_bits(flags).is_exception() {
         return flags;
@@ -17801,7 +17808,7 @@ fn split_via_exec(text: &str, rx: u64, limit: u64) -> u64 {
     } else {
         format!("{flags_text}y")
     };
-    let splitter = match with_rooted(&[limit], || make_splitter(rx, &new_flags)) {
+    let splitter = match with_rooted(&[limit], || make_splitter(rx, species, &new_flags)) {
         Ok(splitter) => splitter,
         Err(thrown) => return thrown,
     };
@@ -17985,23 +17992,29 @@ extern "C" fn regexp_symbol_match_all(
         Err(thrown) => return thrown,
     };
     with_rooted(&[this_value, subject], || {
+        // `SpeciesConstructor(R, %RegExp%)` first — a throwing `constructor`/`@@species` getter
+        // propagates (`species-constructor-*-throws`) — then `flags` (D-437).
+        let species = match regexp_species(this_value) {
+            Ok(species) => species,
+            Err(thrown) => return thrown,
+        };
+        let rooted: Vec<u64> = species.into_iter().collect();
         // **`flags` as a string, looked at for `g`** (D-327) — a throwing `flags` getter is the
         // answer rather than being swallowed, as everywhere else in this protocol.
-        let flags = property_of(this_value, "flags");
+        let flags = with_rooted(&rooted, || property_of(this_value, "flags"));
         if Value::from_bits(flags).is_exception() {
             return flags;
         }
         // `ToString(flags)` — a throwing `toString` propagates (`this-tostring-flags-throws`).
-        let flags_text = match string_argument(flags) {
+        let flags_text = match with_rooted(&rooted, || string_argument(flags)) {
             Ok(text) => text,
             Err(thrown) => return thrown,
         };
-        // **`matcher = Construct(SpeciesConstructor(R, %RegExp%), [R, flags])`** — a fresh copy the
-        // iterator owns, so a global `matchAll` moves the copy's `lastIndex` and leaves R's alone.
-        // `make_splitter` (reused with the unchanged flags) performs the species lookup and
-        // construction, propagating a throwing `constructor`/`@@species` getter or constructor
-        // (`species-constructor-*-throws`).
-        let matcher = match make_splitter(this_value, &flags_text) {
+        // **`matcher = Construct(C, [R, flags])`** — a fresh copy the iterator owns, so a global
+        // `matchAll` moves the copy's `lastIndex` and leaves R's alone. `make_splitter` (reused
+        // with the unchanged flags) performs the construction.
+        let matcher = match with_rooted(&rooted, || make_splitter(this_value, species, &flags_text))
+        {
             Ok(matcher) => matcher,
             Err(thrown) => return thrown,
         };

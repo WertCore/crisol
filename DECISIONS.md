@@ -11780,5 +11780,5 @@ forward-capture rule above — `C` is a cell, so the method reads it after resum
 
 *Not done.* `ignoreCase` across Latin-1 (`Μ`/`\xB5`), back-references and classes over lone surrogates in
 Unicode mode (`unicode-back-reference`, `unicode-class-*`, `unicode-ignoreCase-escape`, `unicode-raw`) are the regress
-engine's matching; `split-trace` (an observable `lastIndex` read order in `@@split`) was not reached.
+engine's matching; `split-trace` now gets past its trace (`@@split`/`@@matchAll` look up the species before `flags`) and stops at `@@split` reading a lone-surrogate subject lossily (D-395's deferred list).
 
