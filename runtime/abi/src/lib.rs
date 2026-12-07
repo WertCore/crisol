@@ -276,9 +276,12 @@ extern "C" fn global_eval(
 struct DynamicCode {
     eval: fn(&str) -> Result<u64, jit::Refusal>,
     eval_escaped: fn(&str) -> Result<u64, jit::Refusal>,
-    eval_direct: fn(&str, bool, bool, bool, u64, u64) -> Result<u64, jit::Refusal>,
+    eval_direct: EvalDirect,
     function: fn(u8, &str, &str) -> Result<u64, jit::Refusal>,
 }
+
+/// `jit::eval_direct`: source, escaped, strict, global caller, environment, `this` (D-437).
+type EvalDirect = fn(&str, bool, bool, bool, u64, u64) -> Result<u64, jit::Refusal>;
 
 static DYNAMIC_CODE: std::sync::OnceLock<DynamicCode> = std::sync::OnceLock::new();
 
