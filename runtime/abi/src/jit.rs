@@ -437,10 +437,13 @@ fn run_straight_line(lowered: &crisol_frontend::Lowered) -> Option<u64> {
                     }
                     _ => Value::UNDEFINED.to_bits(),
                 },
+                // A slot this run has not stored holds something from outside it — `this`, a
+                // parameter — so the program goes to the compiler after all. Nothing observable has
+                // happened yet: only values, and regular expressions nothing has seen, were made.
                 Op::Load { slot } => slots
                     .iter()
                     .find(|(held, _)| held == slot)
-                    .map_or(Value::UNDEFINED.to_bits(), |(_, value)| *value),
+                    .map(|(_, value)| *value)?,
                 Op::Store { slot, value } => {
                     let value = values[value.index() as usize];
                     slots.retain(|(held, _)| held != slot);
