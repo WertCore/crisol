@@ -254,10 +254,12 @@ extern "C" fn global_eval(
     if Value::from_bits(source).kind() != crisol_value::Kind::String {
         return source;
     }
-    let Some(text) = text_of(source) else {
-        return raise("eval: the source text is unreadable", "EvalError");
-    };
-    completed(dynamic_eval(&text))
+    // Source with a lone surrogate goes over in the parser's escape, so its literals keep it (D-437).
+    match contents_of(source) {
+        Some(Contents::Text(text)) => completed(dynamic_eval(&text)),
+        Some(Contents::Wtf8(bytes)) => completed(dynamic_eval_escaped(&wtf8::to_escaped(&bytes))),
+        None => raise("eval: the source text is unreadable", "EvalError"),
+    }
 }
 
 /// The run-time compiler's two entry points, once a program has asked for them (D-382).
@@ -271,6 +273,7 @@ extern "C" fn global_eval(
 /// source at run time.
 struct DynamicCode {
     eval: fn(&str) -> Result<u64, jit::Refusal>,
+    eval_escaped: fn(&str) -> Result<u64, jit::Refusal>,
     function: fn(u8, &str, &str) -> Result<u64, jit::Refusal>,
 }
 
@@ -285,6 +288,7 @@ pub extern "C" fn crisol_enable_dynamic_code() {
     {
         let _ = DYNAMIC_CODE.set(DynamicCode {
             eval: jit::eval,
+            eval_escaped: jit::eval_escaped,
             function: jit::dynamic_function,
         });
         // An agent runs its script through the run-time compiler, so the agent machinery comes
@@ -365,6 +369,14 @@ fn dynamic_code_absent() -> jit::Refusal {
 fn dynamic_eval(source: &str) -> Result<u64, jit::Refusal> {
     match DYNAMIC_CODE.get() {
         Some(code) => (code.eval)(source),
+        None => Err(dynamic_code_absent()),
+    }
+}
+
+/// `jit::eval_escaped` through the hook: source that held a lone surrogate, in the escape (D-437).
+fn dynamic_eval_escaped(source: &str) -> Result<u64, jit::Refusal> {
+    match DYNAMIC_CODE.get() {
+        Some(code) => (code.eval_escaped)(source),
         None => Err(dynamic_code_absent()),
     }
 }
@@ -9224,7 +9236,7 @@ fn make_regexp_inner(
     }
     let has_matcher = own_slot(first, REGEXP_ORIGINAL_SOURCE).is_some();
     let (source, flags) = if has_matcher {
-        let source = Pending::Text(slot_text(first, REGEXP_ORIGINAL_SOURCE).unwrap_or_default());
+        let source = Pending::Text(slot_pattern(first, REGEXP_ORIGINAL_SOURCE).unwrap_or_default());
         let flags = if flags_undefined {
             Pending::Text(slot_text(first, REGEXP_ORIGINAL_FLAGS).unwrap_or_default())
         } else {
@@ -9278,17 +9290,19 @@ fn make_regexp_inner(
     }) {
         return thrown;
     }
-    // `RegExpInitialize`: `ToString(P)` (`undefined` is `""`), then `ToString(F)`.
-    let convert = |held: Pending| -> Result<String, u64> {
+    // `RegExpInitialize`: `ToString(P)` (`undefined` is `""`) as pattern text, so a lone
+    // surrogate survives (D-437), then `ToString(F)`.
+    let convert = |held: Pending, pattern: bool| -> Result<String, u64> {
         match held {
             Pending::Text(text) => Ok(text),
             Pending::Value(bits) if Value::from_bits(bits).is_undefined() => Ok(String::new()),
+            Pending::Value(bits) if pattern => pattern_argument(bits),
             Pending::Value(bits) => string_argument(bits),
         }
     };
     let (source, flags_text) = match with_rooted(&pending, || {
-        let source = convert(source)?;
-        let flags_text = convert(flags)?;
+        let source = convert(source, true)?;
+        let flags_text = convert(flags, false)?;
         Ok((source, flags_text))
     }) {
         Ok(pair) => pair,
@@ -15655,11 +15669,12 @@ extern "C" fn regexp_source_getter(
     }
     match own_slot(this_value, REGEXP_ORIGINAL_SOURCE) {
         Some((_, source)) => {
-            let Some(text) = text_of(source.to_bits()) else {
+            // As pattern text, so a lone surrogate survives (D-437).
+            let Some(text) = pattern_of(source.to_bits()) else {
                 return source.to_bits();
             };
             match escape_pattern(&text) {
-                Some(escaped) => with_rooted(&[this_value], || new_string(&escaped)),
+                Some(escaped) => with_rooted(&[this_value], || pattern_value(&escaped)),
                 None => source.to_bits(),
             }
         }
@@ -15883,7 +15898,7 @@ fn with_pattern<T>(
         Ok(index) => index,
         Err(thrown) => return Some(Err(thrown)),
     };
-    let source = slot_text(this_value, REGEXP_ORIGINAL_SOURCE)?;
+    let source = slot_pattern(this_value, REGEXP_ORIGINAL_SOURCE)?;
     let flags_text = slot_text(this_value, REGEXP_ORIGINAL_FLAGS)?;
     // **Only a global or sticky match consults and updates `lastIndex`** (`RegExpBuiltinExec`): one
     // that is neither always starts at zero and leaves `lastIndex` untouched. `Some(Err)` is the
@@ -15934,13 +15949,26 @@ fn property_text(object: u64, name: &str) -> Option<String> {
     to_text(bits)
 }
 
+/// [`property_text`] of a pattern, as pattern text (see [`literal_pattern`]): a lone surrogate in
+/// the string survives, in the escape (D-437).
+fn pattern_property(object: u64, name: &str) -> Option<String> {
+    let key = name.to_owned();
+    // SAFETY: `key` is a live Rust string.
+    let bits = unsafe { crisol_property_load(object, key.as_ptr(), key.len() as u64) };
+    match Value::from_bits(bits).kind() {
+        crisol_value::Kind::Undefined => None,
+        crisol_value::Kind::String => pattern_of(bits),
+        _ => to_text(bits),
+    }
+}
+
 /// A RegExp's **fixed** source, read from its `[[OriginalSource]]` slot — a plain data slot, so no
 /// accessor runs and nothing allocates, which is what keeps the matcher-building and `IsRegExp`-ish
 /// detection paths off the `source` getter (the object-model change left `source` as a prototype
 /// accessor; routing the hot paths through it collected the receiver mid-read under GC stress). A
 /// RegExp-*like* object with no slot falls back to its observable `source`.
 fn original_source(object: u64) -> Option<String> {
-    slot_text(object, REGEXP_ORIGINAL_SOURCE).or_else(|| property_text(object, "source"))
+    slot_pattern(object, REGEXP_ORIGINAL_SOURCE).or_else(|| pattern_property(object, "source"))
 }
 
 /// A RegExp's **fixed** flags, read from its `[[OriginalFlags]]` slot (see [`original_source`]).
@@ -16120,12 +16148,12 @@ extern "C" fn regexp_to_string(
     // able to throw — `undefined` spells itself (`/undefined/undefined` for a plain object).
     let part = |name: &str| {
         let value = property_of(this_value, name);
-        with_rooted(&[value], || string_argument(value))
+        with_rooted(&[value], || pattern_argument(value))
     };
     settle(with_rooted(&[this_value], || {
         let source = part("source")?;
         let flags = part("flags")?;
-        Ok(new_string(&format!("/{source}/{flags}")))
+        Ok(pattern_value(&format!("/{source}/{flags}")))
     }))
 }
 
@@ -16837,7 +16865,7 @@ fn regexp_create_invoke(text: &str, pattern: u64, flags: &str, name: &str) -> u6
     let source = if Value::from_bits(pattern).is_undefined() {
         String::new()
     } else {
-        match string_argument(pattern) {
+        match pattern_argument(pattern) {
             Ok(source) => source,
             Err(thrown) => return thrown,
         }
@@ -18761,6 +18789,15 @@ fn argument_primitive(bits: u64) -> Result<u64, u64> {
 /// `ToString` of a method argument, as text (lossy for a lone surrogate — see [`text_of`]).
 fn string_argument(bits: u64) -> Result<String, u64> {
     argument_primitive(bits).map(|primitive| to_text(primitive).unwrap_or_default())
+}
+
+/// `ToString` of a pattern argument, as pattern text (see [`literal_pattern`], D-437).
+fn pattern_argument(bits: u64) -> Result<String, u64> {
+    argument_contents(bits).map(|contents| match contents {
+        Contents::Text(text) if !text.contains('\u{FFFD}') => text,
+        Contents::Text(text) => wtf8::to_escaped(text.as_bytes()),
+        Contents::Wtf8(bytes) => wtf8::to_escaped(&bytes),
+    })
 }
 
 /// `ToString` of a method argument, faithfully: a lone surrogate survives (D-395).
@@ -20778,6 +20815,12 @@ fn slot_of(object: u64, slot: Slot) -> u64 {
 /// Whether `object` has internal slot `slot` — the brand check `RequireInternalSlot` is.
 fn has_slot(object: u64, slot: Slot) -> bool {
     own_slot(object, slot).is_some()
+}
+
+/// Internal slot `slot` of `object` as pattern text (see [`literal_pattern`]): a lone surrogate in
+/// `[[OriginalSource]]` survives, in the escape (D-437).
+fn slot_pattern(object: u64, slot: Slot) -> Option<String> {
+    pattern_of(slot_of(object, slot))
 }
 
 /// Internal slot `slot` of `object` as text, `None` when absent or `undefined`.
@@ -30174,10 +30217,27 @@ fn clear_sparse_length(object: u64) {
 /// an O(1) record and not an attempt to allocate four billion holes (D-329). `count` is the current
 /// dense element count.
 fn resize_array(object: u64, handle: GcRef, count: usize, wanted: usize) -> usize {
+    // **Elements past the dense part are index-named slots**, and a shrink deletes them from the
+    // top down too, stopping above the first non-configurable one (D-437): `[0, 1]` with a
+    // non-configurable `a[27182818]` keeps its length at 27182819 after `a.length = 1`, its dense
+    // elements untouched. Only an array that carries a logical length past its dense part can
+    // hold such slots, so an ordinary array skips the shape walk.
+    let sparse = own_slot(object, SPARSE_LENGTH)
+        .and_then(|(_, logical)| logical.as_number())
+        .is_some_and(|logical| logical > wanted_as_f64(wanted));
+    if sparse {
+        let floor = named_index_floor(handle, wanted.max(count), u32::MAX as usize);
+        if let Some(floor) = floor {
+            drop_named_indices(handle, floor);
+            with_runtime(|runtime| {
+                runtime.define_slot(handle, SPARSE_LENGTH, Value::number(wanted_as_f64(floor)));
+            });
+            return floor;
+        }
+        drop_named_indices(handle, wanted.max(count));
+    }
     if wanted > DENSE_ELEMENT_LIMIT {
-        // Too large to hold densely: record the logical length and leave the dense part as it is. A
-        // shrink from one huge length to another smaller-but-still-huge one lands here too, and only
-        // the record changes — the high elements that exist are slots, pruned by their own writes.
+        // Too large to hold densely: record the logical length and leave the dense part as it is.
         with_runtime(|runtime| {
             runtime.define_slot(handle, SPARSE_LENGTH, Value::number(wanted_as_f64(wanted)));
         });
@@ -33599,6 +33659,36 @@ pub extern "C" fn crisol_enumerate(object: u64) -> u64 {
         }
         names_as_array(&names)
     })
+}
+
+/// `BinaryOp::EnumerateLive` (D-437): whether the name `key`, gathered by [`crisol_enumerate`]
+/// before the loop began, is still a property of `object` (own or inherited) — so a `for-in` skips
+/// a name deleted before its turn, as §14.7.5.9 requires.
+///
+/// **A proxy anywhere on the chain answers `true` without asking it**: checking would run its
+/// `has`/`getOwnPropertyDescriptor` traps, which the spec leaves implementation-defined and which
+/// test262's trap logs pin to not happening. A primitive subject (a string's indices cannot be
+/// deleted) answers `true` too. Never throws: an ordinary `[[HasProperty]]` runs no user code.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_enumerate_live(key: u64, object: u64) -> u64 {
+    if Value::from_bits(object).kind() != crisol_value::Kind::Object {
+        return Value::TRUE.to_bits();
+    }
+    let mut current = object;
+    for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+        if proxy_parts(current).is_some() {
+            return Value::TRUE.to_bits();
+        }
+        let Some(handle) = handle_of(current) else {
+            break;
+        };
+        match with_runtime(|runtime| runtime.heap.prototype_of(handle)) {
+            Some(parent) => current = parent.to_value().to_bits(),
+            None => break,
+        }
+    }
+    crisol_in(key, object)
 }
 
 /// A proxy's own string keys and which of them are enumerable, through its traps — an abrupt trap
@@ -39944,15 +40034,51 @@ pub unsafe extern "C" fn crisol_create_regexp(
     flags: *const u8,
     flags_len: u64,
 ) -> u64 {
+    // The length's top bit marks a pattern in the lone-surrogate escape (D-437).
+    let escaped = source_len & (1 << 63) != 0;
     // SAFETY: the caller guarantees the lengths and the encoding.
-    let Some(source) = (unsafe { key_text(source, source_len) }) else {
+    let Some(source) = (unsafe { key_text(source, source_len & !(1 << 63)) }) else {
         return raise("a regular expression needs a pattern", "SyntaxError");
     };
     // SAFETY: as above.
     let Some(flags_text) = (unsafe { key_text(flags, flags_len) }) else {
         return raise("a regular expression needs its flags", "SyntaxError");
     };
-    initialize_regexp(None, source, flags_text, true)
+    initialize_regexp(None, literal_pattern(&source, escaped), flags_text, true)
+}
+
+/// The **pattern text** of a literal (D-437). Pattern text is how the runtime carries a pattern as a
+/// Rust `String` although a pattern may hold a lone surrogate: well-formed text as itself, and text
+/// with a lone surrogate — or with a real U+FFFD — in the parser's escape (`wtf8::to_escaped`), which
+/// is injective. So a pattern holding U+FFFD is always escaped, and [`pattern_value`] /
+/// [`pattern_of`] convert between it and the string value.
+pub(crate) fn literal_pattern(text: &str, escaped: bool) -> String {
+    if escaped {
+        wtf8::to_escaped(&wtf8::from_escaped(text))
+    } else if text.contains('\u{FFFD}') {
+        wtf8::to_escaped(text.as_bytes())
+    } else {
+        text.to_owned()
+    }
+}
+
+/// The pattern text (see [`literal_pattern`]) of a string value, faithfully: a lone surrogate is
+/// kept, in the escape.
+fn pattern_of(value: u64) -> Option<String> {
+    match contents_of(value)? {
+        Contents::Text(text) if !text.contains('\u{FFFD}') => Some(text),
+        Contents::Text(text) => Some(wtf8::to_escaped(text.as_bytes())),
+        Contents::Wtf8(bytes) => Some(wtf8::to_escaped(&bytes)),
+    }
+}
+
+/// The string value pattern text spells (the inverse of [`pattern_of`]).
+fn pattern_value(text: &str) -> u64 {
+    if text.contains('\u{FFFD}') {
+        new_string_wtf8(wtf8::from_escaped(text))
+    } else {
+        new_string(text)
+    }
 }
 
 /// `RegExpInitialize` — compiles `source`/`flags_text` and installs the matcher slots on `target`,
@@ -39998,7 +40124,7 @@ fn initialize_regexp(
         // **Created and stored one at a time.** Both strings built first would leave the first
         // one unrooted while the second allocates, and a collection in between would free a
         // value the object was about to hold — which reads back as a string that is not there.
-        let source_value = new_string(&source);
+        let source_value = pattern_value(&source);
         with_runtime(|runtime| {
             // **`source` is a prototype accessor, not an own property** (§21.2.5): the instance carries
             // only this immutable slot, so `re.source` resolves to the getter (non-writable, as the

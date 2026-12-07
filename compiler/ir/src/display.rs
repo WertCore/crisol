@@ -205,7 +205,17 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             }
         }
         Op::ObjectExtend { object, source } => write!(f, "extend {object}, ...{source}"),
-        Op::CreateRegExp { source, flags } => write!(f, "regexp /{source}/{flags}"),
+        Op::CreateRegExp {
+            source,
+            flags,
+            escaped,
+        } => {
+            write!(f, "regexp /{source}/{flags}")?;
+            if *escaped {
+                write!(f, " escaped")?;
+            }
+            Ok(())
+        }
         Op::ComputedStore {
             object,
             key,

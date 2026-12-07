@@ -228,6 +228,10 @@ pub enum BinaryOp {
     /// without needing to await (the error, if any, already thrown), else a promise the scope
     /// awaits, settling once each disposal has been awaited in turn.
     DisposeAsync,
+    /// A `for-in` step's check that the name `left`, gathered up front, is still a property of the
+    /// loop's object `right` (D-437): a name deleted before its turn is skipped. `true` for a
+    /// primitive subject or when a proxy is on the chain (no trap is run). Internal; never throws.
+    EnumerateLive,
 }
 
 impl BinaryOp {
@@ -261,7 +265,12 @@ impl BinaryOp {
     pub const fn is_always_boolean(self) -> bool {
         matches!(
             self,
-            Self::InstanceOf | Self::LooseEqual | Self::LooseNotEqual | Self::In | Self::PrivateIn
+            Self::InstanceOf
+                | Self::LooseEqual
+                | Self::LooseNotEqual
+                | Self::In
+                | Self::PrivateIn
+                | Self::EnumerateLive
         )
     }
 
@@ -293,6 +302,7 @@ impl BinaryOp {
             Self::AwaitUsingAdd => "await-using-add",
             Self::Dispose => "dispose",
             Self::DisposeAsync => "dispose-async",
+            Self::EnumerateLive => "enumerate-live",
         }
     }
 }
@@ -601,6 +611,9 @@ pub enum Op {
         source: String,
         /// The flag letters.
         flags: String,
+        /// Whether `source` is in the parser's lone-surrogate escape (`wtf8::to_escaped`), as a
+        /// pattern from run-time text with a lone surrogate is (D-437); otherwise plain UTF-8.
+        escaped: bool,
     },
     /// Appends to an array being built by a literal.
     ///

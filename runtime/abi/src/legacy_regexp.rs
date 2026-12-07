@@ -376,14 +376,14 @@ pub(super) extern "C" fn compile(
                 ));
             }
             (
-                slot_text(pattern, REGEXP_ORIGINAL_SOURCE).unwrap_or_default(),
+                slot_pattern(pattern, REGEXP_ORIGINAL_SOURCE).unwrap_or_default(),
                 slot_text(pattern, REGEXP_ORIGINAL_FLAGS).unwrap_or_default(),
             )
         } else {
             let source = if Value::from_bits(pattern).is_undefined() {
                 String::new()
             } else {
-                string_argument(pattern)?
+                pattern_argument(pattern)?
             };
             let flags_text = if Value::from_bits(flags).is_undefined() {
                 String::new()

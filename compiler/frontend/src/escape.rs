@@ -89,6 +89,11 @@ struct Escape {
     mentioned_inside_a_function: HashSet<String>,
     /// How many function bodies deep the walk currently is.
     depth: u32,
+    /// How many closures (functions, arrows, classes) the walk has entered so far.
+    closures: u32,
+    /// The value of `closures` where each enclosing statement list (a lexical scope) began,
+    /// innermost last.
+    scope_starts: Vec<u32>,
 }
 
 impl Escape {
@@ -105,21 +110,13 @@ impl Escape {
     }
 }
 
-impl<'a> Visit<'a> for Escape {
-    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
-        if self.depth > 0 {
-            self.mentioned_inside_a_function
-                .insert(identifier.name.to_string());
-        }
-    }
-
+impl Escape {
     /// **A `let`/`const` beside a function declaration is written after that function captured
     /// it.** The declaration is hoisted and its closure built at the top of the scope, before the
     /// `let`/`const` statement runs — so a copied capture saw the empty slot and
     /// `const t = 1; function f() { return t; }` read nothing. Counting such a binding as assigned
-    /// gives it a cell whenever a function mentions it; a `let`/`const` with no sibling function
-    /// declaration is still copied, as before.
-    fn visit_statements(&mut self, statements: &oxc_allocator::ArenaVec<'a, Statement<'a>>) {
+    /// gives it a cell whenever a function mentions it.
+    fn beside_function_declarations(&mut self, statements: &[Statement<'_>]) {
         if statements
             .iter()
             .any(|statement| matches!(statement, Statement::FunctionDeclaration(_)))
@@ -136,7 +133,48 @@ impl<'a> Visit<'a> for Escape {
                 }
             }
         }
+    }
+}
+
+impl<'a> Visit<'a> for Escape {
+    fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
+        if self.depth > 0 {
+            self.mentioned_inside_a_function
+                .insert(identifier.name.to_string());
+        }
+    }
+
+    fn visit_statements(&mut self, statements: &oxc_allocator::ArenaVec<'a, Statement<'a>>) {
+        self.beside_function_declarations(statements);
+        self.scope_starts.push(self.closures);
         oxc_ast_visit::walk::walk_statements(self, statements);
+        self.scope_starts.pop();
+    }
+
+    /// **A `switch`'s cases share one lexical scope**, so a closure in an earlier case — or in a
+    /// case's selector — can capture a `let` a later case declares (`switch/scope-lex-open-*`).
+    fn visit_switch_statement(&mut self, switch: &oxc_ast::ast::SwitchStatement<'a>) {
+        self.visit_expression(&switch.discriminant);
+        self.scope_starts.push(self.closures);
+        for case in &switch.cases {
+            self.beside_function_declarations(&case.consequent);
+        }
+        for case in &switch.cases {
+            if let Some(test) = &case.test {
+                self.visit_expression(test);
+            }
+            for statement in &case.consequent {
+                self.visit_statement(statement);
+            }
+        }
+        self.scope_starts.pop();
+    }
+
+    /// A `for (let …;;)` head is a scope of its own, entered before its initialiser runs.
+    fn visit_for_statement(&mut self, statement: &oxc_ast::ast::ForStatement<'a>) {
+        self.scope_starts.push(self.closures);
+        oxc_ast_visit::walk::walk_for_statement(self, statement);
+        self.scope_starts.pop();
     }
 
     /// **A direct `eval` of a literal is lowered inline** (D-387), so its source is part of the
@@ -185,8 +223,23 @@ impl<'a> Visit<'a> for Escape {
                     self.assigned.insert(name.to_string());
                 }
             }
+            oxc_ast_visit::walk::walk_variable_declaration(self, declaration);
+            return;
         }
         oxc_ast_visit::walk::walk_variable_declaration(self, declaration);
+        // **A closure made before a `let`/`const` is initialised captures it in its dead zone.**
+        // `let o = { m() { return o; } }` builds the method while `o` is still uninitialised, and
+        // so does any closure earlier in the same scope; a copied capture would keep the empty
+        // slot for ever ("Cannot access 'o' before initialization" on a later call). Counting the
+        // binding as assigned gives it a cell when a function mentions it. A declaration with no
+        // closure before its end in its scope — the common case — is still copied.
+        if self.closures > self.scope_starts.last().copied().unwrap_or(0) {
+            for declarator in &declaration.declarations {
+                let mut names = Vec::new();
+                crate::lower::collect_binding_names(&declarator.id, &mut names);
+                self.assigned.extend(names);
+            }
+        }
     }
 
     fn visit_function(
@@ -201,6 +254,7 @@ impl<'a> Visit<'a> for Escape {
         if let Some(id) = &function.id {
             self.assigned.insert(id.name.to_string());
         }
+        self.closures += 1;
         oxc_ast_visit::walk::walk_function(self, function, flags);
     }
 
@@ -263,6 +317,7 @@ impl<'a> Visit<'a> for Escape {
         // field runs in the class's static initialiser, a function too (D-417). The computed key
         // runs at definition; walking it one level too deep only costs a spare cell, which the
         // pass already trades for simplicity everywhere else.
+        self.closures += 1;
         self.depth += 1;
         oxc_ast_visit::walk::walk_property_definition(self, property);
         self.depth -= 1;
@@ -270,6 +325,7 @@ impl<'a> Visit<'a> for Escape {
 
     /// A `static {}` block runs in the class's static initialiser, a function (D-417).
     fn visit_static_block(&mut self, block: &oxc_ast::ast::StaticBlock<'a>) {
+        self.closures += 1;
         self.depth += 1;
         oxc_ast_visit::walk::walk_static_block(self, block);
         self.depth -= 1;
@@ -287,8 +343,44 @@ impl<'a> Visit<'a> for Escape {
     }
 
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
+        self.closures += 1;
         self.depth += 1;
         oxc_ast_visit::walk::walk_arrow_function_expression(self, arrow);
         self.depth -= 1;
+    }
+}
+
+/// Whether `declaration` makes a closure — a function, arrow, or class — anywhere inside it.
+///
+/// `for (let i = 0, f = () => i; …)` captures the head's own `i` before the first iteration's copy
+/// of it exists, so only such a head needs the copy made before the first test as well
+/// (`CreatePerIterationEnvironment`'s first call); any other head skips it.
+#[must_use]
+pub fn makes_closure(declaration: &oxc_ast::ast::VariableDeclaration<'_>) -> bool {
+    let mut finder = ClosureFinder::default();
+    finder.visit_variable_declaration(declaration);
+    finder.found
+}
+
+#[derive(Default)]
+struct ClosureFinder {
+    found: bool,
+}
+
+impl<'a> Visit<'a> for ClosureFinder {
+    fn visit_function(
+        &mut self,
+        _function: &oxc_ast::ast::Function<'a>,
+        _flags: oxc_syntax::scope::ScopeFlags,
+    ) {
+        self.found = true;
+    }
+
+    fn visit_arrow_function_expression(&mut self, _arrow: &ArrowFunctionExpression<'a>) {
+        self.found = true;
+    }
+
+    fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {
+        self.found = true;
     }
 }

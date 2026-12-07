@@ -172,6 +172,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_await_using_add,
         crisol_dispose,
         crisol_dispose_async,
+        crisol_enumerate_live,
         crisol_super_base,
         crisol_super_constructor,
         crisol_super_load,
@@ -320,6 +321,18 @@ pub fn eval(source: &str) -> Result<u64, Refusal> {
     run(&lowered)
 }
 
+/// [`eval`] of source that held a lone surrogate, handed over in the parser's escape (D-437).
+///
+/// # Errors
+///
+/// As [`eval`].
+pub fn eval_escaped(source: &str) -> Result<u64, Refusal> {
+    crisol_frontend::begin_run_time_compilation();
+    let lowered =
+        crisol_frontend::lower_eval_escaped("eval", source).map_err(|failed| syntax(&failed))?;
+    run(&lowered)
+}
+
 /// Compiles the function `new Function(parameters…, body)` describes and answers the closure, in the
 /// global scope.
 ///
@@ -450,8 +463,17 @@ fn run_straight_line(lowered: &crisol_frontend::Lowered) -> Option<u64> {
                     slots.push((*slot, value));
                     continue;
                 }
-                Op::CreateRegExp { source, flags } => super::with_rooted(&values, || {
-                    super::initialize_regexp(None, source.clone(), flags.clone(), true)
+                Op::CreateRegExp {
+                    source,
+                    flags,
+                    escaped,
+                } => super::with_rooted(&values, || {
+                    super::initialize_regexp(
+                        None,
+                        super::literal_pattern(source, *escaped),
+                        flags.clone(),
+                        true,
+                    )
                 }),
                 Op::Unary { operand, .. } => {
                     if Value::from_bits(values[operand.index() as usize]).is_exception() {

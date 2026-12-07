@@ -177,7 +177,13 @@ impl JsRegExp {
             unicode_sets: flags.unicode_sets,
             ..RegressFlags::default()
         };
-        let (rewritten, duplicate_names) = rewrite_duplicate_backreferences(pattern, flags);
+        let unicode = flags.unicode || flags.unicode_sets;
+        let engine = engine_pattern(pattern, unicode);
+        let engine = match unicode.then(|| separate_lead_escape(&engine)).flatten() {
+            Some(separated) => std::borrow::Cow::Owned(separated),
+            None => engine,
+        };
+        let (rewritten, duplicate_names) = rewrite_duplicate_backreferences(&engine, flags);
         let regex =
             Regex::with_flags(&rewritten, regress_flags).map_err(|error| error.to_string())?;
         Ok(Self {
@@ -490,6 +496,107 @@ fn rewrite_duplicate_backreferences(pattern: &str, flags: Flags) -> (String, Opt
         i += 1;
     }
     (out, Some(names))
+}
+
+/// The pattern the engine compiles (D-437). The runtime carries a pattern holding a lone surrogate
+/// (or a real U+FFFD) in the parser's escape — U+FFFD and four hex digits, `wtf8::to_escaped` — and
+/// the engine takes Rust text, so each such unit is spelled `\uHHHH` (`\u{HHHH}` in Unicode mode),
+/// which matches exactly that unit. A backslash in front of it (an identity escape of the character) is
+/// dropped, since the escape stands for the character itself. Every other pattern is unchanged.
+fn engine_pattern(pattern: &str, unicode: bool) -> std::borrow::Cow<'_, str> {
+    if !pattern.contains('\u{FFFD}') {
+        return std::borrow::Cow::Borrowed(pattern);
+    }
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut backslashes = 0usize;
+    let mut chars = pattern.char_indices().peekable();
+    while let Some((at, ch)) = chars.next() {
+        if ch == '\u{FFFD}' {
+            let digits = pattern
+                .get(at + ch.len_utf8()..at + ch.len_utf8() + 4)
+                .filter(|digits| digits.chars().all(|digit| digit.is_ascii_hexdigit()));
+            if let Some(digits) = digits {
+                if backslashes % 2 == 1 {
+                    out.pop();
+                }
+                // In Unicode mode the braced form, which never pairs with a neighbouring
+                // `\uHHHH`: a lone trail after an escaped lead stays two code points.
+                if unicode {
+                    out.push_str("\\u{");
+                    out.push_str(digits);
+                    out.push('}');
+                } else {
+                    out.push_str("\\u");
+                    out.push_str(digits);
+                }
+                for _ in 0..4 {
+                    chars.next();
+                }
+                backslashes = 0;
+                continue;
+            }
+        }
+        if ch == '\\' {
+            backslashes += 1;
+        } else {
+            backslashes = 0;
+        }
+        out.push(ch);
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Works around the engine's Unicode-mode parser (D-437): after a `\uHHHH` lead surrogate it
+/// expects a `\uHHHH` trail to pair with, and a braced `\u{…}` there is a "quantifier" error —
+/// although the specification only pairs two four-digit escapes, so `/\uD83D\u{DC38}/u` is two
+/// lone surrogates. An empty group between them, outside a class, keeps them apart and changes
+/// nothing else (a quantifier after the brace still applies to the brace). A pattern needing no
+/// change — every one without `\u{` — answers `None`. The frontend's literal check does the same.
+#[must_use]
+pub fn separate_lead_escape(pattern: &str) -> Option<String> {
+    if !pattern.contains("\\u{") {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut changed = false;
+    let mut in_class = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'\\' {
+            // `\uHHHH` naming a lead surrogate, followed directly by `\u{`.
+            let lead = pattern
+                .get(index + 2..index + 6)
+                .filter(|_| bytes.get(index + 1) == Some(&b'u'))
+                .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+                .is_some_and(|unit| (0xD800..=0xDBFF).contains(&unit));
+            if lead && !in_class && pattern.get(index + 6..index + 9) == Some("\\u{") {
+                out.push_str(&pattern[index..index + 6]);
+                out.push_str("(?:)");
+                changed = true;
+                index += 6;
+                continue;
+            }
+            // Any other escape: copy it whole (the backslash and the character after it).
+            let next = pattern[index + 1..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+            out.push_str(&pattern[index..index + 1 + next]);
+            index += 1 + next;
+            continue;
+        }
+        match byte {
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            _ => {}
+        }
+        let width = pattern[index..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&pattern[index..index + width]);
+        index += width;
+    }
+    if changed { Some(out) } else { None }
 }
 
 /// Whether `pattern` names a supplementary character, literally or as a `\uHHHH\uHHHH` pair.

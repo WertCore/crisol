@@ -30,6 +30,30 @@ pub(super) const IMPORT_META: &str = " import.meta";
 /// string no source binding is called.
 const DEFERRED_NAMESPACE: &str = "\u{0}defer";
 
+/// The export name a source-phase import reads (D-437): `import source x from 'm'` is an import of
+/// this name, a string no source binding can spell, so `ResolveExport` answers the
+/// `[[BindingName]]: source` of the specification — and a re-export `export { x }` resolves to the
+/// same module and name from every module that does it. A source text module never exports it, so
+/// a source-phase import of one fails linking with the `SyntaxError` `GetModuleSource` throws.
+pub(super) const MODULE_SOURCE_EXPORT: &str = "\u{0}source";
+
+/// The host-defined module test262 reaches as `'<module source>'` (features
+/// `source-phase-imports-module-source`): a module whose `[[ModuleSource]]` exists — an object whose
+/// prototype's prototype is `%AbstractModuleSource%.prototype`.
+const HOST_MODULE_SOURCE: &str = "<module source>";
+
+/// The module type the graph keys [`HOST_MODULE_SOURCE`] under; no file backs it.
+const HOST_MODULE_SOURCE_TYPE: &str = "\u{0}module-source";
+
+/// The imported name an import specifier reads: [`MODULE_SOURCE_EXPORT`] for a source-phase import.
+pub(super) fn default_import_name(phase: Option<oxc_ast::ast::ImportPhase>) -> String {
+    if phase == Some(oxc_ast::ast::ImportPhase::Source) {
+        MODULE_SOURCE_EXPORT.to_owned()
+    } else {
+        "default".to_owned()
+    }
+}
+
 /// The `type` import attribute's value on a declaration's `with { … }` clause, if any.
 pub(super) fn with_type<'a>(clause: Option<&'a oxc_ast::ast::WithClause<'_>>) -> Option<&'a str> {
     use oxc_ast::ast::ImportAttributeKey as K;
@@ -297,9 +321,10 @@ fn scan_links(program: &Program<'_>) -> Links {
                         specifier.local.name.to_string(),
                         Some(super::module_export_name(&specifier.imported)),
                     ),
-                    S::ImportDefaultSpecifier(specifier) => {
-                        (specifier.local.name.to_string(), Some("default".to_owned()))
-                    }
+                    S::ImportDefaultSpecifier(specifier) => (
+                        specifier.local.name.to_string(),
+                        Some(default_import_name(import.phase)),
+                    ),
                     S::ImportNamespaceSpecifier(specifier) => {
                         (specifier.local.name.to_string(), None)
                     }
@@ -547,8 +572,19 @@ impl Graph {
         if specifier.is_empty() {
             return None;
         }
+        if specifier == HOST_MODULE_SOURCE && module_type.is_none() {
+            return Some(self.add_host_module_source());
+        }
         let resolved = directory.join(specifier).canonicalize().ok()?;
         resolved.is_file().then(|| self.add(resolved, module_type))
+    }
+
+    /// The host module [`HOST_MODULE_SOURCE`] names, added once (D-437).
+    fn add_host_module_source(&mut self) -> u32 {
+        self.add(
+            PathBuf::from(HOST_MODULE_SOURCE),
+            Some(HOST_MODULE_SOURCE_TYPE),
+        )
     }
 
     /// Adds `specifiers` as `import()` targets of a unit in `directory`, on top of the ones
@@ -581,7 +617,15 @@ impl Graph {
 
     fn process(&mut self, index: usize) {
         let path = self.paths[index].clone();
-        let source = match std::fs::read_to_string(&path) {
+        // The host's module-source module has no file (D-437): its one export is its
+        // `[[ModuleSource]]`, read by a source-phase import under `MODULE_SOURCE_EXPORT`.
+        let host = self.types[index].as_deref() == Some(HOST_MODULE_SOURCE_TYPE);
+        let read = if host {
+            Ok(String::new())
+        } else {
+            std::fs::read_to_string(&path)
+        };
+        let source = match read {
             Ok(source) => source,
             Err(error) => {
                 self.problems[index] = Some(Problem {
@@ -629,9 +673,17 @@ impl Graph {
         let mut deps = Vec::new();
         for key in &scan.statics {
             let (specifier, module_type) = split_request(key);
-            match directory.join(specifier).canonicalize() {
+            let resolved = if specifier == HOST_MODULE_SOURCE && module_type.is_none() {
+                Ok(None)
+            } else {
+                directory.join(specifier).canonicalize().map(Some)
+            };
+            match resolved {
                 Ok(resolved) => {
-                    let target = self.add(resolved, module_type);
+                    let target = match resolved {
+                        Some(resolved) => self.add(resolved, module_type),
+                        None => self.add_host_module_source(),
+                    };
                     map.insert(key.clone(), target);
                     if !deps.contains(&target) {
                         deps.push(target);
@@ -934,6 +986,15 @@ fn synthetic_source(module_type: &str, text: &str) -> Result<String, (&'static s
             Ok(format!("export default JSON.parse({literal});"))
         }
         "text" => Ok(format!("export default {literal};")),
+        // The host's module-source module (D-437): `[[ModuleSource]]` is an object whose prototype
+        // is an object whose prototype is `%AbstractModuleSource%.prototype`, as test262 requires.
+        // Only a program that names `'<module source>'` reaches this, so only it links
+        // `%AbstractModuleSource%` (D-433).
+        HOST_MODULE_SOURCE_TYPE => Ok(
+            "const moduleSource = Object.create(Object.create($262.AbstractModuleSource.prototype));\n\
+             export { moduleSource as \"\\u0000source\" };\n"
+                .to_owned(),
+        ),
         other => Err((
             "TypeError",
             format!("a module of type {other:?} cannot be loaded"),
@@ -1552,7 +1613,15 @@ const RUNTIME: &str = r#"(function (R) {
       run(failedAt);
     }
     if (phase === 1) {
-      throw new SyntaxErrorConstructor("a source text module has no source phase");
+      // Only the host's module-source module has a `[[ModuleSource]]` (D-437).
+      if (name !== "<module source>") {
+        throw new SyntaxErrorConstructor("a source text module has no source phase");
+      }
+      var q = run(index);
+      if (q !== undefined) {
+        await q;
+      }
+      return value(index, "\u0000source");
     }
     if (phase === 2) {
       var waiting = [];

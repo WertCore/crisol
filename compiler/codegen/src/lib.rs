@@ -177,6 +177,8 @@ const HELPER_SYMBOLS: &[(BinaryOp, &str)] = &[
     (BinaryOp::AwaitUsingAdd, "crisol_await_using_add"),
     (BinaryOp::Dispose, "crisol_dispose"),
     (BinaryOp::DisposeAsync, "crisol_dispose_async"),
+    // A for-in step skips a name deleted before its turn (D-437).
+    (BinaryOp::EnumerateLive, "crisol_enumerate_live"),
 ];
 
 /// The runtime symbols an object operation calls.
@@ -884,7 +886,7 @@ fn keys_of(function: &Function) -> Vec<String> {
                 Op::Const(Constant::BigInt(digits)) => digits.as_str(),
                 // A pattern and its flags are interned the same way, so the data section holds
                 // one copy of each however often the literal appears.
-                Op::CreateRegExp { source, flags } => {
+                Op::CreateRegExp { source, flags, .. } => {
                     for text in [source, flags] {
                         if !keys.iter().any(|seen: &String| seen == text) {
                             keys.push(text.clone());
@@ -2574,10 +2576,20 @@ impl Lowering<'_> {
                 }
                 Some(array)
             }
-            Op::CreateRegExp { source, flags } => {
+            Op::CreateRegExp {
+                source,
+                flags,
+                escaped,
+            } => {
                 // Both halves are interned like any other constant text, so a pattern used
-                // twice is stored once.
+                // twice is stored once. An escaped pattern (D-437) sets the length's top bit, as
+                // an escaped string literal does (D-395).
                 let (source_pointer, source_length) = self.text_operands(source)?;
+                let source_length = if *escaped {
+                    self.builder.ins().bor_imm_s(source_length, i64::MIN)
+                } else {
+                    source_length
+                };
                 let (flags_pointer, flags_length) = self.text_operands(flags)?;
                 let call = self.builder.ins().call(
                     self.objects.create_regexp,

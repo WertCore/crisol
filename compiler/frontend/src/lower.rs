@@ -255,7 +255,19 @@ pub fn begin_run_time_compilation() {
 /// [`ParseFailed`] when the source does not parse — which the caller throws as a `SyntaxError`.
 pub fn lower_eval(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
     // Global code: no `super`, `new.target` or private name is in scope (D-423).
-    lower_eval_unit(name, source, crate::early::Unit::Global, Vec::new())
+    lower_eval_unit(name, source, crate::early::Unit::Global, Vec::new(), false)
+}
+
+/// [`lower_eval`] for run-time text that held a lone surrogate (D-437), handed over in the parser's
+/// escape (`wtf8::to_escaped`: each surrogate, and each real U+FFFD, as U+FFFD and four hex digits),
+/// which is UTF-8 the parser accepts. String, template and regular-expression literals decode it, so
+/// `eval("/" + "\uD800" + "/").source` keeps its lone surrogate.
+///
+/// # Errors
+///
+/// As [`lower_eval`].
+pub fn lower_eval_escaped(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
+    lower_eval_unit(name, source, crate::early::Unit::Global, Vec::new(), true)
 }
 
 /// [`lower_eval`] for a direct eval inside classes declaring `private_names` (outermost first), whose
@@ -266,6 +278,7 @@ fn lower_eval_unit(
     source: &str,
     unit: crate::early::Unit,
     private_names: Vec<std::collections::HashSet<String>>,
+    escaped_source: bool,
 ) -> Result<Lowered, ParseFailed> {
     let allocator = Allocator::default();
     let parsed = match unit {
@@ -286,6 +299,7 @@ fn lower_eval_unit(
     lowering.shared = crate::escape::shared_variables(&parsed.program);
     lowering.completion = Some(0);
     lowering.publish_vars = !lowering.strict;
+    lowering.escaped_source = escaped_source;
     lowering.program(&parsed.program);
     lowering.finish_checked()
 }
@@ -410,7 +424,13 @@ fn regex_diagnostics(program: &Program<'_>) -> Vec<String> {
                 ..regress::Flags::default()
             };
             let pattern = literal.regex.pattern.text.as_str();
-            if let Err(error) = regress::Regex::with_flags(pattern, regress_flags) {
+            let separated = if regress_flags.unicode || regress_flags.unicode_sets {
+                separate_lead_escape(pattern)
+            } else {
+                None
+            };
+            let compiled = separated.as_deref().unwrap_or(pattern);
+            if let Err(error) = regress::Regex::with_flags(compiled, regress_flags) {
                 self.errors.push(format!(
                     "invalid regular expression /{pattern}/{flags}: {error}"
                 ));
@@ -421,6 +441,53 @@ fn regex_diagnostics(program: &Program<'_>) -> Vec<String> {
     let mut check = Check { errors: Vec::new() };
     check.visit_program(program);
     check.errors
+}
+
+/// `crisol_builtins::regexp::separate_lead_escape`, which the runtime compiles with (D-437): an
+/// empty group between a `\uHHHH` lead surrogate and a following `\u{…}`, outside a class, which
+/// the engine otherwise mis-parses as a pair. `None` when nothing changes. Kept in step with the
+/// runtime's copy so the literal check and the runtime agree.
+fn separate_lead_escape(pattern: &str) -> Option<String> {
+    if !pattern.contains("\\u{") {
+        return None;
+    }
+    let bytes = pattern.as_bytes();
+    let mut out = String::with_capacity(pattern.len() + 8);
+    let mut changed = false;
+    let mut in_class = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            let lead = pattern
+                .get(index + 2..index + 6)
+                .filter(|_| bytes.get(index + 1) == Some(&b'u'))
+                .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+                .is_some_and(|unit| (0xD800..=0xDBFF).contains(&unit));
+            if lead && !in_class && pattern.get(index + 6..index + 9) == Some("\\u{") {
+                out.push_str(&pattern[index..index + 6]);
+                out.push_str("(?:)");
+                changed = true;
+                index += 6;
+                continue;
+            }
+            let next = pattern[index + 1..]
+                .chars()
+                .next()
+                .map_or(0, char::len_utf8);
+            out.push_str(&pattern[index..=index + next]);
+            index += 1 + next;
+            continue;
+        }
+        match bytes[index] {
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            _ => {}
+        }
+        let width = pattern[index..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&pattern[index..index + width]);
+        index += width;
+    }
+    changed.then_some(out)
 }
 
 /// What went wrong resolving or parsing a module graph (D-294).
@@ -1307,6 +1374,10 @@ struct Lowering {
     /// `var` and function bindings are then cells, published on the global object as accessors
     /// over those cells.
     script_globals: bool,
+    /// Whether the source is run-time text that held a lone surrogate, handed over in the parser's
+    /// escape (`wtf8::to_escaped`, D-437): every U+FFFD in a string, template or pattern is then an
+    /// escape to decode, never a literal replacement character.
+    escaped_source: bool,
     /// The JS-visible `.name` the next function lowered takes, whatever its source name says — the
     /// `anonymous` a `new Function` is called, which is otherwise this lowering's own word for "no
     /// name" and would come out as `""` (D-381).
@@ -1502,6 +1573,7 @@ impl Lowering {
             completion_depth: 1,
             publish_vars: false,
             script_globals: false,
+            escaped_source: false,
             next_js_name: None,
             binds_arguments: Vec::new(),
             binds_new_target: Vec::new(),
@@ -2116,6 +2188,15 @@ impl Lowering {
                         ModuleImport::Named(from, module_export_name(&specifier.imported)),
                     );
                 }
+                // `import source x` reads the module's `[[ModuleSource]]` (D-437).
+                S::ImportDefaultSpecifier(specifier)
+                    if declaration.phase == Some(oxc_ast::ast::ImportPhase::Source) =>
+                {
+                    self.module_imports.insert(
+                        specifier.local.name.to_string(),
+                        ModuleImport::Named(from, dynamic::MODULE_SOURCE_EXPORT.to_owned()),
+                    );
+                }
                 S::ImportDefaultSpecifier(specifier) => {
                     self.module_imports.insert(
                         specifier.local.name.to_string(),
@@ -2242,7 +2323,8 @@ impl Lowering {
                     Type::String,
                     Op::Const(string_constant(
                         &directive.expression.value,
-                        directive.expression.lone_surrogates,
+                        directive.expression.lone_surrogates
+                            || self.escaped(&directive.expression.value),
                     )),
                 ),
                 None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
@@ -3373,7 +3455,10 @@ impl Lowering {
                 Key::StringLiteral(literal) => {
                     return Some(self.emit(
                         Type::String,
-                        Op::Const(string_constant(&literal.value, literal.lone_surrogates)),
+                        Op::Const(string_constant(
+                            &literal.value,
+                            literal.lone_surrogates || self.escaped(&literal.value),
+                        )),
                     ));
                 }
                 _ => {}
@@ -3796,8 +3881,8 @@ impl Lowering {
         let names = self.emit(Type::Object(None), Op::Enumerate { object: subject });
         // A proxy's trap may throw while the names are gathered (D-420).
         let names = self.propagate(names);
-        let saved = self.enter_lexical(loop_head_names(&statement.left));
-        self.indexed_loop(names, &statement.left, &statement.body);
+        let saved = self.enter_loop_head(&statement.left);
+        self.indexed_loop(names, subject, &statement.left, &statement.body);
         self.leave_lexical(saved);
     }
 
@@ -3823,7 +3908,7 @@ impl Lowering {
         // `GetIterator` — raises on a non-iterable, so the signal is honoured before the loop.
         let record = self.emit(Type::Unknown, Op::IterateOpen { object: subject });
         let record = self.propagate(record);
-        let saved = self.enter_lexical(loop_head_names(&statement.left));
+        let saved = self.enter_loop_head(&statement.left);
         self.iteration_loop(
             record,
             &mut Self::sync_step,
@@ -4130,7 +4215,7 @@ impl Lowering {
         let iterator = self.wrap_if_sync(iterator, sync_slot);
         // The loop, closing, and finalizer routing are `for-of`'s (D-392); the turn awaits `next()`
         // and the close awaits `return()` (D-394).
-        let saved = self.enter_lexical(loop_head_names(&statement.left));
+        let saved = self.enter_loop_head(&statement.left);
         self.iteration_loop(
             iterator,
             &mut Self::async_step,
@@ -4359,19 +4444,28 @@ impl Lowering {
         self.propagate(key)
     }
 
-    /// The loop both `for-in` and `for-of` are: walk `list` by index, binding each element.
+    /// The `for-in` loop: walk the enumerated name list `subject` by index, binding each name.
     ///
     /// `length` is read in the header rather than once before it, so a list that grows or
     /// shrinks during the body is followed rather than snapshotted.
+    ///
+    /// **A name deleted before it is visited is skipped** (§14.7.5.9 `EnumerateObjectProperties`):
+    /// the names are gathered up front, so each is checked against `object` again just before its
+    /// turn (D-437) — `crisol_enumerate_live`, which answers `true` without a trap whenever a proxy
+    /// is on the chain, the implementation-defined latitude the spec leaves, so trap logs are
+    /// unchanged.
     ///
     /// `continue` goes to the increment and not the test, for the same reason it does in a
     /// `for` loop: skipping the increment is a hang rather than a wrong answer.
     fn indexed_loop(
         &mut self,
         subject: ValueId,
+        object: ValueId,
         left: &oxc_ast::ast::ForStatementLeft<'_>,
         body_statement: &Statement<'_>,
     ) {
+        let enumerated = self.temporary();
+        self.write(enumerated, object);
         // `self.write`/`self.read`, not a raw `Op::Store`/`Op::Load`: inside a generator the loop's
         // list and position then live on the generator's frame and survive a suspension in the body,
         // so `for (x of xs) { await … }` keeps its place and keeps iterating rather than losing the
@@ -4428,6 +4522,24 @@ impl Lowering {
                 key: at,
             },
         );
+        let target = self.read(enumerated);
+        let live = self.emit(
+            Type::Bool,
+            Op::Binary {
+                op: BinaryOp::EnumerateLive,
+                left: name,
+                right: target,
+            },
+        );
+        let visit = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: live,
+            then_block: visit,
+            then_args: Vec::new(),
+            else_block: step,
+            else_args: Vec::new(),
+        });
+        self.switch_to(visit);
         self.bind_loop_variable(left, name);
 
         let labeled = self.enter_loop(exit, step);
@@ -4562,6 +4674,13 @@ impl Lowering {
                                 per_iteration_slots.push(slot);
                             }
                         }
+                        // The first `CreatePerIterationEnvironment` runs before the first test,
+                        // so a closure the head itself made keeps the head's binding —
+                        // `for (let x = 'a', f = () => x; …; ) x = 'b'` leaves `f()` at 'a'. Only
+                        // a head that makes a closure can tell, so only it pays for the copy.
+                        if crate::escape::makes_closure(declaration) {
+                            self.renew_cells(&per_iteration_slots);
+                        }
                     }
                 }
                 other => {
@@ -4616,13 +4735,7 @@ impl Lowering {
         // `for (let i = 0; i < 3; i++) fs.push(() => i)` answers 0, 1, 2, not 3, 3, 3. Only a
         // variable held in a cell can be captured that way, and for those the slot gets a fresh cell
         // carrying the current value before the update runs; earlier closures keep the old one.
-        for slot in per_iteration_slots {
-            if self.scope().cells.contains(&slot) {
-                let current = self.read(slot);
-                self.make_cell(slot);
-                self.write(slot, current);
-            }
-        }
+        self.renew_cells(&per_iteration_slots);
         if let Some(step) = &statement.update {
             // The step's value is discarded, so `i++` there costs what `++i` does (D-427).
             if let Expression::UpdateExpression(update) = step {
@@ -4637,6 +4750,24 @@ impl Lowering {
         });
 
         self.switch_to(exit);
+    }
+
+    /// Whether literal text from this unit holds the lone-surrogate escape of run-time source
+    /// (D-437) — only ever in an `eval` of text that had a lone surrogate.
+    fn escaped(&self, text: &str) -> bool {
+        self.escaped_source && text.contains('\u{FFFD}')
+    }
+
+    /// Gives each shared slot of `slots` a fresh cell carrying its current value
+    /// (`CreatePerIterationEnvironment`); a slot no closure shares has no cell and costs nothing.
+    fn renew_cells(&mut self, slots: &[u32]) {
+        for &slot in slots {
+            if self.scope().cells.contains(&slot) {
+                let current = self.read(slot);
+                self.make_cell(slot);
+                self.write(slot, current);
+            }
+        }
     }
 
     /// Follows a value that may be the exception signal with the branch that propagates it.
@@ -6039,7 +6170,7 @@ impl Lowering {
             in_field: self.eval_permits.in_field,
             new_target,
         };
-        let mut source = match lower_eval_unit("eval", &parse_text, unit, private_names) {
+        let mut source = match lower_eval_unit("eval", &parse_text, unit, private_names, false) {
             Ok(unit) if unit.is_faithful() => parse_text,
             Ok(_) => return None,
             Err(failed) => syntax_error_source(&failed),
@@ -6138,7 +6269,8 @@ impl Lowering {
                 Type::String,
                 Op::Const(string_constant(
                     &directive.expression.value,
-                    directive.expression.lone_surrogates,
+                    directive.expression.lone_surrogates
+                        || self.escaped(&directive.expression.value),
                 )),
             ),
             None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
@@ -6744,6 +6876,26 @@ impl Lowering {
     /// name meant before, for [`Lowering::leave_lexical`]; a name new to the block is recorded too,
     /// so it stops resolving once the block ends.
     fn enter_lexical(&mut self, names: Vec<String>) -> Vec<(String, Option<u32>)> {
+        self.enter_lexical_cells(names, true)
+    }
+
+    /// [`Lowering::enter_lexical`] for a `for-in`/`for-of` head (D-437). Its bindings are made
+    /// afresh by each iteration's own `bind` — `CreatePerIterationEnvironment` — so no cell is made
+    /// at entry for the first iteration to fill: one made there, filled by a `bind` emitted once in
+    /// the body, was the one cell every iteration wrote, and closures from different iterations
+    /// all saw the last value whenever the head name shadowed an outer shared one.
+    fn enter_loop_head(
+        &mut self,
+        left: &oxc_ast::ast::ForStatementLeft<'_>,
+    ) -> Vec<(String, Option<u32>)> {
+        self.enter_lexical_cells(loop_head_names(left), false)
+    }
+
+    fn enter_lexical_cells(
+        &mut self,
+        names: Vec<String>,
+        precell: bool,
+    ) -> Vec<(String, Option<u32>)> {
         let function = self.scope().function;
         self.lexical_stack.push((function, names.clone(), true));
         let mut saved: Vec<(String, Option<u32>)> = Vec::new();
@@ -6764,7 +6916,7 @@ impl Lowering {
                 }
                 // As `hoist` does for a lexical name a sibling function may capture: the cell is
                 // made at block entry and the declaration's own binding fills it.
-                if self.shared.contains(&name) {
+                if precell && self.shared.contains(&name) {
                     self.make_cell(slot);
                     self.scope_mut().predeclared.insert(slot);
                 }
@@ -7455,7 +7607,10 @@ impl Lowering {
             }
             Expression::StringLiteral(literal) => self.emit(
                 Type::String,
-                Op::Const(string_constant(&literal.value, literal.lone_surrogates)),
+                Op::Const(string_constant(
+                    &literal.value,
+                    literal.lone_surrogates || self.escaped(&literal.value),
+                )),
             ),
             // `literal.value` is already the base-10 digits the parser normalised `0xFFn` and
             // `0b101n` down to, so the runtime parses one radix and the frontend needs no
@@ -8089,11 +8244,14 @@ impl Lowering {
             Expression::RegExpLiteral(literal) => {
                 // The pattern is compiled when the literal is evaluated, so an invalid one
                 // raises a `SyntaxError` there rather than inside whatever later called `test`.
+                let source = literal.regex.pattern.text.to_string();
+                let escaped = self.escaped(&source);
                 let regexp = self.emit(
                     Type::Object(None),
                     Op::CreateRegExp {
-                        source: literal.regex.pattern.text.to_string(),
+                        source,
                         flags: literal.regex.flags.to_string(),
+                        escaped,
                     },
                 );
                 self.propagate(regexp)
@@ -13411,10 +13569,16 @@ impl Lowering {
     /// A template with no substitutions is a single constant, so `` `abc` `` costs nothing that
     /// `"abc"` does not.
     fn template(&mut self, template: &oxc_ast::ast::TemplateLiteral<'_>) -> ValueId {
+        let escaped_source = self.escaped_source;
         let piece = |quasi: &oxc_ast::ast::TemplateElement<'_>| {
             quasi.value.cooked.as_ref().map_or_else(
                 || Constant::String(quasi.value.raw.to_string()),
-                |cooked| string_constant(cooked, quasi.lone_surrogates),
+                |cooked| {
+                    string_constant(
+                        cooked,
+                        quasi.lone_surrogates || (escaped_source && cooked.contains('\u{FFFD}')),
+                    )
+                },
             )
         };
         let mut quasis = template.quasis.iter();
@@ -13543,7 +13707,10 @@ impl Lowering {
             .map(|quasi| match &quasi.value.cooked {
                 Some(text) => self.emit(
                     Type::String,
-                    Op::Const(string_constant(text, quasi.lone_surrogates)),
+                    Op::Const(string_constant(
+                        text,
+                        quasi.lone_surrogates || self.escaped(text),
+                    )),
                 ),
                 None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
             })

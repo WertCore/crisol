@@ -1463,6 +1463,54 @@ fn for_let_bindings_are_per_iteration() {
     );
 }
 
+/// D-437: a `for-in`/`for-of` head shadowing an outer captured name is still fresh per iteration,
+/// a `for (let …)` head's own closure keeps the pre-loop binding, a `switch`'s cases share one
+/// scope, and a closure made before a `let` is initialised sees its later value.
+#[test]
+fn per_iteration_bindings_and_forward_captures() {
+    check(
+        "per-iteration-forward-captures",
+        "function helper() {} let x = 'outside'; var fs = []; \
+         for (let x of ['a', 'b']) fs.push(() => x); \
+         for (let x in { c: 0, d: 0 }) fs.push(() => x); \
+         var run = true, before, body; \
+         for (let y = 'out', _ = before = () => y; run; ) { y = 'in'; body = () => y; run = false; } \
+         var probe; switch (0) { case (probe = () => z, 0): let z = 'z'; } \
+         let o = { m() { return o.v; }, v: 'o' }; \
+         return fs.map(f => f()).join() + '/' + before() + body() + '/' + probe() + o.m() + x;",
+        "a,b,c,d/outin/zooutside",
+    );
+}
+
+/// D-437: a key deleted before its turn is skipped by `for-in`, and truncating `length` deletes
+/// sparse high elements down to the first non-configurable one.
+#[test]
+fn for_in_skips_deleted_keys_and_length_truncates_sparse() {
+    check(
+        "for-in-deleted-length-sparse",
+        "var o = { a: 1, b: 2, c: 3 }, seen = ''; for (var k in o) { delete o.b; seen += k; } \
+         var a = [1, 2]; a[987654321] = 3; a.length = 2; \
+         var b = [0]; Object.defineProperty(b, 27182818, { value: 1, configurable: false }); \
+         b[31415926] = 2; b.length = 0; \
+         return seen + '/' + (987654321 in a) + a.length + '/' + b.length + (31415926 in b) + \
+           Object.getOwnPropertyNames(b).join();",
+        "ac/false2/27182819false0,27182818,length",
+    );
+}
+
+/// D-437: an `eval`'d regular-expression literal keeps a raw lone surrogate in `source` and
+/// matches it, and so does `new RegExp`.
+#[test]
+fn regexp_patterns_keep_lone_surrogates() {
+    check(
+        "regexp-lone-surrogate-pattern",
+        "var s = String.fromCharCode(0xD800); var p = eval('/' + s + '/'); var q = new RegExp(s); \
+         return p.source.charCodeAt(0).toString(16) + p.test('a' + s) + p.test('ab') + \
+           q.source.length + q.test(s) + String(q).length;",
+        "d800truefalse1true3",
+    );
+}
+
 /// Function declarations inside blocks, `try`/`catch`/`finally` and `switch` cases are hoisted
 /// to the top of their statement list rather than dropped.
 #[test]

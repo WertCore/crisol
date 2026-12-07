@@ -558,7 +558,11 @@ fn the_suite_is_attempted_and_the_result_reported() {
     // the sample exists for the undifferentiated whole, not for a deliberately chosen slice.
     let filter = std::env::var("CRISOL_TEST262_FILTER").unwrap_or_default();
     if !filter.is_empty() {
-        cases.retain(|case| case.to_string_lossy().contains(&filter));
+        // Comma-separated alternatives, so one run can cover several unrelated cases.
+        cases.retain(|case| {
+            let path = case.to_string_lossy();
+            filter.split(',').any(|part| path.contains(part))
+        });
         assert!(!cases.is_empty(), "no case path contains {filter:?}");
     }
     // **Empty counts as unset.** `std::env::var` answers `Ok("")` for a variable set to

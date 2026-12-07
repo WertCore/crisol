@@ -11694,3 +11694,70 @@ allocation under a deep recursion that allocates per level is now quadratic in t
 also looked each frame up by scanning the whole stack-map table (`live_at`), so a collection 100,000 frames down
 cost frames × rows and a `RangeError` there seemed to hang; the registered table is now indexed by return address
 and searched (`StackMaps::new`).
+
+allocation under a deep recursion that allocates per level is now quadratic in the depth, as the walk is honest.
+## D-437
+
+**Leftovers: per-iteration and forward captures, `for-in` over a mutated object, sparse `length` truncation,
+source-phase imports, RegExp patterns with lone surrogates.**
+
+Status: Accepted
+
+*Captures.* Closures copy a captured binding unless escape analysis (`escape.rs`) gives it a cell, which it did only
+for names assigned somewhere, `var`s with initialisers, and `let`/`const` beside a function declaration. A closure made
+**before a `let`/`const` is initialised** copied the dead slot for ever — `let o = { m() { return o; } }`, or any
+closure earlier in the same scope (`staging/sm/Array/from-iterator-close`: "Cannot access 'iterable' before
+initialization"). The pass now counts closures entered (functions, arrows, field initialisers, static blocks) and the
+count at the start of each lexical scope (statement list, `for` head, and a `switch`'s cases as *one* scope); a
+`let`/`const` whose declaration ends after a closure in its scope is counted as assigned. Still by name and still
+over-approximate; a declaration with no closure before it is copied exactly as before.
+
+*Per-iteration bindings.* A `for-in`/`for-of` head whose name shadowed an outer *shared* binding (any test262 case:
+the harness's function declarations make every script-level `let` shared) got its cell at block entry, marked
+`predeclared` so the first `bind` filled it — but that `bind` is emitted once, in the loop body, so every iteration
+wrote the one cell and every closure saw the last value. Loop heads now enter their scope through `enter_loop_head`,
+which makes no entry cell: each iteration's `bind` makes its own (`CreatePerIterationEnvironment`). A `for (let …;;)`
+whose head itself makes a closure (`escape::makes_closure`) also renews its cells before the first test, so a closure
+in the initialiser keeps the head's binding; other heads skip it. Uncaptured loop variables have no cell and pay
+nothing.
+
+*`for-in` deletion.* Names are still gathered up front; each step now asks `BinaryOp::EnumerateLive`
+(`crisol_enumerate_live`, in `jit.rs`'s table) whether the name is still a property of the object (own or inherited)
+and skips it if not — "a property deleted before it is visited is not visited" (S12.6.4_A7_T2, `splice`/`shift`/
+`unshift`/`length =` during enumeration). A proxy anywhere on the chain answers `true` without a trap (the
+implementation-defined latitude; trap logs unchanged), as does a primitive subject. One ordinary `[[HasProperty]]` per
+visited name.
+
+*Sparse `length` truncation.* Elements past the dense part are index-named slots with a recorded logical length
+(D-329). Shrinking `length` below it now deletes those slots from the top down and stops above the first
+non-configurable one, leaving the dense part untouched when the floor is above it — `[0,…]` with a non-configurable
+`a[27182818]` reads 27182819 after `a.length = 1` (and a strict assignment throws). The `__sparseLength` record is an
+internal property, so `getOwnPropertyNames` no longer lists it.
+
+*Source-phase imports.* `import source x from 'm'` is an import of the export name `"\0source"` — the specification's
+`[[BindingName]]: source`, a name no source binding can spell — so `export { x }` re-exports resolve to the same module
+and name everywhere (`namespace-unambiguous-if-import-source-and-export`), and a source text module, which never
+exports it, fails linking with the `SyntaxError` `GetModuleSource` throws. The host specifier `'<module source>'`
+resolves to a file-less synthetic module (type `"\0module-source"`) exporting an object whose prototype's prototype is
+`$262.AbstractModuleSource.prototype` under that name; `import.source('<module source>')` evaluates it and answers the
+export, any other target still rejects with a `SyntaxError`. Only a program naming `'<module source>'` compiles that
+module, so `%AbstractModuleSource%` stays linked on use.
+
+*Lone surrogates in patterns.* A pattern travels as **pattern text**: well-formed text as itself, and text with a lone
+surrogate (or a real U+FFFD) in the parser's escape (`wtf8::to_escaped`, injective). `[[OriginalSource]]` holds the
+faithful string (`pattern_value`); the constructor, `compile`, `RegExpCreate`, the matcher cache, the `source` getter
+and `toString` read it back with `pattern_of`/`pattern_argument`/`pattern_property`; the engine compiles
+`engine_pattern`'s spelling, each escaped unit as `\uHHHH` (`\u{HHHH}` in Unicode mode, so it never pairs with a
+neighbour). `eval` of a string with a lone surrogate hands the escaped text to `jit::eval_escaped` (a second hook in
+`DynamicCode`), whose lowering (`escaped_source`) decodes U+FFFD escapes in string, directive, template and regexp
+literals; a regexp literal carries `CreateRegExp { escaped }`, set as the length's top bit like an escaped string
+literal (D-395). Well-formed patterns and sources take the paths they took before.
+
+*`RegExp(pattern, flags)` ordering.* `P` and `F` are read (slots, or a RegExp-like object's `source`/`flags`) before
+`RegExpAlloc`, but `ToString`ed only after `newTarget.prototype` is read, as `RegExpInitialize` does
+(`constructor-ordering-2`, regressed by D-433's reorder); an `undefined` source from a RegExp-like object is `""`.
+
+*Not done.* `staging/sm/Array/species.js` needs a direct `eval` of a *computed* string to see the enclosing function's
+locals (`eval(\`…${funcName}…\`)` naming `funcName`/`args`) — run-time direct eval, D-431's area. `ignoreCase` mappings
+across Latin-1 (`Μ`/`\xB5`) are the regress engine's case folding. `unicode-braced`/`unicode-lead-trail` are parser
+refusals of raw lone surrogates in *source files*, which UTF-8 source cannot hold.
