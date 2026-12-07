@@ -190,7 +190,8 @@ impl JsRegExp {
             flags,
             duplicate_names,
             last_index: 0,
-            astral: !(flags.unicode || flags.unicode_sets) && names_astral(engine.as_deref().unwrap_or(pattern)),
+            astral: !(flags.unicode || flags.unicode_sets)
+                && names_astral(engine.as_deref().unwrap_or(pattern)),
         })
     }
 

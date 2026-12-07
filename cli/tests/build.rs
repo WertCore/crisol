@@ -19084,9 +19084,18 @@ fn link_on_use_built_ins_follow_the_names_a_program_uses() {
     );
     assert_eq!(
         needed("return RegExp.lastMatch + Math.sumPrecise([1]);", false),
-        ["crisol_enable_legacy_regexp", "crisol_enable_sum_precise"]
+        [
+            "crisol_enable_legacy_regexp",
+            "crisol_enable_sum_precise",
+            "crisol_enable_regexp_rewrite"
+        ]
     );
-    assert_eq!(needed("return 1;", true).len(), 6);
+    assert_eq!(needed("return 1;", true).len(), 7);
+    // A regular-expression literal links the pattern rewrite (D-437).
+    assert_eq!(
+        needed("return /a/.test('a');", false),
+        ["crisol_enable_regexp_rewrite"]
+    );
     // Without the weak collections linked, their constructors still build objects.
     check(
         "weak-not-linked",
