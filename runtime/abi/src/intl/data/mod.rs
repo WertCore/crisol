@@ -4,4 +4,19 @@
 //! program that uses `Intl`.
 
 pub(in crate::intl) mod collation;
+pub(in crate::intl) mod date_patterns;
 pub(in crate::intl) mod plurals;
+
+/// One locale's CLDR date patterns for one calendar.
+pub(in crate::intl) struct DatePatterns {
+    /// `availableFormats` limited to the date fields (era, year, month, day, weekday), as
+    /// (skeleton, pattern) pairs.
+    pub available: &'static [(&'static str, &'static str)],
+    /// `dateFormats`: full, long, medium, short.
+    pub styles: [&'static str; 4],
+    /// `dateTimeFormats`, the glue of a date (`{1}`) and a time (`{0}`): full, long, medium,
+    /// short.
+    pub glue: [&'static str; 4],
+    /// `dateTimeFormats-atTime`, the glue `dateStyle` with `timeStyle` uses.
+    pub glue_at_time: [&'static str; 4],
+}

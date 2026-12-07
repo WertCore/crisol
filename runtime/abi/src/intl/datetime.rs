@@ -902,8 +902,14 @@ fn partition(record: &DateTimeFormatRecord, time: f64) -> Vec<Part> {
             *field = None;
         }
     }
-    let mut date: Vec<Part> =
-        calendar_date(record, &fields, &f).unwrap_or_else(|| gregorian_date(record, &fields, &f));
+    let (mut date, glue) = match cldr_date(record, &fields, &f) {
+        Some((date, glue)) => (date, Some(glue)),
+        None => (
+            calendar_date(record, &fields, &f)
+                .unwrap_or_else(|| gregorian_date(record, &fields, &f)),
+            None,
+        ),
+    };
     let mut time: Vec<Part> = Vec::new();
     let cycle = record.hour_cycle.as_deref().unwrap_or("h23");
     let twelve = matches!(cycle, "h11" | "h12");
@@ -996,9 +1002,119 @@ fn partition(record: &DateTimeFormatRecord, time: f64) -> Vec<Part> {
     if time.is_empty() {
         return date;
     }
+    if let Some(glue) = glue {
+        return glued(glue, date, time);
+    }
     date.push(("literal", joiner.to_owned()));
     date.extend(time);
     date
+}
+
+/// The date fields of `f` laid out by the locale's CLDR patterns (D-441), when they are bundled
+/// for its language and the record's calendar: the `dateStyle` pattern, or the `availableFormats`
+/// pattern LDML skeleton matching picks for the requested fields, written by ICU4X. With it the
+/// glue that joins the date to a time. `None` leaves the English layout to do it.
+fn cldr_date(
+    record: &DateTimeFormatRecord,
+    fields: &[Option<String>; 10],
+    f: &Fields,
+) -> Option<(Vec<Part>, &'static str)> {
+    let date_kinds = [ERA, YEAR, MONTH, DAY, WEEKDAY];
+    if date_kinds.iter().all(|&kind| fields[kind].is_none()) {
+        return None;
+    }
+    let width = |index: usize, table: &[(&str, usize)]| -> usize {
+        fields[index].as_deref().map_or(0, |style| {
+            table
+                .iter()
+                .find(|(name, _)| *name == style)
+                .map_or(1, |&(_, width)| width)
+        })
+    };
+    let request = match record.date_style.as_deref() {
+        Some(style) if !date_kinds.iter().any(|&kind| record.omitted[kind]) => {
+            icu::DateRequest::Style(match style {
+                "full" => 0,
+                "long" => 1,
+                "medium" => 2,
+                _ => 3,
+            })
+        }
+        _ => icu::DateRequest::Fields([
+            width(ERA, &[("long", 4), ("narrow", 5), ("short", 1)]),
+            width(YEAR, &[("2-digit", 2), ("numeric", 1)]),
+            width(
+                MONTH,
+                &[
+                    ("numeric", 1),
+                    ("2-digit", 2),
+                    ("short", 3),
+                    ("long", 4),
+                    ("narrow", 5),
+                ],
+            ),
+            width(DAY, &[("2-digit", 2), ("numeric", 1)]),
+            width(WEEKDAY, &[("short", 3), ("long", 4), ("narrow", 5)]),
+        ]),
+    };
+    let (pattern, glue) = icu::cldr_date_pattern(&record.locale, &record.calendar, &request)?;
+    let iso = (
+        i32::try_from(f.year).ok()?,
+        u8::try_from(f.month).ok()?,
+        u8::try_from(f.day).ok()?,
+    );
+    let parts = icu::calendar_date_parts(&record.locale, &record.calendar, iso, &pattern)?;
+    let parts = parts
+        .into_iter()
+        .map(|(kind, text)| {
+            if matches!(kind, "year" | "relatedYear" | "month" | "day") {
+                (
+                    kind,
+                    icu::transliterate_digits(&text, &record.numbering_system),
+                )
+            } else {
+                (kind, text)
+            }
+        })
+        .collect();
+    Some((parts, glue))
+}
+
+/// `date` and `time` joined by a CLDR date-time glue pattern (`{1}` the date, `{0}` the time,
+/// `'…'` quoted text).
+fn glued(glue: &str, date: Vec<Part>, time: Vec<Part>) -> Vec<Part> {
+    let mut out: Vec<Part> = Vec::new();
+    let mut literal = String::new();
+    let (mut date, mut time) = (Some(date), Some(time));
+    let mut chars = glue.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if chars.peek() == Some(&'\'') => {
+                chars.next();
+                literal.push('\'');
+            }
+            '\'' => quoted = !quoted,
+            '{' if !quoted => {
+                let which = chars.next();
+                chars.next();
+                if !literal.is_empty() {
+                    out.push(("literal", std::mem::take(&mut literal)));
+                }
+                let parts = if which == Some('1') {
+                    date.take()
+                } else {
+                    time.take()
+                };
+                out.extend(parts.unwrap_or_default());
+            }
+            _ => literal.push(c),
+        }
+    }
+    if !literal.is_empty() {
+        out.push(("literal", literal));
+    }
+    out
 }
 
 /// The date fields of `f` in the proleptic Gregorian calendar, in CLDR's English layout
