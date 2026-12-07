@@ -10475,61 +10475,6 @@ extern "C" fn function_has_instance(
     })
 }
 
-/// `OrdinaryHasInstance(C, O)` (§7.3.21), bounded like every other chain walk.
-fn ordinary_has_instance(constructor: u64, value: u64) -> u64 {
-    if !is_callable(constructor) {
-        return Value::FALSE.to_bits();
-    }
-    if is_bound_function(constructor) {
-        let target = property_of(constructor, BOUND_TARGET);
-        return with_rooted(&[target], || crisol_instanceof(value, target));
-    }
-    if Value::from_bits(value).kind() != crisol_value::Kind::Object {
-        return Value::FALSE.to_bits();
-    }
-    let key = "prototype".to_owned();
-    // SAFETY: `key` is a live Rust string and `constructor` is rooted by the caller.
-    let prototype = unsafe { crisol_property_load(constructor, key.as_ptr(), key.len() as u64) };
-    if Value::from_bits(prototype).is_exception() {
-        return prototype;
-    }
-    let Some(target) = handle_of(prototype)
-        .filter(|_| Value::from_bits(prototype).kind() == crisol_value::Kind::Object)
-    else {
-        return raise(
-            "Function has non-object prototype in instanceof check",
-            "TypeError",
-        );
-    };
-    with_rooted(&[prototype], || {
-        with_holder(|holder| {
-            let mut current = value;
-            for _ in 0..PROTOTYPE_CHAIN_LIMIT {
-                let parent = if proxy_parts(current).is_some() {
-                    let arguments = [current];
-                    let parent = object_get_prototype(0, 0, 0, 1, arguments.as_ptr());
-                    if Value::from_bits(parent).is_exception() {
-                        return parent;
-                    }
-                    hold(holder, Value::from_bits(parent));
-                    handle_of(parent)
-                } else {
-                    handle_of(current)
-                        .and_then(|link| with_runtime(|runtime| runtime.heap.prototype_of(link)))
-                };
-                let Some(link) = parent else {
-                    return Value::FALSE.to_bits();
-                };
-                if link == target {
-                    return Value::TRUE.to_bits();
-                }
-                current = link.to_value().to_bits();
-            }
-            Value::FALSE.to_bits()
-        })
-    })
-}
-
 /// What calling `Function.prototype` itself does (§20.2.3): nothing.
 extern "C" fn function_prototype_call(
     _closure: u64,
