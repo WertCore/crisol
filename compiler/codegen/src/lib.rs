@@ -991,6 +991,11 @@ pub fn source_table(sources: &[(u32, crisol_ir::SourceText)]) -> Vec<u8> {
     let mut text: Vec<u8> = Vec::new();
     let mut placed: Vec<(*const u8, usize)> = Vec::new();
     for (index, source) in sources {
+        // The runtime reads a row's bytes back unchecked, so a range outside its own text is never
+        // written: that function prints as native code instead.
+        if source.start > source.end || source.end as usize > source.text.len() {
+            continue;
+        }
         let key = source.text.as_ptr();
         let base = if let Some((_, base)) = placed.iter().find(|(seen, _)| *seen == key) {
             *base

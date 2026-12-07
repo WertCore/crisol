@@ -11068,6 +11068,14 @@ impl Lowering {
     /// not part of — `static m() {}` is `"m() {}"`.
     fn method_source(&self, method: &oxc_ast::ast::MethodDefinition<'_>) -> Option<(u32, u32)> {
         let mut start = method.span.start;
+        // A decorator is part of the class element, not of the method's source text (D-436).
+        if let Some(last) = method.decorators.last()
+            && let Some(text) = &self.source_text
+            && let Some(rest) = text.get(last.span.end as usize..)
+        {
+            let skipped = rest.len() - skip_trivia(rest).len();
+            start = last.span.end + u32::try_from(skipped).unwrap_or(0);
+        }
         if method.r#static
             && let Some(text) = &self.source_text
             && let Some(rest) = text.get(start as usize..)
@@ -11157,7 +11165,14 @@ impl Lowering {
 
     /// Records `range` of the current source text as `function`'s `[[SourceText]]` (D-431).
     fn stamp_source(&mut self, function: FunctionId, range: Option<(u32, u32)>) {
+        // **Only a range inside the text it names**: the backend copies `start..end` of `text` into
+        // the binary and the runtime reads it back unchecked, so a range from some other text is
+        // dropped (the function then prints as native code) rather than stored.
         if let (Some((start, end)), Some(text)) = (range, &self.source_text)
+            && start <= end
+            && text.is_char_boundary(start as usize)
+            && end as usize <= text.len()
+            && text.is_char_boundary(end as usize)
             && let Some(slot) = self.functions.get_mut(function.0 as usize)
         {
             slot.source = Some(crisol_ir::SourceText {

@@ -447,6 +447,11 @@ impl Lowering {
         let dynamic_function = std::mem::replace(&mut self.dynamic_function, false);
         let derived = std::mem::replace(&mut self.derived_constructor_pending, false);
         let class_constructor = std::mem::replace(&mut self.class_constructor_pending, false);
+        // The runtime's functions are ranges of `HELPER`, not of the program: their source text
+        // must be cut from it, or `toString` would read the program's text at the helper's offsets
+        // (D-431, D-436).
+        let was_text = self.source_text.replace(std::sync::Arc::from(HELPER));
+        let was_pending = self.pending_source.take();
 
         let (id, captures) = self.lower_function(
             " decorators",
@@ -456,6 +461,9 @@ impl Lowering {
             true,
             &[],
         );
+
+        self.source_text = was_text;
+        self.pending_source = was_pending;
 
         self.scopes = scopes;
         self.shared = shared;
