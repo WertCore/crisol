@@ -13,7 +13,7 @@
 //! work" — and a missing one is exactly §3.1's use-after-free-under-pressure, so it is refused
 //! here where it is still cheap to see.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::{BlockId, Function, FunctionId, Terminator, Type, ValueId};
@@ -286,7 +286,7 @@ pub fn verify(function: &Function) -> Result<(), Vec<VerifyError>> {
                     }
                 }
                 Some(&home) => {
-                    if !dominators.get(raw).is_some_and(|set| set.contains(&home.0)) {
+                    if !dominators.dominates(home.0, id.0) {
                         errors.push(VerifyError::NotDominated { value, at: id });
                     }
                 }
@@ -370,61 +370,151 @@ fn value_types(function: &Function) -> HashMap<ValueId, Type> {
     types
 }
 
-/// Which blocks dominate each block.
+/// Which blocks dominate which: the dominator tree, numbered so a query is two comparisons.
 ///
-/// The textbook iterative algorithm: a block is dominated by itself and by everything that
-/// dominates all of its predecessors. Run to a fixed point, which for this shape of graph is a
-/// handful of passes.
+/// **Linear, not quadratic** (D-439). This was the textbook iterative algorithm over a full set
+/// per block, which for a function of `n` blocks holds `n²` entries: an `eval` of a function body
+/// with ten thousand statements (`regress-563221.js`) built a 1.5 GB table before it finished. Now
+/// it is Cooper, Harvey and Kennedy's: immediate dominators over a reverse postorder, then a
+/// depth-first numbering of the tree they form.
 ///
-/// Unreachable blocks are dominated by everything, which falls out of starting the sets full
-/// and is the right answer: a use in a block nothing can reach cannot be wrong at runtime,
-/// and reporting it would bury the real error under noise from dead code.
-fn dominators(function: &Function) -> Vec<HashSet<u32>> {
-    let count = function.blocks.len();
-    let all: HashSet<u32> = (0..u32::try_from(count).unwrap_or(u32::MAX)).collect();
+/// Unreachable blocks are dominated by everything, as the set algorithm answered by starting the
+/// sets full: a use in a block nothing can reach cannot be wrong at runtime, and reporting it would
+/// bury the real error under noise from dead code. An unreachable predecessor is ignored for the
+/// same reason — a `catch` whose `try` cannot throw does not take a join's dominators away.
+struct Dominators {
+    /// Each block's entry and exit in a depth-first walk of the dominator tree; `None` for a block
+    /// the entry cannot reach.
+    span: Vec<Option<(u32, u32)>>,
+}
 
-    let mut predecessors: Vec<Vec<u32>> = vec![Vec::new(); count];
-    for (raw, block) in function.blocks.iter().enumerate() {
-        for successor in block.terminator.successors() {
-            if let Some(list) = predecessors.get_mut(successor.0 as usize) {
-                list.push(u32::try_from(raw).expect("blocks fit in u32"));
+impl Dominators {
+    /// Whether block `a` dominates block `b`.
+    fn dominates(&self, a: u32, b: u32) -> bool {
+        match (self.span.get(a as usize), self.span.get(b as usize)) {
+            (_, None | Some(None)) => true,
+            (Some(Some((a_in, a_out))), Some(Some((b_in, b_out)))) => {
+                a_in <= b_in && b_out <= a_out
             }
+            _ => false,
+        }
+    }
+}
+
+fn dominators(function: &Function) -> Dominators {
+    const NONE: u32 = u32::MAX;
+    let count = function.blocks.len();
+    let successors: Vec<Vec<u32>> = function
+        .blocks
+        .iter()
+        .map(|block| {
+            block
+                .terminator
+                .successors()
+                .into_iter()
+                .map(|successor| successor.0)
+                .filter(|successor| (*successor as usize) < count)
+                .collect()
+        })
+        .collect();
+    let entry = function.entry.0;
+    let mut span = vec![None; count];
+    if entry as usize >= count {
+        return Dominators { span };
+    }
+
+    // Reverse postorder of what the entry reaches, by an explicit stack.
+    let mut postorder: Vec<u32> = Vec::with_capacity(count);
+    let mut seen = vec![false; count];
+    let mut stack: Vec<(u32, usize)> = vec![(entry, 0)];
+    seen[entry as usize] = true;
+    while let Some((block, next)) = stack.last_mut() {
+        if let Some(&successor) = successors[*block as usize].get(*next) {
+            *next += 1;
+            if !seen[successor as usize] {
+                seen[successor as usize] = true;
+                stack.push((successor, 0));
+            }
+        } else {
+            postorder.push(*block);
+            stack.pop();
+        }
+    }
+    let mut rank = vec![NONE; count];
+    for (at, block) in postorder.iter().rev().enumerate() {
+        rank[*block as usize] = u32::try_from(at).unwrap_or(NONE);
+    }
+    let mut predecessors: Vec<Vec<u32>> = vec![Vec::new(); count];
+    for (raw, targets) in successors.iter().enumerate() {
+        if rank[raw] == NONE {
+            continue;
+        }
+        for target in targets {
+            predecessors[*target as usize].push(u32::try_from(raw).unwrap_or(NONE));
         }
     }
 
-    let entry = function.entry.0 as usize;
-    let mut sets: Vec<HashSet<u32>> = vec![all; count];
-    if let Some(set) = sets.get_mut(entry) {
-        *set = std::iter::once(function.entry.0).collect();
-    }
-
+    // Immediate dominators, to a fixed point (Cooper, Harvey, Kennedy).
+    let mut idom = vec![NONE; count];
+    idom[entry as usize] = entry;
     let mut changed = true;
     while changed {
         changed = false;
-        for raw in 0..count {
-            // A block nothing jumps to is unreachable, and keeps the full set it started with:
-            // giving it only itself would make a reachable join it jumps into lose every
-            // dominator its real predecessors share — a `catch` whose `try` cannot throw.
-            if raw == entry || predecessors[raw].is_empty() {
+        for &block in postorder.iter().rev() {
+            if block == entry {
                 continue;
             }
-            let mut next: Option<HashSet<u32>> = None;
-            for predecessor in &predecessors[raw] {
-                let theirs = &sets[*predecessor as usize];
-                next = Some(match next {
-                    None => theirs.clone(),
-                    Some(so_far) => so_far.intersection(theirs).copied().collect(),
-                });
+            let mut chosen = NONE;
+            for &predecessor in &predecessors[block as usize] {
+                if idom[predecessor as usize] == NONE {
+                    continue;
+                }
+                chosen = if chosen == NONE {
+                    predecessor
+                } else {
+                    let (mut left, mut right) = (predecessor, chosen);
+                    while left != right {
+                        while rank[left as usize] > rank[right as usize] {
+                            left = idom[left as usize];
+                        }
+                        while rank[right as usize] > rank[left as usize] {
+                            right = idom[right as usize];
+                        }
+                    }
+                    left
+                };
             }
-            let mut next = next.unwrap_or_default();
-            next.insert(u32::try_from(raw).expect("blocks fit in u32"));
-            if next != sets[raw] {
-                sets[raw] = next;
+            if chosen != NONE && idom[block as usize] != chosen {
+                idom[block as usize] = chosen;
                 changed = true;
             }
         }
     }
-    sets
+
+    // Number the tree depth-first: `a` dominates `b` when `b`'s span lies inside `a`'s.
+    let mut children: Vec<Vec<u32>> = vec![Vec::new(); count];
+    for &block in &postorder {
+        if block != entry && idom[block as usize] != NONE {
+            children[idom[block as usize] as usize].push(block);
+        }
+    }
+    let mut clock = 0u32;
+    let mut entered = vec![0u32; count];
+    let mut walk: Vec<(u32, usize)> = vec![(entry, 0)];
+    entered[entry as usize] = clock;
+    while let Some((block, next)) = walk.last_mut() {
+        if let Some(&child) = children[*block as usize].get(*next) {
+            *next += 1;
+            clock += 1;
+            entered[child as usize] = clock;
+            walk.push((child, 0));
+        } else {
+            clock += 1;
+            span[*block as usize] = Some((entered[*block as usize], clock));
+            walk.pop();
+        }
+    }
+    Dominators { span }
 }
 
 /// Checks a whole module: every function, plus the relationships between them.
