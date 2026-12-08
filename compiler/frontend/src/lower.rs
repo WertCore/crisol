@@ -339,7 +339,7 @@ pub fn lower_script(
     lowering.completion = Some(0);
     lowering.script_globals = true;
     lowering.register_lexicals = true;
-    lowering.lexical_parameter();
+    lowering.lexical_parameter(&lexical);
     lowering.program(&parsed.program);
     lowering.finish_checked()
 }
@@ -387,6 +387,8 @@ pub struct DirectEval {
     /// The global lexical environment's names when the unit takes that environment as its last
     /// parameter (D-438).
     pub lexical: Option<Vec<String>>,
+    /// The names the environment object holds (D-438): only these ask it.
+    pub environment: Vec<String>,
 }
 
 /// Lowers the text of a **run-time direct eval** (D-437): function 0's first parameter is the
@@ -476,21 +478,33 @@ pub fn lower_eval_direct(
     lowering.functions[0].parameters = slots;
     // Asked last to first: the environment, the `with` objects innermost first, the caller's
     // eval-variables object, the global lexical environment.
-    let mut pushed: Vec<(String, bool)> = Vec::new();
-    if scope.lexical.is_some() {
-        pushed.push((GLOBAL_LEXICAL.to_owned(), true));
+    // The environment's and the global lexical environment's names are known now (D-438), so a
+    // name neither holds asks neither.
+    type Names = Option<std::collections::HashSet<String>>;
+    let mut pushed: Vec<(String, bool, Names)> = Vec::new();
+    if let Some(lexical) = &scope.lexical {
+        pushed.push((
+            GLOBAL_LEXICAL.to_owned(),
+            true,
+            Some(lexical.iter().cloned().collect()),
+        ));
     }
     if scope.variables {
-        pushed.push((variables.clone(), true));
+        pushed.push((variables.clone(), true, None));
     }
-    pushed.extend(withs.iter().rev().map(|with| (with.clone(), false)));
-    pushed.push((environment.clone(), true));
-    for (slot_name, declarative) in pushed {
+    pushed.extend(withs.iter().rev().map(|with| (with.clone(), false, None)));
+    pushed.push((
+        environment.clone(),
+        true,
+        Some(scope.environment.iter().cloned().collect()),
+    ));
+    for (slot_name, declarative, names) in pushed {
         lowering.with_scopes.push(WithScope {
             slot_name,
             depth: 0,
             outer: outer.clone(),
             declarative,
+            names,
         });
     }
     if joins {
@@ -659,7 +673,7 @@ fn lower_eval_unit(
         {
             return Err(redeclared(name));
         }
-        lowering.lexical_parameter();
+        lowering.lexical_parameter(&lexical);
     }
     lowering.program(&parsed.program);
     lowering.finish_checked()
@@ -696,11 +710,11 @@ pub fn lower_dynamic_function(
     parameters: &str,
     body: &str,
 ) -> Result<Lowered, ParseFailed> {
-    lower_dynamic_function_with(kind, parameters, body, false)
+    lower_dynamic_function_with(kind, parameters, body, None)
 }
 
-/// [`lower_dynamic_function`] at run time (D-438): with `lexical`, function 0 takes the global
-/// lexical environment's object as its one parameter, and the function's free names ask it before
+/// [`lower_dynamic_function`] at run time (D-438): with `lexical` (its names), function 0 takes the
+/// global lexical environment's object as its one parameter, and the function's free names ask it before
 /// the global object.
 ///
 /// # Errors
@@ -710,7 +724,7 @@ pub fn lower_dynamic_function_with(
     kind: DynamicFunctionKind,
     parameters: &str,
     body: &str,
-    lexical: bool,
+    lexical: Option<Vec<String>>,
 ) -> Result<Lowered, ParseFailed> {
     let prefix = match kind {
         DynamicFunctionKind::Normal => "function",
@@ -746,8 +760,8 @@ pub fn lower_dynamic_function_with(
     // The one function in the source is the first lowered, so it is the one this names.
     lowering.next_js_name = Some("anonymous".to_owned());
     lowering.dynamic_function = true;
-    if lexical {
-        lowering.lexical_parameter();
+    if let Some(lexical) = lexical {
+        lowering.lexical_parameter(&lexical);
     }
     lowering.program(program);
     lowering.finish_checked()
@@ -1915,6 +1929,11 @@ struct WithScope {
     /// environment or eval-variables object, the global lexical environment: a call through a
     /// name it holds passes `undefined` as `this`, not the object.
     declarative: bool,
+    /// The names the object can hold, when they are known when the code is compiled (D-438): a
+    /// run-time direct eval's environment, the global lexical environment as it stands. A name
+    /// outside them does not ask the object — no branch per free name, which made a function of
+    /// ten thousand global reads in eval code too big to compile.
+    names: Option<std::collections::HashSet<String>>,
 }
 
 /// Where a mapped-`arguments` function's parameters live (D-399).
@@ -2809,6 +2828,8 @@ impl Lowering {
                 depth: 0,
                 outer: HashMap::new(),
                 declarative: true,
+                // A later script may declare any name.
+                names: None,
             });
         }
         // **A script's top-level `var` and function declarations are global bindings** (D-406).
@@ -2928,7 +2949,7 @@ impl Lowering {
 
     /// Makes function 0's last parameter the global lexical environment's object (D-438), asked —
     /// declaratively, after every other scope — for each name the unit does not bind.
-    fn lexical_parameter(&mut self) {
+    fn lexical_parameter(&mut self, names: &[String]) {
         let slot = self.declare(GLOBAL_LEXICAL);
         self.functions[0].parameters.push(slot);
         self.with_scopes.insert(
@@ -2938,6 +2959,7 @@ impl Lowering {
                 depth: 0,
                 outer: HashMap::new(),
                 declarative: true,
+                names: Some(names.iter().cloned().collect()),
             },
         );
     }
@@ -6368,6 +6390,7 @@ impl Lowering {
             depth: self.scopes.len() - 1,
             outer: HashMap::new(),
             declarative: true,
+            names: None,
         });
         true
     }
@@ -7215,9 +7238,10 @@ impl Lowering {
     /// that has such a call (`escape::shared_variables`), so the accessors see and write the
     /// bindings themselves.
     ///
-    /// The call hands over `[environment, this, variables, own, blocked, with…]` (D-438): the
+    /// The call hands over `[environment, this, variables, own, blocked, names, with…]` (D-438): the
     /// caller's eval-variables object (or `undefined`), its variable-environment names and the
-    /// lexical names a `var` may not hoist over (each a comma-joined string), and the `with` objects
+    /// lexical names a `var` may not hoist over and the environment's names (each a comma-joined
+    /// string), and the `with` objects
     /// around the call, innermost first — so the eval's `var`s join the caller's variable
     /// environment, and its free names see the `with` objects. Inside `with`, `eval` is resolved
     /// through the objects: a direct eval when that finds `%eval%`, otherwise an ordinary call with
@@ -7389,7 +7413,7 @@ impl Lowering {
                     .collect();
                 blocked.sort();
                 blocked.dedup();
-                for list in [own, blocked] {
+                for list in [own, blocked, names.clone()] {
                     let joined =
                         self.emit(Type::String, Op::Const(Constant::String(list.join(","))));
                     elements.push(joined);
@@ -7398,7 +7422,8 @@ impl Lowering {
             None => {
                 let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
                 let empty = self.emit(Type::String, Op::Const(Constant::String(String::new())));
-                elements.extend([undefined, empty, empty]);
+                let joined = self.emit(Type::String, Op::Const(Constant::String(names.join(","))));
+                elements.extend([undefined, empty, empty, joined]);
             }
         }
         let withs: Vec<String> = self
@@ -7606,6 +7631,7 @@ impl Lowering {
             depth: self.scopes.len() - 1,
             outer,
             declarative: false,
+            names: None,
         });
         self.statement(&statement.body);
         self.with_scopes.pop();
@@ -7621,6 +7647,13 @@ impl Lowering {
         for with in self.with_scopes.iter().rev() {
             if self.bound_inside(with, name) {
                 break;
+            }
+            if with
+                .names
+                .as_ref()
+                .is_some_and(|names| !names.contains(name))
+            {
+                continue;
             }
             objects.push((with.slot_name.clone(), with.declarative));
         }

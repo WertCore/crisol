@@ -422,7 +422,7 @@ fn dynamic_eval(source: &str) -> Result<u64, jit::Refusal> {
 }
 
 /// A run-time direct `eval` (D-437, kinds 3 to 5 of [`crisol_precompiled_dynamic`]): `pair` is
-/// `[environment, this, variables, own, blocked, with…]` from the call site (D-438), `arguments`
+/// `[environment, this, variables, own, blocked, names, with…]` from the call site (D-438), `arguments`
 /// the call's arguments. A non-string first argument is the answer, as for any `eval`; a string is
 /// compiled with the environment object as its first scope and run with the caller's `this`.
 fn run_time_direct_eval(pair: u64, arguments: u64, strict: bool, global: bool) -> u64 {
@@ -433,7 +433,7 @@ fn run_time_direct_eval(pair: u64, arguments: u64, strict: bool, global: bool) -
     if Value::from_bits(source).kind() != crisol_value::Kind::String {
         return source;
     }
-    let Some((array, length)) = elements_of(pair).filter(|(_, length)| *length >= 5) else {
+    let Some((array, length)) = elements_of(pair).filter(|(_, length)| *length >= 6) else {
         return raise("eval: the caller's scope is missing", "EvalError");
     };
     let names = |index: usize| -> Vec<String> {
@@ -456,7 +456,8 @@ fn run_time_direct_eval(pair: u64, arguments: u64, strict: bool, global: bool) -
         variables: handle_of(variables).map(|_| variables),
         own: names(3),
         blocked: names(4),
-        withs: (5..length).map(|index| element_at(array, index)).collect(),
+        names: names(5),
+        withs: (6..length).map(|index| element_at(array, index)).collect(),
     };
     let Some(code) = DYNAMIC_CODE.get() else {
         return completed(Err(dynamic_code_absent()));
@@ -499,6 +500,8 @@ pub struct DirectCall {
     pub own: Vec<String>,
     /// The lexical names an eval `var` may not hoist over.
     pub blocked: Vec<String>,
+    /// The names the environment object holds.
+    pub names: Vec<String>,
     /// The `with` objects around the call, innermost first.
     pub withs: Vec<u64>,
 }

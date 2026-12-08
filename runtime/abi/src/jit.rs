@@ -386,6 +386,7 @@ pub fn eval_direct(source: &str, call: &super::DirectCall) -> Result<u64, Refusa
         blocked: call.blocked.clone(),
         withs: call.withs.len(),
         lexical: Some(names),
+        environment: call.names.clone(),
     };
     let lowered = crisol_frontend::lower_eval_direct("eval", source, &scope)
         .map_err(|failed| syntax(&failed))?;
@@ -438,9 +439,9 @@ pub fn dynamic_function(kind: u8, parameters: &str, body: &str) -> Result<u64, R
         _ => crisol_frontend::DynamicFunctionKind::Normal,
     };
     crisol_frontend::begin_run_time_compilation();
-    let lowered = crisol_frontend::lower_dynamic_function_with(kind, parameters, body, true)
+    let (lexical, names) = super::global_lexical_environment();
+    let lowered = crisol_frontend::lower_dynamic_function_with(kind, parameters, body, Some(names))
         .map_err(|failed| syntax(&failed))?;
-    let (lexical, _) = super::global_lexical_environment();
     run_with(&lowered, &[lexical])
 }
 
