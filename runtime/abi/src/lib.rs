@@ -1112,7 +1112,12 @@ impl StackMaps {
         let mut index: Vec<(usize, u32)> = rows
             .iter()
             .zip(0u32..)
-            .map(|(row, at)| (row.function.wrapping_add(row.code_offset as usize) as usize, at))
+            .map(|(row, at)| {
+                (
+                    row.function.wrapping_add(row.code_offset as usize) as usize,
+                    at,
+                )
+            })
             .collect();
         heap_sort(&mut index);
         Self { rows, index }
@@ -28816,9 +28821,7 @@ fn function_source_of(closure: u64) -> Option<String> {
 fn native_function_name(name: &str) -> bool {
     fn identifier(text: &str) -> bool {
         let word = |ch: u8| ch == b'$' || ch == b'_' || ch.is_ascii_alphabetic();
-        text.as_bytes()
-            .first()
-            .is_some_and(|&first| word(first))
+        text.as_bytes().first().is_some_and(|&first| word(first))
             && text.bytes().all(|ch| word(ch) || ch.is_ascii_digit())
     }
     let name = name

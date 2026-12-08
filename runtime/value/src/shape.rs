@@ -139,8 +139,11 @@ pub struct Shapes {
     /// A memo of [`Shapes::lookup`] on shapes with many properties (D-439): `(shape, key)` →
     /// slot, absent answers included. A shape never changes once made, so an entry never goes
     /// stale; it is direct-mapped on the key's hash and the shape, so a collision only replaces.
-    lookups: std::cell::RefCell<Vec<Option<(ShapeId, PropertyKey, Option<Slot>)>>>,
+    lookups: std::cell::RefCell<Vec<Option<Memo>>>,
 }
+
+/// One remembered lookup: the shape, the key, and where it is (or that it is absent).
+type Memo = (ShapeId, PropertyKey, Option<Slot>);
 
 /// How many entries [`Shapes::lookup`]'s memo holds (a power of two).
 const LOOKUP_MEMO: usize = 1024;
