@@ -7249,7 +7249,9 @@ impl Lowering {
         while names.contains(&parameter) {
             parameter.push('_');
         }
-        let mut text = String::from("[{ __proto__: null");
+        // The environment is made by a function the runtime calls only when the text needs
+        // compiling (D-438): a literal-only eval allocates one closure, not an accessor per name.
+        let mut text = String::from("[() => ({ __proto__: null");
         for name in &names {
             use std::fmt::Write as _;
             let _ = write!(
@@ -7257,7 +7259,7 @@ impl Lowering {
                 ", get {name}() {{ return {name}; }}, set {name}({parameter}) {{ {name} = {parameter}; }}"
             );
         }
-        text.push_str(" }, this]");
+        text.push_str(" }), this]");
         let allocator = Allocator::default();
         let parsed = parse_script(&allocator, &text).ok()?;
         let Some(Statement::ExpressionStatement(statement)) = parsed.program.body.first() else {

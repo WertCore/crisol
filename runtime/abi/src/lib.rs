@@ -489,7 +489,7 @@ pub struct DirectCall {
     pub strict: bool,
     /// The caller is sloppy global code.
     pub global: bool,
-    /// The environment object over the caller's bindings.
+    /// The function that makes the environment object over the caller's bindings (D-438).
     pub environment: u64,
     /// The caller's `this`.
     pub this_value: u64,

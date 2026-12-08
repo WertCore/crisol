@@ -396,7 +396,14 @@ pub fn eval_direct(source: &str, call: &super::DirectCall) -> Result<u64, Refusa
     let entry = compile(&lowered)?;
     // SAFETY: as in `run` — function 0 of the unit just compiled, with the uniform signature.
     let program = unsafe { std::mem::transmute::<*const u8, Compiled>(entry) };
-    let mut argv = vec![call.environment];
+    // The environment object is made only now (D-438): the call site hands over a function that
+    // makes it, so an eval that never reaches the compiler — the literal-only text of a lexer loop —
+    // allocates no accessor per binding.
+    let environment = super::call_value(call.environment, Value::UNDEFINED.to_bits(), &[]);
+    if Value::from_bits(environment).is_exception() {
+        return Ok(environment);
+    }
+    let mut argv = vec![environment];
     argv.extend(call.variables);
     argv.extend(call.withs.iter().copied());
     argv.push(lexical);
