@@ -12013,3 +12013,65 @@ environment's names are fixed when run-time code is compiled). `super` in direct
 `Function` construction and the `AsyncFunction`/`AsyncGenerator` `toString` cases are unrelated and
 unchanged. A module that awaits at top level cannot be imported into a shadow realm. Run-time code
 units are compiled per call as before.
+
+## D-440
+
+**RegExp: a patched `regress`, so patterns mean what the specification says over WTF-16.**
+
+Status: Accepted
+
+The RegExp failures D-437 left (`ignoreCase` across Latin-1, back-references and classes over lone surrogates in
+Unicode mode, `unicode-raw`/`unicode-lead-trail`, `split-trace`) were the engine's, not the runtime's. Option (a) of
+the plan — fix `regress` rather than write a matcher — held: every fix is local to the parser, the case tables or one
+input adapter, and the matcher itself is unchanged.
+
+*Vendored.* `regress` 0.12.0 is copied into `vendor/regress` (MIT/Apache-2.0, licences kept) and the workspace
+dependency points at it. It is excluded from the workspace and carries its own empty `[workspace]`, so the gates
+(`fmt`/`clippy`/`doc`/`test --workspace`) cover crisol's crates only and cargo never mistakes it for a member of an
+enclosing workspace; its own `rustfmt.toml` keeps upstream's formatting. Each change is marked `crisol:` in the
+source, so a later upstream bump can be re-applied by grepping for it:
+
+- **A non-Unicode pattern is code units** (`Regex::with_flags`): a supplementary character is two units, so
+  `/🐸?/` makes the trail optional and `[🐸]` is a class of two surrogates. `\uLEAD\uTRAIL` pairs and
+  `\u{…}` is an escape only under `[+UnicodeMode]` (Unicode mode, or a group name); outside it `\u{2}` is `u{2}`
+  (Annex B). A lead whose `\u` trail fails to parse no longer swallows the second `\u` (the old "Invalid quantifier"
+  on `\uD83D\u{DC38}`). A group name reads a raw lead+trail as its pair.
+- **`Canonicalize` outside Unicode mode** is the simple uppercase *with* the rule that a character at or above
+  U+0080 never maps into ASCII: `ſ`/`ı`/`K`-sign stay themselves (`/ſ/i` no longer matches `s`). Literals use
+  it through `unfold_uppercase_char`, back-references through `fold`, and **classes** through the new
+  `add_icase_code_points_legacy` — a class used the Unicode simple-folding closure in every mode, which paired `ſ`
+  with `s` and `K` with `k` in `/[…]/i`. The closure walks `TO_UPPERCASE` twice, skipping ranges that touch neither
+  the set nor its image.
+- **`\w`/`\W` under Unicode `i`** include what folds into them (`ſ`, `K`) inside a class too — `[^\W]/iu` matches
+  `ſ` — as they already did standalone; the same in a `v`-mode class.
+- **A Unicode-mode back-reference over UTF-16** compares units as before but fails when the compared range ends on a
+  lead whose trail follows (or starts on a trail whose lead precedes): the input is code points, so half a pair is
+  never a match (`unicode-back-reference`).
+
+*The runtime side.* `JsRegExp::new` passes `unicode` for `v` too (it is a Unicode mode: code points, simple case
+folding). `engine_pattern` (still linked on use through `PATTERN_REWRITE`) shrinks to a decoder: pattern text with
+D-437's lone-surrogate escape becomes code points (Unicode mode) or code units, handed to `Regex::from_unicode`;
+everything D-437 rewrote in the text — `\u{` outside Unicode mode, an empty group between a lead escape and a braced
+one, dropping a backslash before an escaped unit — is now the parser's job, so a raw lone surrogate after an escaped
+lead (`[\uD83D` + raw `\uDC38` + `]`, Unicode mode) is two lone surrogates, not a pair. The `astral` flag (D-395's
+"non-Unicode pattern naming a supplementary character keeps code-point matching") is gone: such a pattern is units
+now, so every non-Unicode pattern matches a subject with a supplementary character over `find_from_ucs2`.
+`@@split` reads its subject with `argument_contents` and cuts it as WTF-16 (`new_string_units` over the unit
+slices, `advance_unit_index`), so a lone surrogate survives into the pieces and the species `exec` sees the
+faithful string; the global `@@match` empty-match advance reads units too. `subject_text`,
+`byte_offset_of_code_unit` and `advance_string_index` — the lossy paths — are deleted.
+
+*Results* (local test262, this tree with D-439's auto-collection): `built-ins/RegExp` 1879/1879 (property-escapes
+613/613), `String.prototype.{match,matchAll,replace,replaceAll,search,split}` 51/25/55/45/43/120 all passing,
+`annexB/built-ins/RegExp` 62/62 (was 59/61), `language/literals/regexp` 240/240 (was 231/235), `staging/sm/RegExp`
+91/91 (was 79/90 at 5cdc00c; `ignoreCase-non-latin1-to-latin1`, `unicode-back-reference`, `unicode-class-*`,
+`unicode-ignoreCase-escape`, `unicode-raw`, `unicode-lead-trail`, `constructor-regexp`, `constructor-ordering-2`,
+`split-trace` now pass).
+
+*Cost.* Release, macOS arm64, both runtimes linked from the same archive path by the same CLI: hello world
+2,894,664 → 2,894,088 bytes (`__TEXT` 2,260,992 both — the deleted lossy helpers pay for the decoder). Matching,
+alternating before/after binaries: a literal search over 120 KB ×1000 420 → 420 ms; `/\w+/g` 20,003 matches 7.45 →
+7.55 s; backtracking (`/^(a|aa)+$/` on 22 `a`s + an e-mail scan) 6.89 → 6.91 s; `replace` with groups 7.92 → 7.92 s;
+`/…/i` search 21 → 21 ms — within noise. Compiling 2,000 distinct `/[a-zà-ÿ]+N/i` patterns: median ~17.5 → ~20 ms
+(the class closure; matching is unaffected). Not addressed: `/\w+/g` over 120 KB taking seconds is the global
+`@@match` loop's per-`exec` cost, before and after alike.

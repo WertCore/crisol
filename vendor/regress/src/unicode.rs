@@ -198,9 +198,14 @@ fn legacy_rule(cu: u32, upper: u32) -> u32 {
 /// non-Unicode `Canonicalize` (simple uppercase with the Latin-1/ASCII rule), where the Unicode
 /// closure would wrongly pair `ſ` with `s` or `K` with `k`.
 pub fn add_icase_code_points_legacy(mut input: CodePointSet) -> CodePointSet {
-    // Every class with more than one member is `{u} ∪ {x : canon(x) = u}` for some `x ≠ u`.
+    // Every class with more than one member is `{u} ∪ {x : canon(x) = u}` for some `x ≠ u`. A
+    // table range that touches the set neither where it maps from nor where it maps to is skipped
+    // whole, so a small class looks at a handful of ranges.
     let mut hit = CodePointSet::new();
     for tr in TO_UPPERCASE.iter() {
+        if !overlaps(&input, tr.transformed_from()) && !overlaps(&input, tr.transformed_to()) {
+            continue;
+        }
         for cp in tr.transformed_from().codepoints() {
             let upper = legacy_rule(cp, tr.apply(cp));
             if upper != cp && (input.contains(cp) || input.contains(upper)) {
@@ -212,6 +217,9 @@ pub fn add_icase_code_points_legacy(mut input: CodePointSet) -> CodePointSet {
         return input;
     }
     for tr in TO_UPPERCASE.iter() {
+        if !overlaps(&hit, tr.transformed_to()) {
+            continue;
+        }
         for cp in tr.transformed_from().codepoints() {
             let upper = legacy_rule(cp, tr.apply(cp));
             if upper != cp && hit.contains(upper) {
@@ -221,6 +229,15 @@ pub fn add_icase_code_points_legacy(mut input: CodePointSet) -> CodePointSet {
         }
     }
     input
+}
+
+/// Whether `set` has a code point in `iv`.
+fn overlaps(set: &CodePointSet, iv: Interval) -> bool {
+    let intervals = set.intervals();
+    let at = intervals.partition_point(|candidate| candidate.last < iv.first);
+    intervals
+        .get(at)
+        .is_some_and(|candidate| candidate.first <= iv.last)
 }
 
 // Add all folded characters in the given interval to the given code point set.

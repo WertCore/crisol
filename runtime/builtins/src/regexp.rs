@@ -496,9 +496,12 @@ fn rewrite_duplicate_backreferences(pattern: &str, flags: Flags) -> (String, Opt
     (out, Some(names))
 }
 
+/// The shape of [`engine_pattern`]: pattern text and Unicode mode to the engine's input, when it
+/// differs from the text.
+pub type PatternDecoder = fn(&str, bool) -> Option<Vec<u32>>;
+
 /// [`engine_pattern`], once a program that makes regular expressions has installed it (D-437).
-pub static PATTERN_REWRITE: std::sync::OnceLock<fn(&str, bool) -> Option<Vec<u32>>> =
-    std::sync::OnceLock::new();
+pub static PATTERN_REWRITE: std::sync::OnceLock<PatternDecoder> = std::sync::OnceLock::new();
 
 /// The pattern the engine parses, as the sequence the specification parses it as, when the pattern
 /// text cannot say it itself — `None` for every pattern without a U+FFFD (all but a few).
