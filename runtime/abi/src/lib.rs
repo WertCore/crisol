@@ -3162,6 +3162,10 @@ fn flatten_into_array(
         }
         next = with_rooted(&[element], || {
             if depth > 0.0 && is_array_checked(element)? {
+                // `flat(Infinity)` descends as deep as the arrays nest (D-439).
+                if stack::exhausted() {
+                    return Err(stack::overflow());
+                }
                 let inner = indexed_length(element)?;
                 return flatten_into_array(target, element, inner, next, depth - 1.0, None);
             }
@@ -40303,24 +40307,34 @@ fn canonical_flags(parsed: &crisol_builtins::Flags) -> String {
 /// A closure keeps its function index where no property can reach it, so **having one is what
 /// makes an object callable** — which is what `typeof` reports on, and what JSON leaves out.
 fn is_callable(value: u64) -> bool {
-    Value::from_bits(value)
-        .as_address()
-        .map(GcRef::from_address)
-        .is_some_and(|handle| {
-            // **A number, not merely a slot.** Every function puts one there — a native's
-            // index or a compiled function's code pointer — and a proxy puts `null` there to
-            // mark itself (see `PROXY_MARKER`). Testing for presence alone made every proxy
-            // report `typeof "function"`, which is the one thing the marker must not cost.
-            with_runtime(|runtime| {
-                runtime
-                    .heap
-                    .internal(handle, 0)
-                    .is_some_and(|slot| slot.as_number().is_some())
-            })
-        })
-        // **A proxy is callable when its target is** (§10.5.12): it has `[[Call]]` exactly
-        // then, revoked or not.
-        || proxy_parts(value).is_some_and(|(target, _)| is_callable(target))
+    let mut value = value;
+    loop {
+        // **A number, not merely a slot.** Every function puts one there — a native's index or a
+        // compiled function's code pointer — and a proxy puts `null` there to mark itself (see
+        // `PROXY_MARKER`). Testing for presence alone made every proxy report `typeof
+        // "function"`, which is the one thing the marker must not cost.
+        let function = Value::from_bits(value)
+            .as_address()
+            .map(GcRef::from_address)
+            .is_some_and(|handle| {
+                with_runtime(|runtime| {
+                    runtime
+                        .heap
+                        .internal(handle, 0)
+                        .is_some_and(|slot| slot.as_number().is_some())
+                })
+            });
+        if function {
+            return true;
+        }
+        // **A proxy is callable when its target is** (§10.5.12): it has `[[Call]]` exactly then,
+        // revoked or not. A loop, not a recursion: a chain of proxies is as long as the program
+        // made it (D-439).
+        match proxy_parts(value) {
+            Some((target, _)) => value = target,
+            None => return false,
+        }
+    }
 }
 
 /// The globals that are functions and **not** constructors.
@@ -40367,12 +40381,25 @@ const NAMESPACES_ONLY: &[&str] = &["Math", "JSON", "Reflect", "$262", "Atomics",
 /// closure exists the two are the same object; that is a change to the closure ABI rather than
 /// to this, and is not made here.
 fn is_constructor(value: u64) -> bool {
+    // Through proxies and bound functions to what they wrap, in a loop: either chain is as long as
+    // the program made it (D-439).
+    let mut value = value;
+    loop {
+        if let Some((target, _)) = proxy_parts(value) {
+            value = target;
+        } else if is_bound_function(value) {
+            value = slot_of(value, BOUND_TARGET);
+        } else {
+            return is_constructor_itself(value);
+        }
+    }
+}
+
+/// [`is_constructor`] of a value that is neither a proxy nor a bound function.
+fn is_constructor_itself(value: u64) -> bool {
     let Some(handle) = handle_of(value) else {
         return false;
     };
-    if let Some((target, _)) = proxy_parts(value) {
-        return is_constructor(target);
-    }
     let index = with_runtime(|runtime| {
         runtime
             .heap
@@ -40439,86 +40466,86 @@ fn is_constructor(value: u64) -> bool {
     false
 }
 
-/// JSON as a heap value.
-fn from_json(json: &crisol_builtins::Json) -> u64 {
+/// A JSON value's heap shell: a primitive as itself, a container empty (an array already sized).
+fn json_shell(json: &crisol_builtins::Json) -> u64 {
     match json {
         crisol_builtins::Json::Null => Value::NULL.to_bits(),
         crisol_builtins::Json::Bool(flag) => boolean(*flag).to_bits(),
         crisol_builtins::Json::Number(number) => from_number(*number),
         crisol_builtins::Json::String(text) => new_string(text),
-        crisol_builtins::Json::Array(items) => with_new_array(items.len(), |array| {
-            for (index, item) in items.iter().enumerate() {
-                // Built and stored one at a time: the array is rooted and the element is not,
-                // so holding several before storing any would leave them collectable.
-                let value = from_json(item);
-                with_runtime(|runtime| {
-                    runtime
-                        .heap
-                        .set_element(array, index, Value::from_bits(value));
-                });
-            }
-            array.to_value().to_bits()
-        }),
-        crisol_builtins::Json::Object(entries) => {
-            let object = crisol_create_object();
-            with_rooted(&[object], || {
-                let Some(handle) = handle_of(object) else {
-                    return;
-                };
-                for (name, item) in entries {
-                    let value = from_json(item);
-                    with_runtime(|runtime| {
-                        runtime.define(handle, name, Value::from_bits(value));
-                    });
-                }
-            });
-            object
+        crisol_builtins::Json::Array(items) => {
+            with_new_array(items.len(), |array| array.to_value().to_bits())
         }
+        crisol_builtins::Json::Object(_) => crisol_create_object(),
     }
 }
 
-/// A JSON parse record (`JSON.parse` source text access, D-390): the value parsing made at one
-/// position, its source text when it is a primitive, and the records of its elements or entries.
-/// The reviver walk hands a primitive's source to the reviver only while the holder still has the
-/// value parsing put there.
+/// JSON as a heap value — **iteratively** (D-439): an explicit stack of the containers being
+/// filled, so the depth of the document costs heap, not native frames. Each value is stored into
+/// its container the moment it is made — before the next allocation — and every container hangs
+/// off the root, which is the one value rooted.
+fn from_json(json: &crisol_builtins::Json) -> u64 {
+    let root = json_shell(json);
+    let Some(handle) = handle_of(root) else {
+        return root;
+    };
+    with_rooted(&[root], || {
+        let mut open = vec![(handle, json, 0usize)];
+        while let Some((container, node, next)) = open.last_mut() {
+            let child = match node {
+                crisol_builtins::Json::Array(items) => items.get(*next).map(|item| (None, item)),
+                crisol_builtins::Json::Object(entries) => entries
+                    .get(*next)
+                    .map(|(name, item)| (Some(name.as_str()), item)),
+                _ => None,
+            };
+            let Some((name, child)) = child else {
+                open.pop();
+                continue;
+            };
+            let (container, index) = (*container, *next);
+            *next += 1;
+            let value = json_shell(child);
+            with_runtime(|runtime| match name {
+                None => {
+                    runtime
+                        .heap
+                        .set_element(container, index, Value::from_bits(value));
+                }
+                Some(name) => runtime.define(container, name, Value::from_bits(value)),
+            });
+            if let Some(inner) = handle_of(value) {
+                open.push((inner, child, 0));
+            }
+        }
+        root
+    })
+}
+
+/// The JSON parse records (`JSON.parse` source text access, D-390), one per position of the parsed
+/// tree, in an arena — built and dropped without recursion, however deep the document (D-439).
+/// Node 0 is the root; a node's elements or entries name their records by index. The reviver walk
+/// hands a primitive's source to the reviver only while the holder still has the value parsing put
+/// there.
+struct ParseRecords(Vec<ParseRecord>);
+
+/// One position of [`ParseRecords`]: the value parsing made there, its source text when it is a
+/// primitive, and the records of its elements or entries.
 struct ParseRecord {
     value: u64,
     source: Option<String>,
-    elements: Vec<ParseRecord>,
-    entries: Vec<(String, ParseRecord)>,
+    elements: Vec<usize>,
+    entries: Vec<(String, usize)>,
 }
 
 impl ParseRecord {
-    /// Pairs the freshly parsed `value` with its [`crisol_builtins::Source`], position by position.
-    fn of(value: u64, source: &crisol_builtins::Source, values: &mut Vec<u64>) -> Self {
-        values.push(value);
-        let mut record = Self {
+    fn new(value: u64) -> Self {
+        Self {
             value,
             source: None,
             elements: Vec::new(),
             entries: Vec::new(),
-        };
-        match source {
-            crisol_builtins::Source::Primitive(text) => record.source = Some(text.clone()),
-            crisol_builtins::Source::Array(items) => {
-                if let Some((array, _)) = elements_of(value) {
-                    record.elements = items
-                        .iter()
-                        .enumerate()
-                        .map(|(index, item)| Self::of(element_at(array, index), item, values))
-                        .collect();
-                }
-            }
-            crisol_builtins::Source::Object(entries) => {
-                record.entries = entries
-                    .iter()
-                    .map(|(key, item)| {
-                        (key.clone(), Self::of(property_of(value, key), item, values))
-                    })
-                    .collect();
-            }
         }
-        record
     }
 
     /// `SameValue(record.[[Value]], value)`: identity for objects, content for strings, the exact
@@ -40536,6 +40563,44 @@ impl ParseRecord {
     }
 }
 
+impl ParseRecords {
+    /// Pairs the freshly parsed `value` with its [`crisol_builtins::Source`], position by position.
+    fn of(value: u64, source: &crisol_builtins::Source) -> Self {
+        let mut records = vec![ParseRecord::new(value)];
+        let mut pending = vec![(0, source)];
+        while let Some((at, source)) = pending.pop() {
+            let value = records[at].value;
+            match source {
+                crisol_builtins::Source::Primitive(text) => records[at].source = Some(text.clone()),
+                crisol_builtins::Source::Array(items) => {
+                    if let Some((array, _)) = elements_of(value) {
+                        for (index, item) in items.iter().enumerate() {
+                            let child = records.len();
+                            records.push(ParseRecord::new(element_at(array, index)));
+                            records[at].elements.push(child);
+                            pending.push((child, item));
+                        }
+                    }
+                }
+                crisol_builtins::Source::Object(entries) => {
+                    for (key, item) in entries {
+                        let child = records.len();
+                        records.push(ParseRecord::new(property_of(value, key)));
+                        records[at].entries.push((key.clone(), child));
+                        pending.push((child, item));
+                    }
+                }
+            }
+        }
+        Self(records)
+    }
+
+    /// Every value the records hold, for rooting across the walk.
+    fn values(&self) -> impl Iterator<Item = u64> + '_ {
+        self.0.iter().map(|record| record.value)
+    }
+}
+
 /// `InternalizeJSONProperty` — the `JSON.parse` reviver walk (D-333). `holder[key]` is revived bottom-up:
 /// each nested element first (an array by index, an object by its own enumerable keys, each snapshotted
 /// before the walk), then `reviver.call(holder, key, value)`, whose result replaces the property — or
@@ -40544,14 +40609,28 @@ impl ParseRecord {
 /// `record` is this position's parse record; it applies only while the holder still has the value
 /// parsing put there (D-390). Then a primitive's reviver call gets `{ source }` with its text, and
 /// the children are matched to their own records; once the value was replaced, nothing below it is.
-fn internalize_json(holder: u64, key: u64, reviver: u64, record: Option<&ParseRecord>) -> u64 {
+///
+/// The walk recurses once per level of the document, so it asks the stack guard first (D-439): a
+/// document deeper than the stack is a `RangeError` here, as a recursion in the program is.
+fn internalize_json(
+    holder: u64,
+    key: u64,
+    reviver: u64,
+    records: &ParseRecords,
+    record: Option<usize>,
+) -> u64 {
+    if stack::exhausted() {
+        return stack::overflow();
+    }
     let value = with_rooted(&[holder, key, reviver], || {
         crisol_computed_load(holder, key)
     });
     if Value::from_bits(value).is_exception() {
         return value;
     }
-    let record = record.filter(|record| record.matches(value));
+    let record = record
+        .map(|at| &records.0[at])
+        .filter(|record| record.matches(value));
     if Value::from_bits(value).kind() == crisol_value::Kind::Object {
         // `IsArray` (a revoked proxy throws), then the keys to visit: an array's indices up to
         // `LengthOfArrayLike` (a throwing `length` propagates), or its own enumerable names.
@@ -40574,18 +40653,18 @@ fn internalize_json(holder: u64, key: u64, reviver: u64, record: Option<&ParseRe
         for (index, name) in names.into_iter().enumerate() {
             let child = record.and_then(|record| {
                 if record.entries.is_empty() {
-                    record.elements.get(index)
+                    record.elements.get(index).copied()
                 } else {
                     record
                         .entries
                         .iter()
                         .find(|(entry, _)| *entry == name)
-                        .map(|(_, child)| child)
+                        .map(|(_, child)| *child)
                 }
             });
             let element = with_rooted(&[holder, key, reviver, value], || name_value(&name));
             let revived = with_rooted(&[holder, key, reviver, value, element], || {
-                internalize_json(value, element, reviver, child)
+                internalize_json(value, element, reviver, records, child)
             });
             if Value::from_bits(revived).is_exception() {
                 return revived;
@@ -40661,10 +40740,10 @@ extern "C" fn json_parse(
     let Ok(sources) = crisol_builtins::sources(&text) else {
         return parsed;
     };
+    let records = with_rooted(&[parsed, reviver], || ParseRecords::of(parsed, &sources));
+    drop(sources);
     let mut held = vec![parsed, reviver];
-    let record = with_rooted(&[parsed, reviver], || {
-        ParseRecord::of(parsed, &sources, &mut held)
-    });
+    held.extend(records.values());
     // **A reviver walks the result from a synthetic root whose `""` names it** (D-333), which is what
     // gives the top-level value a holder and a key to be handed to the reviver like every other.
     with_rooted(&[parsed, reviver], || {
@@ -40676,7 +40755,7 @@ extern "C" fn json_parse(
         let empty = with_rooted(&[parsed, reviver, root], || new_string(""));
         with_rooted(&[parsed, reviver, root, empty], || {
             with_rooted(&held, || {
-                internalize_json(root, empty, reviver, Some(&record))
+                internalize_json(root, empty, reviver, &records, Some(0))
             })
         })
     })
