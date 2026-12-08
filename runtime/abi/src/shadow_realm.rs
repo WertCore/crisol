@@ -283,7 +283,17 @@ pub unsafe extern "C" fn crisol_shadow_realm_module_base(path: *const u8, length
 /// directory, an absolute one as it is; `None` for a bare specifier or a file that is not there.
 fn module_path(specifier: &str) -> Option<std::path::PathBuf> {
     let path = if specifier.starts_with("./") || specifier.starts_with("../") {
-        MODULE_BASE.get()?.join(specifier)
+        // The program's source directory, or — for a binary built without one — the directory
+        // the binary is in.
+        MODULE_BASE
+            .get()
+            .cloned()
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+            })?
+            .join(specifier)
     } else if specifier.starts_with('/') {
         std::path::PathBuf::from(specifier)
     } else {

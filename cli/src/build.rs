@@ -142,7 +142,7 @@ pub fn build_with(
         .canonicalize()
         .ok()
         .and_then(|path| path.parent().map(|parent| parent.display().to_string()));
-    compile_and_link_from(&lowered, output, runtime, true, dynamic_code, base)
+    compile_and_link(&lowered, output, runtime, true, dynamic_code, base)
 }
 
 /// Compiles an ES module and everything it statically imports to a native executable at `output`
@@ -158,7 +158,11 @@ pub fn build_modules(entry: &Path, output: &Path, runtime: &Path) -> Result<(), 
     })?;
     // A module program has no completion value — the driver returns `undefined` — so the entry does not
     // print its result, only drains the microtask queue (an async module settles there).
-    compile_and_link(&lowered, output, runtime, false, false)
+    let base = entry
+        .canonicalize()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.display().to_string()));
+    compile_and_link(&lowered, output, runtime, false, false, base)
 }
 
 /// Whether a lowered program can reach the run-time compiler: it reads the global `eval` or
@@ -554,18 +558,8 @@ pub fn needs_temporal(lowered: &crisol_frontend::Lowered) -> bool {
 /// Verifies, generates code for, and links a lowered program — shared by the single-file and module
 /// paths, which differ only in how they produce the [`crisol_frontend::Lowered`] and whether the
 /// entry prints the program's result (a script's last value; a module has none).
+/// `base` is the program's source directory, for `ShadowRealm.prototype.importValue` (D-438).
 fn compile_and_link(
-    lowered: &crisol_frontend::Lowered,
-    output: &Path,
-    runtime: &Path,
-    print_result: bool,
-    dynamic_code: bool,
-) -> Result<(), BuildError> {
-    compile_and_link_from(lowered, output, runtime, print_result, dynamic_code, None)
-}
-
-/// [`compile_and_link`], with the directory of the program's source (D-438).
-fn compile_and_link_from(
     lowered: &crisol_frontend::Lowered,
     output: &Path,
     runtime: &Path,

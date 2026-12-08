@@ -339,6 +339,7 @@ pub fn lower_script(
     lowering.completion = Some(0);
     lowering.script_globals = true;
     lowering.register_lexicals = true;
+    lowering.script_unit = true;
     lowering.lexical_parameter(&lexical);
     lowering.program(&parsed.program);
     lowering.finish_checked()
@@ -1886,6 +1887,8 @@ struct Lowering {
     /// The unit registers its top-level lexical declarations in the global lexical environment
     /// (D-438): a script that may compile code at run time, or a script run by `evalScript`.
     register_lexicals: bool,
+    /// The unit is a script `$262.evalScript` runs (D-438).
+    script_unit: bool,
     /// The driver answers the entry module's namespace (D-438, [`lower_module_namespace`]).
     namespace_entry: bool,
     /// The script's top-level lexical names, once registered (D-438).
@@ -2077,6 +2080,7 @@ impl Lowering {
             dynamic_vars: HashMap::new(),
             annexb_dynamic: std::collections::HashSet::new(),
             register_lexicals: false,
+            script_unit: false,
             namespace_entry: false,
             global_lexicals: Vec::new(),
             lexical_scope: false,
@@ -2869,6 +2873,10 @@ impl Lowering {
         }
         if eval_globals {
             self.declare_eval_globals(&global_functions, &global_vars, &annex_names);
+        } else if self.script_unit {
+            // A script run by `evalScript` checks every name before binding any (D-438):
+            // `CanDeclareGlobalFunction`/`CanDeclareGlobalVar`, a `TypeError`.
+            self.check_global_declarations(&global_functions, &global_vars, &annex_names);
         }
         self.hoist_annexb(&program.body, &std::collections::HashSet::new());
         self.hoist(&program.body);
@@ -3020,6 +3028,18 @@ impl Lowering {
     /// accessor over — a fresh, deletable one, or the cell a binding of that name already has (a
     /// script's `var`, an earlier eval's), so both see one variable.
     fn declare_eval_globals(&mut self, functions: &[String], vars: &[String], annex: &[String]) {
+        self.check_global_declarations(functions, vars, annex);
+        self.bind_eval_globals(functions, vars);
+    }
+
+    /// The check pass of [`Lowering::declare_eval_globals`]: `CanDeclareGlobalFunction` and
+    /// `CanDeclareGlobalVar` for every name, a `TypeError` that binds nothing.
+    fn check_global_declarations(
+        &mut self,
+        functions: &[String],
+        vars: &[String],
+        annex: &[String],
+    ) {
         let unchecked = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
         for (names, function) in [(functions, true), (vars, false)] {
             for name in names {
@@ -3038,6 +3058,10 @@ impl Lowering {
                 self.propagate(checked);
             }
         }
+    }
+
+    /// The binding pass of [`Lowering::declare_eval_globals`].
+    fn bind_eval_globals(&mut self, functions: &[String], vars: &[String]) {
         let mut bound = std::collections::HashSet::new();
         for (names, function) in [(functions, true), (vars, false)] {
             for name in names {
@@ -6409,6 +6433,11 @@ impl Lowering {
         self.scopes.len() == 1
             && self.dynamic_vars.contains_key(name)
             && !self.scope().slots.contains_key(name)
+            // A block's own declaration of the name (an Annex B block function) is not the var.
+            && !self
+                .lexical_stack
+                .iter()
+                .any(|(owner, names, _)| *owner == 0 && names.iter().any(|known| known == name))
     }
 
     /// Stores `value` into the outside binding of the [`Lowering::dynamic_vars`] name `name`
