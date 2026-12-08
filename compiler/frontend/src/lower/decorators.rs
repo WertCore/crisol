@@ -27,11 +27,12 @@
 //! only into a program that decorates something: no runtime function, IR operation or symbol was
 //! added, so a program without decorators compiles to exactly the code it did before. It is lowered
 //! once per unit, in a scope of its own (its free names are the globals, whatever the program
-//! declares around the class), and each decorated class evaluation calls its factory. That reads
-//! the intrinsics it needs (`TypeError`, `Object.defineProperty`, `Object.create`, `Reflect.apply`,
-//! `Symbol`) when the class is evaluated, so a program that replaced one of those first is seen by
-//! it — the recorded shortcut. `Symbol.metadata` is defined by the factory's first run when the
-//! realm has none.
+//! declares around the class), and each decorated class evaluation calls its factory with the
+//! intrinsics it needs (`TypeError`, `Object.defineProperty`, `Object.create`, `Reflect.apply`,
+//! `Symbol`), which a unit with a decorator reads into a hidden binding **when it starts**, before
+//! any of its code runs (D-438) — so a program that replaces one of those does not change how its
+//! decorators are applied. `Symbol.metadata` is defined by the factory's first run when the realm
+//! has none.
 
 use std::collections::HashMap;
 
