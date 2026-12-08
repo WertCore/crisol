@@ -11799,3 +11799,122 @@ the `tco-non-eval-*` cases — is an ordinary compiled call, with no allocation 
 caller and callee, so a 100,000-deep recursion through a rebound `eval` fits the stack again. Inside `with`
 the call takes the ordinary path, which resolves `eval` through the object (`tco-non-eval-with`); a `with`
 body whose `eval` reaches `%eval%` therefore runs it indirectly — the one direct-eval case left out.
+
+## D-439
+
+**Native recursion the program controls is guarded or gone; a program has a memory limit and its heap
+collects on its own; JSON's methods, `bind` and `Function.prototype[@@hasInstance]` are linked on use.**
+
+Status: Accepted
+
+*`JSON.parse` without recursion.* `crisol_builtins::parse`/`sources` are one grammar (`parse_tree`,
+generic over the tree it builds) driven by an explicit stack of open containers, so a document's
+depth costs heap, not native frames; `Json` and `Source` drop through a worklist (the derived drop
+recursed once per level). The runtime builds the heap value iteratively too (`from_json`: every
+container is stored into its parent the moment it is made, so only the root is rooted), and the
+reviver's parse records are an arena (`ParseRecords`, node 0 the root) instead of a tree. The reviver
+walk itself (`internalize_json`) recurses with the document and calls user code at every level, so
+it asks the D-435 guard first: a document deeper than the stack is a `RangeError` there. Measured: a
+1,000,000-deep `[[[…]]]` and `{"a":{"a":…}}` parse (they crashed); with a reviver, `RangeError`.
+
+*Other recursion.* `FlattenIntoArray` (`flat(Infinity)`) asks the guard per level; `is_callable`
+(proxy chains — `typeof`) and `is_constructor` (proxy and bound chains) are loops. Checked and
+already bounded: `join`/`toString` cycles and deep nesting, `@@toStringTag` getters, sort
+comparators, `String.raw`, proxy forwarding and `IsArray` (all through `call_value`/`proxy_trap`,
+D-435); a RegExp nested past 256 groups is regress's `SyntaxError`. There is no structured clone.
+A chain of 10⁵ bound functions is not a stack question but a memory one: each `name` is the
+previous with `"bound "` before it, so the chain's names are quadratic (strings are flat).
+
+*Deep ephemeron chains.* `regress-1507322-deep-weakmap.js` passes since D-433's hashed weak tables
+(CI at 5cdc00c and ef9e4ec). Weak collections hold strongly (D-255), so there is no ephemeron
+marking to make iterative; the marker is a worklist already.
+
+*The memory limit (`crisol_gc::memory`).* A compiled program had no ceiling, and its heap never
+collected unless `CRISOL_GC_STRESS` or `$262.gc()` asked: three test programs reached 10–21 GB
+resident within a second and took the machine down. The runtime archive's `#[global_allocator]` is
+now the system allocator counted in one relaxed atomic; past the limit — the smaller of 4 GiB and
+half the physical memory, or `CRISOL_MAX_MEMORY` MiB — the program writes `crisol: out of memory
+(heap limit N MiB)` and exits 75 (`OUT_OF_MEMORY_EXIT`). Agents share the one count. The limit is set
+when the program starts (`crisol_register_stack_maps`); before that, and in every other process
+linking the crate, nothing is limited and nothing collects on its own. The heap collects before an
+allocation when the bytes in use pass a trigger (twice what survived, at least 64 MiB, at most ⅞ of
+the limit) or when its cell table would grow past twice the surviving cells (at least 65,536): cells
+are fat records and the table never shrinks, so a byte trigger alone let a loop of empty objects
+spend 256 MiB on cells. A 3,000,000-iteration loop of small objects went from 1.2 GB resident to
+16 MB (and ran faster); hello world is 3.4 MB resident — the 64 MiB program stack (D-435) is
+reserved, not committed. The acceptance tests and the test262 runner run every program under
+`CRISOL_MAX_MEMORY=1536`; the exit code is a crash there.
+
+*What ran away.* `regress-563221.js` evals a function of 10,000 statements. The IR verifier's
+dominators were a full set per block — n² entries, 1.5 GB — and are now Cooper–Harvey–Kennedy
+immediate dominators with a depth-first numbering of their tree (a query is two compares). The
+case still exceeds 1.5 GB: the direct eval puts its code in a `with` scope (D-437), each reference
+there takes two fresh temporaries and eight blocks, and every IR slot is a Cranelift variable whose
+per-block table is sized to the last block that uses it — quadratic in the body. The same body
+outside `with` compiles in 245 MB, inside a `with` in 2 GB. Recorded, not fixed: it wants the
+`with` reference lowered through block parameters (or temporaries reused), which touches every
+reference form.
+
+*`dst-offset-caching-*`.* Local time is UTC here (`getTimezoneOffset` is 0), so there is no offset
+to cache; the cases are slow because every `new Date`/`setTime`/`getTimezoneOffset` walked the
+global object's and `Date.prototype`'s shapes to the root. `Shapes::lookup` now memoises lookups on
+shapes of more than eight properties in a 1,024-entry direct-mapped table (`(shape, key) → slot`,
+absent answers included — a shape never changes, so nothing goes stale).
+In release, `dst-offset-caching-2-of-8` runs in 5.5 s against 6.6–6.8 s at 196afef. The rest of its
+time is spread over property-key allocation and `malloc`, not one hot spot.
+
+*Link on use: `JSON`'s methods, `bind`, `Function.prototype[@@hasInstance]`.* D-433's extensions gain
+three slots. `crisol_enable_json` installs `parse`/`stringify`/`rawJSON`/`isRawJSON` on the `JSON`
+object, which is always built (empty, with its `@@toStringTag`) — so the parser, the serializer,
+the reviver walk and `RAW_JSON` leave every program that does not use them. `crisol_enable_function_bind`
+installs `bind`; calling, constructing and `instanceof` through a bound function stay linked, since only
+`bind` makes one. `crisol_enable_has_instance` installs `Function.prototype[@@hasInstance]`; without it
+`instanceof` finds no method on a function and runs `OrdinaryHasInstance` itself — the algorithm the
+method runs — so only the property's existence differs, and without the call through `call_value`
+`instanceof` is cheaper. **The rule, and why it is sound.** A built-in method is reached through
+its name: a property read, a global read, or a string the program holds — the name `names_any`
+already finds, with D-433. JSON's methods sit on `JSON`, so `JSON` or any of the four names links
+them; `bind` links `bind`; `Symbol.hasInstance` (a read of `hasInstance`) links the last. The other
+way to get a method without spelling it is to list the own keys of the object it sits on. These
+methods are non-enumerable, so only `getOwnPropertyNames`, `getOwnPropertySymbols`,
+`getOwnPropertyDescriptors` and `Reflect.ownKeys` list them, and naming any of those links all three
+extensions (`LISTS_OWN_KEYS`). A program that can compile code at run time links everything, as
+before. What stays out of reach, as with D-433's members, is a key put together at run time from
+pieces (`JSON[["pa", "rse"].join("")]`), which nothing short of linking everything can follow. The
+acceptance test `json_bind_and_has_instance_are_linked_on_use` pins each rule, and checks a program
+that reaches `JSON` and `bind` by such pieces: it sees an empty `[object JSON]` and no `bind`, and
+`instanceof` still answers.
+
+*Size.* Release hello world (`print("Hello, world!")`), each built with its own toolchain from one
+archive path: 196afef 2,819,704 bytes; ef9e4ec 2,843,272 (+23,568: `__text` +15.3 KB, one more
+`__TEXT` page, and +7.2 KB of `__LINKEDIT` symbols); now **2,817,528** (−2,176 against 196afef),
+with `__TEXT` back at 2,195,456 (`__text` 1,703,824 against 1,706,928). Per item, by symbol size:
+- JSON on use: about −45 KB. The parser and its `Parser::*` (−9.1 KB), `internalize_json` (−8.2),
+  the serializer (`JsonSerializer::*`, `json_stringify`: −14), `json_parse`/`rawJSON`/`isRawJSON`
+  (−6.7), quoting (−2.7), records, `from_json`, the drop glue and `__const` key text (−5.6).
+- `bind` on use: −2.9 KB to −3.6 KB (`function_bind`).
+- `@@hasInstance` on use: −0.6 KB and its installer.
+- `NativeFunction` names checked as ASCII identifiers, not through `char::is_alphabetic`/
+  `is_alphanumeric`: −5.6 KB of Unicode tables. Every built-in's `[[InitialName]]` is ASCII, so a
+  name the program made non-ASCII is left out, which is still valid `NativeFunction` text.
+- The stack-map index sorted by a small heapsort of `(address, row)` (unique keys) instead of the
+  monomorphised stable sort: −4.4 KB.
+- Paid for: the counting allocator and `memory::configure`/`out_of_memory` (+2–3 KB), the shape memo
+  (+0.8 KB), the iterative JSON pieces (now link-on-use).
+
+*Speed and memory* (release, 196afef → now, five interleaved runs each, best/median):
+`fib(30)` 0.83/0.84 s → 0.83/0.85 s, 3.2 → 3.3 MB; a 2,000,000-step object loop 2.44/4.07 s →
+2.51/3.90 s, 356 → 16 MB; a 300,000-step string-building loop 70.9/95.1 s → 9.7/10.0 s, 2,436 →
+300 MB; a 1,000,000-step generator loop 3.75/3.97 s → 3.25/3.58 s, 356 → 16 MB; hello world 3.0 MB
+either way. The counting allocator does not show in `fib`. The speed-ups are the collector: a heap
+that never collected kept every dead object, and walked them all.
+
+*The compiler's own memory.* One `rustc` for `crisol-abi` (about 42,000 lines in `lib.rs`) peaks at
+1.86 GB in the dev profile and 1.54 GB in release (`/usr/bin/time -l`). The host's memory was used up by
+test programs, not by builds. Splitting `lib.rs` was not tried; with three build jobs it is not
+what fills a 16 GB machine.
+
+Measured (test262, local, this branch): `built-ins/JSON`, `built-ins/WeakMap`, `built-ins/Function`,
+`staging/sm/JSON`, `Array/prototype/flat*`, `dst-offset-caching-*`, `extensions/recursion.js` and
+`deep-weakmap`: 908 of 914 pass. The six failures are cross-realm `Construct`/`proto-from-ctor-realm`
+cases and two `toString` cases that need run-time compilation, none of them in code this entry touched.
