@@ -19071,6 +19071,51 @@ fn legacy_regexp_statics_follow_the_last_match() {
     );
 }
 
+/// `JSON`'s methods, `bind` and `Function.prototype[Symbol.hasInstance]` are linked on use (D-439):
+/// by their names, by `JSON`, or by reflection that lists own keys; without them `JSON` is an empty
+/// tagged object and `instanceof` runs `OrdinaryHasInstance` itself.
+#[test]
+fn json_bind_and_has_instance_are_linked_on_use() {
+    let needed = |source: &str| {
+        let lowered = crisol_frontend::lower("t", source).expect("parses");
+        crisol::build::needed_extensions(&lowered, false)
+    };
+    assert_eq!(needed("return JSON;"), ["crisol_enable_json"]);
+    assert_eq!(needed("return x.stringify(1);"), ["crisol_enable_json"]);
+    assert_eq!(
+        needed("return f.bind(null);"),
+        ["crisol_enable_function_bind"]
+    );
+    assert_eq!(
+        needed("return Symbol.hasInstance;"),
+        ["crisol_enable_has_instance"]
+    );
+    assert_eq!(
+        needed("return Reflect.ownKeys(o);"),
+        [
+            "crisol_enable_json",
+            "crisol_enable_function_bind",
+            "crisol_enable_has_instance"
+        ]
+    );
+    assert!(needed("return o instanceof Object;").is_empty());
+    check(
+        "d439-not-linked",
+        "function F() {} var at = (parts) => parts.join(''); var j = globalThis[at(['JS', 'ON'])]; \
+         return [new F() instanceof F, {} instanceof F, typeof j, String(j), \
+                 typeof Function.prototype[at(['bi', 'nd'])], typeof j[at(['par', 'se'])]].join();",
+        "true,false,object,[object JSON],undefined,undefined",
+    );
+    check(
+        "d439-linked",
+        "function F(a, b) { return a + b; } \
+         return [JSON.stringify(JSON.parse('[1,{\"a\":2}]')), F.bind(null, 1)(2), \
+                 Function.prototype[Symbol.hasInstance].call(F, new F()), \
+                 Object.getOwnPropertyNames(JSON).length].join();",
+        "[1,{\"a\":2}],3,true,4",
+    );
+}
+
 /// `Math.sumPrecise` sums exactly (D-433).
 #[test]
 fn sum_precise_is_exact() {
@@ -19103,7 +19148,7 @@ fn link_on_use_built_ins_follow_the_names_a_program_uses() {
             "crisol_enable_regexp_rewrite"
         ]
     );
-    assert_eq!(needed("return 1;", true).len(), 7);
+    assert_eq!(needed("return 1;", true).len(), 10);
     // A regular-expression literal links the pattern rewrite (D-437).
     assert_eq!(
         needed("return /a/.test('a');", false),

@@ -220,6 +220,34 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
         REGEXP_REWRITE,
         &["RegExp", "match", "matchAll", "search", "compile"],
     ),
+    // D-439. `JSON`'s methods are reached through `JSON` (the object is always there), so either
+    // that name or a method's links them; `bind` and `Function.prototype[Symbol.hasInstance]` by
+    // their names. Each is also reachable by listing the keys of the object it lives on, so these
+    // three are linked as well when the program can list own keys ([`LISTS_OWN_KEYS`]).
+    (
+        JSON_METHODS,
+        &["JSON", "parse", "stringify", "rawJSON", "isRawJSON"],
+    ),
+    (FUNCTION_BIND, &["bind"]),
+    (HAS_INSTANCE, &["hasInstance"]),
+];
+
+/// The enable function of `JSON`'s methods (D-439).
+const JSON_METHODS: &str = "crisol_enable_json";
+/// The enable function of `Function.prototype.bind` (D-439).
+const FUNCTION_BIND: &str = "crisol_enable_function_bind";
+/// The enable function of `Function.prototype[Symbol.hasInstance]` (D-439).
+const HAS_INSTANCE: &str = "crisol_enable_has_instance";
+
+/// The reflection that lists an object's own keys — non-enumerable ones included — and so can hand
+/// a program a built-in method's name without the program spelling it (D-439). `Object.keys`,
+/// `for-in`, spread and `Object.assign` see only enumerable properties, which no built-in method
+/// is, so they do not count.
+const LISTS_OWN_KEYS: &[&str] = &[
+    "getOwnPropertyNames",
+    "getOwnPropertySymbols",
+    "getOwnPropertyDescriptors",
+    "ownKeys",
 ];
 
 /// The enable function of the RegExp pattern rewrite, also needed by any program with a
@@ -253,12 +281,14 @@ pub fn needed_extensions(
     lowered: &crisol_frontend::Lowered,
     dynamic_code: bool,
 ) -> Vec<&'static str> {
+    let lists_own_keys = names_any(lowered, LISTS_OWN_KEYS);
     EXTENSIONS
         .iter()
         .filter(|(enable, names)| {
             dynamic_code
                 || names_any(lowered, names)
                 || (*enable == REGEXP_REWRITE && has_regexp_literal(lowered))
+                || (lists_own_keys && [JSON_METHODS, FUNCTION_BIND, HAS_INSTANCE].contains(enable))
         })
         .map(|(enable, _)| *enable)
         .collect()

@@ -11695,7 +11695,6 @@ also looked each frame up by scanning the whole stack-map table (`live_at`), so 
 cost frames × rows and a `RangeError` there seemed to hang; the registered table is now indexed by return address
 and searched (`StackMaps::new`).
 
-allocation under a deep recursion that allocates per level is now quadratic in the depth, as the walk is honest.
 ## D-437
 
 **Leftovers: per-iteration and forward captures, `for-in` over a mutated object, sparse `length` truncation,

@@ -136,7 +136,16 @@ pub struct Shapes {
     shapes: Vec<ShapeData>,
     ordinary_root: ShapeId,
     exotic_root: ShapeId,
+    /// A memo of [`Shapes::lookup`] on shapes with many properties (D-439): `(shape, key)` →
+    /// slot, absent answers included. A shape never changes once made, so an entry never goes
+    /// stale; it is direct-mapped on the key's hash and the shape, so a collision only replaces.
+    lookups: std::cell::RefCell<Vec<Option<(ShapeId, PropertyKey, Option<Slot>)>>>,
 }
+
+/// How many entries [`Shapes::lookup`]'s memo holds (a power of two).
+const LOOKUP_MEMO: usize = 1024;
+/// Shapes with at most this many properties are walked without the memo: the walk is as cheap.
+const LOOKUP_WALK: u32 = 8;
 
 impl Shapes {
     /// A table with the two roots in it.
@@ -147,6 +156,7 @@ impl Shapes {
             shapes,
             ordinary_root: ShapeId(0),
             exotic_root: ShapeId(1),
+            lookups: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -222,6 +232,38 @@ impl Shapes {
     /// the cache that hides it belongs.
     #[must_use]
     pub fn lookup(&self, shape: ShapeId, key: &PropertyKey) -> Option<Slot> {
+        // A built-in prototype or the global object has dozens to hundreds of properties, and
+        // the walk below visits each: `new Date(); d.setTime(t)` walked the global object and
+        // `Date.prototype` on every call (`dst-offset-caching-*`). Those answers are memoised.
+        if self.data(shape).count <= LOOKUP_WALK {
+            return self.walk(shape, key);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "only the low bits pick the entry"
+        )]
+        let at = (key.hash_value() ^ u64::from(shape.0).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            as usize
+            & (LOOKUP_MEMO - 1);
+        if let Ok(memo) = self.lookups.try_borrow()
+            && let Some(Some((known, name, slot))) = memo.get(at)
+            && *known == shape
+            && name == key
+        {
+            return *slot;
+        }
+        let found = self.walk(shape, key);
+        if let Ok(mut memo) = self.lookups.try_borrow_mut() {
+            if memo.is_empty() {
+                memo.resize(LOOKUP_MEMO, None);
+            }
+            memo[at] = Some((shape, key.clone(), found));
+        }
+        found
+    }
+
+    /// [`Shapes::lookup`] without the memo: the walk to the root.
+    fn walk(&self, shape: ShapeId, key: &PropertyKey) -> Option<Slot> {
         let mut current = Some(shape);
         while let Some(id) = current {
             let data = self.data(id);

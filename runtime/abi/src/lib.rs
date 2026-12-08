@@ -108,7 +108,8 @@ use atomics::*;
 use base64::*;
 use disposable::*;
 pub use extensions::{
-    crisol_enable_abstract_module_source, crisol_enable_host_gc, crisol_enable_legacy_regexp,
+    crisol_enable_abstract_module_source, crisol_enable_function_bind, crisol_enable_has_instance,
+    crisol_enable_host_gc, crisol_enable_json, crisol_enable_legacy_regexp,
     crisol_enable_regexp_rewrite, crisol_enable_sum_precise, crisol_enable_weak_collections,
 };
 pub use stack::{STACK_LIMIT, crisol_stack_overflow};
@@ -1073,14 +1074,16 @@ pub struct StackMapRow {
 /// program in it. Passing the address keeps the dependency pointing the way it actually runs.
 pub struct StackMaps {
     rows: &'static [StackMapRow],
-    /// Every row as `(return address, frame_offset, frame_size)`, sorted by address, so the
+    /// Every row by its return address, sorted by address, so the
     /// collector finds a frame's live slots by binary search.
     ///
     /// **A search, not a scan.** The collector asks once per frame per collection, and a scan of
     /// the whole table each time made a collection under a deep recursion cost frames × rows —
     /// harmless while the walk stopped at 1024 frames, and a hang once it follows a recursion to
     /// the stack's end: a `RangeError` 100,000 frames down collected for minutes (D-435).
-    index: Vec<(usize, u32, u32)>,
+    ///
+    /// Each entry is `(return address, row)`; the pair is unique, so the order is total.
+    index: Vec<(usize, u32)>,
 }
 
 impl StackMaps {
@@ -1094,30 +1097,55 @@ impl StackMaps {
     #[must_use]
     pub fn live_at(&self, return_address: *const u8) -> Vec<(u32, u32)> {
         let address = return_address as usize;
-        let start = self.index.partition_point(|(at, _, _)| *at < address);
+        let start = self.index.partition_point(|(at, _)| *at < address);
         self.index[start..]
             .iter()
-            .take_while(|(at, _, _)| *at == address)
-            .map(|(_, offset, size)| (*offset, *size))
+            .take_while(|(at, _)| *at == address)
+            .filter_map(|(_, row)| self.rows.get(*row as usize))
+            .map(|row| (row.frame_offset, row.frame_size))
             .collect()
     }
 
     /// The table over `rows`, indexed for [`StackMaps::live_at`].
     #[must_use]
     pub fn new(rows: &'static [StackMapRow]) -> Self {
-        let mut index: Vec<(usize, u32, u32)> = rows
+        let mut index: Vec<(usize, u32)> = rows
             .iter()
-            .map(|row| {
-                (
-                    row.function.wrapping_add(row.code_offset as usize) as usize,
-                    row.frame_offset,
-                    row.frame_size,
-                )
-            })
+            .zip(0u32..)
+            .map(|(row, at)| (row.function.wrapping_add(row.code_offset as usize) as usize, at))
             .collect();
-        // Stable, so the slots of one safepoint keep the order the compiler emitted them in.
-        index.sort_by_key(|(at, _, _)| *at);
+        heap_sort(&mut index);
         Self { rows, index }
+    }
+}
+
+/// Sorts `items` ascending in place: a heapsort, because the stack-map index is sorted once per
+/// program and the standard library's stable sort monomorphised for it cost every binary 4.4 KB
+/// (D-439). The keys are unique, so stability is moot.
+fn heap_sort(items: &mut [(usize, u32)]) {
+    fn sift(items: &mut [(usize, u32)], mut root: usize, end: usize) {
+        loop {
+            let mut child = 2 * root + 1;
+            if child >= end {
+                return;
+            }
+            if child + 1 < end && items[child] < items[child + 1] {
+                child += 1;
+            }
+            if items[root] >= items[child] {
+                return;
+            }
+            items.swap(root, child);
+            root = child;
+        }
+    }
+    let length = items.len();
+    for start in (0..length / 2).rev() {
+        sift(items, start, length);
+    }
+    for end in (1..length).rev() {
+        items.swap(0, end);
+        sift(items, 0, end);
     }
 }
 
@@ -10630,14 +10658,11 @@ const ANONYMOUS_NATIVES: &[Native] = &[
     global_binding_set,
     typed_array_abstract,
     function_prototype_call,
-    function_has_instance,
 ];
 
 /// The index within [`ANONYMOUS_NATIVES`] of `%Function.prototype%`'s own behaviour (D-431): it is
 /// itself a function, which accepts any arguments and returns `undefined`.
-const FUNCTION_PROTOTYPE_CALL: usize = ANONYMOUS_NATIVES.len() - 2;
-/// The index within [`ANONYMOUS_NATIVES`] of `Function.prototype[Symbol.hasInstance]` (D-431).
-const FUNCTION_HAS_INSTANCE: usize = ANONYMOUS_NATIVES.len() - 1;
+const FUNCTION_PROTOTYPE_CALL: usize = ANONYMOUS_NATIVES.len() - 1;
 
 /// `Function.prototype[Symbol.hasInstance](V)` — `OrdinaryHasInstance(this, V)` (§20.2.3.6): a
 /// non-callable receiver answers `false`; a bound function asks its target; a non-object `V`
@@ -19655,7 +19680,7 @@ extern "C" fn string_to_string(
 const FUNCTION_NATIVES: &[(&str, Native)] = &[
     ("call", function_call),
     ("apply", function_apply),
-    ("bind", function_bind),
+    // `bind` is linked on use (D-439).
     ("toString", function_to_string),
 ];
 
@@ -20191,10 +20216,6 @@ const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("String", "fromCharCode", string_from_char_code),
     ("String", "fromCodePoint", string_from_code_point),
     ("String", "raw", string_raw),
-    ("JSON", "parse", json_parse),
-    ("JSON", "stringify", json_stringify),
-    ("JSON", "rawJSON", json_raw_json),
-    ("JSON", "isRawJSON", json_is_raw_json),
     ("Object", "getOwnPropertyDescriptor", object_own_descriptor),
     ("Object", "values", object_values),
     ("Object", "create", object_create),
@@ -25520,44 +25541,7 @@ impl Runtime {
             for name in ["caller", "arguments"] {
                 self.install_accessor_pair(functions, name, thrower, Some(thrower));
             }
-            // `Function.prototype[Symbol.hasInstance]`: not writable, enumerable or configurable.
-            let has_instance = self.global_object(globals, "Symbol").and_then(|symbol| {
-                let named = PropertyKey::new("hasInstance");
-                self.heap
-                    .shape_of(symbol)
-                    .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
-                    .and_then(|slot| self.heap.get(symbol, slot.index()))
-                    .and_then(|value| value.as_address())
-            });
-            if let Some(symbol) = has_instance {
-                KEY_SYMBOLS.with(|symbols| {
-                    if let Ok(mut entries) = symbols.try_borrow_mut() {
-                        entries.insert(Value::symbol(symbol).to_bits());
-                    }
-                });
-                let key = PropertyKey::symbol(symbol, "Symbol.hasInstance");
-                let function = self.native_function(base + FUNCTION_HAS_INSTANCE);
-                self.define_keyed(functions, &key, function.to_value());
-                self.define_named(function, "length", Value::number(1.0));
-                let text = self.string("[Symbol.hasInstance]");
-                self.define_named(function, "name", text);
-                let slot = self
-                    .heap
-                    .shape_of(functions)
-                    .and_then(|shape| self.shapes.borrow().lookup(shape, &key));
-                if let Some(slot) = slot {
-                    self.heap.set_attributes(
-                        functions,
-                        slot.index(),
-                        crisol_value::Attributes {
-                            writable: false,
-                            enumerable: false,
-                            configurable: false,
-                            accessor: false,
-                        },
-                    );
-                }
-            }
+            // `Function.prototype[Symbol.hasInstance]` is linked on use (D-439).
         }
         if let Some(prototype) = SYMBOL_PROTOTYPE.with(std::cell::Cell::get) {
             let getter = self.native_function(base + SYMBOL_DESCRIPTION_GET);
@@ -25855,6 +25839,8 @@ impl Runtime {
             }
             self.define_method(owner, namespace, method, function.to_value());
         }
+        // `JSON` is always there, tagged; its methods are linked on use (D-439).
+        self.ensure_global_object(globals.handle(), "JSON");
         // **An error's kind lives on its prototype.** `new TypeError("x").name` is `"TypeError"`
         // and `Object.keys` of the instance is empty, which only works if the string is on the
         // prototype rather than copied onto each error. The chain runs through `Error.prototype`,
@@ -28822,19 +28808,18 @@ fn function_source_of(closure: u64) -> Option<String> {
 /// Whether `name` can stand in a `NativeFunction`'s name position (§20.2.3.5, D-431): an
 /// identifier name, a symbol's bracketed description such as `[Symbol.iterator]`, either one after
 /// `get `/`set `.
+///
+/// **ASCII identifiers only** (D-439): the name the specification puts there is the function's
+/// `[[InitialName]]`, and every built-in's is ASCII, so a non-ASCII name was set by the program and is
+/// left out — still valid `NativeFunction` text — rather than linking Unicode's alphabetic and
+/// numeric tables (5.6 KB) into every binary to check it.
 fn native_function_name(name: &str) -> bool {
     fn identifier(text: &str) -> bool {
-        let mut chars = text.chars();
-        chars
-            .next()
-            .is_some_and(|first| first == '$' || first == '_' || first.is_alphabetic())
-            && chars.all(|ch| {
-                ch == '$'
-                    || ch == '_'
-                    || ch == '\u{200c}'
-                    || ch == '\u{200d}'
-                    || ch.is_alphanumeric()
-            })
+        let word = |ch: u8| ch == b'$' || ch == b'_' || ch.is_ascii_alphabetic();
+        text.as_bytes()
+            .first()
+            .is_some_and(|&first| word(first))
+            && text.bytes().all(|ch| word(ch) || ch.is_ascii_digit())
     }
     let name = name
         .strip_prefix("get ")

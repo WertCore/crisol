@@ -31,10 +31,13 @@ pub(super) const WEAK_COLLECTIONS: usize = 3;
 pub(super) const ABSTRACT_MODULE_SOURCE: usize = 4;
 pub(super) const HOST_GC: usize = 5;
 pub(super) const ASYNC_FROM_SYNC: usize = 6;
+pub(super) const JSON_METHODS: usize = 7;
+pub(super) const FUNCTION_BIND: usize = 8;
+pub(super) const HAS_INSTANCE: usize = 9;
 
 /// Every extension, by slot; empty until its enable function runs.
-pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 7] =
-    [const { std::sync::OnceLock::new() }; 7];
+pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 10] =
+    [const { std::sync::OnceLock::new() }; 10];
 
 /// Where the extensions' natives begin: past `Temporal`'s range.
 pub(super) const EXTENSIONS_BASE: usize = 1 << 22;
@@ -321,6 +324,107 @@ fn install_host_gc(runtime: &Runtime) {
     };
     let method = function(runtime, HOST_GC, 0);
     runtime.define_method(host, "$262", "gc", method.to_value());
+}
+
+// ---- JSON (D-439) ---------------------------------------------------------------------------------
+
+/// `JSON`'s methods, in the order they are defined.
+const JSON_NAMES: [&str; 4] = ["parse", "stringify", "rawJSON", "isRawJSON"];
+
+/// Installs `JSON.parse`/`stringify`/`rawJSON`/`isRawJSON` — the parser, the serializer and their
+/// helpers. Called by the entry point of a program that names `JSON` or one of them; idempotent. The
+/// `JSON` object itself, with its `@@toStringTag`, is always there.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_enable_json() {
+    let _ = EXTENSIONS[JSON_METHODS].set(ExtensionHooks {
+        natives: &[json_parse, json_stringify, json_raw_json, json_is_raw_json],
+        constructors: &[],
+        install: install_json,
+    });
+}
+
+fn install_json(runtime: &Runtime) {
+    let Some(json) = GLOBALS
+        .with(std::cell::Cell::get)
+        .and_then(|globals| runtime.global_object(globals, "JSON"))
+    else {
+        return;
+    };
+    for (index, name) in JSON_NAMES.into_iter().enumerate() {
+        let method = function(runtime, JSON_METHODS, index);
+        runtime.define_method(json, "JSON", name, method.to_value());
+    }
+}
+
+// ---- Function.prototype.bind (D-439) --------------------------------------------------------------
+
+/// Installs `Function.prototype.bind`. Called by the entry point of a program that names `bind`;
+/// idempotent. Bound functions themselves — calling, constructing, `instanceof` — are always linked:
+/// only `bind` makes one.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_enable_function_bind() {
+    let _ = EXTENSIONS[FUNCTION_BIND].set(ExtensionHooks {
+        natives: &[function_bind],
+        constructors: &[],
+        install: install_function_bind,
+    });
+}
+
+fn install_function_bind(runtime: &Runtime) {
+    let Some(prototype) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) else {
+        return;
+    };
+    let method = function(runtime, FUNCTION_BIND, 0);
+    runtime.define_method(prototype, "Function.prototype", "bind", method.to_value());
+}
+
+// ---- Function.prototype[Symbol.hasInstance] (D-439) -----------------------------------------------
+
+/// Installs `Function.prototype[Symbol.hasInstance]`. Called by the entry point of a program that names
+/// `hasInstance`; idempotent. Without it `instanceof` finds no `@@hasInstance` on a function and runs
+/// `OrdinaryHasInstance` itself — the very algorithm the method would run — so only the property's
+/// existence differs, and that is observable only by naming it.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_enable_has_instance() {
+    let _ = EXTENSIONS[HAS_INSTANCE].set(ExtensionHooks {
+        natives: &[function_has_instance],
+        constructors: &[],
+        install: install_has_instance,
+    });
+}
+
+/// `Function.prototype[Symbol.hasInstance]`: not writable, enumerable or configurable.
+fn install_has_instance(runtime: &Runtime) {
+    let (Some(functions), Some(globals)) = (
+        FUNCTION_PROTOTYPE.with(std::cell::Cell::get),
+        GLOBALS.with(std::cell::Cell::get),
+    ) else {
+        return;
+    };
+    let Some(key) = runtime_symbol_key(runtime, globals, "hasInstance") else {
+        return;
+    };
+    let method = function(runtime, HAS_INSTANCE, 0);
+    runtime.define_keyed(functions, &key, method.to_value());
+    runtime.define_named(method, "length", Value::number(1.0));
+    let text = runtime.string("[Symbol.hasInstance]");
+    runtime.define_named(method, "name", text);
+    let slot = runtime
+        .heap
+        .shape_of(functions)
+        .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key));
+    if let Some(slot) = slot {
+        runtime.heap.set_attributes(
+            functions,
+            slot.index(),
+            crisol_value::Attributes {
+                writable: false,
+                enumerable: false,
+                configurable: false,
+                accessor: false,
+            },
+        );
+    }
 }
 
 // ---- RegExp pattern rewrite (D-437) --------------------------------------------------------------
