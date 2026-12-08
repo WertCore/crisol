@@ -49,11 +49,28 @@ pub fn parse(source: &str) -> Option<Metadata> {
             continue;
         }
         let value = rest.trim();
+        // A sequence may also be a YAML block list on the lines that follow (`flags:` then
+        // `  - onlyStrict`), as `staging/sm` writes them: read as the flow form would be.
+        let sequence = |lines: &mut std::iter::Peekable<std::str::Lines<'_>>| {
+            if !value.is_empty() {
+                return flow_sequence(value);
+            }
+            let mut items = Vec::new();
+            while let Some(item) = lines
+                .peek()
+                .filter(|next| next.starts_with(char::is_whitespace))
+                .and_then(|next| next.trim_start().strip_prefix("- "))
+            {
+                items.push(item.trim().to_owned());
+                lines.next();
+            }
+            items
+        };
         match key {
             "description" => meta.description = value.to_owned(),
-            "includes" => meta.includes = flow_sequence(value),
-            "flags" => meta.flags = flow_sequence(value),
-            "features" => meta.features = flow_sequence(value),
+            "includes" => meta.includes = sequence(&mut lines),
+            "flags" => meta.flags = sequence(&mut lines),
+            "features" => meta.features = sequence(&mut lines),
             "negative" => {
                 // A nested mapping over the next lines.
                 let mut phase = String::new();

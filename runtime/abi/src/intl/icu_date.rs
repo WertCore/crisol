@@ -342,7 +342,9 @@ pub(in crate::intl) fn zone_display_name(
 /// the time-zone database `Temporal` carries. `None` for a zone it does not know.
 #[cfg(feature = "temporal")]
 pub(in crate::intl) fn zone_offset_milliseconds(zone: &str, epoch_ms: f64) -> Option<i64> {
-    let zone = temporal_rs::TimeZone::try_from_identifier_str(zone).ok()?;
+    let zone = crate::temporal::with_primary_rules(
+        temporal_rs::TimeZone::try_from_identifier_str(zone).ok()?,
+    );
     #[expect(
         clippy::cast_possible_truncation,
         reason = "a time value is an integer within ±8.64e15"
