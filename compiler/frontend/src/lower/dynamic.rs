@@ -1939,6 +1939,28 @@ impl Lowering {
                 },
             );
             let result = self.propagate(result);
+            // A graph loaded for `ShadowRealm.prototype.importValue` (D-438) answers what the
+            // evaluation answered and the entry module's namespace.
+            if self.namespace_entry {
+                let registry = self.registry();
+                let key = self.number(0.0);
+                let namespace = self.emit(
+                    Type::Unknown,
+                    Op::ComputedLoad {
+                        object: registry,
+                        key,
+                    },
+                );
+                let namespace = self.propagate(namespace);
+                let pair = self.emit(
+                    Type::Object(None),
+                    Op::CreateArray {
+                        elements: vec![result, namespace],
+                    },
+                );
+                self.terminate(Terminator::Return(Some(pair)));
+                return;
+            }
             // Only a program whose startup graph awaits can answer a promise; the entry point then
             // reports its rejection as an uncaught error.
             self.async_entry = graph

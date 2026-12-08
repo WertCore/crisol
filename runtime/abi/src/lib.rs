@@ -94,6 +94,7 @@ mod atomics;
 mod base64;
 mod disposable;
 mod extensions;
+mod global_lexical;
 #[cfg(feature = "intl")]
 mod intl;
 mod legacy_regexp;
@@ -286,10 +287,12 @@ struct DynamicCode {
     eval_escaped: fn(&str) -> Result<u64, jit::Refusal>,
     eval_direct: EvalDirect,
     function: fn(u8, &str, &str) -> Result<u64, jit::Refusal>,
+    script: fn(&str) -> Result<u64, jit::Refusal>,
+    module: fn(&std::path::Path) -> Result<u64, jit::Refusal>,
 }
 
-/// `jit::eval_direct`: source, escaped, strict, global caller, environment, `this` (D-437).
-type EvalDirect = fn(&str, bool, bool, bool, u64, u64) -> Result<u64, jit::Refusal>;
+/// `jit::eval_direct`: the source and what the call site handed over (D-437, D-438).
+type EvalDirect = fn(&str, &DirectCall) -> Result<u64, jit::Refusal>;
 
 static DYNAMIC_CODE: std::sync::OnceLock<DynamicCode> = std::sync::OnceLock::new();
 
@@ -305,6 +308,8 @@ pub extern "C" fn crisol_enable_dynamic_code() {
             eval_escaped: jit::eval_escaped,
             eval_direct: jit::eval_direct,
             function: jit::dynamic_function,
+            script: jit::eval_script,
+            module: jit::import_module,
         });
         // An agent runs its script through the run-time compiler, so the agent machinery comes
         // with it and with nothing else (D-422).
@@ -337,6 +342,18 @@ pub extern "C" fn crisol_is_intrinsic_eval(value: u64) -> u64 {
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_precompiled_dynamic(kind: u64, entry: u64, arguments: u64) -> u64 {
+    // The global lexical environment (D-438): a script's top-level lexical declarations (6), the
+    // environment itself (7), and a script `$262.evalScript` runs (8).
+    match kind {
+        6 => {
+            return with_rooted(&[entry, arguments], || {
+                global_lexical::declare(entry, arguments)
+            });
+        }
+        7 => return global_lexical::object(),
+        8 => return with_rooted(&[arguments], || run_script(arguments)),
+        _ => {}
+    }
     with_rooted(&[entry, arguments], || {
         let name = if kind >= 2 { "eval" } else { "Function" };
         let key = name.to_owned();
@@ -404,10 +421,10 @@ fn dynamic_eval(source: &str) -> Result<u64, jit::Refusal> {
     }
 }
 
-/// A run-time direct `eval` (D-437, kinds 3 and 4 of [`crisol_precompiled_dynamic`]): `pair` is
-/// `[environment, this]` from the call site, `arguments` the call's arguments. A non-string first
-/// argument is the answer, as for any `eval`; a string is compiled with the environment object as
-/// its first scope and run with the caller's `this`.
+/// A run-time direct `eval` (D-437, kinds 3 to 5 of [`crisol_precompiled_dynamic`]): `pair` is
+/// `[environment, this, variables, own, blocked, with…]` from the call site (D-438), `arguments`
+/// the call's arguments. A non-string first argument is the answer, as for any `eval`; a string is
+/// compiled with the environment object as its first scope and run with the caller's `this`.
 fn run_time_direct_eval(pair: u64, arguments: u64, strict: bool, global: bool) -> u64 {
     let source = match elements_of(arguments) {
         Some((array, length)) if length > 0 => element_at(array, 0),
@@ -416,30 +433,95 @@ fn run_time_direct_eval(pair: u64, arguments: u64, strict: bool, global: bool) -
     if Value::from_bits(source).kind() != crisol_value::Kind::String {
         return source;
     }
-    let (environment, this_value) = match elements_of(pair) {
-        Some((array, 2)) => (element_at(array, 0), element_at(array, 1)),
-        _ => return raise("eval: the caller's scope is missing", "EvalError"),
+    let Some((array, length)) = elements_of(pair).filter(|(_, length)| *length >= 5) else {
+        return raise("eval: the caller's scope is missing", "EvalError");
+    };
+    let names = |index: usize| -> Vec<String> {
+        text_of(element_at(array, index))
+            .map(|text| {
+                text.split(',')
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let variables = element_at(array, 2);
+    let mut call = DirectCall {
+        escaped: false,
+        strict,
+        global,
+        environment: element_at(array, 0),
+        this_value: element_at(array, 1),
+        variables: handle_of(variables).map(|_| variables),
+        own: names(3),
+        blocked: names(4),
+        withs: (5..length).map(|index| element_at(array, index)).collect(),
     };
     let Some(code) = DYNAMIC_CODE.get() else {
         return completed(Err(dynamic_code_absent()));
     };
-    with_rooted(&[environment, this_value, source], || {
+    // The pair, rooted by the caller, holds everything `call` names.
+    with_rooted(&[pair, source], || {
         let outcome = match contents_of(source) {
-            Some(Contents::Text(text)) => {
-                (code.eval_direct)(&text, false, strict, global, environment, this_value)
+            Some(Contents::Text(text)) => (code.eval_direct)(&text, &call),
+            Some(Contents::Wtf8(bytes)) => {
+                call.escaped = true;
+                (code.eval_direct)(&wtf8::to_escaped(&bytes), &call)
             }
-            Some(Contents::Wtf8(bytes)) => (code.eval_direct)(
-                &wtf8::to_escaped(&bytes),
-                true,
-                strict,
-                global,
-                environment,
-                this_value,
-            ),
             None => return raise("eval: the source text is unreadable", "EvalError"),
         };
         completed(outcome)
     })
+}
+
+/// The current realm's global lexical environment and its names, for the run-time compiler (D-438).
+#[cfg(feature = "jit")]
+fn global_lexical_environment() -> (u64, Vec<String>) {
+    (global_lexical::object(), global_lexical::names())
+}
+
+/// What a run-time direct eval's call site handed over (D-437, D-438), for `jit::eval_direct`.
+pub struct DirectCall {
+    /// The source is in the parser's escape.
+    pub escaped: bool,
+    /// The caller is strict.
+    pub strict: bool,
+    /// The caller is sloppy global code.
+    pub global: bool,
+    /// The environment object over the caller's bindings.
+    pub environment: u64,
+    /// The caller's `this`.
+    pub this_value: u64,
+    /// The caller's eval-variables object, when its `var`s join the caller's (D-438).
+    pub variables: Option<u64>,
+    /// The caller's variable-environment names.
+    pub own: Vec<String>,
+    /// The lexical names an eval `var` may not hoist over.
+    pub blocked: Vec<String>,
+    /// The `with` objects around the call, innermost first.
+    pub withs: Vec<u64>,
+}
+
+/// `$262.evalScript(source)` called directly on the realm's `%eval%` (D-438, kind 8 of
+/// [`crisol_precompiled_dynamic`]): the source runs as a **Script** — its top-level lexical
+/// declarations join the global lexical environment — and its completion value is the answer. A
+/// non-string argument is the answer, as for `eval`.
+fn run_script(arguments: u64) -> u64 {
+    let source = match elements_of(arguments) {
+        Some((array, length)) if length > 0 => element_at(array, 0),
+        _ => Value::UNDEFINED.to_bits(),
+    };
+    if Value::from_bits(source).kind() != crisol_value::Kind::String {
+        return source;
+    }
+    let Some(code) = DYNAMIC_CODE.get() else {
+        return completed(Err(dynamic_code_absent()));
+    };
+    match text_of(source) {
+        Some(text) => completed((code.script)(&text)),
+        None => raise("evalScript: the source text is unreadable", "EvalError"),
+    }
 }
 
 /// `jit::eval_escaped` through the hook: source that held a lone surrogate, in the escape (D-437).

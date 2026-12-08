@@ -174,9 +174,13 @@ extern "C" fn evaluate(
 }
 
 /// `ShadowRealm.prototype.importValue(specifier, exportName)` — the argument checks, in order, then
-/// the promise. **Loading a module into a shadow realm is not supported**: the module graph is
-/// compiled and linked ahead of time against the program's realm, so the promise rejects with the
-/// `TypeError` an import failure is.
+/// the promise (D-438). The specifier is resolved against the program's source directory (which a
+/// program naming `ShadowRealm` registers, `crisol_shadow_realm_module_base`), and the module graph
+/// it names — a module of the program's own graph or any file the run-time compiler can load — is
+/// compiled and evaluated **in the shadow realm**, so its globals are that realm's. The promise
+/// resolves with the export crossed through [`get_wrapped_value`]; a module that cannot be loaded,
+/// does not parse, throws, awaits at top level, or lacks the export rejects it with a `TypeError`
+/// of the caller's realm.
 extern "C" fn import_value(
     _closure: u64,
     this_value: u64,
@@ -184,21 +188,108 @@ extern "C" fn import_value(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Err(thrown) = shadow_realm_of(this_value) {
-        return thrown;
-    }
+    let realm = match shadow_realm_of(this_value) {
+        Ok(realm) => realm,
+        Err(thrown) => return thrown,
+    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let (specifier, export_name) = unsafe { (argument(argc, argv, 0), argument(argc, argv, 1)) };
-    if let Err(thrown) = with_rooted(&[export_name], || string_argument(specifier)) {
-        return thrown;
-    }
+    let specifier = match with_rooted(&[export_name], || string_argument(specifier)) {
+        Ok(text) => text,
+        Err(thrown) => return thrown,
+    };
     if Value::from_bits(export_name).kind() != crisol_value::Kind::String {
         return raise("importValue: the export name must be a string", "TypeError");
     }
-    rejected_promise(
-        "importValue: modules cannot be loaded into a shadow realm",
-        "TypeError",
-    )
+    let export = text_of(export_name).unwrap_or_default();
+    let Some(path) = module_path(&specifier) else {
+        return rejected_promise(
+            &format!("importValue: cannot find module '{specifier}'"),
+            "TypeError",
+        );
+    };
+    let Some(code) = DYNAMIC_CODE.get() else {
+        return rejected_promise("importValue: modules cannot be compiled here", "TypeError");
+    };
+    let caller = current_realm();
+    let previous = enter_realm(realm);
+    let loaded = match (code.module)(&path) {
+        Ok(pair) if !Value::from_bits(pair).is_exception() => with_rooted(&[pair], || {
+            let Some((array, 2)) = elements_of(pair) else {
+                return Err("the module graph did not evaluate".to_owned());
+            };
+            if !Value::from_bits(element_at(array, 0)).is_undefined() {
+                return Err("a module that awaits at top level cannot be imported here".to_owned());
+            }
+            let namespace = element_at(array, 1);
+            with_rooted(&[namespace], || {
+                let key = new_string(&export);
+                let has = with_rooted(&[key], || crisol_in(key, namespace));
+                if has != Value::TRUE.to_bits() {
+                    if Value::from_bits(has).is_exception() {
+                        let _ = crisol_pending_exception();
+                    }
+                    return Err(format!("the module has no export named '{export}'"));
+                }
+                let value = property_of(namespace, &export);
+                if Value::from_bits(value).is_exception() {
+                    let _ = crisol_pending_exception();
+                    return Err(format!("reading the export '{export}' threw"));
+                }
+                Ok(value)
+            })
+        }),
+        Ok(_) => {
+            let _ = crisol_pending_exception();
+            Err("the module threw while it was evaluated".to_owned())
+        }
+        Err(jit::Refusal::Syntax(message) | jit::Refusal::Unsupported(message)) => Err(message),
+    };
+    enter_realm(previous);
+    match loaded {
+        Ok(value) => with_rooted(&[value], || {
+            let promise = new_promise_object();
+            with_rooted(&[promise], || match get_wrapped_value(caller, value) {
+                Ok(wrapped) => {
+                    with_rooted(&[wrapped], || settle_promise(promise, wrapped, false));
+                }
+                Err(_) => reject_with_pending(promise),
+            });
+            promise
+        }),
+        Err(message) => rejected_promise(&format!("importValue: {message}"), "TypeError"),
+    }
+}
+
+/// Where the program's source lives, for resolving `importValue` specifiers (D-438).
+static MODULE_BASE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Records the directory `importValue` resolves relative specifiers against — the program's source
+/// directory. The entry point of a program that names `ShadowRealm` calls it.
+///
+/// # Safety
+///
+/// `path` must point at `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crisol_shadow_realm_module_base(path: *const u8, length: u64) {
+    // SAFETY: the caller's promise.
+    let bytes = unsafe { std::slice::from_raw_parts(path, length as usize) };
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let _ = MODULE_BASE.set(std::path::PathBuf::from(text));
+    }
+}
+
+/// The file `specifier` names: a relative one (`./`, `../`) against the program's source
+/// directory, an absolute one as it is; `None` for a bare specifier or a file that is not there.
+fn module_path(specifier: &str) -> Option<std::path::PathBuf> {
+    let path = if specifier.starts_with("./") || specifier.starts_with("../") {
+        MODULE_BASE.get()?.join(specifier)
+    } else if specifier.starts_with('/') {
+        std::path::PathBuf::from(specifier)
+    } else {
+        return None;
+    };
+    path.is_file().then_some(path)
 }
 
 /// `GetWrappedValue(callerRealm, value)`: a primitive as it is, a callable wrapped for `caller`,

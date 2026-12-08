@@ -136,7 +136,13 @@ pub fn build_with(
         messages: error.errors,
     })?;
 
-    compile_and_link(&lowered, output, runtime, true, dynamic_code)
+    // `ShadowRealm.prototype.importValue` resolves specifiers against the source's directory
+    // (D-438).
+    let base = source
+        .canonicalize()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.display().to_string()));
+    compile_and_link_from(&lowered, output, runtime, true, dynamic_code, base)
 }
 
 /// Compiles an ES module and everything it statically imports to a native executable at `output`
@@ -555,6 +561,18 @@ fn compile_and_link(
     print_result: bool,
     dynamic_code: bool,
 ) -> Result<(), BuildError> {
+    compile_and_link_from(lowered, output, runtime, print_result, dynamic_code, None)
+}
+
+/// [`compile_and_link`], with the directory of the program's source (D-438).
+fn compile_and_link_from(
+    lowered: &crisol_frontend::Lowered,
+    output: &Path,
+    runtime: &Path,
+    print_result: bool,
+    dynamic_code: bool,
+    base: Option<String>,
+) -> Result<(), BuildError> {
     let dynamic_code = dynamic_code || needs_dynamic_code(lowered);
     if !lowered.is_faithful() {
         // Refused rather than compiled, because a program that silently omits what the
@@ -608,6 +626,8 @@ fn compile_and_link(
         realms,
         intl,
         temporal,
+        // Only a program that can reach `ShadowRealm` registers its source directory (D-438).
+        module_base: base.filter(|_| extensions.contains(&"crisol_enable_shadow_realm")),
         extensions,
         async_entry: lowered.async_entry,
     };
@@ -630,6 +650,8 @@ struct Entry {
     temporal: bool,
     /// The enable functions of the link-on-use built-ins to call (D-433).
     extensions: Vec<&'static str>,
+    /// The program's source directory, for `ShadowRealm.prototype.importValue` (D-438).
+    module_base: Option<String>,
     /// The result may be the promise of an entry module that awaits at top level (D-411): once the
     /// microtask queue is drained, a rejection of it is an uncaught error.
     async_entry: bool,
@@ -662,6 +684,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
         intl,
         temporal,
         ref extensions,
+        ref module_base,
         async_entry,
     } = *entry;
     let directory = output.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -832,10 +855,23 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
             shadow_decl = extensions
                 .iter()
                 .map(|enable| format!("extern void {enable}(void);\n"))
+                .chain(module_base.iter().map(|_| {
+                    "extern void crisol_shadow_realm_module_base(const char *path, \
+                     unsigned long long length);\n"
+                        .to_owned()
+                }))
                 .collect::<String>(),
             shadow_call = extensions
                 .iter()
                 .map(|enable| format!("{enable}();\n                 "))
+                .chain(module_base.iter().map(|base| {
+                    let escaped: String =
+                        base.bytes().map(|byte| format!("\\x{byte:02x}")).collect();
+                    format!(
+                        "crisol_shadow_realm_module_base(\"{escaped}\", {}ULL);\n                 ",
+                        base.len()
+                    )
+                }))
                 .collect::<String>(),
             // **An entry module that awaited reports its rejection** (D-411): referenced only by a
             // program whose startup graph awaits at top level.

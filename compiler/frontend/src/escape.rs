@@ -64,6 +64,45 @@ pub fn observes_global_object(program: &Program<'_>) -> bool {
     pass.found
 }
 
+/// What a script can do with code compiled at run time (D-438): `(compiles, runs_scripts)` —
+/// whether it names `eval`, `Function` or `evalScript` (an identifier, a property or a string), so
+/// run-time code may need to see its top-level lexical declarations; and whether it names
+/// `evalScript`, so a script run later may add lexical declarations it must see.
+#[must_use]
+pub fn run_time_code(program: &Program<'_>) -> (bool, bool) {
+    #[derive(Default)]
+    struct Names {
+        compiles: bool,
+        scripts: bool,
+    }
+    impl Names {
+        fn name(&mut self, name: &str) {
+            match name {
+                "eval" | "Function" => self.compiles = true,
+                "evalScript" => {
+                    self.compiles = true;
+                    self.scripts = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    impl<'a> Visit<'a> for Names {
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            self.name(it.name.as_str());
+        }
+        fn visit_identifier_name(&mut self, it: &oxc_ast::ast::IdentifierName<'a>) {
+            self.name(it.name.as_str());
+        }
+        fn visit_string_literal(&mut self, it: &oxc_ast::ast::StringLiteral<'a>) {
+            self.name(it.value.as_str());
+        }
+    }
+    let mut names = Names::default();
+    names.visit_program(program);
+    (names.compiles, names.scripts)
+}
+
 #[derive(Default)]
 struct GlobalObserver {
     found: bool,

@@ -142,6 +142,18 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
     // enclosing function's code.
     lowering.shared = crate::escape::shared_variables(&parsed.program);
     lowering.script_globals = crate::escape::observes_global_object(&parsed.program);
+    // `GlobalDeclarationInstantiation` (D-438): a top-level lexical declaration of a name the
+    // global object holds non-configurably — only `undefined`, `NaN` and `Infinity` in a fresh
+    // realm — is a `SyntaxError` before the script runs.
+    if let Some(lexical) = top_level_lexical_names(&parsed.program.body)
+        .into_iter()
+        .find(|lexical| matches!(lexical.as_str(), "undefined" | "NaN" | "Infinity"))
+    {
+        return lower(name, &syntax_error_source(&redeclared(&lexical)));
+    }
+    let (compiles, scripts) = crate::escape::run_time_code(&parsed.program);
+    lowering.register_lexicals = compiles;
+    lowering.lexical_scope = scripts;
     lowering.program(&parsed.program);
     lowering.finish_checked()
 }
@@ -255,7 +267,81 @@ pub fn begin_run_time_compilation() {
 /// [`ParseFailed`] when the source does not parse — which the caller throws as a `SyntaxError`.
 pub fn lower_eval(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
     // Global code: no `super`, `new.target` or private name is in scope (D-423).
-    lower_eval_unit(name, source, crate::early::Unit::Global, Vec::new(), false)
+    lower_eval_unit(
+        name,
+        source,
+        crate::early::Unit::Global,
+        Vec::new(),
+        false,
+        None,
+    )
+}
+
+/// [`lower_eval`] at run time (D-438): `escaped` as for [`lower_eval_escaped`], and the unit takes
+/// the global lexical environment's object as its one parameter, asking it for every name it does
+/// not bind before the global object; a sloppy `var` or function of one of its `lexical` names is
+/// a `SyntaxError`.
+///
+/// # Errors
+///
+/// As [`lower_eval`].
+pub fn lower_indirect_eval(
+    name: &str,
+    source: &str,
+    escaped: bool,
+    lexical: Vec<String>,
+) -> Result<Lowered, ParseFailed> {
+    lower_eval_unit(
+        name,
+        source,
+        crate::early::Unit::Global,
+        Vec::new(),
+        escaped,
+        Some(lexical),
+    )
+}
+
+/// Lowers a **Script** run by `$262.evalScript` (D-438): `GlobalDeclarationInstantiation` — its
+/// `var`s and functions are global bindings, its top-level `let`/`const`/`class` join the global
+/// lexical environment (a name already there, or one of its `var`s or functions named there, is a
+/// `SyntaxError`) — and its completion value is the answer. Takes the global lexical environment's
+/// object as its one parameter, as [`lower_indirect_eval`] does.
+///
+/// # Errors
+///
+/// [`ParseFailed`] when the source does not parse or a declaration conflicts with the global
+/// lexical environment.
+pub fn lower_script(
+    name: &str,
+    source: &str,
+    lexical: Vec<String>,
+) -> Result<Lowered, ParseFailed> {
+    let allocator = Allocator::default();
+    let parsed = parse_script(&allocator, source)?;
+    let early = crate::early::early_errors(&parsed.program, crate::early::Unit::Script);
+    if !early.is_empty() {
+        return Err(ParseFailed { errors: early });
+    }
+    let lexical_names = top_level_lexical_names(&parsed.program.body);
+    if let Some(name) = lexical_names.iter().find(|name| lexical.contains(name)) {
+        return Err(redeclared(name));
+    }
+    if let Some((name, _)) = eval_declared_names(&parsed.program.body)
+        .iter()
+        .find(|(name, annex)| !annex && lexical.contains(name))
+    {
+        return Err(redeclared(name));
+    }
+    let mut lowering = Lowering::new(name);
+    lowering.source_text = Some(std::sync::Arc::from(source));
+    lowering.strict = has_use_strict(&parsed.program.directives);
+    lowering.shared = crate::escape::shared_variables(&parsed.program);
+    lowering.completion = Some(0);
+    lowering.script_globals = true;
+    lowering.register_lexicals = true;
+    lowering.lexical_parameter();
+    lowering.program(&parsed.program);
+    lowering.finish_checked()
 }
 
 /// [`lower_eval`] for run-time text that held a lone surrogate (D-437), handed over in the parser's
@@ -267,28 +353,61 @@ pub fn lower_eval(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
 ///
 /// As [`lower_eval`].
 pub fn lower_eval_escaped(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
-    lower_eval_unit(name, source, crate::early::Unit::Global, Vec::new(), true)
+    lower_eval_unit(
+        name,
+        source,
+        crate::early::Unit::Global,
+        Vec::new(),
+        true,
+        None,
+    )
 }
 
-/// Lowers the text of a **run-time direct eval** (D-437): function 0 takes one parameter, the
-/// caller's environment object (getters and setters over its visible bindings), and resolves the
-/// code's free names through it first — the machinery of a `with` object (D-405), here with no
-/// strict-mode restriction — then the global scope. Run with the caller's `this`. Strict when the
-/// caller is or the text says so; its `var`s and functions are its own — on the global object when
-/// `global` (a sloppy caller in global code). `escaped` as for
-/// [`lower_eval_escaped`].
+/// What a **run-time direct eval** knows of its caller (D-437, D-438).
+#[derive(Clone, Debug, Default)]
+pub struct DirectEval {
+    /// The caller is strict.
+    pub strict: bool,
+    /// The source is in the parser's escape (D-437).
+    pub escaped: bool,
+    /// The caller is sloppy global code: the eval's `var`s and functions are global bindings.
+    pub global: bool,
+    /// The caller is a sloppy function with an eval-variables object (D-438), the unit's second
+    /// parameter: the eval's new `var`s and functions become its properties.
+    pub variables: bool,
+    /// The caller's variable-environment names (its parameters, `var`s, functions, `arguments`):
+    /// an eval `var` of one of these is that binding, written through the environment object.
+    pub own: Vec<String>,
+    /// The lexical names between the call and the caller's variable environment: an eval `var` of
+    /// one of these is a `SyntaxError` (EvalDeclarationInstantiation step 3).
+    pub blocked: Vec<String>,
+    /// How many `with` objects enclose the call: parameters after the eval-variables object,
+    /// innermost first (D-438).
+    pub withs: usize,
+    /// The global lexical environment's names when the unit takes that environment as its last
+    /// parameter (D-438).
+    pub lexical: Option<Vec<String>>,
+}
+
+/// Lowers the text of a **run-time direct eval** (D-437): function 0's first parameter is the
+/// caller's environment object (getters and setters over its visible bindings), through which the
+/// code resolves its free names first — the machinery of a `with` object (D-405), declarative, with
+/// no strict-mode restriction — then the `with` objects around the call, the caller's
+/// eval-variables object, the global lexical environment and the global object (D-438). Run with
+/// the caller's `this`. Strict when the caller is or the text says so. A sloppy eval's `var`s and
+/// functions join the caller's variable environment: global bindings from global code, otherwise
+/// the caller's own binding of the name or a new, deletable property of its eval-variables object.
 ///
 /// # Errors
 ///
-/// [`ParseFailed`] when the source does not parse — which the caller throws as a `SyntaxError`.
+/// [`ParseFailed`] when the source does not parse, or a `var` conflicts with a lexical declaration
+/// — which the caller throws as a `SyntaxError`.
 pub fn lower_eval_direct(
     name: &str,
     source: &str,
-    strict: bool,
-    escaped: bool,
-    global: bool,
+    scope: &DirectEval,
 ) -> Result<Lowered, ParseFailed> {
-    let text = if strict {
+    let text = if scope.strict {
         format!("\"use strict\";{source}")
     } else {
         source.to_owned()
@@ -303,28 +422,200 @@ pub fn lower_eval_direct(
     if !early.is_empty() {
         return Err(ParseFailed { errors: early });
     }
+    let strict = scope.strict || has_use_strict(&parsed.program.directives);
     let mut lowering = Lowering::new(name);
-    lowering.strict = strict || has_use_strict(&parsed.program.directives);
+    lowering.strict = strict;
     lowering.shared = crate::escape::shared_variables(&parsed.program);
     lowering.completion = Some(0);
-    lowering.escaped_source = escaped;
+    lowering.escaped_source = scope.escaped;
     // A sloppy eval called from global code declares its `var`s and functions on the global object,
-    // as `EvalDeclarationInstantiation` does there (D-431); one called from a function keeps them.
-    lowering.publish_vars = global && !lowering.strict;
+    // as `EvalDeclarationInstantiation` does there (D-431).
+    lowering.publish_vars = scope.global && !strict;
     // The eval's functions are ranges of its own text (D-431).
     lowering.source_text = Some(std::sync::Arc::from(text.as_str()));
+    let declared = if strict {
+        Vec::new()
+    } else {
+        eval_declared_names(&parsed.program.body)
+    };
+    if scope.global
+        && let Some(lexical) = &scope.lexical
+        && let Some((name, _)) = declared
+            .iter()
+            .find(|(name, annex)| !annex && lexical.contains(name))
+    {
+        return Err(redeclared(name));
+    }
+    let joins = scope.variables && !scope.global && !strict;
+    if joins
+        && let Some((name, _)) = declared
+            .iter()
+            .find(|(name, annex)| !annex && scope.blocked.contains(name))
+    {
+        return Err(redeclared(name));
+    }
     let outer = lowering.scope().slots.clone();
-    let slot_name = " env".to_owned();
-    let slot = lowering.declare(&slot_name);
-    lowering.functions[0].parameters = vec![slot];
-    lowering.with_scopes.push(WithScope {
-        slot_name,
-        depth: 0,
-        outer,
-    });
+    let mut parameters = Vec::new();
+    let environment = " env".to_owned();
+    parameters.push(environment.clone());
+    let variables = " evalvars".to_owned();
+    if scope.variables {
+        parameters.push(variables.clone());
+    }
+    let withs: Vec<String> = (0..scope.withs)
+        .map(|index| format!(" evalwith{index}"))
+        .collect();
+    parameters.extend(withs.iter().cloned());
+    if scope.lexical.is_some() {
+        parameters.push(GLOBAL_LEXICAL.to_owned());
+    }
+    let slots: Vec<u32> = parameters
+        .iter()
+        .map(|parameter| lowering.declare(parameter))
+        .collect();
+    lowering.functions[0].parameters = slots;
+    // Asked last to first: the environment, the `with` objects innermost first, the caller's
+    // eval-variables object, the global lexical environment.
+    let mut pushed: Vec<(String, bool)> = Vec::new();
+    if scope.lexical.is_some() {
+        pushed.push((GLOBAL_LEXICAL.to_owned(), true));
+    }
+    if scope.variables {
+        pushed.push((variables.clone(), true));
+    }
+    pushed.extend(withs.iter().rev().map(|with| (with.clone(), false)));
+    pushed.push((environment.clone(), true));
+    for (slot_name, declarative) in pushed {
+        lowering.with_scopes.push(WithScope {
+            slot_name,
+            depth: 0,
+            outer: outer.clone(),
+            declarative,
+        });
+    }
+    if joins {
+        // Every name first (`CreateMutableBinding` when the object lacks it), then the code.
+        for (name, annex) in &declared {
+            if *annex && scope.blocked.contains(name) {
+                continue;
+            }
+            if scope.own.contains(name) {
+                lowering
+                    .dynamic_vars
+                    .insert(name.clone(), DynamicVar::Object(environment.clone()));
+                continue;
+            }
+            lowering
+                .dynamic_vars
+                .insert(name.clone(), DynamicVar::Object(variables.clone()));
+            lowering.define_if_absent(&variables, name);
+        }
+    }
     lowering.program(&parsed.program);
-    lowering.with_scopes.pop();
+    lowering.with_scopes.clear();
     lowering.finish_checked()
+}
+
+/// Whether `statements` — a function body, not the functions nested in it — call `eval` with an
+/// argument that is not a literal: a run-time direct eval, whose `var`s join this function's
+/// variable environment (D-438).
+fn makes_run_time_direct_eval(statements: &[Statement<'_>]) -> bool {
+    use oxc_ast_visit::{Visit, walk};
+
+    struct Find(bool);
+    impl<'a> Visit<'a> for Find {
+        fn visit_function(
+            &mut self,
+            _function: &oxc_ast::ast::Function<'a>,
+            _flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+        }
+        fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {}
+        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+            if let Expression::Identifier(callee) = &call.callee
+                && callee.name == "eval"
+                && !call.arguments.is_empty()
+                && call.arguments.iter().any(|argument| {
+                    argument
+                        .as_expression()
+                        .is_none_or(|expression| literal_text(expression).is_none())
+                })
+            {
+                self.0 = true;
+            }
+            walk::walk_call_expression(self, call);
+        }
+    }
+
+    let mut find = Find(false);
+    for statement in statements {
+        find.visit_statement(statement);
+    }
+    find.0
+}
+
+/// The `let`/`const`/`class` names a script declares at its top level.
+fn top_level_lexical_names(body: &[Statement<'_>]) -> Vec<String> {
+    let mut names = Vec::new();
+    for statement in body {
+        match statement {
+            Statement::VariableDeclaration(declaration) if !declaration.kind.is_var() => {
+                for declarator in &declaration.declarations {
+                    collect_binding_names(&declarator.id, &mut names);
+                }
+            }
+            Statement::ClassDeclaration(class) => {
+                if let Some(id) = &class.id {
+                    names.push(id.name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    names.dedup();
+    names
+}
+
+/// The hidden binding a run-time unit (or a program that runs scripts) keeps the global lexical
+/// environment's object in (D-438).
+const GLOBAL_LEXICAL: &str = " lexical";
+
+/// The `SyntaxError` of a declaration that conflicts with a lexical one.
+fn redeclared(name: &str) -> ParseFailed {
+    ParseFailed {
+        errors: vec![format!("Identifier '{name}' has already been declared")],
+    }
+}
+
+/// Every name eval code's `var`s and top-level functions declare, with whether it is only an Annex B
+/// function's `var` (B.3.3.3), in first-seen order.
+fn eval_declared_names(body: &[Statement<'_>]) -> Vec<(String, bool)> {
+    let mut names: Vec<String> = Vec::new();
+    collect_var_names(body, &mut names);
+    for statement in body {
+        if let Statement::FunctionDeclaration(declaration) = statement
+            && let Some(id) = &declaration.id
+        {
+            names.push(id.name.to_string());
+        }
+    }
+    let mut declared: Vec<(String, bool)> = Vec::new();
+    for name in names {
+        if !declared.iter().any(|(known, _)| *known == name) {
+            declared.push((name, false));
+        }
+    }
+    for (name, _) in annexb_functions(body, &std::collections::HashSet::new()) {
+        if !declared.iter().any(|(known, _)| *known == name) {
+            declared.push((name, true));
+        }
+    }
+    declared
 }
 
 /// [`lower_eval`] for a direct eval inside classes declaring `private_names` (outermost first), whose
@@ -336,6 +627,8 @@ fn lower_eval_unit(
     unit: crate::early::Unit,
     private_names: Vec<std::collections::HashSet<String>>,
     escaped_source: bool,
+    // The global lexical environment's names, when the unit takes its object (D-438).
+    lexical: Option<Vec<String>>,
 ) -> Result<Lowered, ParseFailed> {
     let allocator = Allocator::default();
     let parsed = match unit {
@@ -357,6 +650,17 @@ fn lower_eval_unit(
     lowering.completion = Some(0);
     lowering.publish_vars = !lowering.strict;
     lowering.escaped_source = escaped_source;
+    if let Some(lexical) = lexical {
+        // A sloppy eval's `var` may not name a global lexical declaration (§19.2.1.3 step 3.a).
+        if !lowering.strict
+            && let Some((name, _)) = eval_declared_names(&parsed.program.body)
+                .iter()
+                .find(|(name, annex)| !annex && lexical.contains(name))
+        {
+            return Err(redeclared(name));
+        }
+        lowering.lexical_parameter();
+    }
     lowering.program(&parsed.program);
     lowering.finish_checked()
 }
@@ -392,6 +696,22 @@ pub fn lower_dynamic_function(
     parameters: &str,
     body: &str,
 ) -> Result<Lowered, ParseFailed> {
+    lower_dynamic_function_with(kind, parameters, body, false)
+}
+
+/// [`lower_dynamic_function`] at run time (D-438): with `lexical`, function 0 takes the global
+/// lexical environment's object as its one parameter, and the function's free names ask it before
+/// the global object.
+///
+/// # Errors
+///
+/// As [`lower_dynamic_function`].
+pub fn lower_dynamic_function_with(
+    kind: DynamicFunctionKind,
+    parameters: &str,
+    body: &str,
+    lexical: bool,
+) -> Result<Lowered, ParseFailed> {
     let prefix = match kind {
         DynamicFunctionKind::Normal => "function",
         DynamicFunctionKind::Generator => "function*",
@@ -426,6 +746,9 @@ pub fn lower_dynamic_function(
     // The one function in the source is the first lowered, so it is the one this names.
     lowering.next_js_name = Some("anonymous".to_owned());
     lowering.dynamic_function = true;
+    if lexical {
+        lowering.lexical_parameter();
+    }
     lowering.program(program);
     lowering.finish_checked()
 }
@@ -621,6 +944,29 @@ pub fn lower_modules(entry: &std::path::Path) -> Result<Lowered, ModuleError> {
                 .first()
                 .map(|path| path.display().to_string())
                 .unwrap_or_default(),
+            errors: failed.errors,
+        })
+}
+
+/// Lowers the module graph rooted at `entry` for loading at run time (D-438) — what
+/// `ShadowRealm.prototype.importValue` compiles into the shadow realm: [`lower_modules`]' program,
+/// whose function 0 answers `[evaluation, namespace]`, the entry module's evaluation result
+/// (`undefined`, or a promise when it awaited) and its namespace object.
+///
+/// # Errors
+///
+/// [`ModuleError`] when a module of the graph cannot be read, parsed or linked.
+pub fn lower_module_namespace(entry: &std::path::Path) -> Result<Lowered, ModuleError> {
+    let mut graph = dynamic::module_graph(entry)?;
+    let mut lowering = Lowering::new("crisol_program");
+    lowering.strict = true;
+    lowering.namespace_entry = true;
+    let init_ids = lowering.lower_graph_modules(&mut graph)?;
+    lowering.build_dynamic_driver(&graph, &init_ids, None);
+    lowering
+        .finish_checked()
+        .map_err(|failed| ModuleError::Parse {
+            path: entry.display().to_string(),
             errors: failed.errors,
         })
 }
@@ -1406,9 +1752,6 @@ struct Lowering {
     /// An object literal's method or accessor: its function's span start → the whole property's
     /// range, which is that function's source text (`get f() {}`, not just `() {}`).
     method_sources: HashMap<u32, (u32, u32)>,
-    /// The slots (function, slot) whose cell a sloppy eval's global binding supplied (D-431); a
-    /// function declaration of the name keeps that cell rather than making its own.
-    eval_global_cells: std::collections::HashSet<(usize, u32)>,
     /// The lexical environments open around the code being lowered (D-431): the function each
     /// belongs to, the names it declares, and whether a sloppy eval's `var` of one of them is a
     /// `SyntaxError` there — every environment but a catch clause's parameters (B.3.4).
@@ -1519,6 +1862,40 @@ struct Lowering {
     async_entry: bool,
     /// The decorator runtime's factory, once a decorated class has needed it (D-436).
     decorator_helper: Option<FunctionId>,
+    /// The unit's variable-environment names that live **outside** it (D-438): a sloppy eval's
+    /// `var`s and functions at global scope (properties of the global object), or a run-time
+    /// direct eval's in a function (properties of the caller's eval-variables object, or the
+    /// caller's own bindings through its environment object). Function 0 declares no slot for
+    /// them; its reads resolve them as free names and its declarations store through
+    /// [`Lowering::dynamic_store`].
+    dynamic_vars: HashMap<String, DynamicVar>,
+    /// The unit registers its top-level lexical declarations in the global lexical environment
+    /// (D-438): a script that may compile code at run time, or a script run by `evalScript`.
+    register_lexicals: bool,
+    /// The driver answers the entry module's namespace (D-438, [`lower_module_namespace`]).
+    namespace_entry: bool,
+    /// The script's top-level lexical names, once registered (D-438).
+    global_lexicals: Vec<String>,
+    /// The unit asks the global lexical environment for the names it does not bind (D-438): a
+    /// script that runs scripts, which gets the environment from the runtime.
+    lexical_scope: bool,
+    /// Annex B function `var`s that are [`Lowering::dynamic_vars`], by (function, name).
+    annexb_dynamic: std::collections::HashSet<(usize, String)>,
+    /// The functions with an eval-variables object (D-438), innermost last: function index and the
+    /// object's hidden slot name.
+    eval_variables: Vec<(usize, String)>,
+    /// For a `with` reference that may resolve through a declarative object (D-438), the temporary
+    /// holding the `this` a call through it passes: `undefined` for a declarative hit.
+    with_this: HashMap<u32, u32>,
+}
+
+/// Where a [`Lowering::dynamic_vars`] name lives (D-438).
+#[derive(Clone, Debug)]
+enum DynamicVar {
+    /// A property of the global object.
+    Global,
+    /// A property of the object in this hidden slot of function 0.
+    Object(String),
 }
 
 /// An enclosing `with` statement (D-405).
@@ -1534,6 +1911,10 @@ struct WithScope {
     /// a block function — and is an inner binding the object does not shadow. A `var` is hoisted
     /// to the function, so it is in here and still goes through the object.
     outer: HashMap<String, u32>,
+    /// A declarative environment presented as an object (D-438) — a run-time direct eval's
+    /// environment or eval-variables object, the global lexical environment: a call through a
+    /// name it holds passes `undefined` as `this`, not the object.
+    declarative: bool,
 }
 
 /// Where a mapped-`arguments` function's parameters live (D-399).
@@ -1623,7 +2004,6 @@ impl Lowering {
             source_text: None,
             pending_source: None,
             method_sources: HashMap::new(),
-            eval_global_cells: std::collections::HashSet::new(),
             lexical_stack: Vec::new(),
             top_lexical: HashMap::new(),
             completion: None,
@@ -1675,6 +2055,14 @@ impl Lowering {
             script_importer: None,
             async_entry: false,
             decorator_helper: None,
+            dynamic_vars: HashMap::new(),
+            annexb_dynamic: std::collections::HashSet::new(),
+            register_lexicals: false,
+            namespace_entry: false,
+            global_lexicals: Vec::new(),
+            lexical_scope: false,
+            eval_variables: Vec::new(),
+            with_this: HashMap::new(),
         };
         // The program is a function body, so it has a `this` — `undefined` in a module, the
         // global object in a script. Binding it here means a top-level arrow captures it
@@ -1852,6 +2240,7 @@ impl Lowering {
         // The registry is the single parameter; the driver passes the same object to every init.
         let registry_slot = self.declare(MODULE_REGISTRY);
         self.functions[fidx].parameters = vec![registry_slot];
+        self.capture_decorator_intrinsics(program);
 
         let previous_index = self.module_index.replace(index);
         let previous_imports = std::mem::take(&mut self.module_imports);
@@ -2389,6 +2778,39 @@ impl Lowering {
             self.write(slot, initial);
             self.completion = Some(slot);
         }
+        self.capture_decorator_intrinsics(program);
+        // **The global lexical environment** (D-438). A script that runs other scripts asks it
+        // for every name it does not bind itself — a later script's `let` is a binding it sees —
+        // and one whose top-level `let`/`const`/`class` run-time code may name registers them there.
+        let lexical_names = if self.register_lexicals {
+            top_level_lexical_names(&program.body)
+        } else {
+            Vec::new()
+        };
+        for name in &lexical_names {
+            self.shared.insert(name.clone());
+        }
+        self.global_lexicals.clone_from(&lexical_names);
+        if self.lexical_scope {
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            let object = self.emit(
+                Type::Unknown,
+                Op::PrecompiledDynamic {
+                    kind: 7,
+                    entry: undefined,
+                    arguments: undefined,
+                },
+            );
+            let object = self.propagate(object);
+            let slot = self.declare(GLOBAL_LEXICAL);
+            self.write(slot, object);
+            self.with_scopes.push(WithScope {
+                slot_name: GLOBAL_LEXICAL.to_owned(),
+                depth: 0,
+                outer: HashMap::new(),
+                declarative: true,
+            });
+        }
         // **A script's top-level `var` and function declarations are global bindings** (D-406).
         // Each stays a cell, so the script's own reads and writes are cell accesses, and the global
         // object gets an accessor over that same cell — `this.x++` and `x` then see one variable.
@@ -2429,6 +2851,11 @@ impl Lowering {
         }
         self.hoist_annexb(&program.body, &std::collections::HashSet::new());
         self.hoist(&program.body);
+        // `GlobalDeclarationInstantiation`: the lexical names are checked and bound before any
+        // `var` is (D-438).
+        if !lexical_names.is_empty() {
+            self.declare_global_lexicals(&lexical_names);
+        }
         for (names, function) in [(&global_functions, true), (&global_vars, false)] {
             if eval_globals {
                 break;
@@ -2499,6 +2926,70 @@ impl Lowering {
         }
     }
 
+    /// Makes function 0's last parameter the global lexical environment's object (D-438), asked —
+    /// declaratively, after every other scope — for each name the unit does not bind.
+    fn lexical_parameter(&mut self) {
+        let slot = self.declare(GLOBAL_LEXICAL);
+        self.functions[0].parameters.push(slot);
+        self.with_scopes.insert(
+            0,
+            WithScope {
+                slot_name: GLOBAL_LEXICAL.to_owned(),
+                depth: 0,
+                outer: HashMap::new(),
+                declarative: true,
+            },
+        );
+    }
+
+    /// Registers a script's top-level lexical declarations in the global lexical environment
+    /// (D-438): an object of accessors over the bindings — generated source, so they are ordinary
+    /// closures: a dead zone throws, a `const` refuses the write — handed to
+    /// `crisol_precompiled_dynamic` kind 6, which throws the `SyntaxError` of a name already
+    /// declared there or a non-configurable property of the global object, and otherwise copies the
+    /// accessors over, so run-time code and later scripts reach the bindings.
+    fn declare_global_lexicals(&mut self, names: &[String]) {
+        let mut parameter = "value".to_owned();
+        while names.contains(&parameter) {
+            parameter.push('_');
+        }
+        let mut text = String::from("({ __proto__: null");
+        for name in names {
+            use std::fmt::Write as _;
+            let _ = write!(
+                text,
+                ", get {name}() {{ return {name}; }}, set {name}({parameter}) {{ {name} = {parameter}; }}"
+            );
+        }
+        text.push_str(" })");
+        let allocator = Allocator::default();
+        let Ok(parsed) = parse_script(&allocator, &text) else {
+            return;
+        };
+        let Some(Statement::ExpressionStatement(statement)) = parsed.program.body.first() else {
+            return;
+        };
+        let was_text = self
+            .source_text
+            .replace(std::sync::Arc::from(text.as_str()));
+        let accessors = self.value_expression(&statement.expression);
+        self.source_text = was_text;
+        let elements: Vec<ValueId> = names
+            .iter()
+            .map(|name| self.emit(Type::String, Op::Const(Constant::String(name.clone()))))
+            .collect();
+        let names = self.emit(Type::Object(None), Op::CreateArray { elements });
+        let declared = self.emit(
+            Type::Unknown,
+            Op::PrecompiledDynamic {
+                kind: 6,
+                entry: accessors,
+                arguments: names,
+            },
+        );
+        self.propagate(declared);
+    }
+
     /// `EvalDeclarationInstantiation` for sloppy eval code whose variable environment is the global
     /// one (D-431), run **before** anything is hoisted. Every function and `var` name is checked
     /// first (`CanDeclareGlobalFunction`/`CanDeclareGlobalVar`), so a refusal is a `TypeError` that
@@ -2531,27 +3022,23 @@ impl Lowering {
                 if !bound.insert(name.clone()) {
                     continue;
                 }
-                self.shared.insert(name.clone());
-                let slot = self.declare(name);
                 let fresh = self.emit(
                     Type::Object(None),
                     Op::CreateObject {
                         shape: crisol_value::Shapes::new().root(),
                     },
                 );
-                let cell = self.emit(
-                    Type::Object(None),
-                    Op::BindGlobal {
-                        name: PropertyKey::new(name),
-                        cell: fresh,
-                        function,
-                        eval: true,
-                    },
-                );
-                self.emit_effect(Op::Store { slot, value: cell });
-                self.scope_mut().cells.insert(slot);
-                let function = self.scope().function;
-                self.eval_global_cells.insert((function, slot));
+                self.emit_effect(Op::BindGlobal {
+                    name: PropertyKey::new(name),
+                    cell: fresh,
+                    function,
+                    eval: true,
+                });
+                // **The eval code reaches the binding through the global object** (D-438), as
+                // its object environment record does — not through the cell: a program that
+                // deletes the property and defines another (`verifyProperty(…, { restore: true
+                // })`) leaves the eval's code reading the new one, not a detached cell.
+                self.dynamic_vars.insert(name.clone(), DynamicVar::Global);
             }
         }
     }
@@ -4640,7 +5127,11 @@ impl Lowering {
                 };
                 match first.id.get_identifier_name() {
                     // `for (var x in o)` inside a `with` body writes through the object (D-405).
-                    Some(name) if declaration.kind.is_var() && !self.with_scopes.is_empty() => {
+                    Some(name)
+                        if declaration.kind.is_var()
+                            && (!self.with_scopes.is_empty()
+                                || self.is_dynamic_var(name.as_str())) =>
+                    {
                         let target = self.with_reference(name.as_str());
                         self.write_var(name.as_str(), target, value);
                     }
@@ -5644,7 +6135,7 @@ impl Lowering {
         let mut names = Vec::new();
         collect_var_names(statements, &mut names);
         for name in names {
-            if self.scope().slots.contains_key(&name) {
+            if self.scope().slots.contains_key(&name) || self.is_dynamic_var(&name) {
                 continue;
             }
             let slot = self.declare(&name);
@@ -5679,11 +6170,19 @@ impl Lowering {
         //
         // Binding before lowering is also what lets a function refer to *itself*: the closure
         // captures the cell rather than the empty slot that preceded it.
+        // A function whose binding lives outside the unit (D-438) gets no slot; it is stored there
+        // once made.
+        let outside: std::collections::HashSet<String> = named
+            .iter()
+            .filter(|(name, _)| self.is_dynamic_var(name))
+            .map(|(name, _)| name.clone())
+            .collect();
         for (name, _) in &named {
+            if outside.contains(name) {
+                continue;
+            }
             let slot = self.declare(name);
-            // A slot that already holds a cell keeps it — an eval's global binding (D-431).
-            let function = self.scope().function;
-            if self.shared.contains(name) && !self.eval_global_cells.contains(&(function, slot)) {
+            if self.shared.contains(name) {
                 self.make_cell(slot);
             }
         }
@@ -5792,9 +6291,134 @@ impl Lowering {
                 )
             };
             let closure = self.close_over(id, &captures);
+            if outside.contains(name) {
+                self.dynamic_store(name, closure);
+                continue;
+            }
             let slot = self.declare(name);
             self.write(slot, closure);
         }
+    }
+
+    /// `CreateMutableBinding` on the object in the hidden slot `slot_name` (D-438): its property
+    /// `name` becomes `undefined` — writable, enumerable and configurable, so deletable — unless it
+    /// already has one.
+    fn define_if_absent(&mut self, slot_name: &str, name: &str) {
+        let slot = self.slot(slot_name);
+        let object = self.read(slot);
+        let key = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+        let has = self.emit(
+            Type::Bool,
+            Op::Binary {
+                op: BinaryOp::In,
+                left: key,
+                right: object,
+            },
+        );
+        let has = self.propagate(has);
+        let define = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: has,
+            then_block: done,
+            then_args: Vec::new(),
+            else_block: define,
+            else_args: Vec::new(),
+        });
+        self.switch_to(define);
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        self.emit_effect(Op::PropertyDefine {
+            object,
+            key: PropertyKey::new(name),
+            value: undefined,
+        });
+        self.terminate(Terminator::Jump {
+            target: done,
+            args: Vec::new(),
+        });
+        self.switch_to(done);
+    }
+
+    /// **A sloppy function whose body makes a run-time direct eval gets an eval-variables object**
+    /// (D-438): a null-prototype object, made on entry to the body, holding the `var`s and functions
+    /// such an eval declares that the function did not — `EvalDeclarationInstantiation` adding
+    /// bindings to the function's variable environment at run time. It is a declarative `with`
+    /// scope over the body: every name the function does not bind itself asks it first, so the
+    /// body, its closures and later evals see those bindings, and `delete` removes them. Answers
+    /// whether one was made, for [`Lowering::leave_eval_variables`].
+    fn enter_eval_variables(&mut self, statements: &[Statement<'_>]) -> bool {
+        if self.strict || !makes_run_time_direct_eval(statements) {
+            return false;
+        }
+        let shape = crisol_value::Shapes::new().root();
+        let object = self.emit(Type::Object(None), Op::CreateObject { shape });
+        let null = self.emit(Type::Null, Op::Const(Constant::Null));
+        self.emit_effect(Op::SetPrototype {
+            object,
+            prototype: null,
+        });
+        let slot_name = format!(" evalvars{}", self.with_counter);
+        self.with_counter += 1;
+        let slot = self.declare(&slot_name);
+        self.write(slot, object);
+        let function = self.scope().function;
+        self.eval_variables.push((function, slot_name.clone()));
+        self.with_scopes.push(WithScope {
+            slot_name,
+            depth: self.scopes.len() - 1,
+            outer: HashMap::new(),
+            declarative: true,
+        });
+        true
+    }
+
+    /// Ends what [`Lowering::enter_eval_variables`] began.
+    fn leave_eval_variables(&mut self, entered: bool) {
+        if entered {
+            self.eval_variables.pop();
+            self.with_scopes.pop();
+        }
+    }
+
+    /// Whether `name` is one of function 0's [`Lowering::dynamic_vars`] here — not shadowed by a
+    /// binding of the current block (D-438).
+    fn is_dynamic_var(&self, name: &str) -> bool {
+        self.scopes.len() == 1
+            && self.dynamic_vars.contains_key(name)
+            && !self.scope().slots.contains_key(name)
+    }
+
+    /// Stores `value` into the outside binding of the [`Lowering::dynamic_vars`] name `name`
+    /// (D-438): `Set` on the global object or on the object in its hidden slot — never a `with`
+    /// object or a block binding in between, as a `var`'s initialisation by hoisting is not.
+    fn dynamic_store(&mut self, name: &str, value: ValueId) {
+        let Some(place) = self.dynamic_vars.get(name).cloned() else {
+            return;
+        };
+        let stored = match place {
+            DynamicVar::Global => self.emit(
+                Type::Unknown,
+                Op::GlobalStore {
+                    name: PropertyKey::new(name),
+                    value,
+                    strict: false,
+                },
+            ),
+            DynamicVar::Object(slot_name) => {
+                let slot = self.slot(&slot_name);
+                let object = self.read(slot);
+                self.emit(
+                    Type::Unknown,
+                    Op::PropertyStore {
+                        object,
+                        key: PropertyKey::new(name),
+                        value,
+                        strict: false,
+                    },
+                )
+            }
+        };
+        self.propagate(stored);
     }
 
     // ---- plumbing ----------------------------------------------------------------------
@@ -6156,6 +6780,15 @@ impl Lowering {
                 Some((body, parameters)) => (parameters.join(","), body.clone()),
                 None => (String::new(), String::new()),
             };
+            // A body that may name one of the script's top-level lexical declarations needs the
+            // global lexical environment, which only a run-time compiled function is given (D-438).
+            if self
+                .global_lexicals
+                .iter()
+                .any(|name| parameters.contains(name.as_str()) || body.contains(name.as_str()))
+            {
+                return None;
+            }
             let unit = lower_dynamic_function(DynamicFunctionKind::Normal, &parameters, &body)
                 .or_else(|failed| throws_syntax_error(&failed))
                 .ok()?;
@@ -6239,11 +6872,12 @@ impl Lowering {
             in_field: self.eval_permits.in_field,
             new_target,
         };
-        let mut source = match lower_eval_unit("eval", &parse_text, unit, private_names, escaped) {
-            Ok(unit) if unit.is_faithful() => parse_text,
-            Ok(_) => return None,
-            Err(failed) => syntax_error_source(&failed),
-        };
+        let mut source =
+            match lower_eval_unit("eval", &parse_text, unit, private_names, escaped, None) {
+                Ok(unit) if unit.is_faithful() => parse_text,
+                Ok(_) => return None,
+                Err(failed) => syntax_error_source(&failed),
+            };
         // **A sloppy eval in a parameter list may not declare `var arguments`** when the function
         // has an `arguments` binding there — any ordinary function, or an arrow with a parameter of
         // that name (§19.2.1.3 EvalDeclarationInstantiation): a `SyntaxError` when the call runs.
@@ -6365,6 +6999,7 @@ impl Lowering {
             names.extend(vars.iter().cloned());
         }
         let saved = self.enter_lexical(names);
+        let was_dynamic = self.dynamic_vars.clone();
         let at_top = self.scopes.len() == 1;
         // **At a sloppy script's top level, a name the script does not already bind becomes a
         // deletable global binding** (D-431): a cell, with an accessor over it on the global object
@@ -6424,6 +7059,7 @@ impl Lowering {
             self.statement(statement);
         }
         self.leave_lexical(saved);
+        self.dynamic_vars = was_dynamic;
 
         self.source_text = was_text;
         self.completion = was_completion;
@@ -6473,6 +7109,101 @@ impl Lowering {
         Some(self.read(result))
     }
 
+    /// **`$262.evalScript(source)` runs a Script** (D-438): `o.evalScript(…)` whose method is the
+    /// realm's `%eval%` (as `$262.evalScript` is) becomes `crisol_precompiled_dynamic` kind 8, which
+    /// runs the text with `GlobalDeclarationInstantiation` — its `let`/`const`/`class` join the global
+    /// lexical environment — instead of as an indirect eval. Any other method is called as written.
+    fn script_call(
+        &mut self,
+        callee: &Expression<'_>,
+        arguments: &[oxc_ast::ast::Argument<'_>],
+    ) -> Option<ValueId> {
+        let Expression::StaticMemberExpression(member) = callee else {
+            return None;
+        };
+        if member.property.name != "evalScript"
+            || member.optional
+            || matches!(member.object, Expression::Super(_))
+            || arguments.is_empty()
+            || arguments.iter().any(oxc_ast::ast::Argument::is_spread)
+            || self.scope().generator.is_some()
+        {
+            return None;
+        }
+        let object = self.value_expression(&member.object);
+        let method = self.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object,
+                key: PropertyKey::new("evalScript"),
+            },
+        );
+        let method = self.propagate(method);
+        let values: Vec<ValueId> = arguments
+            .iter()
+            .filter_map(oxc_ast::ast::Argument::as_expression)
+            .map(|argument| self.value_expression(argument))
+            .collect();
+        let answer = self.temporary();
+        let is_eval = self.emit(
+            Type::Bool,
+            Op::Unary {
+                op: UnaryOp::IsIntrinsicEval,
+                operand: method,
+            },
+        );
+        let script = self.new_block();
+        let call = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: is_eval,
+            then_block: script,
+            then_args: Vec::new(),
+            else_block: call,
+            else_args: Vec::new(),
+        });
+        self.switch_to(call);
+        let called = self.emit(
+            Type::Unknown,
+            Op::Call {
+                callee: method,
+                this_value: object,
+                args: values.clone(),
+            },
+        );
+        let called = self.propagate(called);
+        self.emit_effect(Op::Store {
+            slot: answer,
+            value: called,
+        });
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(script);
+        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+        let arguments = self.emit(Type::Object(None), Op::CreateArray { elements: values });
+        let ran = self.emit(
+            Type::Unknown,
+            Op::PrecompiledDynamic {
+                kind: 8,
+                entry: undefined,
+                arguments,
+            },
+        );
+        let ran = self.propagate(ran);
+        self.emit_effect(Op::Store {
+            slot: answer,
+            value: ran,
+        });
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+        self.switch_to(join);
+        Some(self.emit(Type::Unknown, Op::Load { slot: answer }))
+    }
+
     /// **A direct `eval` of text known only at run time** (D-437) — `eval(code)` where `eval` is the
     /// global and the argument is not a literal. The caller's bindings are handed to the run-time
     /// compiler as an *environment object*: a null-prototype object with a getter and a setter per
@@ -6482,7 +7213,15 @@ impl Lowering {
     /// (kind 3, or 4 for a strict caller) runs it while the global `eval` is the built-in, and
     /// calls whatever replaced it otherwise. Escape analysis shares every binding of a program
     /// that has such a call (`escape::shared_variables`), so the accessors see and write the
-    /// bindings themselves. The eval's own `var`s stay its own (not the caller's).
+    /// bindings themselves.
+    ///
+    /// The call hands over `[environment, this, variables, own, blocked, with…]` (D-438): the
+    /// caller's eval-variables object (or `undefined`), its variable-environment names and the
+    /// lexical names a `var` may not hoist over (each a comma-joined string), and the `with` objects
+    /// around the call, innermost first — so the eval's `var`s join the caller's variable
+    /// environment, and its free names see the `with` objects. Inside `with`, `eval` is resolved
+    /// through the objects: a direct eval when that finds `%eval%`, otherwise an ordinary call with
+    /// the object that had it as `this`.
     fn run_time_direct_eval(
         &mut self,
         callee: &Expression<'_>,
@@ -6491,11 +7230,8 @@ impl Lowering {
         let Expression::Identifier(identifier) = callee else {
             return None;
         };
-        // Inside `with`, `eval` may be the object's (its `this` the object), so the ordinary call
-        // path, which resolves names through `with`, takes it.
         if identifier.name != "eval"
             || self.resolves("eval")
-            || !self.with_scopes.is_empty()
             || arguments.is_empty()
             || arguments.iter().any(oxc_ast::ast::Argument::is_spread)
         {
@@ -6527,11 +7263,32 @@ impl Lowering {
         let Some(Statement::ExpressionStatement(statement)) = parsed.program.body.first() else {
             return None;
         };
+        let Expression::ArrayExpression(pair) = &statement.expression else {
+            return None;
+        };
+        let [environment, this_element] = pair.elements.as_slice() else {
+            return None;
+        };
+        let (Some(environment), Some(this_expression)) =
+            (environment.as_expression(), this_element.as_expression())
+        else {
+            return None;
+        };
         // `EvaluateCall`: the callee, then the arguments, once — and only then whether this is a
         // direct eval. The caller's bindings are wrapped in accessors **only when the callee is
         // `%eval%`**; anything else (`eval = f`) is an ordinary call, at an ordinary call's cost —
-        // no allocation, no runtime frame between the caller and the callee.
-        let callee_value = self.value_expression(callee);
+        // no allocation, no runtime frame between the caller and the callee. Inside `with`, the
+        // name resolves through the objects, and a call through one passes it as `this`.
+        let (callee_value, call_this) = if self.with_scopes.is_empty() {
+            let value = self.value_expression(callee);
+            let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+            (value, undefined)
+        } else {
+            let target = self.with_reference("eval");
+            let value = self.name_get("eval", target);
+            let this_value = self.with_call_this(target);
+            (value, this_value)
+        };
         let values: Vec<ValueId> = arguments
             .iter()
             .filter_map(oxc_ast::ast::Argument::as_expression)
@@ -6557,12 +7314,11 @@ impl Lowering {
         });
 
         self.switch_to(call_block);
-        let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
         let called = self.emit(
             Type::Unknown,
             Op::Call {
                 callee: callee_value,
-                this_value: undefined,
+                this_value: call_this,
                 args: values.clone(),
             },
         );
@@ -6581,8 +7337,80 @@ impl Lowering {
         let was_text = self
             .source_text
             .replace(std::sync::Arc::from(text.as_str()));
-        let entry = self.value_expression(&statement.expression);
+        let environment = self.value_expression(environment);
+        let this_value = self.value_expression(this_expression);
         self.source_text = was_text;
+        let function = self.scope().function;
+        let in_function = self.scopes.len() > 1;
+        // The caller's variable environment, when the eval's `var`s may join it (D-438).
+        let variables = self
+            .eval_variables
+            .last()
+            .filter(|(owner, _)| *owner == function && in_function && !self.strict)
+            .map(|(_, slot_name)| slot_name.clone());
+        let mut elements = vec![environment, this_value];
+        match &variables {
+            Some(slot_name) => {
+                let slot = self.slot(slot_name);
+                elements.push(self.read(slot));
+                let mut own: Vec<String> = self
+                    .scope()
+                    .slots
+                    .keys()
+                    .filter(|name| is_plain_binding_name(name))
+                    .filter(|name| {
+                        !self
+                            .scope()
+                            .captures
+                            .iter()
+                            .any(|(captured, _)| captured == *name)
+                    })
+                    .cloned()
+                    .collect();
+                if self.binds_arguments.last() == Some(&function) {
+                    own.push("arguments".to_owned());
+                }
+                own.sort();
+                own.dedup();
+                let mut blocked: Vec<String> = self
+                    .lexical_stack
+                    .iter()
+                    .filter(|(owner, _, blocks)| *owner == function && *blocks)
+                    .flat_map(|(_, names, _)| names.iter().cloned())
+                    .chain(
+                        self.top_lexical
+                            .get(&function)
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    )
+                    .collect();
+                blocked.sort();
+                blocked.dedup();
+                for list in [own, blocked] {
+                    let joined =
+                        self.emit(Type::String, Op::Const(Constant::String(list.join(","))));
+                    elements.push(joined);
+                }
+            }
+            None => {
+                let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+                let empty = self.emit(Type::String, Op::Const(Constant::String(String::new())));
+                elements.extend([undefined, empty, empty]);
+            }
+        }
+        let withs: Vec<String> = self
+            .with_scopes
+            .iter()
+            .rev()
+            .filter(|with| !with.declarative)
+            .map(|with| with.slot_name.clone())
+            .collect();
+        for slot_name in withs {
+            let slot = self.slot(&slot_name);
+            elements.push(self.read(slot));
+        }
+        let entry = self.emit(Type::Object(None), Op::CreateArray { elements });
         let arguments = self.emit(Type::Object(None), Op::CreateArray { elements: values });
         let result = self.emit(
             Type::Unknown,
@@ -6775,6 +7603,7 @@ impl Lowering {
             slot_name,
             depth: self.scopes.len() - 1,
             outer,
+            declarative: false,
         });
         self.statement(&statement.body);
         self.with_scopes.pop();
@@ -6785,13 +7614,13 @@ impl Lowering {
     /// answers: a declaration in the body's blocks, or a nested function's own local, parameter
     /// or `arguments`. Such a binding sits inside the object environment, so neither it nor any
     /// `with` further out is consulted.
-    fn with_objects(&self, name: &str) -> Vec<String> {
+    fn with_objects(&self, name: &str) -> Vec<(String, bool)> {
         let mut objects = Vec::new();
         for with in self.with_scopes.iter().rev() {
             if self.bound_inside(with, name) {
                 break;
             }
-            objects.push(with.slot_name.clone());
+            objects.push((with.slot_name.clone(), with.declarative));
         }
         objects
     }
@@ -6838,8 +7667,19 @@ impl Lowering {
         let target = self.temporary();
         let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
         self.write(target, undefined);
+        // A declarative object among them (D-438): a call through the name passes `undefined`
+        // when that is the one that has it, so the `this` is kept apart.
+        let this_target = objects
+            .iter()
+            .any(|(_, declarative)| *declarative)
+            .then(|| {
+                let this_target = self.temporary();
+                self.write(this_target, undefined);
+                self.with_this.insert(target, this_target);
+                this_target
+            });
         let done = self.new_block();
-        for slot_name in &objects {
+        for (slot_name, declarative) in &objects {
             let slot = self.slot(slot_name);
             let object = self.read(slot);
             let has = self.emit(
@@ -6861,6 +7701,11 @@ impl Lowering {
             });
             self.switch_to(hit);
             self.write(target, object);
+            if let Some(this_target) = this_target
+                && !declarative
+            {
+                self.write(this_target, object);
+            }
             self.terminate(Terminator::Jump {
                 target: done,
                 args: Vec::new(),
@@ -6873,6 +7718,18 @@ impl Lowering {
         });
         self.switch_to(done);
         Some(target)
+    }
+
+    /// The `this` a call through the `with` reference `target` passes: the object that has the
+    /// name, or `undefined` — also when a declarative one has it (D-438).
+    fn with_call_this(&mut self, target: Option<u32>) -> ValueId {
+        match target {
+            Some(target) => {
+                let held = self.with_this.get(&target).copied().unwrap_or(target);
+                self.read(held)
+            }
+            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
+        }
     }
 
     /// Branches on what [`Lowering::with_reference`] resolved: `on_object` with the `with` object
@@ -7022,6 +7879,38 @@ impl Lowering {
     /// function's, but inside a `with` body the name still asks the object first (D-405), so
     /// `with ({x: 1}) { var x = 2; }` writes the object's `x`.
     fn write_var(&mut self, name: &str, target: Option<u32>, value: ValueId) {
+        // A binding outside the unit (D-438): through the `with` objects in between, then there.
+        if self.is_dynamic_var(name) {
+            match target {
+                Some(_) => {
+                    let place = self.dynamic_vars.get(name).cloned();
+                    self.with_split(
+                        target.unwrap_or_default(),
+                        |me, object| {
+                            me.require_binding_still_exists(object, name);
+                            let stored = me.emit(
+                                Type::Unknown,
+                                Op::PropertyStore {
+                                    object,
+                                    key: PropertyKey::new(name),
+                                    value,
+                                    strict: me.strict,
+                                },
+                            );
+                            me.propagate(stored)
+                        },
+                        |me| {
+                            if place.is_some() {
+                                me.dynamic_store(name, value);
+                            }
+                            me.emit(Type::Undefined, Op::Const(Constant::Undefined))
+                        },
+                    );
+                }
+                None => self.dynamic_store(name, value),
+            }
+            return;
+        }
         // A `var` the hoist did not see (a `for (var x in …)` head) is declared on first write.
         // It is still the function's binding, not one the body introduced, so the enclosing
         // `with`s this function owns record it as outer.
@@ -7203,6 +8092,13 @@ impl Lowering {
         let function = self.scope().function;
         for (name, span) in found {
             self.annexb_spans.insert(span);
+            if self.is_dynamic_var(&name) {
+                self.annexb_dynamic.insert((function, name.clone()));
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+                continue;
+            }
             if !self.scope().slots.contains_key(&name) {
                 let slot = self.declare(&name);
                 let initial = if from_global {
@@ -7718,7 +8614,11 @@ impl Lowering {
                 {
                     let name = id.name.to_string();
                     let function = self.scope().function;
-                    if let Some(var_slot) =
+                    if self.annexb_dynamic.contains(&(function, name.clone())) {
+                        let slot = self.slot(&name);
+                        let value = self.read(slot);
+                        self.dynamic_store(&name, value);
+                    } else if let Some(var_slot) =
                         self.annexb_slots.get(&(function, name.clone())).copied()
                     {
                         let slot = self.slot(&name);
@@ -7938,6 +8838,9 @@ impl Lowering {
                 if let Some(value) = self.run_time_direct_eval(&call.callee, &call.arguments) {
                     return value;
                 }
+                if let Some(value) = self.script_call(&call.callee, &call.arguments) {
+                    return value;
+                }
                 // A method call must pass its receiver. `o.m()` has `this === o` inside `m`,
                 // and losing that is **silent** — the call still happens and still returns
                 // something, it is only `this` that is wrong.
@@ -8016,10 +8919,7 @@ impl Lowering {
                         let name = identifier.name.as_str();
                         let target = self.with_reference(name);
                         let callee = self.name_get(name, target);
-                        let this_value = match target {
-                            Some(target) => self.read(target),
-                            None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
-                        };
+                        let this_value = self.with_call_this(target);
                         (callee, this_value)
                     }
                     other => {
@@ -9697,10 +10597,7 @@ impl Lowering {
                 let name = identifier.name.as_str();
                 let target = self.with_reference(name);
                 let callee = self.name_get(name, target);
-                let this_value = match target {
-                    Some(target) => self.read(target),
-                    None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
-                };
+                let this_value = self.with_call_this(target);
                 (callee, this_value)
             }
             other => {
@@ -10151,6 +11048,7 @@ impl Lowering {
             wants_arguments,
             |lowering| {
                 if let Some(body) = body {
+                    let variables = lowering.enter_eval_variables(&body.statements);
                     lowering.hoist_annexb(&body.statements, &parameters);
                     // Hoist here, exactly as an ordinary function body does (D-291): a `var` read
                     // before its declaration is `undefined`, a nested `function` is visible above its
@@ -10170,6 +11068,7 @@ impl Lowering {
                         Some(is_async) => lowering.disposal_scope(is_async, &mut lower),
                         None => lower(lowering),
                     }
+                    lowering.leave_eval_variables(variables);
                 } else if let Some(expression) = expression_body {
                     // A concise arrow body — `async x => EXPR` — is `return EXPR`: `value_expression`
                     // so a bare `await` in it suspends first, then `emit_return` finishes the
@@ -11804,6 +12703,7 @@ impl Lowering {
                     self.scope_mut().slots.remove(&name);
                 }
             }
+            let variables = self.enter_eval_variables(&body.statements);
             self.hoist_annexb(&body.statements, &parameters);
             self.hoist(&body.statements);
             let mut fields_injected = !fields_after_super;
@@ -11822,6 +12722,7 @@ impl Lowering {
                 Some(is_async) => self.disposal_scope(is_async, &mut lower),
                 None => lower(self),
             }
+            self.leave_eval_variables(variables);
         } else if let Some(expression) = expression_body {
             // A concise arrow body is an implicit return, not a statement.
             let value = self.expression(expression);
@@ -13864,10 +14765,7 @@ impl Lowering {
                 let name = identifier.name.as_str();
                 let target = self.with_reference(name);
                 let callee = self.name_get(name, target);
-                let this_value = match target {
-                    Some(target) => self.read(target),
-                    None => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
-                };
+                let this_value = self.with_call_this(target);
                 (callee, this_value)
             }
             other => {

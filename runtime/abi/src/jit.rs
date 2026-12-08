@@ -317,9 +317,45 @@ fn syntax(failed: &crisol_frontend::ParseFailed) -> Refusal {
 ///
 /// [`Refusal`] when it does not parse or cannot be compiled; nothing has run then.
 pub fn eval(source: &str) -> Result<u64, Refusal> {
+    indirect(source, false)
+}
+
+/// [`eval`] and [`eval_escaped`]: the unit takes the global lexical environment (D-438).
+fn indirect(source: &str, escaped: bool) -> Result<u64, Refusal> {
     crisol_frontend::begin_run_time_compilation();
-    let lowered = crisol_frontend::lower_eval("eval", source).map_err(|failed| syntax(&failed))?;
+    let (lexical, names) = super::global_lexical_environment();
+    let lowered = crisol_frontend::lower_indirect_eval("eval", source, escaped, names)
+        .map_err(|failed| syntax(&failed))?;
+    run_with(&lowered, &[lexical])
+}
+
+/// Compiles the module graph rooted at `path` and evaluates it in the current realm (D-438), for
+/// `ShadowRealm.prototype.importValue`: the answer is `[evaluation, namespace]` (or the exception
+/// signal if evaluating threw).
+///
+/// # Errors
+///
+/// [`Refusal::Syntax`] when a module cannot be read, parsed or linked; as [`run`] otherwise.
+pub fn import_module(path: &std::path::Path) -> Result<u64, Refusal> {
+    crisol_frontend::begin_run_time_compilation();
+    let lowered = crisol_frontend::lower_module_namespace(path)
+        .map_err(|error| Refusal::Syntax(error.to_string()))?;
     run(&lowered)
+}
+
+/// Runs `source` as a **Script** for `$262.evalScript` (D-438): its top-level lexical declarations
+/// join the global lexical environment, its `var`s and functions are global bindings, and the
+/// answer is its completion value or the exception signal.
+///
+/// # Errors
+///
+/// As [`eval`]; a declaration that conflicts with the global lexical environment is a `SyntaxError`.
+pub fn eval_script(source: &str) -> Result<u64, Refusal> {
+    crisol_frontend::begin_run_time_compilation();
+    let (lexical, names) = super::global_lexical_environment();
+    let lowered = crisol_frontend::lower_script("evalScript", source, names)
+        .map_err(|failed| syntax(&failed))?;
+    run_with(&lowered, &[lexical])
 }
 
 /// [`eval`] of source that held a lone surrogate, handed over in the parser's escape (D-437).
@@ -328,28 +364,30 @@ pub fn eval(source: &str) -> Result<u64, Refusal> {
 ///
 /// As [`eval`].
 pub fn eval_escaped(source: &str) -> Result<u64, Refusal> {
-    crisol_frontend::begin_run_time_compilation();
-    let lowered =
-        crisol_frontend::lower_eval_escaped("eval", source).map_err(|failed| syntax(&failed))?;
-    run(&lowered)
+    indirect(source, true)
 }
 
-/// A run-time direct eval (D-437): `source` compiled with `environment` — the caller's bindings
-/// as accessors — as its first scope, and run with the caller's `this`.
+/// A run-time direct eval (D-437): `source` compiled with the call site's environment object — the
+/// caller's bindings as accessors — as its first scope, then the `with` objects around the call
+/// and the caller's eval-variables object (D-438), and run with the caller's `this`.
 ///
 /// # Errors
 ///
 /// As [`eval`].
-pub fn eval_direct(
-    source: &str,
-    escaped: bool,
-    strict: bool,
-    global: bool,
-    environment: u64,
-    this_value: u64,
-) -> Result<u64, Refusal> {
+pub fn eval_direct(source: &str, call: &super::DirectCall) -> Result<u64, Refusal> {
     crisol_frontend::begin_run_time_compilation();
-    let lowered = crisol_frontend::lower_eval_direct("eval", source, strict, escaped, global)
+    let (lexical, names) = super::global_lexical_environment();
+    let scope = crisol_frontend::DirectEval {
+        strict: call.strict,
+        escaped: call.escaped,
+        global: call.global,
+        variables: call.variables.is_some(),
+        own: call.own.clone(),
+        blocked: call.blocked.clone(),
+        withs: call.withs.len(),
+        lexical: Some(names),
+    };
+    let lowered = crisol_frontend::lower_eval_direct("eval", source, &scope)
         .map_err(|failed| syntax(&failed))?;
     // Literals only — the per-code-point lexer loops' `eval("/" + c + "/")` — need no compiling.
     if let Some(value) = run_straight_line(&lowered) {
@@ -358,13 +396,20 @@ pub fn eval_direct(
     let entry = compile(&lowered)?;
     // SAFETY: as in `run` — function 0 of the unit just compiled, with the uniform signature.
     let program = unsafe { std::mem::transmute::<*const u8, Compiled>(entry) };
-    let mut argv = [Value::UNDEFINED.to_bits(); crisol_codegen::ARGV_MIN_SLOTS];
-    argv[0] = environment;
+    let mut argv = vec![call.environment];
+    argv.extend(call.variables);
+    argv.extend(call.withs.iter().copied());
+    argv.push(lexical);
+    let count = argv.len() as u64;
+    argv.resize(
+        argv.len().max(crisol_codegen::ARGV_MIN_SLOTS),
+        Value::UNDEFINED.to_bits(),
+    );
     Ok(program(
         0,
-        this_value,
+        call.this_value,
         Value::UNDEFINED.to_bits(),
-        1,
+        count,
         argv.as_ptr(),
     ))
 }
@@ -386,9 +431,10 @@ pub fn dynamic_function(kind: u8, parameters: &str, body: &str) -> Result<u64, R
         _ => crisol_frontend::DynamicFunctionKind::Normal,
     };
     crisol_frontend::begin_run_time_compilation();
-    let lowered = crisol_frontend::lower_dynamic_function(kind, parameters, body)
+    let lowered = crisol_frontend::lower_dynamic_function_with(kind, parameters, body, true)
         .map_err(|failed| syntax(&failed))?;
-    run(&lowered)
+    let (lexical, _) = super::global_lexical_environment();
+    run_with(&lowered, &[lexical])
 }
 
 /// The uniform signature of every compiled function: `(closure, this, new.target, argc, argv)`.
@@ -401,6 +447,15 @@ type Compiled = extern "C" fn(u64, u64, u64, u64, *const u64) -> u64;
 ///
 /// [`Refusal::Unsupported`] when the program cannot be compiled; nothing has run then.
 pub fn run(lowered: &crisol_frontend::Lowered) -> Result<u64, Refusal> {
+    run_with(lowered, &[])
+}
+
+/// [`run`], passing `parameters` to function 0 (D-438).
+///
+/// # Errors
+///
+/// As [`run`].
+pub fn run_with(lowered: &crisol_frontend::Lowered, parameters: &[u64]) -> Result<u64, Refusal> {
     if let Some(value) = run_straight_line(lowered) {
         return Ok(value);
     }
@@ -409,13 +464,17 @@ pub fn run(lowered: &crisol_frontend::Lowered) -> Result<u64, Refusal> {
     // uniform signature every compiled function has (`push_fixed_params`), and its code is never
     // freed.
     let program = unsafe { std::mem::transmute::<*const u8, Compiled>(entry) };
-    // A program takes no arguments; `argv` still has its one readable slot (`ARGV_MIN_SLOTS`).
-    let argv = [Value::UNDEFINED.to_bits(); crisol_codegen::ARGV_MIN_SLOTS];
+    // `argv` has at least its one readable slot (`ARGV_MIN_SLOTS`).
+    let mut argv = parameters.to_vec();
+    argv.resize(
+        argv.len().max(crisol_codegen::ARGV_MIN_SLOTS),
+        Value::UNDEFINED.to_bits(),
+    );
     Ok(program(
         0,
         super::crisol_global_object(),
         Value::UNDEFINED.to_bits(),
-        0,
+        parameters.len() as u64,
         argv.as_ptr(),
     ))
 }

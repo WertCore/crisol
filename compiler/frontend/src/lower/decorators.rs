@@ -49,16 +49,17 @@ use super::{Held, Lowering, Scope, unparenthesized_reference};
 /// builds as closures over the private name); decorators are `[receiver, decorator, …]` pairs in
 /// source order. Prototype methods are never called on values the program can reach — a program's
 /// `Array.prototype.push` or `Function.prototype.call` is not consulted.
-const HELPER: &str = r#"(function () {
+const HELPER: &str = r#"(function (intrinsics) {
   "use strict";
-  var TypeErrorConstructor = TypeError;
-  var defineProperty = Object.defineProperty;
-  var create = Object.create;
-  var call = Reflect.apply;
-  var symbolMetadata = Symbol.metadata;
+  var TypeErrorConstructor = intrinsics[0];
+  var defineProperty = intrinsics[1];
+  var create = intrinsics[2];
+  var call = intrinsics[3];
+  var SymbolConstructor = intrinsics[4];
+  var symbolMetadata = SymbolConstructor.metadata;
   if (symbolMetadata === undefined) {
-    symbolMetadata = Symbol("Symbol.metadata");
-    defineProperty(Symbol, "metadata", { value: symbolMetadata });
+    symbolMetadata = SymbolConstructor("Symbol.metadata");
+    defineProperty(SymbolConstructor, "metadata", { value: symbolMetadata });
   }
   var kinds = ["field", "accessor", "method", "getter", "setter"];
   function fail(message) {
@@ -322,6 +323,23 @@ pub(super) fn method_kind(kind: oxc_ast::ast::MethodDefinitionKind) -> ElementKi
     }
 }
 
+/// The hidden binding a unit with decorators keeps the decorator runtime's intrinsics in (D-438).
+const DECORATOR_INTRINSICS: &str = " decorator intrinsics";
+
+/// Whether any decorator is written anywhere in `program`.
+pub(super) fn has_decorators(program: &oxc_ast::ast::Program<'_>) -> bool {
+    use oxc_ast_visit::Visit;
+    struct Find(bool);
+    impl<'a> Visit<'a> for Find {
+        fn visit_decorator(&mut self, _decorator: &oxc_ast::ast::Decorator<'a>) {
+            self.0 = true;
+        }
+    }
+    let mut find = Find(false);
+    find.visit_program(program);
+    find.0
+}
+
 /// Whether any decorator is written on `class` or one of its elements.
 pub(super) fn class_is_decorated(class: &oxc_ast::ast::Class<'_>) -> bool {
     !class.decorators.is_empty()
@@ -370,16 +388,70 @@ impl Lowering {
             }
         };
         let factory = self.close_over(id, &[]);
+        // The intrinsics the unit captured when it started (D-438); a unit that did not — the
+        // pre-scan saw no decorator, which it always does — reads them now.
+        let intrinsics = if self.resolves(DECORATOR_INTRINSICS) {
+            let slot = self.slot(DECORATOR_INTRINSICS);
+            self.read(slot)
+        } else {
+            self.read_decorator_intrinsics()
+        };
         let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
         let apply = self.emit(
             Type::Unknown,
             Op::Call {
                 callee: factory,
                 this_value: undefined,
-                args: Vec::new(),
+                args: vec![intrinsics],
             },
         );
         self.propagate(apply)
+    }
+
+    /// `[TypeError, Object.defineProperty, Object.create, Reflect.apply, Symbol]`, read from the
+    /// globals now.
+    fn read_decorator_intrinsics(&mut self) -> ValueId {
+        let mut elements = Vec::with_capacity(5);
+        for (global, property) in [
+            ("TypeError", None),
+            ("Object", Some("defineProperty")),
+            ("Object", Some("create")),
+            ("Reflect", Some("apply")),
+            ("Symbol", None),
+        ] {
+            let value = self.emit(
+                Type::Unknown,
+                Op::GlobalLoad {
+                    name: crisol_value::PropertyKey::new(global),
+                },
+            );
+            let mut value = self.propagate(value);
+            if let Some(property) = property {
+                let loaded = self.emit(
+                    Type::Unknown,
+                    Op::PropertyLoad {
+                        object: value,
+                        key: crisol_value::PropertyKey::new(property),
+                    },
+                );
+                value = self.propagate(loaded);
+            }
+            elements.push(value);
+        }
+        self.emit(Type::Object(None), Op::CreateArray { elements })
+    }
+
+    /// **The decorator runtime's intrinsics are captured when the unit starts** (D-438), before any
+    /// of its code has run, into a hidden binding every decorated class reads — so a program that
+    /// replaces `Object.defineProperty`, `Reflect.apply`, `TypeError` or `Symbol` does not change
+    /// how decorators are applied. Emitted only into a unit that has a decorator.
+    pub(super) fn capture_decorator_intrinsics(&mut self, program: &oxc_ast::ast::Program<'_>) {
+        if !has_decorators(program) || self.resolves(DECORATOR_INTRINSICS) {
+            return;
+        }
+        let intrinsics = self.read_decorator_intrinsics();
+        let slot = self.declare(DECORATOR_INTRINSICS);
+        self.write(slot, intrinsics);
     }
 
     /// Lowers [`HELPER`]'s factory as a function of its own, **in a scope of its own**: nothing the
