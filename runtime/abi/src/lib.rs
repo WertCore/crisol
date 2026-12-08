@@ -112,6 +112,11 @@ pub use extensions::{
     crisol_enable_regexp_rewrite, crisol_enable_sum_precise, crisol_enable_weak_collections,
 };
 pub use stack::{STACK_LIMIT, crisol_stack_overflow};
+
+/// Every byte the program allocates is counted against its memory limit (D-439): see
+/// [`crisol_gc::memory`].
+#[global_allocator]
+static ALLOCATOR: crisol_gc::memory::Counting = crisol_gc::memory::Counting;
 use typed::*;
 
 /// Every symbol this crate provides to generated code.
@@ -1153,6 +1158,8 @@ static mut STACK_MAPS: Option<StackMaps> = None;
 /// else.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn crisol_register_stack_maps(table: *const StackMapRow, count: u64) {
+    // The memory limit (D-439), before the program allocates anything of its own.
+    crisol_gc::memory::configure();
     // The program's main thread, before it runs anything: the limit its compiled code checks.
     stack::enter_main_thread();
     let len = usize::try_from(count).unwrap_or(0);

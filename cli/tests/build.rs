@@ -58,6 +58,11 @@ fn build_and_run(name: &str, source: &str) -> Option<String> {
 ///
 /// Generous, because the second run of every case collects on **every** allocation and that
 /// is genuinely slow. Anything past it is not slow but stuck.
+/// The memory limit every test program runs under, in MiB (D-439): no one program can take the
+/// machine — and the other test programs running beside it — down with it. Past it a program
+/// exits with `crisol_gc::memory::OUT_OF_MEMORY_EXIT`, which fails the test.
+const TEST_MEMORY_MIB: &str = "1536";
+
 const PROGRAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(400);
 
 /// Runs a built program, optionally collecting on every allocation.
@@ -68,6 +73,7 @@ const PROGRAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(400)
 /// turns the worst failure a test run can have into an ordinary one with a name attached.
 fn execute(name: &str, binary: &Path, stress: bool) -> String {
     let mut command = Command::new(binary);
+    command.env("CRISOL_MAX_MEMORY", TEST_MEMORY_MIB);
     if stress {
         command.env("CRISOL_GC_STRESS", "1");
     }
@@ -3770,6 +3776,7 @@ fn objects_survive_a_collection_at_every_allocation() {
     crisol::build::build(&file, &binary, &runtime).expect("it should build");
 
     let output = Command::new(&binary)
+        .env("CRISOL_MAX_MEMORY", TEST_MEMORY_MIB)
         .env("CRISOL_GC_STRESS", "1")
         .output()
         .expect("run the binary");
@@ -3884,6 +3891,7 @@ fn closures_and_captures_survive_a_collection_at_every_allocation() {
     crisol::build::build(&file, &binary, &runtime).expect("it should build");
 
     let output = Command::new(&binary)
+        .env("CRISOL_MAX_MEMORY", TEST_MEMORY_MIB)
         .env("CRISOL_GC_STRESS", "1")
         .output()
         .expect("run the binary");
@@ -4137,6 +4145,7 @@ fn arrays_survive_a_collection_at_every_allocation() {
     crisol::build::build(&file, &binary, &runtime).expect("it should build");
 
     let output = Command::new(&binary)
+        .env("CRISOL_MAX_MEMORY", TEST_MEMORY_MIB)
         .env("CRISOL_GC_STRESS", "1")
         .output()
         .expect("run the binary");
@@ -10795,7 +10804,10 @@ fn an_uncaught_error_reports_its_name_and_message() {
     let binary = directory.join("main");
     crisol::build::build(&file, &binary, &runtime).expect("should build");
 
-    let output = Command::new(&binary).output().expect("run the binary");
+    let output = Command::new(&binary)
+        .env("CRISOL_MAX_MEMORY", TEST_MEMORY_MIB)
+        .output()
+        .expect("run the binary");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("TypeError") && stderr.contains("bad thing"),

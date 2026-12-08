@@ -142,6 +142,9 @@ const CASE_TIMEOUT: Duration = Duration::from_secs(10);
 /// did not come back.
 fn run_with_timeout(binary: &Path, can_block: bool) -> std::io::Result<std::process::Output> {
     let mut command = Command::new(binary);
+    // A memory limit per case (D-439): a runaway case exits with the out-of-memory code — a crash
+    // here — instead of filling the machine's memory and swap.
+    command.env("CRISOL_MAX_MEMORY", "1536");
     // A `CanBlockIsFalse` case runs in an agent whose `[[CanBlock]]` is false — host
     // configuration, which a compiled program reads from its environment (D-422).
     if !can_block {

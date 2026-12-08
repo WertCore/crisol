@@ -9,6 +9,7 @@
 
 mod handle;
 mod heap;
+pub mod memory;
 mod shared;
 
 pub use handle::GcRef;

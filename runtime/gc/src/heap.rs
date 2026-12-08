@@ -195,7 +195,13 @@ pub struct Heap {
     shared: RefCell<std::collections::HashMap<u32, Arc<SharedBytes>>>,
     stress: Cell<bool>,
     stats: Cell<Stats>,
+    /// The cell count past which the table grows only after a collection; zero until the first
+    /// collection, which is then due at [`MIN_GROW_AT`] cells.
+    grow_at: Cell<usize>,
 }
+
+/// The least cell count the table grows to before a program's heap collects (D-439).
+const MIN_GROW_AT: usize = 1 << 16;
 
 impl Heap {
     /// An empty heap.
@@ -1019,6 +1025,9 @@ impl Heap {
     pub fn collect(&self) -> Collected {
         let marked = self.mark();
         let (swept, retired) = self.sweep();
+        crate::memory::collected();
+        // The cell table may grow to twice what survived before the next collection (D-439).
+        self.grow_at.set(marked.saturating_mul(2).max(MIN_GROW_AT));
 
         let mut stats = self.stats.get();
         stats.collections += 1;
@@ -1137,8 +1146,25 @@ impl Heap {
         (swept, retired)
     }
 
+    /// Whether a program's allocation should collect first (D-439): its bytes in use passed the
+    /// trigger ([`crate::memory::collection_due`]), or the cell table is about to grow past
+    /// [`Heap::grow_at`]. The second is what bounds a loop of small garbage: a cell is a fat record
+    /// and the table never shrinks, so letting it grow without collecting kept every cell a loop
+    /// ever made — a 256 MiB limit was spent on empty objects in under a second.
+    fn collection_due(&self) -> bool {
+        if crate::memory::limit() == usize::MAX {
+            return false;
+        }
+        crate::memory::collection_due()
+            || (self.free.borrow().is_empty()
+                && self.cells.borrow().len() >= self.grow_at.get().max(MIN_GROW_AT))
+    }
+
     fn allocate(&self, shape: ShapeId, slots: usize, internals: usize) -> GcRef {
-        if self.stress.get() {
+        // On every allocation under stress; otherwise once the bytes in use pass the trigger
+        // (D-439) — before, nothing collected unless a program asked, and a loop of garbage grew
+        // until the machine ran out.
+        if self.stress.get() || self.collection_due() {
             self.collect();
         }
 
