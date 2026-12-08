@@ -7,7 +7,7 @@
 //!
 //! * [`Counting`] is the program's global allocator: the system allocator, with every byte it hands
 //!   out counted in one relaxed atomic (an add on allocation, a subtract on free — the whole cost).
-//!   Past the [limit](limit) an allocation is a fatal out-of-memory: a message on standard error and
+//!   Past the [limit] an allocation is a fatal out-of-memory: a message on standard error and
 //!   exit code [`OUT_OF_MEMORY_EXIT`], as V8's fatal OOM is — never a machine brought to its knees.
 //! * The heap collects on its own once the bytes in use pass a trigger ([`collection_due`]), which
 //!   doubles from the live size after each collection — so a garbage-producing loop runs in bounded
@@ -115,7 +115,7 @@ pub fn collection_due() -> bool {
 }
 
 /// After a collection: the next one is due when the bytes in use have doubled from what survived
-/// (at least [`MIN_TRIGGER`]), and never later than seven eighths of the limit.
+/// (at least `MIN_TRIGGER`), and never later than seven eighths of the limit.
 pub fn collected() {
     let limit = limit();
     if limit == usize::MAX {
