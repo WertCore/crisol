@@ -12067,7 +12067,19 @@ them in `staging/sm`) write YAML block lists (`flags:` then `  - onlyStrict`), s
 their includes. Block lists are read now: of those 377, 12 more pass (both `toLocaleString` staging cases
 among them) and none that passed fails.
 
-*What it costs.* PLACEHOLDER_SIZES
+*What it costs.* Release, macOS arm64, every program linked from the same archive path, against b103561:
+the hello world is unchanged, 2,817,592 → 2,817,592 bytes. A program using `Intl` grows by 139,296 bytes
+(12,726,568 → 12,865,864, +1.1%) whichever constructor it names — `Intl.NumberFormat`, `PluralRules("gv")`
+and `DateTimeFormat("de")` alike, since the hook table links every native: the three tables, the skeleton
+matcher and the Gregorian ICU4X pattern formatter with its German/… name data. (`Collator("de", {usage:
+"search"})` measures 12,867,400 against 12,744,600 — its baseline program already linked more.) The
+generated sources are 12 KB (plurals), 15 KB (collation) and 21 KB (date patterns).
+
+*Verified.* `intl402` (all of it, in parts), every `toLocaleString` case and `built-ins/Temporal`'s
+`ZonedDateTime`/`Now`/`toZonedDateTimeISO` against CI's ef9e4ec run: 4,459 pass, none that passed fails; the
+eight `intl402`/`toLocaleString` cases CI failed on at ef9e4ec pass, as do the newer test262's three EST5EDT
+cases and five `from/islamic.js` cases. The commit recorded as "WIP … (unverified, session ended)" holds the
+primary-zone rules and the runner's block-list parsing, both verified here.
 
 *Not done.* `formatRange` collapses with D-434's English rules for the CLDR-laid-out locales too (`24 – 26.
 Dezember`, where ICU's interval formats give `24.–26. Dezember`); time fields keep D-426's layout; `zh`
