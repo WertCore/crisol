@@ -1900,10 +1900,21 @@ struct Lowering {
     annexb_dynamic: std::collections::HashSet<(usize, String)>,
     /// The functions with an eval-variables object (D-438), innermost last: function index and the
     /// object's hidden slot name.
-    eval_variables: Vec<(usize, String)>,
+    eval_variables: Vec<EvalVariables>,
     /// For a `with` reference that may resolve through a declarative object (D-438), the temporary
     /// holding the `this` a call through it passes: `undefined` for a declarative hit.
     with_this: HashMap<u32, u32>,
+}
+
+/// A function's eval-variables object (D-438). A type of its own rather than a `(usize, String)`
+/// pair: the runtime's always-linked code grows vectors of that pair, and thin LTO resolved its
+/// growth to this crate's copy, linking a second allocator path into every program.
+#[derive(Clone, Debug)]
+struct EvalVariables {
+    /// The function's index.
+    function: usize,
+    /// The object's hidden slot name.
+    slot_name: String,
 }
 
 /// Where a [`Lowering::dynamic_vars`] name lives (D-438).
@@ -6408,7 +6419,10 @@ impl Lowering {
         let slot = self.declare(&slot_name);
         self.write(slot, object);
         let function = self.scope().function;
-        self.eval_variables.push((function, slot_name.clone()));
+        self.eval_variables.push(EvalVariables {
+            function,
+            slot_name: slot_name.clone(),
+        });
         self.with_scopes.push(WithScope {
             slot_name,
             depth: self.scopes.len() - 1,
@@ -7401,8 +7415,8 @@ impl Lowering {
         let variables = self
             .eval_variables
             .last()
-            .filter(|(owner, _)| *owner == function && in_function && !self.strict)
-            .map(|(_, slot_name)| slot_name.clone());
+            .filter(|entry| entry.function == function && in_function && !self.strict)
+            .map(|entry| entry.slot_name.clone());
         let mut elements = vec![environment, this_value];
         match &variables {
             Some(slot_name) => {
