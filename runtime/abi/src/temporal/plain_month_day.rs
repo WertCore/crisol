@@ -38,6 +38,7 @@ pub(super) fn to_month_day(item: u64, options: u64) -> JsResult<PlainMonthDay> {
         return PlainMonthDay::from_partial(partial, Some(overflow)).or_throw();
     }
     let text = require_string(item, "a month-day")?;
+    fields::reject_bare_islamic(&text)?;
     let parsed = parse(backend::ParsedDate::month_day_from_utf8(text.as_bytes()))?;
     let value = PlainMonthDay::from_parsed(parsed).or_throw()?;
     overflow_option(options_object(options)?)?;

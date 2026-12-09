@@ -37,6 +37,7 @@ pub(super) fn to_year_month(item: u64, options: u64) -> JsResult<PlainYearMonth>
         return PlainYearMonth::from_partial(partial, Some(overflow)).or_throw();
     }
     let text = require_string(item, "a year-month")?;
+    fields::reject_bare_islamic(&text)?;
     let parsed = parse(backend::ParsedDate::year_month_from_utf8(text.as_bytes()))?;
     let value = PlainYearMonth::from_parsed(parsed).or_throw()?;
     overflow_option(options_object(options)?)?;
