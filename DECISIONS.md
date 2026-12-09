@@ -11998,6 +11998,12 @@ regress-554955-1`–`4` (a computed eval's `var b` inside a function joins it), 
 thousand statements of eval code: out of memory → 161 MB), `language/comments/S7.4_A5`/`A6` (65,536
 evals of literal-only text: 0.44–0.59 s).
 
+*Size.* Release hello world, both linked from the same archive path: 2,817,960 bytes at a2b99d7,
+2,817,960 now. A first cut was 2,080 bytes larger: the frontend's new `Vec<(usize, String)>` made thin
+LTO resolve the runtime's own growth of that vector type to the frontend's instance, which brought a
+second `finish_grow` and a dozen merged symbol names into every program; the frontend's record is a
+type of its own now.
+
 *Remaining.* An eval of **literal** text in a function is still lowered inline (D-387), so its `var`s
 are slots of the caller and `delete` of one is `false` (`var-env-func-init-local-new-delete`,
 `var-env-var-init-local-new-delete`). An eval nested in run-time eval code from a function declares its
