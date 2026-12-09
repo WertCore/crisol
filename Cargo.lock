@@ -723,6 +723,7 @@ dependencies = [
  "icu_calendar",
  "icu_casemap",
  "icu_collator",
+ "icu_collections",
  "icu_datetime",
  "icu_decimal",
  "icu_experimental",
@@ -738,6 +739,7 @@ dependencies = [
  "num-traits",
  "temporal_rs",
  "writeable",
+ "zerovec",
 ]
 
 [[package]]

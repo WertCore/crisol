@@ -66,6 +66,7 @@ pub(super) fn to_zoned(item: u64, options: u64) -> JsResult<ZonedDateTime> {
         .or_throw();
     }
     let text = require_string(item, "a zoned date-time")?;
+    fields::reject_bare_islamic(&text)?;
     let parsed = parse(backend::ParsedZonedDateTime::from_utf8(text.as_bytes()))?;
     let options = options_object(options)?;
     let disambiguation = disambiguation_option(options)?;

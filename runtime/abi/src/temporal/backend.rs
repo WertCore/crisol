@@ -158,7 +158,7 @@ fn calendar_at(index: f64) -> TemporalResult<Calendar> {
     reason = "time-zone ids are small table indices"
 )]
 fn encode_time_zone(zone: &TimeZone) -> [f64; 3] {
-    match zone {
+    match with_primary_rules(*zone) {
         TimeZone::IanaIdentifier(id) => [0.0, id.normalized.0 as f64, id.resolved.0 as f64],
         TimeZone::UtcOffset(offset) => [1.0, f64::from(offset.minutes()), 0.0],
     }
@@ -640,6 +640,25 @@ pub(super) fn system_time_zone() -> TimeZone {
         .and_then(|name| TimeZone::try_from_identifier_str(&name).ok())
         .or_else(|| TimeZone::try_from_identifier_str("UTC").ok())
         .unwrap_or(TimeZone::UtcOffset(UtcOffset::from_minutes(0)))
+}
+
+/// `zone` keeping its identifier but taking its offsets from its **primary** identifier's rules
+/// (D-441). `temporal_rs` compares zones by primary identifier from its normalizer, whose links
+/// follow a newer tzdb than the rules it resolves an identifier to: `EST5EDT` is a link to
+/// `America/New_York` for `equals` but kept federal-only rules (no 1966 New York DST), so two
+/// equal zones disagreed on offsets. A zone that is its own primary is unchanged.
+pub(crate) fn with_primary_rules(zone: TimeZone) -> TimeZone {
+    let TimeZone::IanaIdentifier(mut id) = zone else {
+        return zone;
+    };
+    if let Ok(TimeZone::IanaIdentifier(primary)) = zone.primary_identifier()
+        && primary.normalized != id.normalized
+        && let Ok(name) = TimeZone::IanaIdentifier(primary).identifier()
+        && let Ok(TimeZone::IanaIdentifier(rules)) = TimeZone::try_from_identifier_str(&name)
+    {
+        id.resolved = rules.resolved;
+    }
+    TimeZone::IanaIdentifier(id)
 }
 
 /// The time zone's identifier, as `timeZoneId` answers it.

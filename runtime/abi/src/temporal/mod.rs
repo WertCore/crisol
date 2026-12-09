@@ -20,6 +20,7 @@
 use super::*;
 
 mod backend;
+pub(crate) use backend::with_primary_rules;
 mod duration;
 mod fields;
 mod instant;

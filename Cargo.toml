@@ -142,6 +142,9 @@ icu_provider = { version = "2.4", default-features = false }
 icu_experimental = { version = "0.7", default-features = false, features = ["compiled_data"] }
 fixed_decimal = { version = "0.7", default-features = false, features = ["ryu"] }
 writeable = "0.6"
+# The containers of the locale data `Intl` adds to ICU4X's (D-441): already in the graph through ICU4X.
+icu_collections = { version = "2.4", default-features = false }
+zerovec = { version = "0.11", default-features = false }
 # `Temporal` (D-424/D-425): the proposal's arithmetic, parsing and calendar/time-zone data, bound by
 # `crisol-abi`'s `temporal` module behind a cargo feature and linked only into programs that can
 # reach `Temporal`. `compiled_data` embeds the IANA time-zone database (through `jiff-tzdb`) so a
