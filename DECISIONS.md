@@ -12013,3 +12013,62 @@ environment's names are fixed when run-time code is compiled). `super` in direct
 `Function` construction and the `AsyncFunction`/`AsyncGenerator` `toString` cases are unrelated and
 unchanged. A module that awaits at top level cannot be imported into a shadow realm. Run-time code
 units are compiled per call as before.
+
+## D-441
+
+**`Intl` adds the CLDR/ICU data ICU4X 2.4's compiled data leaves out, as small generated tables, and lays out
+dates by LDML skeleton matching.**
+
+Status: Accepted
+
+D-434 left three `intl402` gaps that needed data ICU4X's compiled data does not carry. Each is now generated
+from the sources ICU4X 2.4's own data comes from (CLDR 49.0.0 JSON, ICU 79.1rc's `icu4x-icuexportdata`) by
+`tools/intl-datagen` — a standalone crate outside the workspace, run by hand, whose output is checked in under
+`runtime/abi/src/intl/data/` (then `cargo fmt`). Each table is read only by the ICU4X backend (`intl/icu_*.rs`)
+of the constructor that needs it, so like the rest of `Intl` it is linked only into a program that can reach
+`Intl` (D-426); within `Intl` the hook table names every native, so an `Intl` program carries all three.
+
+- **Plural rules** (`data/plurals.rs`). For every CLDR locale, the generator compares CLDR's rules with what
+  ICU4X's baked provider answers *after its own fallback* (it leaves out a locale whose rules equal its
+  parent's), and keeps only the ones that differ: 71 cardinal (`gv`, `kw`, `haw`, `se`, `yi`, …)
+  and 4 ordinal, each rule as the bytes of ICU4X's runtime `VarZeroVec<RelationULE>`. `plural_rules` serves a
+  matching language through a one-locale `DataProvider` (`try_new_*_unstable`); everything else is unchanged.
+- **German `search` collation** (`data/collation.rs`). `usage: "search"` now asks for the locale's `co=search`
+  collation (the `collation` option itself still may not name it); a locale without one sorts as before. ICU4X's
+  compiled data has no `search` tailorings, so `de`'s (`&AE<<ä<<<Ä &OE<<ö<<<Ö &UE<<ü<<<Ü` over root's
+  `search` rules) is converted from ICU's export exactly as ICU4X's datagen would (the trie rebuilt as a small
+  trie without Hangul syllables, the tailored bit set) and kept as little-endian byte strings; `GermanSearch`
+  serves it for `CollationTailoringV1`/`CollationMetadataV1` and delegates every other marker to the baked data.
+- **Date layouts** (`data/date_patterns.rs`). For `de`, `es`, `fr`, `it`, `ja`, `ko`, `pt`, `ru`, `zh`,
+  `zh-Hant` (Gregorian) and `zh`/`chinese`, `ko`/`dangi`: CLDR's `availableFormats` limited to date fields,
+  `dateFormats` and the date-time glue (plain and `atTime`). `icu::cldr_date_pattern` does UTS #35's skeleton
+  matching as ICU's `DateTimePatternGenerator` does for date fields — a skeleton must have exactly the
+  requested fields; the smallest distance wins (`0x100` for text against number, else the width difference);
+  the pattern's fields then take the requested width unless the skeleton already had it or the pattern writes
+  the field as text where the skeleton has a number (or the reverse), keeping the pattern's letter (`L`, `c`,
+  `r`, `U`). ICU4X writes the pattern (`FixedCalendarDateTimeNames`, Gregorian added beside D-434's calendars).
+  `dateStyle` uses `dateFormats`; a date joined to a time uses the glue (`atTime` for `dateStyle`, else by
+  month width). So `{weekday: "short", day: "numeric", month: "long"}` in German is `Sa., 24. Dezember`, and
+  `{year: "numeric"}` in `zh-u-ca-chinese` is `2019己亥年` (`relatedYear`, `yearName`, `literal`). English and
+  every other locale keep D-426's layout; a request no skeleton has falls back to it too.
+
+*Zones.* `temporal_rs` compares zones by primary identifier from a normalizer whose links follow a newer tzdb
+than the TZif rules it resolves an identifier to: `EST5EDT` (`CST6CDT`, `MST7MDT`, `PST8PDT`) equals
+`America/New_York` but kept federal-only rules, so two equal zones disagreed on 1966 offsets. A stored zone
+(`encode_time_zone`) and `Intl.DateTimeFormat`'s zone now keep their identifier but take the primary
+identifier's rules (`with_primary_rules`); a zone that is its own primary is unchanged.
+
+*Islamic.* test262 (2e72a642e5, 2026-12-08) now also asks that an ISO string annotated `[u-ca=islamic]` be a
+`RangeError` in `PlainDate`/`PlainDateTime`/`PlainMonthDay`/`ZonedDateTime.from`; the bare-`islamic` check that
+guarded calendar identifiers runs on those strings too (and on `PlainYearMonth`'s).
+
+*Runner.* The test262 metadata parser read only flow sequences (`flags: [onlyStrict]`); 377 cases (360 of
+them in `staging/sm`) write YAML block lists (`flags:` then `  - onlyStrict`), so they ran sloppy and without
+their includes. Block lists are read now: of those 377, 12 more pass (both `toLocaleString` staging cases
+among them) and none that passed fails.
+
+*What it costs.* PLACEHOLDER_SIZES
+
+*Not done.* `formatRange` collapses with D-434's English rules for the CLDR-laid-out locales too (`24 – 26.
+Dezember`, where ICU's interval formats give `24.–26. Dezember`); time fields keep D-426's layout; `zh`
+Chinese-calendar day numbers are Arabic (CLDR's `d=hanidays` override is not applied).
