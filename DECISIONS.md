@@ -12069,8 +12069,8 @@ faithful string; the global `@@match` empty-match advance reads units too. `subj
 `split-trace` now pass).
 
 *Cost.* Release, macOS arm64, both runtimes linked from the same archive path by the same CLI: hello world
-2,894,664 → 2,894,088 bytes (`__TEXT` 2,260,992 both — the deleted lossy helpers pay for the decoder). Matching,
-alternating before/after binaries: a literal search over 120 KB ×1000 420 → 420 ms; `/\w+/g` 20,003 matches 7.45 →
+2,818,072 bytes at b103561, 2,799,768 now (`__TEXT` 2,195,456 → 2,179,072; the deleted lossy helpers more than pay
+for the decoder). Matching (measured on ef9e4ec + D-439's memory commits), alternating before/after binaries: a literal search over 120 KB ×1000 420 → 420 ms; `/\w+/g` 20,003 matches 7.45 →
 7.55 s; backtracking (`/^(a|aa)+$/` on 22 `a`s + an e-mail scan) 6.89 → 6.91 s; `replace` with groups 7.92 → 7.92 s;
 `/…/i` search 21 → 21 ms — within noise. Compiling 2,000 distinct `/[a-zà-ÿ]+N/i` patterns: median ~17.5 → ~20 ms
 (the class closure; matching is unaffected). Not addressed: `/\w+/g` over 120 KB taking seconds is the global
