@@ -11918,3 +11918,92 @@ Measured (test262, local, this branch): `built-ins/JSON`, `built-ins/WeakMap`, `
 `staging/sm/JSON`, `Array/prototype/flat*`, `dst-offset-caching-*`, `extensions/recursion.js` and
 `deep-weakmap`: 908 of 914 pass. The six failures are cross-realm `Construct`/`proto-from-ctor-realm`
 cases and two `toString` cases that need run-time compilation, none of them in code this entry touched.
+## D-438
+
+**Eval and dynamic code: a run-time direct eval's `var`s join the caller's variable environment, `eval`
+inside `with` is direct, a global lexical environment, eval globals through the global object, decorator
+intrinsics captured at startup, `ShadowRealm.prototype.importValue` loads modules.**
+
+Status: Accepted
+
+*Eval `var`s in a function (EvalDeclarationInstantiation).* A sloppy function whose own body (not a
+nested function's) calls `eval` with text that is not a literal gets an **eval-variables object** on
+entry to its body: null-prototype, held in a hidden slot, and a *declarative* `with` scope (D-405) over
+the body — every name the function does not bind itself asks it first, so the body, its closures and
+later evals see what an eval declared, and `delete` removes it. The call site hands over `[make
+environment, this, variables, own, blocked, names, with…]`: the caller's variable-environment names
+(parameters, `var`s, functions, `arguments`) and the lexical names between the call and the function
+(`blocked`). The run-time lowering (`lower_eval_direct`, `DirectEval`) checks the eval's `var`/function
+names against `blocked` — a `SyntaxError` before anything runs (step 3) — makes an own name an
+assignment through the environment's setter, and a new one a configurable property of the
+eval-variables object, defined (`CreateMutableBinding`) before the code runs. Function 0 declares no
+slot for those names (`Lowering::dynamic_vars`); hoisting skips them and stores functions through
+`dynamic_store`, Annex B block functions likewise. Functions without such a call are unchanged.
+
+*Eval inside `with`.* `eval(x)` in a `with` body resolves `eval` through the objects; when that finds
+`%eval%` it is a direct eval whose code asks the `with` objects (handed over innermost first, pushed as
+ordinary `with` scopes) after the caller's bindings; otherwise an ordinary call with the object that had
+`eval` as `this`. A declarative scope (the environment object, the eval-variables object, the global
+lexical environment) passes `undefined` as a call's `this` — the environment object no longer becomes
+`this` of a caller function called from eval code.
+
+*The global lexical environment.* `GlobalDeclarationInstantiation` has a run-time half now: an object
+of accessors per realm, in an internal slot of the realm's global object (`runtime/abi/src/
+global_lexical.rs`). A script that names `eval`, `Function` or `evalScript` registers its top-level
+`let`/`const`/`class` there at start-up (`crisol_precompiled_dynamic` kind 6: each name checked — already
+declared, or a non-configurable global property, is a `SyntaxError` — then the generated getter/setter
+pair copied in, non-configurable), so indirect `eval`, `Function` and every run-time unit, which take the
+object as a parameter and ask it declaratively after every other scope, see them (TDZ and `const`
+included). A sloppy indirect eval's or a script's `var`/function of a lexical name is a `SyntaxError`
+before anything runs. `$262.evalScript(src)` called on the realm's `%eval%` (kind 8) runs a **Script**
+(`lower_script`): its lexical declarations join the environment, its `var`s are non-configurable
+global bindings. A script that names `evalScript` asks the environment for its free names (kind 7), so
+a later script's `let` is visible to it. `let undefined`/`NaN`/`Infinity` at a script's top level is the
+start-up `SyntaxError` statically. A `Function("…")` whose literal text names one of the script's
+top-level lexical names is left to the run-time compiler, which gives it the environment.
+Programs that name none of `eval`/`Function`/`evalScript` are lowered exactly as before.
+
+*Eval globals through the global object.* A sloppy eval's global `var`s and functions are still made by
+D-431's `BindGlobal` (cell and accessor, deletable), but the eval code reaches them through the global
+object, as its object environment record does, instead of through the cell: `verifyProperty(…, {
+restore: true })`, which deletes the property and defines a data property in its place, no longer
+detaches the eval's code from it.
+
+*Decorator intrinsics.* A unit with a decorator reads `TypeError`, `Object.defineProperty`,
+`Object.create`, `Reflect.apply` and `Symbol` into a hidden binding when it starts — before any of its
+code — and every decorated class passes them to the decorator runtime's factory, so a program replacing
+those globals no longer affects decorators (D-436's recorded shortcut). No runtime change.
+
+*`ShadowRealm.prototype.importValue`.* The specifier is resolved against the program's source directory
+(registered by the entry point of a program that names `ShadowRealm`,
+`crisol_shadow_realm_module_base`), and the module graph is compiled by the run-time compiler
+(`lower_module_namespace`: the D-411 driver answering `[evaluation, namespace]`) and evaluated **in the
+shadow realm**; the export crosses back through `GetWrappedValue`. A module that cannot be found or
+parsed, throws, awaits at top level, or lacks the export rejects with the caller's `TypeError`.
+
+*Cost.* The environment object of a run-time direct eval is made by a function the runtime calls only
+when the text needs compiling (literal-only text — a lexer loop over every code point — allocates one
+closure). A declarative scope whose names are known when the code is compiled (the environment, the
+global lexical environment) is asked only for those names: a branch per free name made a function of
+ten thousand global reads (`regress-563221`) run out of memory. (The IR verifier's quadratic
+dominators, the other half of that case, are D-439's.)
+
+*Measured (test262, local, the eval/global-code/`Function`/ShadowRealm/decorators/`eval` directories,
+1,603 files).* Before (ef9e4ec): 1,563 pass, 38 fail, 2 refused. After: 1,586 pass, 15 fail, 2 refused,
+no case that passed before fails. Fixed: every `language/global-code/script-decl-*` case and
+`decl-lex-restricted-global`, `script-decl-lex-collision`, `script-decl-lex-no-collision`, indirect
+`lex-env-heritage` and `var-env-global-lex-non-strict`, the eight Annex B indirect
+`…-existing-non-enumerable-global-init` cases, `importValue/import-value`. Also: `staging/sm/regress/
+regress-554955-1`–`4` (a computed eval's `var b` inside a function joins it), `regress-563221` (ten
+thousand statements of eval code: out of memory → 161 MB), `language/comments/S7.4_A5`/`A6` (65,536
+evals of literal-only text: 0.44–0.59 s).
+
+*Remaining.* An eval of **literal** text in a function is still lowered inline (D-387), so its `var`s
+are slots of the caller and `delete` of one is `false` (`var-env-func-init-local-new-delete`,
+`var-env-var-init-local-new-delete`). An eval nested in run-time eval code from a function declares its
+`var`s globally (the inner call is lowered as global code). A `Function` or eval-created function
+compiled before a later `$262.evalScript` declares a `let` does not see it (the global lexical
+environment's names are fixed when run-time code is compiled). `super` in direct eval, cross-realm
+`Function` construction and the `AsyncFunction`/`AsyncGenerator` `toString` cases are unrelated and
+unchanged. A module that awaits at top level cannot be imported into a shadow realm. Run-time code
+units are compiled per call as before.
