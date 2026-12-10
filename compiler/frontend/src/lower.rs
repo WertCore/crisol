@@ -8836,11 +8836,17 @@ impl Lowering {
                 }
                 // `x = v` inside a `with` body: the reference — which object, if any, has `x` — is
                 // resolved before the right side runs, as the specification orders it (D-405).
+                // That includes a function's eval-variables object (D-438), so a parenthesized
+                // target is checked here too: `(x) = function () {}` names nothing.
                 if let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) =
                     &assignment.left
                     && let Some(target) = self.with_reference(identifier.name.as_str())
                 {
-                    let value = self.named_value(&assignment.right, identifier.name.as_str());
+                    let value = if identifier.span.start == assignment.span.start {
+                        self.named_value(&assignment.right, identifier.name.as_str())
+                    } else {
+                        self.value_expression(&assignment.right)
+                    };
                     self.name_put(identifier.name.as_str(), Some(target), value);
                     return value;
                 }
@@ -10329,9 +10335,12 @@ impl Lowering {
             }
             _ => (None, None),
         });
-        // `x ||= function () {}` names the function `x` (NamedEvaluation, D-407).
+        // `x ||= function () {}` names the function `x` (NamedEvaluation, D-407); `(x) ||= …`,
+        // not an identifier reference, does not.
         let rhs = match &assignment.left {
-            oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) => {
+            oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier)
+                if identifier.span.start == assignment.span.start =>
+            {
                 self.named_value(&assignment.right, identifier.name.as_str())
             }
             _ => self.value_expression(&assignment.right),

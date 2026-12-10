@@ -2426,6 +2426,22 @@ fn anonymous_definitions_take_their_binding_name() {
     );
 }
 
+/// A parenthesized target is not an identifier reference, so it names nothing — also where the
+/// name is reached through a function's eval-variables object (D-438) or a logical assignment.
+#[test]
+fn a_parenthesized_target_names_nothing() {
+    check(
+        "parenthesized-target",
+        "var r = []; function f(text) { eval(text); return r; } \
+         f('var a; (a) = function () {}; r.push(JSON.stringify(a.name)); \
+         var b; b = function () {}; r.push(b.name);'); \
+         var c; (c) ??= class {}; r.push(JSON.stringify(c.name)); \
+         var d; d ||= () => 1; r.push(d.name); \
+         return r.join();",
+        "\"\",b,\"\",d",
+    );
+}
+
 /// Immutable bindings (D-408) and the temporal dead zone (D-409): assigning a `const` is a
 /// `TypeError`; a named function expression sees itself under its own name, which sloppy code cannot
 /// change and strict code may not assign; a `let`, `const` or `class` used before its declaration

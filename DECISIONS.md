@@ -12014,6 +12014,13 @@ environment's names are fixed when run-time code is compiled). `super` in direct
 unchanged. A module that awaits at top level cannot be imported into a shadow realm. Run-time code
 units are compiled per call as before.
 
+*Follow-up: a parenthesized target.* Every name that an eval-variables object or the global object
+answers in run-time eval code reaches it through the `with`-reference path of plain `=`, and that
+path skipped the span check that keeps `(x) = function () {}` from naming the function (it is not
+an identifier reference for NamedEvaluation): `staging/sm/Function/function-name-assignment` failed
+on `(inParen) = …`. The check is made there now, and in a logical assignment, where it was missing
+all along (`(a) ??= function () {}`, `staging/sm/expressions/short-circuit-compound-assignment-anon-fns`).
+
 ## D-440
 
 **RegExp: a patched `regress`, so patterns mean what the specification says over WTF-16.**
