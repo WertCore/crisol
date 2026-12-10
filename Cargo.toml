@@ -151,6 +151,9 @@ zerovec = { version = "0.11", default-features = false }
 # program needs no zoneinfo on the host; the `sys` clock is not used — `Temporal.Now` reads the
 # runtime's own clock.
 temporal_rs = { version = "0.2.6", default-features = false, features = ["compiled_data", "float64_representable_durations"] }
+# `temporal_rs` parses ISO 8601 strings with `ixdtf`; crisol's patched copy (D-442) follows the
+# specification's grammar where 0.6.7 is looser (annotation names, the time ambiguity check,
+# `DateDay`, repeated duration parts). A patch, since `temporal_rs` names it, not crisol.
 
 # §4 names Cranelift as the codegen backend, and §M13 needs stack maps at safepoints —
 # Cranelift emits them, which is the deciding feature rather than a convenience. LLVM would
@@ -187,6 +190,10 @@ cssparser = "0.37"
 smallvec = "1.16"
 # Required by `selectors` for identifier types; must be the same version it uses.
 precomputed-hash = "0.1"
+
+[patch.crates-io]
+# See `temporal_rs` above (D-442).
+ixdtf = { path = "vendor/ixdtf" }
 
 [profile.release]
 lto = "thin"

@@ -7735,6 +7735,36 @@ fn temporal_is_linked_only_when_named() {
     assert!(!detect("var Temporal = 1; return Temporal;"));
 }
 
+/// Temporal's ISO 8601 strings follow the specification's grammar (D-442, the patched `ixdtf`): every
+/// component of an IANA name starts with a letter, `.` or `_`; a time is ambiguous only when the
+/// *whole* of it (with its offset) is a month-day or year-month; `DateDay` is `01`–`31`; a duration
+/// names each part at most once.
+#[test]
+fn temporal_strings_follow_the_iso_grammar() {
+    check(
+        "temporal-iso-grammar",
+        "let r = []; \
+         let t = (f) => { try { r.push(String(f())); } catch (e) { r.push(e.constructor.name); } }; \
+         t(() => Temporal.PlainDate.from('2025-01-01[Bad/IANA/00]')); \
+         t(() => Temporal.PlainDate.from('2025-01-01[?]')); \
+         t(() => Temporal.Instant.from('2025-01-01T00:00:00Z[Bad/IANA/00]')); \
+         t(() => Temporal.PlainYearMonth.from('1976-11[Bad/IANA/00]')); \
+         t(() => Temporal.ZonedDateTime.from('2025-01-01T00:00[Etc/GMT+1]').offset); \
+         t(() => Temporal.PlainTime.from('120000')); \
+         t(() => Temporal.PlainTime.from('1200')); \
+         t(() => Temporal.PlainTime.from('2020-0101')); \
+         t(() => Temporal.PlainTime.from('1214')); \
+         t(() => Temporal.PlainTime.from('2021-12')); \
+         t(() => Temporal.PlainMonthDay.from('1200')); \
+         t(() => Temporal.Duration.from('P1M2M')); \
+         t(() => Temporal.Duration.from('PT1H2H')); \
+         t(() => Temporal.Duration.from('P1Y2M3W4DT5H6M7S')); \
+         return r.join();",
+        "RangeError,RangeError,RangeError,RangeError,-01:00,12:00:00,12:00:00,20:20:00,RangeError,\
+         RangeError,RangeError,RangeError,RangeError,P1Y2M3W4DT5H6M7S",
+    );
+}
+
 /// What realms share and what they do not (D-400): the well-known symbols and the `Symbol.for`
 /// registry are one per program, every constructor and prototype one per realm — so `Array.isArray`
 /// holds across realms and `instanceof` does not.
