@@ -12020,6 +12020,8 @@ path skipped the span check that keeps `(x) = function () {}` from naming the fu
 an identifier reference for NamedEvaluation): `staging/sm/Function/function-name-assignment` failed
 on `(inParen) = …`. The check is made there now, and in a logical assignment, where it was missing
 all along (`(a) ??= function () {}`, `staging/sm/expressions/short-circuit-compound-assignment-anon-fns`).
+Both pass now; the eval/global-code/`Function`/assignment slices (2,483 files) have no new failure, and
+the release hello world is unchanged, 2,801,016 → 2,801,016 bytes (same archive path, against cd3873d).
 
 ## D-440
 
