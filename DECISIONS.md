@@ -12155,3 +12155,55 @@ primary-zone rules and the runner's block-list parsing, both verified here.
 *Not done.* `formatRange` collapses with D-434's English rules for the CLDR-laid-out locales too (`24 – 26.
 Dezember`, where ICU's interval formats give `24.–26. Dezember`); time fields keep D-426's layout; `zh`
 Chinese-calendar day numbers are Arabic (CLDR's `d=hanidays` override is not applied).
+
+## D-442
+
+**Temporal's ISO 8601 strings follow the specification's grammar: a patched `ixdtf`.**
+
+Status: Accepted
+
+test262 1a046d094f (2026-12-09, "Temporal: Expand coverage of string parsing") added invalid strings
+that 21 cases now try; CI (which clones test262 `main`) failed them. Every one was `ixdtf` 0.6.7 — the
+parser `temporal_rs` uses — being looser than the grammar, not crisol's binding:
+
+- **IANA names.** `TimeZoneIANAName` is components joined by `/`, each a `TZLeadingChar` (letter, `.`,
+  `_`) then `TZChar`s. `ixdtf` checked the first character of the name but only a `TZChar` after each
+  `/`, so `[Bad/IANA/00]` was a time zone annotation and `2025-01-01[Bad/IANA/00]` a valid date (the
+  annotation is otherwise ignored for plain types, so nothing else rejected it). `[?]`, the other new case, was
+  already rejected (`?` is neither a `TZLeadingChar` nor a sign).
+- **The time ambiguity rule.** "It is a Syntax Error if `ParseText(Time DateTimeUTCOffset[~Z],
+  DateSpecMonthDay)` (or `DateSpecYearMonth`) is a Parse Node" matches the *whole* text of the time
+  and its offset. `ixdtf` asked whether a month-day or year-month parsed a *prefix*, so `120000`
+  (12:00:00; `1200` is a month-day prefix) and `2020-0101` (20:20 at `-01:01`; `2020-01` is a
+  year-month prefix) threw "Time is ambiguous with MonthDay/YearMonth". The parse must now end where
+  the time ended. (`1208-10` is now ambiguous with *YearMonth* — the whole text is one — where it was
+  reported as MonthDay; both are the same `RangeError`.)
+- **`DateDay`** is `01`–`31`; `ixdtf` read any two digits, so `1200` was the month-day 12-00 and, as a
+  time, ambiguous. `parse_date_day` rejects 0 and anything over 31 (a date's day was range-checked
+  later anyway, so only the ambiguity check and `PlainMonthDay` see a difference — and both already
+  ended in a `RangeError` for a day of 0).
+- **Duration parts** appear at most once, in order: `P1M2M` was accepted (the order check compared
+  `>` where it needs `>=`), the second value replacing the first. Same for the time parts.
+
+*Vendored, not worked around.* A pre-check in the runtime would be a second grammar beside the
+first; the fix belongs to the parser, and each is a line or two. `ixdtf` 0.6.7 is copied into
+`vendor/ixdtf` (Unicode-3.0, `LICENSE` and `README.md` kept) and the workspace names it in
+`[patch.crates-io]` — `temporal_rs` depends on it, not crisol. Like `vendor/regress` (D-440) it is
+outside the workspace (`exclude = ["vendor"]`, its own empty `[workspace]`), so the gates cover
+crisol's crates only; each change is marked `crisol:` for a later upstream bump. Its own unit tests
+(45 + 23 doc tests) pass with the new strings added (`cargo test` inside `vendor/ixdtf`).
+Only `temporal_rs` uses `ixdtf`, and `temporal_rs` is linked only into a program that can reach
+`Temporal` (D-425): nothing else changes, and `temporal_is_linked_only_when_named` still holds. The
+acceptance test `temporal_strings_follow_the_iso_grammar` pins each rule.
+
+*Size.* Release, macOS arm64, both linked from one archive path (`$TMPDIR/target-rel/release`) under
+the release lock, against 4f954bd: hello world 2,800,600 → 2,800,584 bytes (−16); a program using
+`PlainDate`/`PlainTime`/`Duration`/`ZonedDateTime.from` strings 3,821,160 → 3,821,160 (the checks are
+a compare or two each).
+
+*Measured (test262 at 1a046d094f, local, debug runtime).* `built-ins/Temporal` and `intl402/Temporal`,
+6,692 cases: after, 6,691 pass; the one failure, `PlainMonthDay/from/iso-year-used-only-for-overflow`,
+failed before too (an ISO year of 10¹⁵ checked for leap-ness — unrelated). Before (4f954bd), the run
+covered 3,186 of the 6,692 before it was interrupted, and failed 16 of them: that case and 15 of the
+21 above. All 21 pass after, each also run on its own. No case fails after that passed before: the
+only failure after is the one that failed before.
