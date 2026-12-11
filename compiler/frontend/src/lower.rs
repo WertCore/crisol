@@ -7659,6 +7659,20 @@ impl Lowering {
         // `eval(...xs)` is a direct eval too (D-446): the arguments are gathered into an array, as
         // any spread call's are, and the text is its first element.
         let spread = arguments.iter().any(oxc_ast::ast::Argument::is_spread);
+        // The gathered array is not kept across a suspension here; such a call stays ordinary.
+        if spread
+            && self.scope().generator.is_some()
+            && arguments.iter().any(|argument| match argument {
+                oxc_ast::ast::Argument::SpreadElement(element) => {
+                    self.expression_may_yield(&element.argument)
+                }
+                other => other
+                    .as_expression()
+                    .is_some_and(|expression| self.expression_may_yield(expression)),
+            })
+        {
+            return None;
+        }
         let mut names: Vec<String> = self
             .scopes
             .iter()
