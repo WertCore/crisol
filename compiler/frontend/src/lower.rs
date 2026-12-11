@@ -648,6 +648,10 @@ fn top_level_lexical_names(body: &[Statement<'_>]) -> Vec<String> {
 /// environment's object in (D-438).
 const GLOBAL_LEXICAL: &str = " lexical";
 
+/// [`Lowering::binds_new_target`]'s entry for a generator or async function (D-445): it has a
+/// `new.target` — a direct `eval` there may name it — that is always `undefined`.
+const NO_NEW_TARGET: usize = usize::MAX;
+
 /// The `SyntaxError` of a declaration that conflicts with a lexical one.
 fn redeclared(name: &str) -> ParseFailed {
     ParseFailed {
@@ -1698,6 +1702,19 @@ struct EvalPermits {
     super_call: bool,
     /// Inside a class field initialiser, where `arguments` is an error.
     in_field: bool,
+    /// Inside a method, accessor, class constructor, field initialiser or static block — code with
+    /// a `[[HomeObject]]` — where `super.x` is allowed (PerformEval's `inMethod`, D-445). An arrow
+    /// keeps its enclosing function's; any other function starts without.
+    super_property: bool,
+}
+
+/// An assignment target's reference, evaluated before the value it receives
+/// ([`Lowering::target_reference`]): a member's object and computed key (not yet converted), or a
+/// `super` property reference (D-445).
+#[derive(Clone, Copy)]
+enum TargetRef {
+    Member(ValueId, Option<ValueId>),
+    Super(classes::SuperRef),
 }
 
 /// A static member's key: a name, or a computed key evaluated at definition (D-270).
@@ -1803,6 +1820,9 @@ struct Lowering {
     /// The next function `lower_function` lowers is a class constructor, which `[[Call]]` refuses
     /// (D-430).
     class_constructor_pending: bool,
+    /// The next function lowered is a method, accessor or class constructor — it has a
+    /// `[[HomeObject]]`, so a direct `eval` in it may name `super.x` (D-445). Taken by it.
+    method_pending: bool,
     /// What a direct `eval` here may contain (D-423): `super()` only in a derived constructor's own
     /// body, and neither `super()` nor `arguments` in a class field initialiser. Arrows inherit both;
     /// every other function resets them.
@@ -1858,8 +1878,9 @@ struct Lowering {
     binds_arguments: Vec<usize>,
     /// Functions that would bind `new.target` if the body read it, innermost last — every non-arrow
     /// function (an arrow inherits the enclosing one, the same rule `this` and `arguments` follow).
-    /// A generator or async body is absent: it can never be constructed, so its `new.target` is
-    /// always `undefined` and is answered as a constant rather than a slot (D-279).
+    /// A generator or async body is [`NO_NEW_TARGET`]: it can never be constructed, so its
+    /// `new.target` — and an arrow's or a direct `eval`'s inside it — is always `undefined`, answered
+    /// as a constant rather than a slot (D-279, D-445).
     binds_new_target: Vec<usize>,
     /// Labels waiting to be attached to the loop or switch about to be lowered (D-262) — a stack, so
     /// `a: b: for (…)` attaches both. A `LabeledStatement` whose body is one of those pushes here;
@@ -2088,6 +2109,7 @@ impl Lowering {
             strict: false,
             derived_constructor_pending: false,
             class_constructor_pending: false,
+            method_pending: false,
             eval_permits: EvalPermits::default(),
             in_parameters: None,
             source_text: None,
@@ -2769,6 +2791,7 @@ impl Lowering {
                 .copied()
                 .unwrap_or((function.span.start, function.span.end)),
         );
+        self.method_pending = self.method_functions.contains(&function.span.start);
         let (id, names) = if function.generator || function.r#async {
             self.lower_generator(
                 name,
@@ -4292,19 +4315,32 @@ impl Lowering {
     /// `ToPropertyKey` is part of the store) — evaluated **before** the value it receives, as the
     /// specification orders `a()[b()] = c()` and `[a()[b()]] = it` (§13.15.2, §13.15.5.5). `None`
     /// for an identifier or a pattern, which have no operands to evaluate first.
+    ///
+    /// A `super.x` or `super[k]` target makes its `super` reference — `this`, the key, the home
+    /// object's prototype — just as early (D-445): `[super.x] = it` is a destructuring target like
+    /// any member.
     fn target_reference(
         &mut self,
         target: &oxc_ast::ast::AssignmentTarget<'_>,
-    ) -> Option<(ValueId, Option<ValueId>)> {
+    ) -> Option<TargetRef> {
         use oxc_ast::ast::AssignmentTarget as Target;
+        if let Some(key) = super_target(target) {
+            return Some(TargetRef::Super(self.super_reference(&key)));
+        }
         match target {
-            Target::StaticMemberExpression(member) => Some((self.expression(&member.object), None)),
+            Target::StaticMemberExpression(member) => Some(TargetRef::Member(
+                self.expression(&member.object),
+                None,
+            )),
             Target::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
-                Some((object, Some(key)))
+                Some(TargetRef::Member(object, Some(key)))
             }
-            Target::PrivateFieldExpression(member) => Some((self.expression(&member.object), None)),
+            Target::PrivateFieldExpression(member) => Some(TargetRef::Member(
+                self.expression(&member.object),
+                None,
+            )),
             _ => None,
         }
     }
@@ -4313,10 +4349,17 @@ impl Lowering {
     fn put_reference(
         &mut self,
         target: &oxc_ast::ast::AssignmentTarget<'_>,
-        (object, key): (ValueId, Option<ValueId>),
+        reference: TargetRef,
         value: ValueId,
     ) {
         use oxc_ast::ast::AssignmentTarget as Target;
+        let (object, key) = match reference {
+            TargetRef::Super(reference) => {
+                self.super_put(reference, value);
+                return;
+            }
+            TargetRef::Member(object, key) => (object, key),
+        };
         let outcome = match (target, key) {
             (Target::StaticMemberExpression(member), _) => self.emit(
                 Type::Unknown,
@@ -4364,7 +4407,7 @@ impl Lowering {
     fn assign_maybe_default_to(
         &mut self,
         maybe: &oxc_ast::ast::AssignmentTargetMaybeDefault<'_>,
-        reference: Option<(ValueId, Option<ValueId>)>,
+        reference: Option<TargetRef>,
         value: ValueId,
         span: u32,
     ) {
@@ -6864,6 +6907,9 @@ impl Lowering {
             return Some(self.slot(" newtarget"));
         }
         let owner = *self.binds_new_target.last()?;
+        if owner == NO_NEW_TARGET {
+            return None;
+        }
         let depth = self
             .scopes
             .iter()
@@ -7016,6 +7062,7 @@ impl Lowering {
         let unit = crate::early::Unit::DirectEval {
             strict: false,
             super_call: self.eval_permits.super_call,
+            super_property: self.eval_permits.super_property,
             in_field: self.eval_permits.in_field,
             new_target,
         };
@@ -10913,8 +10960,15 @@ impl Lowering {
         let strict = self.strict || body.is_some_and(|body| has_use_strict(&body.directives));
         let was = std::mem::replace(&mut self.strict, strict);
         let permits = self.eval_permits;
+        let method = std::mem::take(&mut self.method_pending);
         if binds_this {
-            self.eval_permits = EvalPermits::default();
+            self.eval_permits = EvalPermits {
+                super_property: method,
+                ..EvalPermits::default()
+            };
+        }
+        if binds_this {
+            self.binds_new_target.push(NO_NEW_TARGET);
         }
         let lowered = self.lower_generator_inner(
             name,
@@ -10925,6 +10979,9 @@ impl Lowering {
             is_async_generator,
             binds_this,
         );
+        if binds_this {
+            self.binds_new_target.pop();
+        }
         self.eval_permits = permits;
         self.strict = was;
         let kind = if is_async_generator {
@@ -12549,7 +12606,8 @@ impl Lowering {
         name: &str,
         function: &oxc_ast::ast::Function<'_>,
     ) -> (FunctionId, Vec<String>) {
-        // A class method or accessor has no `[[Construct]]` (D-428).
+        // A class method or accessor has no `[[Construct]]` (D-428), and has a home object.
+        self.method_pending = true;
         let lowered = {
             if function.generator || function.r#async {
                 self.lower_generator(
@@ -12592,10 +12650,12 @@ impl Lowering {
         let strict = self.strict || body.is_some_and(|body| has_use_strict(&body.directives));
         let was = std::mem::replace(&mut self.strict, strict);
         let permits = self.eval_permits;
+        let method = std::mem::take(&mut self.method_pending);
         if binds_this {
             self.eval_permits = EvalPermits {
                 super_call: self.derived_constructor_pending,
                 in_field: false,
+                super_property: method,
             };
         }
         let lowered = self.lower_function_inner(
@@ -13251,6 +13311,7 @@ impl Lowering {
                 // the body calls `super` (D-263/D-266).
                 self.derived_constructor_pending = has_parent;
                 self.class_constructor_pending = true;
+                self.method_pending = true;
                 let (id, captures) = self.lower_function(
                     &format!("{name}.constructor"),
                     &method.value.params,
@@ -14522,7 +14583,14 @@ impl Lowering {
         });
         let this_slot = self.declare("this");
         self.functions[index].this_slot = Some(this_slot);
-        let permits = std::mem::take(&mut self.eval_permits);
+        // A static block is method-like: `super.x` but not `super()` (D-445).
+        let permits = std::mem::replace(
+            &mut self.eval_permits,
+            EvalPermits {
+                super_property: true,
+                ..EvalPermits::default()
+            },
+        );
         if let Some(brand) = brand {
             let this = self.read(this_slot);
             self.private_add(this, brand, None);
@@ -14684,6 +14752,7 @@ impl Lowering {
             EvalPermits {
                 super_call: false,
                 in_field: true,
+                super_property: true,
             },
         );
         let value = match (initialiser, field_name) {

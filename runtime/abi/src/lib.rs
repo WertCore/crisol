@@ -20138,7 +20138,18 @@ extern "C" fn function_bind(
         );
     }
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let live = unsafe { live_values(this_value, argc, argv) };
+    let mut live = unsafe { live_values(this_value, argc, argv) };
+    // `BoundFunctionCreate`: the bound function's `[[Prototype]]` is the target's, asked through
+    // `[[GetPrototypeOf]]` (a proxy's trap) before anything else is read (D-445) — a bound
+    // `Function` subclass instance is still an instance of the subclass.
+    let target = [this_value];
+    let prototype = with_rooted(&live, || {
+        object_get_prototype(0, Value::UNDEFINED.to_bits(), 0, 1, target.as_ptr())
+    });
+    if Value::from_bits(prototype).is_exception() {
+        return prototype;
+    }
+    live.push(prototype);
     with_rooted(&live, || {
         let bound = with_runtime(|runtime| {
             runtime
@@ -20156,6 +20167,7 @@ extern "C" fn function_bind(
             // allocation runs (D-127).
             with_runtime(|runtime| {
                 runtime.define_slot(handle, BOUND_TARGET, Value::from_bits(this_value));
+                runtime.heap.set_prototype(handle, handle_of(prototype));
             });
             // SAFETY: the convention guarantees `argc` readable values at `argv`.
             let receiver = unsafe { argument(argc, argv, 0) };

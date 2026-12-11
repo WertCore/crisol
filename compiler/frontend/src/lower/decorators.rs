@@ -520,6 +520,7 @@ impl Lowering {
         let dynamic_function = std::mem::replace(&mut self.dynamic_function, false);
         let derived = std::mem::replace(&mut self.derived_constructor_pending, false);
         let class_constructor = std::mem::replace(&mut self.class_constructor_pending, false);
+        let method = std::mem::replace(&mut self.method_pending, false);
         // The runtime's functions are ranges of `HELPER`, not of the program: their source text
         // must be cut from it, or `toString` would read the program's text at the helper's offsets
         // (D-431, D-436).
@@ -554,6 +555,7 @@ impl Lowering {
         self.dynamic_function = dynamic_function;
         self.derived_constructor_pending = derived;
         self.class_constructor_pending = class_constructor;
+        self.method_pending = method;
         if !captures.is_empty() {
             self.note("decorator runtime", 0);
         }

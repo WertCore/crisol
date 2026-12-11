@@ -47,12 +47,16 @@ pub enum Unit {
     /// A module: strict, with `await` reserved.
     Module,
     /// Code a direct `eval` runs inline (D-387): its caller's strictness, and `new.target`,
-    /// `super` and `arguments` as its caller allows them — so none are refused here.
+    /// `super` and `arguments` as its caller allows them.
     DirectEval {
         /// Whether the caller is strict.
         strict: bool,
         /// Whether the caller is a derived constructor's own body, where `super()` is allowed.
         super_call: bool,
+        /// Whether the caller has a `[[HomeObject]]` — a method, accessor, class constructor, field
+        /// initialiser or static block, or an arrow inside one — where `super.x` is allowed
+        /// (PerformEval's `inMethod`, D-445).
+        super_property: bool,
         /// Whether the caller is a class field initialiser, where `arguments` is an error and
         /// `super()` is too (D-423).
         in_field: bool,
@@ -163,7 +167,6 @@ pub fn early_errors_in_classes(
         Unit::DirectEval { strict, .. } => strict,
         Unit::Script | Unit::Global => false,
     } || has_use_strict(program);
-    let permissive = matches!(unit, Unit::DirectEval { .. });
     let mut checker = Checker {
         errors: Vec::new(),
         strict,
@@ -176,7 +179,13 @@ pub fn early_errors_in_classes(
                     ..
                 }
             ),
-            super_property: permissive,
+            super_property: matches!(
+                unit,
+                Unit::DirectEval {
+                    super_property: true,
+                    ..
+                }
+            ),
             super_call: match unit {
                 Unit::DirectEval { super_call, .. } => super_call,
                 _ => false,
