@@ -141,9 +141,12 @@ struct ShapeData {
 /// own. That keeps the memory one entry per property per branch, not the O(n²) of a map per shape
 /// the module docs reject, and makes a miss — which the walk paid for in full, and which the memo
 /// cannot help on a shape that was just made — one hash probe.
+///
+/// Each key maps to the shape that added it, whose `added` holds the slot: the same map type as
+/// [`ShapeData::transitions`], so no second instantiation of the hash table is linked.
 #[derive(Debug)]
 struct ChainIndex {
-    slots: HashMap<PropertyKey, Slot, KeyHash>,
+    adders: HashMap<PropertyKey, ShapeId>,
     /// How many properties the table holds: the `count` of the shape that last extended it.
     tip: u32,
 }
@@ -167,36 +170,6 @@ pub struct Shapes {
 
 /// One remembered lookup: the shape, the key, and where it is (or that it is absent).
 type Memo = (ShapeId, PropertyKey, Option<Slot>);
-
-/// Hashes a [`PropertyKey`] by the hash it already carries (D-443): it hashes itself as one `u64`,
-/// which the default hasher would hash a second time.
-#[derive(Clone, Copy, Debug, Default)]
-struct KeyHash;
-
-impl std::hash::BuildHasher for KeyHash {
-    type Hasher = KeyHasher;
-    fn build_hasher(&self) -> KeyHasher {
-        KeyHasher(0)
-    }
-}
-
-/// [`KeyHash`]'s hasher: the last `u64` written.
-#[derive(Debug)]
-struct KeyHasher(u64);
-
-impl std::hash::Hasher for KeyHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for byte in bytes {
-            self.0 = self.0.rotate_left(8) ^ u64::from(*byte);
-        }
-    }
-    fn write_u64(&mut self, value: u64) {
-        self.0 = value;
-    }
-}
 
 /// How many entries [`Shapes::lookup`]'s memo holds (a power of two).
 const LOOKUP_MEMO: usize = 1024;
@@ -273,7 +246,7 @@ impl Shapes {
         let exotic = parent.exotic;
 
         let id = ShapeId(u32::try_from(self.shapes.len()).expect("shapes fit in u32"));
-        let index = (count >= INDEX_FROM).then(|| self.index_for(shape, key, slot));
+        let index = (count >= INDEX_FROM).then(|| self.index_for(shape, key, id));
         self.shapes.push(ShapeData {
             parent: Some(shape),
             added: Some((key.clone(), slot)),
@@ -288,25 +261,32 @@ impl Shapes {
         id
     }
 
-    /// The table for a child of `parent` that adds `key` at `slot` (D-443): the parent's, extended,
+    /// The table for `child`, a child of `parent` that adds `key` (D-443): the parent's, extended,
     /// when the parent is that table's tip; otherwise a new one holding the parent's properties and
     /// `key`.
-    fn index_for(&mut self, parent: ShapeId, key: &PropertyKey, slot: Slot) -> u32 {
+    fn index_for(&mut self, parent: ShapeId, key: &PropertyKey, child: ShapeId) -> u32 {
         let data = self.data(parent);
+        let tip = data.count + 1;
         if let Some(at) = data.index
             && self.indexes[at as usize].tip == data.count
         {
             let table = &mut self.indexes[at as usize];
-            table.slots.insert(key.clone(), slot);
-            table.tip += 1;
+            table.adders.insert(key.clone(), child);
+            table.tip = tip;
             return at;
         }
-        let mut slots: HashMap<PropertyKey, Slot, KeyHash> =
-            self.properties(parent).into_iter().collect();
-        slots.insert(key.clone(), slot);
-        let tip = slot.0 + 1;
+        let mut adders = HashMap::new();
+        adders.insert(key.clone(), child);
+        let mut current = Some(parent);
+        while let Some(id) = current {
+            let data = self.data(id);
+            if let Some((name, _)) = &data.added {
+                adders.insert(name.clone(), id);
+            }
+            current = data.parent;
+        }
         let at = u32::try_from(self.indexes.len()).expect("indexes fit in u32");
-        self.indexes.push(ChainIndex { slots, tip });
+        self.indexes.push(ChainIndex { adders, tip });
         at
     }
 
@@ -325,10 +305,12 @@ impl Shapes {
         }
         // A large shape's chain table (D-443): the entries below its count are its properties.
         if let Some(at) = data.index {
-            return self.indexes[at as usize]
-                .slots
-                .get(key)
-                .copied()
+            let adder = *self.indexes[at as usize].adders.get(key)?;
+            return self
+                .data(adder)
+                .added
+                .as_ref()
+                .map(|(_, slot)| *slot)
                 .filter(|slot| slot.0 < data.count);
         }
         #[expect(

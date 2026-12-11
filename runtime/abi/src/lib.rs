@@ -15322,87 +15322,21 @@ fn uri_encode(argc: u64, argv: *const u64, extra: &str) -> u64 {
 /// invalid UTF-8 — an overlong form, a surrogate, past U+10FFFF — is a `URIError`.
 fn uri_decode(argc: u64, argv: *const u64, preserve: &str) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let encoded = unsafe { argument(argc, argv, 0) };
-    // **A well-formed string is decoded as the UTF-8 it is stored as** (D-443), straight into the
-    // result's text — no code-unit copy of the argument, no buffer per escape, no UTF-16 round trip.
-    if let Some(decoded) = with_string_bytes(encoded, |bytes, well_formed| {
-        well_formed.then(|| uri_decode_utf8(bytes, preserve))
-    })
-    .flatten()
-    {
-        return match decoded {
-            Some(text) => new_string(&text),
-            None => raise("URI malformed", "URIError"),
-        };
-    }
-    let units = match argument_units(encoded) {
-        Ok(units) => units,
+    let encoded = match argument_contents(unsafe { argument(argc, argv, 0) }) {
+        Ok(contents) => contents,
         Err(thrown) => return thrown,
     };
-    let byte_at = |at: usize| -> Option<u8> {
-        if units.get(at) != Some(&u16::from(b'%')) {
-            return None;
-        }
-        let digit = |unit: Option<&u16>| {
-            unit.and_then(|&unit| char::from_u32(u32::from(unit)))
-                .and_then(|c| c.to_digit(16))
-        };
-        let (high, low) = (digit(units.get(at + 1))?, digit(units.get(at + 2))?);
-        u8::try_from(high * 16 + low).ok()
-    };
-    let malformed = || raise("URI malformed", "URIError");
-    let mut out: Vec<u16> = Vec::with_capacity(units.len());
-    let mut at = 0;
-    while at < units.len() {
-        if units[at] != u16::from(b'%') {
-            out.push(units[at]);
-            at += 1;
-            continue;
-        }
-        let Some(lead) = byte_at(at) else {
-            return malformed();
-        };
-        if lead < 0x80 {
-            if preserve.contains(char::from(lead)) {
-                out.extend_from_slice(&units[at..at + 3]);
-            } else {
-                out.push(u16::from(lead));
-            }
-            at += 3;
-            continue;
-        }
-        let count = match lead {
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF7 => 4,
-            _ => return malformed(),
-        };
-        let mut bytes = vec![lead];
-        for index in 1..count {
-            match byte_at(at + index * 3) {
-                Some(byte) if byte & 0xC0 == 0x80 => bytes.push(byte),
-                _ => return malformed(),
-            }
-        }
-        // `from_utf8` rejects exactly what the specification does: overlong forms, surrogates and
-        // anything past U+10FFFF.
-        let Some(character) = std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(|text| text.chars().next())
-        else {
-            return malformed();
-        };
-        let mut pair = [0u16; 2];
-        out.extend_from_slice(character.encode_utf16(&mut pair));
-        at += count * 3;
+    match uri_decode_bytes(encoded.bytes(), preserve) {
+        Some(decoded) => new_string_wtf8(decoded),
+        None => raise("URI malformed", "URIError"),
     }
-    new_string_units(&out)
 }
 
-/// [`uri_decode`] over a well-formed string's UTF-8 (D-443): the decoded text, or `None` for a
-/// malformed escape or invalid UTF-8 — the same rules as the code-unit path, which the bytes of
-/// anything but an escape pass through unchanged.
-fn uri_decode_utf8(bytes: &[u8], preserve: &str) -> Option<String> {
+/// [`uri_decode`] over the string as stored (D-443) — UTF-8, or WTF-8 with a lone surrogate — into
+/// the result's bytes, with no UTF-16 round trip: anything but an escape passes through unchanged (a
+/// lone surrogate included), and an escape decodes to UTF-8, never to a surrogate, so the result is
+/// as well-formed as the input. `None` for a malformed escape or invalid UTF-8.
+fn uri_decode_bytes(bytes: &[u8], preserve: &str) -> Option<Vec<u8>> {
     let byte_at = |at: usize| -> Option<u8> {
         if bytes.get(at) != Some(&b'%') {
             return None;
@@ -15449,7 +15383,7 @@ fn uri_decode_utf8(bytes: &[u8], preserve: &str) -> Option<String> {
         out.extend_from_slice(&sequence[..count]);
         at += count * 3;
     }
-    String::from_utf8(out).ok()
+    Some(out)
 }
 
 /// `encodeURI(uri)`.

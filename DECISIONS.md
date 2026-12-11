@@ -12207,3 +12207,97 @@ failed before too (an ISO year of 10¹⁵ checked for leap-ness — unrelated). 
 covered 3,186 of the 6,692 before it was interrupted, and failed 16 of them: that case and 15 of the
 21 above. All 21 pass after, each also run on its own. No case fails after that passed before: the
 only failure after is the one that failed before.
+
+## D-443
+
+**Three test262 cases that flipped between PASS and CRASH were slow, not flaky: a quadratic stack map
+and a slow named-property path. Both are fixed; the 10-second limit stays.**
+
+Status: Accepted
+
+`built-ins/decodeURI/S15.1.3.1_A2.5_T1.js`, `decodeURIComponent/S15.1.3.2_A2.5_T1.js` and
+`language/identifiers/start-unicode-10.0.0.js` sat at CI's 10-second case limit (a timeout reports
+as CRASH). Profiled locally with CI's profile (`dev`: opt-level 1, `cargo build -p crisol-abi` then
+the runner), compile and run timed apart:
+
+- **`start-unicode-*`: a stack map quadratic in the number of top-level `var`s (the compiler).** The
+  file is 7,800 `var <identifier>;` lines. `GlobalDeclarationInstantiation` (D-406) hoisted every
+  `var`, making its cell, and only afterwards bound each cell to the global object. Each cell stayed
+  live in its slot — a stack-map root, since every slot is declared to need one — across every
+  allocation and binding in between: N cells × 2N safepoints. `start-unicode-10.0.0.js` (and its
+  `-escaped` twin) compiled to a **2,235,889,904-byte object file**; the local link did not finish in
+  100 minutes. Now a top-level `var` that no function mentions (over-approximate: any identifier
+  reference inside any function, arrow or class anywhere; a mention of `eval` keeps every cell eager;
+  Annex B names stay eager) gets its cell in the binding loop, right before its `BindGlobal`. Making a
+  cell is unobservable, only a closure made by the hoist could capture one before the loop, and the
+  binding order — functions, then `var`s, in source order — is unchanged. The IR corpus is unchanged
+  (it lowers without `script_globals`).
+- **…and a shape walk per new global (the runtime).** Binding 7,800 globals asked `Shapes::lookup` for
+  a key the global object did not have yet, on a shape just made: the D-439 memo cannot help, and the
+  walk visits every property — quadratic again. A shape with 32 or more properties now answers from
+  a **chain table** (`ChainIndex`): slots are handed out in order along a chain, so one map serves
+  every shape on it (a shape's properties are exactly the entries whose slot is below its count). A
+  child of the table's tip extends it; a branch builds its own. Memory is one entry per property per
+  branch. It maps each key to the shape that added it (whose `added` holds the slot) — the same
+  `HashMap<PropertyKey, ShapeId>` as `transitions`, so no second hash-table instantiation is linked.
+- **`decodeURI`'s loop: ~1M iterations through the generic paths (the runtime).** Its top-level
+  `var`s are cells (D-406), and the harness's `n`/`hex` are too (the escape analysis matches by name):
+  every read and write was a named load/store of `value`, which copied the key into a `String`,
+  allocated an `Arc<str>` for a `PropertyKey`, ruled out lengths, indices and typed arrays, and walked
+  the shape. Now:
+  - `key_text` borrows the key instead of copying it into a `String`.
+  - **Named load/store fast paths** (`own_data`): a cache in the runtime, by the key's address and
+    the receiver's shape, of where the key is in that shape (or that it is not). A hit on an own data
+    property reads or writes the slot (a write only if writable); a key the receiver lacks, on an
+    extensible receiver whose whole prototype chain lacks it too (no proxy, no exotic shape), is added
+    with the same `Shapes::add` + `transition` the general path ends in. Deletion, attributes and the
+    proxy marker are read from the object on every hit; `length`, digit-leading keys and typed-array
+    numeric keys never take the fast path.
+  - `str[number]` on a primitive string reads the code unit (it was spelled as text, keyed and parsed
+    back); two well-formed strings concatenate in one buffer without rooting; `decodeURI` and
+    `decodeURIComponent` decode the string as stored (UTF-8, or WTF-8 with a lone surrogate, which
+    passes through) straight into the result's bytes, replacing the UTF-16 round trip — one decoder,
+    the same rules.
+  - The tiny `Value`, `GcRef`, `PropertyKey` and `ShapeId` accessors are `#[inline]`: at opt-level 1
+    `Value::kind` alone was the top self-time entry, called across a crate boundary. (They shrink the
+    release runtime too — gated to debug builds, the hello world grew 17 KB.)
+
+  A per-thread interning table in `PropertyKey::new` was tried and dropped: once the fast paths skip
+  making a key on a hit it bought little, and its thread-local cost 17 KB of release hello world.
+
+*Measured* (macOS arm64, debug runtime as CI builds it; the machine was shared, so CPU time —
+repeated runs back to back — is the steadier figure; wall times are from the runner):
+
+| case | before | after |
+|---|---|---|
+| `decodeURI/S15.1.3.1_A2.5_T1.js` | 12.2–13.1 s CPU (20.1 s wall under load) | 3.4–4.0 s CPU (3.6 s wall) |
+| `decodeURIComponent/S15.1.3.2_A2.5_T1.js` | 12.6–13.0 s CPU (20.2 s wall) | 3.6–4.1 s CPU (3.6 s wall) |
+| `identifiers/start-unicode-10.0.0.js` | 2.2 GB object, link > 100 min | build 0.9 s, run 1.0–1.2 s |
+| `identifiers/start-unicode-10.0.0-escaped.js` | same | build 0.9 s, run 1.0–1.4 s |
+
+The rest of the family, after: the other `S15.1.3.*_A2.*` cases (`decodeURI*`, `encodeURI*`) run
+0.7–1.3 s (the `A2.4`s were 1.9–2.0 s, the encode `A2.3`s 2.6–2.8 s); every `start-unicode-*` builds
+in ≤ 2.6 s and runs in ≤ 1.7 s; every `part-unicode-*` builds and runs in ~0.3–1.2 s, as before. A
+trivial case's run is ~0.8 s of process start on this machine. All 143 of the family pass. The
+decode cases are 3.3× faster; CI ran them at about 10 s, so they should land near 3 s there — under
+the limit with room, though not by as much as hoped (see *Not done*).
+
+*Verified.* test262 slices `built-ins/decodeURI`, `decodeURIComponent`, `encodeURI*` and
+`language/identifiers` on the final tree: 441 of 441 pass. On the tree before the last two size
+changes, also `language/global-code`, `language/statements/variable`, `Object/freeze`,
+`Object/preventExtensions`, `Proxy/get`, `Proxy/set`: 950 pass, 2 fail, 2 refused —
+`global-code/return.js` (top-level `return` accepted), `global-code/export.js`/`import.js` (refused),
+and staging's `preventExtensions-variable-length-typed-arrays.js` (`preventExtensions` of a resizable
+view), none touching this change. Acceptance tests `top_level_vars_bind_without_a_quadratic_stack_map`
+(3,000 `var`s build to a small program), `named_access_fast_paths_keep_every_rule` and
+`string_fast_paths_keep_their_edge_cases` among 118 run (globals, proxies, closures, cells, getters
+and setters, freezing, strings), and a shape test of a long chain with a branch.
+
+*Size.* Release hello world (`print("Hello, world!")`), macOS arm64, both linked from one archive path
+(`$TMPDIR/target-rel/release`) under the release lock, against bfe2f62: 2,800,312 → 2,784,824 bytes
+(−15,488). With the interning table it was +1,472; the `#[inline]` hints and the chain table's reuse
+of the `transitions` map type are what keep the rest from growing it.
+
+*Not done.* The escape analysis is still by name (shadowing boxes both), so a function's locals that
+share a name with any captured, assigned name elsewhere are cells — `decimalToPercentHexString`'s `n`
+and `hex` allocate two cells per call. Scope-aware escape analysis would remove most of what is left.
