@@ -130,7 +130,7 @@ pub fn build_with(
     let lowered = if crisol_frontend::uses_dynamic_import(&text) {
         crisol_frontend::lower_script_graph(source, &text)
     } else {
-        crisol_frontend::lower("crisol_program", &text)
+        crisol_frontend::lower_program("crisol_program", &text)
     }
     .map_err(|error| BuildError::Parse {
         messages: error.errors,

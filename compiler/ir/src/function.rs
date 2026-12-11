@@ -640,6 +640,18 @@ pub enum Op {
         /// What to copy the own enumerable properties of.
         source: ValueId,
     },
+    /// An object rest element's copy, `{ a, ...rest } = source` (D-446): `source`'s own enumerable
+    /// properties onto `object`, the fresh rest object, except the keys in the array `excluded` —
+    /// `CopyDataProperties` with its excluded list, which never asks the source about an excluded
+    /// key.
+    ObjectRest {
+        /// The fresh rest object.
+        object: ValueId,
+        /// What to copy the own enumerable properties of.
+        source: ValueId,
+        /// An array of the property keys the pattern named.
+        excluded: ValueId,
+    },
     /// `delete object[key]`.
     ///
     /// One operation for both spellings, because `delete o.x` and `delete o["x"]` are the same
@@ -1082,6 +1094,7 @@ impl Op {
                 | Self::CreateRegExp { .. }
                 | Self::ArrayExtend { .. }
                 | Self::ObjectExtend { .. }
+                | Self::ObjectRest { .. }
                 | Self::Construct { .. }
                 | Self::CreateObject { .. }
                 | Self::CreateArray { .. }
@@ -1190,6 +1203,11 @@ impl Op {
             }
             Self::ArrayExtend { array, value, .. } => vec![*array, *value],
             Self::ObjectExtend { object, source } => vec![*object, *source],
+            Self::ObjectRest {
+                object,
+                source,
+                excluded,
+            } => vec![*object, *source, *excluded],
             Self::ComputedStore {
                 object, key, value, ..
             } => vec![*object, *key, *value],
@@ -1316,6 +1334,11 @@ impl Op {
             }
             Self::ArrayExtend { array, value, .. } => vec![array, value],
             Self::ObjectExtend { object, source } => vec![object, source],
+            Self::ObjectRest {
+                object,
+                source,
+                excluded,
+            } => vec![object, source, excluded],
             Self::ComputedStore {
                 object, key, value, ..
             } => vec![object, key, value],

@@ -20606,6 +20606,32 @@ pub extern "C" fn crisol_super_result(callee: u64, receiver: u64, result: u64) -
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_object_spread(object: u64, source: u64) -> u64 {
+    copy_data_properties(object, source, &[])
+}
+
+/// An object rest element, `{ a, [k]: b, ...rest } = source` (D-446): `CopyDataProperties(rest,
+/// source, excluded)`, where `excluded` is an array of the keys the pattern named, already converted
+/// with `ToPropertyKey`. An excluded key is skipped before anything asks the source about it — no
+/// `[[GetOwnProperty]]`, which a proxy observes — where copying everything and deleting the named
+/// keys afterwards asked about every one.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_object_rest(object: u64, source: u64, excluded: u64) -> u64 {
+    let mut keys = Vec::new();
+    let mut index = 0_usize;
+    while let Some(key) = handle_of(excluded)
+        .and_then(|handle| with_runtime(|runtime| runtime.heap.element(handle, index)))
+    {
+        if let Some(key) = key_of(key) {
+            keys.push(key);
+        }
+        index += 1;
+    }
+    with_rooted(&[excluded], || copy_data_properties(object, source, &keys))
+}
+
+/// `CopyDataProperties(object, source, excluded)` (§7.3.25) onto a fresh object.
+fn copy_data_properties(object: u64, source: u64, excluded: &[PropertyKey]) -> u64 {
     if Value::from_bits(source).is_nullish() {
         return Value::UNDEFINED.to_bits();
     }
@@ -20617,6 +20643,9 @@ pub extern "C" fn crisol_object_spread(object: u64, source: u64) -> u64 {
     let outcome = with_rooted(&[object, source, from], || {
         with_holder(|holder| {
             for key in &own_property_keys(from, holder)? {
+                if excluded.contains(key) {
+                    continue;
+                }
                 match get_own_property(from, key, holder)? {
                     Some(found) if found.enumerable() => {}
                     _ => continue,
@@ -29110,6 +29139,11 @@ fn allocate_receiver_reading(constructor: u64, callee: u64, run_getter: bool) ->
     } else {
         None
     };
+    // A compiled function's fallback is `%Object.prototype%` (§10.1.14 step 4, D-446): `new F` with
+    // `F.prototype = 1` made an object with no prototype at all. A built-in recognises the unlinked
+    // receiver and supplies its own default, so it stays unlinked.
+    let object_default =
+        !linked && !accessor && fallback.is_none() && !is_native_function(constructor);
 
     with_runtime(|runtime| {
         let shape = runtime.shapes.borrow().root();
@@ -29126,6 +29160,8 @@ fn allocate_receiver_reading(constructor: u64, callee: u64, run_getter: bool) ->
                 .set_prototype(object.handle(), Some(GcRef::from_address(prototype)));
         } else if let Some(fallback) = fallback {
             runtime.heap.set_prototype(object.handle(), Some(fallback));
+        } else if object_default {
+            runtime.inherit_from_object(object.handle());
         }
         object.to_value().to_bits()
     })
@@ -32536,6 +32572,10 @@ fn key_of(key: Value) -> Option<PropertyKey> {
             crisol_value::Kind::Symbol => key
                 .as_address()
                 .map(|address| PropertyKey::symbol(address, "")),
+            // `ToPropertyKey(1n)` is `ToString(1n)`, `"1"` (D-446): `o[1n]` read nothing.
+            crisol_value::Kind::BigInt => {
+                bigint_of(key.to_bits()).map(|value| PropertyKey::new(&value.to_string()))
+            }
             _ => None,
         },
         |number| Some(PropertyKey::new(&number_text(number))),

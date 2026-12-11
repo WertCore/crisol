@@ -205,6 +205,11 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             }
         }
         Op::ObjectExtend { object, source } => write!(f, "extend {object}, ...{source}"),
+        Op::ObjectRest {
+            object,
+            source,
+            excluded,
+        } => write!(f, "rest {object}, ...{source} except {excluded}"),
         Op::CreateRegExp {
             source,
             flags,

@@ -221,6 +221,7 @@ const ITERATE_CLOSE_SYMBOL: &str = "crisol_iterate_close";
 const CREATE_REGEXP_SYMBOL: &str = "crisol_create_regexp";
 const ARRAY_EXTEND_SYMBOL: &str = "crisol_array_extend";
 const OBJECT_SPREAD_SYMBOL: &str = "crisol_object_spread";
+const OBJECT_REST_SYMBOL: &str = "crisol_object_rest";
 const APPLY_SYMBOL: &str = "crisol_apply";
 const APPLY_NEW_TARGET_SYMBOL: &str = "crisol_apply_new_target";
 const SLOPPY_THIS_SYMBOL: &str = "crisol_sloppy_this";
@@ -407,6 +408,9 @@ struct ObjectHelpers<T> {
     array_extend: T,
     /// `crisol_object_spread(object, source) -> exception or undefined` — `{ ...source }`
     object_spread: T,
+    /// `crisol_object_rest(object, source, excluded) -> exception or undefined` — an object rest
+    /// element's copy (D-446)
+    object_rest: T,
     /// `crisol_apply(callee, this, arguments) -> value` — a spread call `f(...xs)`
     apply: T,
     /// `crisol_apply_new_target(callee, this, new_target, arguments) -> value` — `super(...xs)`
@@ -678,6 +682,11 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     object_spread.params.push(AbiParam::new(types::I64));
     object_spread.params.push(AbiParam::new(types::I64));
     object_spread.returns.push(AbiParam::new(types::I64));
+    let mut object_rest = module.make_signature();
+    for _ in 0..3 {
+        object_rest.params.push(AbiParam::new(types::I64));
+    }
+    object_rest.returns.push(AbiParam::new(types::I64));
 
     // `crisol_apply` takes callee, `this` and an arguments array; returns the call's value.
     let mut apply = module.make_signature();
@@ -780,6 +789,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         create_regexp: declare(CREATE_REGEXP_SYMBOL, &create_regexp)?,
         array_extend: declare(ARRAY_EXTEND_SYMBOL, &array_extend)?,
         object_spread: declare(OBJECT_SPREAD_SYMBOL, &object_spread)?,
+        object_rest: declare(OBJECT_REST_SYMBOL, &object_rest)?,
         apply: declare(APPLY_SYMBOL, &apply)?,
         apply_new_target: declare(APPLY_NEW_TARGET_SYMBOL, &apply_new_target)?,
         sloppy_this: declare(SLOPPY_THIS_SYMBOL, &sloppy_this)?,
@@ -1587,6 +1597,9 @@ impl Backend for Cranelift {
             object_spread: self
                 .module
                 .declare_func_in_func(self.objects.object_spread, &mut context.func),
+            object_rest: self
+                .module
+                .declare_func_in_func(self.objects.object_rest, &mut context.func),
             apply: self
                 .module
                 .declare_func_in_func(self.objects.apply, &mut context.func),
@@ -2624,6 +2637,20 @@ impl Lowering<'_> {
                     .call(self.objects.object_spread, &[object, source]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::ObjectRest {
+                object,
+                source,
+                excluded,
+            } => {
+                let object = self.value(*object);
+                let source = self.value(*source);
+                let excluded = self.value(*excluded);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.object_rest, &[object, source, excluded]);
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::CallSpread {
                 callee,
                 this_value,
@@ -3558,6 +3585,9 @@ impl Jit {
             object_spread: self
                 .module
                 .declare_func_in_func(self.objects.object_spread, &mut context.func),
+            object_rest: self
+                .module
+                .declare_func_in_func(self.objects.object_rest, &mut context.func),
             apply: self
                 .module
                 .declare_func_in_func(self.objects.apply, &mut context.func),

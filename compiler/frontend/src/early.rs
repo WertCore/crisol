@@ -604,16 +604,18 @@ impl Checker {
                 self.error("function declaration not allowed in this position".to_owned());
             }
         }
-        if position == Position::Loop
+        if matches!(position, Position::Loop | Position::If)
             && let Statement::LabeledStatement(labeled) = statement
         {
-            // A labelled function as a loop body is still a function as a loop body.
+            // A labelled function as a loop body is still a function as a loop body; as an `if`
+            // branch it is `IsLabelledFunction` (§14.6.1, D-446) — Annex B's exception is for a
+            // plain function declaration only.
             let mut inner = &labeled.body;
             while let Statement::LabeledStatement(next) = inner {
                 inner = &next.body;
             }
             if matches!(inner, Statement::FunctionDeclaration(_)) {
-                self.error("function declaration not allowed as a loop body".to_owned());
+                self.error("a labelled function is not allowed in this position".to_owned());
             }
         }
     }

@@ -105,6 +105,21 @@ pub struct ParseFailed {
 /// [`ParseFailed`] when the source does not parse. Anything that parses lowers, with whatever
 /// was not understood recorded rather than rejected.
 pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
+    lower_unit(name, source, true)
+}
+
+/// [`lower`] for a program file — a Script, where a `return` outside every function is the
+/// `SyntaxError` it is in the language (D-446). [`lower`] keeps reading its text as a function
+/// body, which is what the IR corpus and the lowering's own tests write.
+///
+/// # Errors
+///
+/// [`ParseFailed`] when the source does not parse or has an early error.
+pub fn lower_program(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
+    lower_unit(name, source, false)
+}
+
+fn lower_unit(name: &str, source: &str, allow_return: bool) -> Result<Lowered, ParseFailed> {
     let allocator = Allocator::default();
     // The thing being produced is a *function body* — a program lowers to one `Function` — so
     // a `return` at what looks like top level is meaningful rather than misplaced. Node makes
@@ -128,6 +143,9 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
             errors: regex_errors,
         });
     }
+    if !allow_return {
+        refuse_top_level_return(&parsed.program)?;
+    }
     // The static-semantics early errors the parser leaves to a later pass (D-410).
     let early = crate::early::early_errors(&parsed.program, crate::early::Unit::Script);
     if !early.is_empty() {
@@ -149,7 +167,11 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
         .into_iter()
         .find(|lexical| matches!(lexical.as_str(), "undefined" | "NaN" | "Infinity"))
     {
-        return lower(name, &syntax_error_source(&redeclared(&lexical)));
+        return lower_unit(
+            name,
+            &syntax_error_source(&redeclared(&lexical)),
+            allow_return,
+        );
     }
     let (compiles, scripts) = crate::escape::run_time_code(&parsed.program);
     lowering.register_lexicals = compiles;
@@ -194,14 +216,9 @@ fn refuse_module_declarations(program: &Program<'_>) -> Result<(), ParseFailed> 
     Ok(())
 }
 
-/// [`parse_script`] for a direct `eval` whose caller has a `new.target` (D-423): the parser refuses
-/// `new.target` outside a function in a script, so the text is parsed as CommonJS — a script that
-/// may name `new.target` at its top level — and the one other thing CommonJS allows, a `return`
-/// outside any function, is refused here as the `SyntaxError` it is in `eval` code.
-fn parse_eval_with_new_target<'a>(
-    allocator: &'a Allocator,
-    source: &'a str,
-) -> Result<oxc_parser::ParserReturn<'a>, ParseFailed> {
+/// A `return` outside every function is a `SyntaxError` in a Script (D-446) — the parser, given
+/// CommonJS or `allow_return_outside_function`, lets it through.
+pub(crate) fn refuse_top_level_return(program: &Program<'_>) -> Result<(), ParseFailed> {
     use oxc_ast_visit::Visit;
 
     struct TopLevelReturn(bool);
@@ -224,6 +241,24 @@ fn parse_eval_with_new_target<'a>(
         fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {}
     }
 
+    let mut check = TopLevelReturn(false);
+    check.visit_program(program);
+    if check.0 {
+        return Err(ParseFailed {
+            errors: vec!["A 'return' statement can only be used within a function body".to_owned()],
+        });
+    }
+    Ok(())
+}
+
+/// [`parse_script`] for a direct `eval` whose caller has a `new.target` (D-423): the parser refuses
+/// `new.target` outside a function in a script, so the text is parsed as CommonJS — a script that
+/// may name `new.target` at its top level — and the one other thing CommonJS allows, a `return`
+/// outside any function, is refused here as the `SyntaxError` it is in `eval` code.
+fn parse_eval_with_new_target<'a>(
+    allocator: &'a Allocator,
+    source: &'a str,
+) -> Result<oxc_parser::ParserReturn<'a>, ParseFailed> {
     let parsed = Parser::new(allocator, source, SourceType::cjs()).parse();
     if !parsed.diagnostics.is_empty() {
         return Err(ParseFailed {
@@ -231,13 +266,7 @@ fn parse_eval_with_new_target<'a>(
         });
     }
     refuse_module_declarations(&parsed.program)?;
-    let mut check = TopLevelReturn(false);
-    check.visit_program(&parsed.program);
-    if check.0 {
-        return Err(ParseFailed {
-            errors: vec!["A 'return' statement can only be used within a function body".to_owned()],
-        });
-    }
+    refuse_top_level_return(&parsed.program)?;
     let regex_errors = regex_diagnostics(&parsed.program);
     if !regex_errors.is_empty() {
         return Err(ParseFailed {
@@ -568,6 +597,48 @@ fn makes_run_time_direct_eval(statements: &[Statement<'_>]) -> bool {
     }
 
     let mut find = Find(false);
+    for statement in statements {
+        find.visit_statement(statement);
+    }
+    find.0
+}
+
+/// The text of every direct `eval` of a literal in `statements` — a function body, not the
+/// functions nested in it — as [`Lowering::precompiled_dynamic`] would inline it (D-446).
+fn literal_direct_eval_texts(statements: &[Statement<'_>]) -> Vec<String> {
+    use oxc_ast_visit::{Visit, walk};
+
+    struct Find(Vec<String>);
+    impl<'a> Visit<'a> for Find {
+        fn visit_function(
+            &mut self,
+            _function: &oxc_ast::ast::Function<'a>,
+            _flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            _arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+        }
+        fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {}
+        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+            if let Expression::Identifier(callee) = &call.callee
+                && callee.name == "eval"
+                && let Some(texts) = call
+                    .arguments
+                    .iter()
+                    .map(|argument| literal_text(argument.as_expression()?))
+                    .collect::<Option<Vec<String>>>()
+                && let Some(first) = texts.into_iter().next()
+            {
+                self.0.push(first);
+            }
+            walk::walk_call_expression(self, call);
+        }
+    }
+
+    let mut find = Find(Vec::new());
     for statement in statements {
         find.visit_statement(statement);
     }
@@ -1158,28 +1229,39 @@ fn arity_of(params: &oxc_ast::ast::FormalParameters<'_>) -> u32 {
 ///
 /// Conservative on purpose. The parameter list must be simple (identifiers only, no defaults, no
 /// rest), non-empty and free of duplicates, and must not name `arguments`; the body must name
-/// `arguments`, must not declare it, and must hold **no nested function, arrow or class** and no
-/// direct `eval` call — so no closure can capture a parameter's slot, which a mapped function no
-/// longer keeps its parameters in. A function failing any of these keeps the unmapped object and its
-/// parameters in slots, exactly as before.
+/// `arguments`, must not declare it, and must hold **no nested function, arrow or class that names a
+/// parameter** (D-446; before, none at all), no `with` inside one, and no direct `eval` call — so no
+/// closure can capture a parameter's slot, which a mapped function no longer keeps its parameters
+/// in. A function failing any of these keeps the unmapped object and its parameters in slots,
+/// exactly as before.
 fn maps_arguments(
     params: &oxc_ast::ast::FormalParameters<'_>,
     body: &oxc_ast::ast::FunctionBody<'_>,
 ) -> bool {
-    use oxc_ast_visit::Visit;
+    use oxc_ast_visit::{Visit, walk};
 
-    #[derive(Default)]
-    struct Scan {
+    /// `nested` counts the functions, arrows and classes around the visitor; `ordinary` the
+    /// non-arrow ones, whose `arguments` is not this function's.
+    struct Scan<'p> {
+        parameters: &'p [&'p str],
+        nested: usize,
+        ordinary: usize,
         mentions: bool,
         refuses: bool,
     }
-    impl<'a> Visit<'a> for Scan {
+    impl<'a> Visit<'a> for Scan<'_> {
         fn visit_identifier_reference(
             &mut self,
             identifier: &oxc_ast::ast::IdentifierReference<'a>,
         ) {
-            if identifier.name == "arguments" {
+            if identifier.name == "arguments" && self.ordinary == 0 {
                 self.mentions = true;
+            }
+            // **A closure may hold the function, but not a parameter** (D-446): a parameter's
+            // slot is the mapped `arguments` property, which a capture could not alias. Any
+            // mention of a parameter's name inside a nested function refuses, shadowed or not.
+            if self.nested > 0 && self.parameters.contains(&identifier.name.as_str()) {
+                self.refuses = true;
             }
         }
         fn visit_binding_identifier(&mut self, identifier: &oxc_ast::ast::BindingIdentifier<'a>) {
@@ -1189,25 +1271,43 @@ fn maps_arguments(
         }
         fn visit_function(
             &mut self,
-            _function: &oxc_ast::ast::Function<'a>,
-            _flags: oxc_syntax::scope::ScopeFlags,
+            function: &oxc_ast::ast::Function<'a>,
+            flags: oxc_syntax::scope::ScopeFlags,
         ) {
-            self.refuses = true;
+            self.nested += 1;
+            self.ordinary += 1;
+            walk::walk_function(self, function, flags);
+            self.nested -= 1;
+            self.ordinary -= 1;
         }
         fn visit_arrow_function_expression(
             &mut self,
-            _arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+            arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
         ) {
-            self.refuses = true;
+            self.nested += 1;
+            walk::walk_arrow_function_expression(self, arrow);
+            self.nested -= 1;
         }
-        fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {
-            self.refuses = true;
+        fn visit_class(&mut self, class: &oxc_ast::ast::Class<'a>) {
+            self.nested += 1;
+            self.ordinary += 1;
+            walk::walk_class(self, class);
+            self.nested -= 1;
+            self.ordinary -= 1;
         }
         fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+            // A direct `eval` anywhere — in a closure too — can reach a parameter by name.
             if matches!(&call.callee, Expression::Identifier(callee) if callee.name == "eval") {
                 self.refuses = true;
             }
-            oxc_ast_visit::walk::walk_call_expression(self, call);
+            walk::walk_call_expression(self, call);
+        }
+        fn visit_with_statement(&mut self, statement: &oxc_ast::ast::WithStatement<'a>) {
+            // A `with` in a closure resolves names at run time — conservatively, as `eval` does.
+            if self.nested > 0 {
+                self.refuses = true;
+            }
+            walk::walk_with_statement(self, statement);
         }
     }
 
@@ -1227,7 +1327,13 @@ fn maps_arguments(
         }
         names.push(name);
     }
-    let mut scan = Scan::default();
+    let mut scan = Scan {
+        parameters: &names,
+        nested: 0,
+        ordinary: 0,
+        mentions: false,
+        refuses: false,
+    };
     scan.visit_function_body(body);
     scan.mentions && !scan.refuses
 }
@@ -1832,6 +1938,9 @@ struct Lowering {
     /// `arguments` (D-431). A sloppy direct eval there that declares `var arguments` is a
     /// `SyntaxError`.
     in_parameters: Option<(usize, bool, bool)>,
+    /// The names the parameter list in [`Lowering::in_parameters`] binds (D-446): a sloppy direct
+    /// eval there that declares a `var` of one of them is a `SyntaxError`.
+    parameter_names: Vec<String>,
     /// The source text of the code being lowered, which each function's `[[SourceText]]` is a
     /// range of (D-431). Swapped for an inline direct eval's own text while that is lowered.
     source_text: Option<std::sync::Arc<str>>,
@@ -1957,8 +2066,12 @@ struct Lowering {
     /// direct eval's in a function (properties of the caller's eval-variables object, or the
     /// caller's own bindings through its environment object). Function 0 declares no slot for
     /// them; its reads resolve them as free names and its declarations store through
-    /// [`Lowering::dynamic_store`].
+    /// [`Lowering::dynamic_store`]. An inline direct eval in a function with an eval-variables
+    /// object (D-446) makes its new names dynamic for its own code, at its own depth.
     dynamic_vars: HashMap<String, DynamicVar>,
+    /// The depth of [`Lowering::scopes`] the [`Lowering::dynamic_vars`] belong to: 1, function 0,
+    /// for a run-time unit; the caller's for an inline direct eval (D-446).
+    dynamic_depth: usize,
     /// The unit registers its top-level lexical declarations in the global lexical environment
     /// (D-438): a script that may compile code at run time, or a script run by `evalScript`.
     register_lexicals: bool,
@@ -2112,6 +2225,7 @@ impl Lowering {
             method_pending: false,
             eval_permits: EvalPermits::default(),
             in_parameters: None,
+            parameter_names: Vec::new(),
             source_text: None,
             pending_source: None,
             method_sources: HashMap::new(),
@@ -2167,6 +2281,7 @@ impl Lowering {
             async_entry: false,
             decorator_helper: None,
             dynamic_vars: HashMap::new(),
+            dynamic_depth: 1,
             annexb_dynamic: std::collections::HashSet::new(),
             register_lexicals: false,
             script_unit: false,
@@ -3660,25 +3775,8 @@ impl Lowering {
                 let value = source(self);
                 if let Some(rest) = &object.rest {
                     // A rest element binds a fresh object holding every own enumerable property not
-                    // already named — a copy of the source (`{ ...value }`) with the named keys
-                    // deleted (D-260).
-                    let shape = crisol_value::Shapes::new().root();
-                    let remainder = self.emit(Type::Object(None), Op::CreateObject { shape });
-                    let extended = self.emit(
-                        Type::Undefined,
-                        Op::ObjectExtend {
-                            object: remainder,
-                            source: value,
-                        },
-                    );
-                    self.propagate(extended);
-                    for key in taken {
-                        self.emit_effect(Op::Delete {
-                            object: remainder,
-                            key,
-                            strict: false,
-                        });
-                    }
+                    // already named (D-260, D-446).
+                    let remainder = self.object_rest(value, taken);
                     self.bind_pattern(&rest.argument, remainder, hoisted, span);
                 }
             }
@@ -4141,7 +4239,53 @@ impl Lowering {
         self.propagate(read)
     }
 
-    /// A binding pattern's key as a value, for deleting it from an object rest's copy. A named key
+    /// A method read for a call, checked before the arguments are evaluated: the read — and a read
+    /// from `undefined` throws — comes before them (§13.3.6.1, D-446), so `o.missing.m(f())` never
+    /// calls `f`. With no arguments there is nothing to run in between, and the call itself passes
+    /// the exception on, as it always did.
+    fn method_before_arguments(
+        &mut self,
+        method: ValueId,
+        arguments: &[oxc_ast::ast::Argument<'_>],
+    ) -> ValueId {
+        if arguments.is_empty() {
+            method
+        } else {
+            self.propagate(method)
+        }
+    }
+
+    /// An object rest element's value: a fresh object with `value`'s own enumerable properties
+    /// except the `taken` keys (`CopyDataProperties` with an excluded list, D-446). A key the
+    /// pattern named is never asked about — copying everything and deleting the named keys after
+    /// called a proxy's `getOwnPropertyDescriptor` trap for each of them.
+    fn object_rest(&mut self, value: ValueId, taken: Vec<ValueId>) -> ValueId {
+        let shape = crisol_value::Shapes::new().root();
+        let remainder = self.emit(Type::Object(None), Op::CreateObject { shape });
+        let extended = if taken.is_empty() {
+            self.emit(
+                Type::Undefined,
+                Op::ObjectExtend {
+                    object: remainder,
+                    source: value,
+                },
+            )
+        } else {
+            let excluded = self.emit(Type::Object(None), Op::CreateArray { elements: taken });
+            self.emit(
+                Type::Undefined,
+                Op::ObjectRest {
+                    object: remainder,
+                    source: value,
+                    excluded,
+                },
+            )
+        };
+        self.propagate(extended);
+        remainder
+    }
+
+    /// A binding pattern's key as a value, for leaving it out of an object rest's copy. A named key
     /// becomes a string constant; a computed or numeric key goes through the shared key-value path
     /// (which re-evaluates a computed key — a rare `{ [k]: x, ...r }` runs `k` twice).
     fn binding_key_value(&mut self, key: &Key<'_>, computed: bool, _span: u32) -> Option<ValueId> {
@@ -4284,23 +4428,7 @@ impl Lowering {
                 if let Some(rest) = &object.rest {
                     // A member rest target's reference comes before the copy (§13.15.5.4).
                     let reference = self.target_reference(&rest.target);
-                    let shape = crisol_value::Shapes::new().root();
-                    let remainder = self.emit(Type::Object(None), Op::CreateObject { shape });
-                    let extended = self.emit(
-                        Type::Undefined,
-                        Op::ObjectExtend {
-                            object: remainder,
-                            source: value,
-                        },
-                    );
-                    self.propagate(extended);
-                    for key in taken {
-                        self.emit_effect(Op::Delete {
-                            object: remainder,
-                            key,
-                            strict: false,
-                        });
-                    }
+                    let remainder = self.object_rest(value, taken);
                     match reference {
                         Some(reference) => self.put_reference(&rest.target, reference, remainder),
                         None => self.assign_to(&rest.target, remainder, span),
@@ -6315,6 +6443,13 @@ impl Lowering {
             if self.scope().slots.contains_key(&name) || self.is_dynamic_var(&name) {
                 continue;
             }
+            // `var arguments` in a function that has an `arguments` object names that object: the
+            // binding already exists, so the declaration neither replaces nor resets it (§10.2.11
+            // step 27, D-446). Bound now, as a first mention would bind it.
+            if name == "arguments" && self.binds_arguments.last() == Some(&self.scope().function) {
+                self.slot(&name);
+                continue;
+            }
             let slot = self.declare(&name);
             // Hoisted means *declared*, not assigned: reading before the declaring statement
             // runs gives `undefined`, which is what distinguishes `var` from `let`.
@@ -6526,7 +6661,9 @@ impl Lowering {
     /// body, its closures and later evals see those bindings, and `delete` removes them. Answers
     /// whether one was made, for [`Lowering::leave_eval_variables`].
     fn enter_eval_variables(&mut self, statements: &[Statement<'_>]) -> bool {
-        if self.strict || !makes_run_time_direct_eval(statements) {
+        if self.strict
+            || !(makes_run_time_direct_eval(statements) || self.introduces_eval_vars(statements))
+        {
             return false;
         }
         let shape = crisol_value::Shapes::new().root();
@@ -6555,6 +6692,48 @@ impl Lowering {
         true
     }
 
+    /// Whether `statements` — a sloppy function's body, not the functions nested in it — make a
+    /// direct eval of **literal** text that declares a `var` or function the function does not bind
+    /// itself (D-446). That is a new binding of the function's variable environment, made when the
+    /// eval runs: the code before it, and a closure made before it, still see the outer binding —
+    /// `x *= (eval("var x = 2"), 4)` multiplies the outer `x` and stores there — and the code after
+    /// sees the new one. Lowered inline (D-387) as a slot, it was the function's from the start, and
+    /// a captured name was the outer binding throughout, the eval's `var` included. Such a function
+    /// gets the eval-variables object too, and the eval defines its new names there.
+    fn introduces_eval_vars(&self, statements: &[Statement<'_>]) -> bool {
+        let texts = literal_direct_eval_texts(statements);
+        if texts.is_empty() {
+            return false;
+        }
+        let mut own = Vec::new();
+        collect_var_names(statements, &mut own);
+        for statement in statements {
+            if let Statement::FunctionDeclaration(declaration) = statement
+                && let Some(id) = &declaration.id
+            {
+                own.push(id.name.to_string());
+            }
+        }
+        let function = self.scope().function;
+        texts.iter().any(|text| {
+            eval_var_names(text).iter().any(|name| {
+                !own.contains(name)
+                    && !self.own_binding(name)
+                    && !(name == "arguments" && self.binds_arguments.last() == Some(&function))
+            })
+        })
+    }
+
+    /// Whether the current function binds `name` itself — a slot of its own, not a capture.
+    fn own_binding(&self, name: &str) -> bool {
+        self.scope().slots.contains_key(name)
+            && !self
+                .scope()
+                .captures
+                .iter()
+                .any(|(captured, _)| captured == name)
+    }
+
     /// Ends what [`Lowering::enter_eval_variables`] began.
     fn leave_eval_variables(&mut self, entered: bool) {
         if entered {
@@ -6566,14 +6745,21 @@ impl Lowering {
     /// Whether `name` is one of function 0's [`Lowering::dynamic_vars`] here — not shadowed by a
     /// binding of the current block (D-438).
     fn is_dynamic_var(&self, name: &str) -> bool {
-        self.scopes.len() == 1
+        let function = self.scope().function;
+        self.scopes.len() == self.dynamic_depth
             && self.dynamic_vars.contains_key(name)
-            && !self.scope().slots.contains_key(name)
+            // A capture of an outer binding is not this function's own: the eval's `var` is a new
+            // binding that shadows it (D-446).
+            && !(self.scope().slots.contains_key(name)
+                && !self
+                    .scope()
+                    .captures
+                    .iter()
+                    .any(|(captured, _)| captured == name))
             // A block's own declaration of the name (an Annex B block function) is not the var.
-            && !self
-                .lexical_stack
-                .iter()
-                .any(|(owner, names, _)| *owner == 0 && names.iter().any(|known| known == name))
+            && !self.lexical_stack.iter().any(|(owner, names, _)| {
+                *owner == function && names.iter().any(|known| known == name)
+            })
     }
 
     /// Stores `value` into the outside binding of the [`Lowering::dynamic_vars`] name `name`
@@ -7082,12 +7268,27 @@ impl Lowering {
                 .is_some_and(|(function, ordinary, named)| {
                     function == self.scope().function && (ordinary || named)
                 });
+            // Nor a `var` of a parameter's own name: the parameters are bound in an environment
+            // between the eval and the function's variable environment (§10.2.11 step 20, D-446).
+            let parameter = self
+                .in_parameters
+                .is_some_and(|(function, _, _)| function == self.scope().function)
+                .then(|| {
+                    var_names
+                        .iter()
+                        .find(|name| self.parameter_names.contains(name))
+                })
+                .flatten();
             if in_parameters && var_names.iter().any(|name| name == "arguments") {
                 source = syntax_error_source(&ParseFailed {
                     errors: vec![
                         "eval in a parameter list cannot declare a variable named 'arguments'"
                             .to_owned(),
                     ],
+                });
+            } else if let Some(name) = parameter {
+                source = syntax_error_source(&ParseFailed {
+                    errors: vec![format!("Identifier '{name}' has already been declared")],
                 });
             } else if let Some(name) = var_names
                 .iter()
@@ -7192,7 +7393,35 @@ impl Lowering {
         }
         let saved = self.enter_lexical(names);
         let was_dynamic = self.dynamic_vars.clone();
+        let was_depth_dynamic = self.dynamic_depth;
         let at_top = self.scopes.len() == 1;
+        // **In a function with an eval-variables object, a name the function does not bind itself
+        // is a new binding of its variable environment** (D-446): defined on the object before the
+        // code runs (`CreateMutableBinding`), and reached through it — by this code and, through
+        // the object's declarative scope, by everything after. The function's own names stay slots.
+        let function = self.scope().function;
+        if !strict
+            && !at_top
+            && let Some(slot_name) = self
+                .eval_variables
+                .last()
+                .filter(|entry| entry.function == function)
+                .map(|entry| entry.slot_name.clone())
+        {
+            self.dynamic_vars.clear();
+            self.dynamic_depth = self.scopes.len();
+            for name in &vars {
+                if self.own_binding(name)
+                    || (name == "arguments" && self.binds_arguments.last() == Some(&function))
+                    || self.dynamic_vars.contains_key(name)
+                {
+                    continue;
+                }
+                self.dynamic_vars
+                    .insert(name.clone(), DynamicVar::Object(slot_name.clone()));
+                self.define_if_absent(&slot_name, name);
+            }
+        }
         // **At a sloppy script's top level, a name the script does not already bind becomes a
         // deletable global binding** (D-431): a cell, with an accessor over it on the global object
         // made on entry — as an indirect eval's are — so the global sees it from the start.
@@ -7252,6 +7481,7 @@ impl Lowering {
         }
         self.leave_lexical(saved);
         self.dynamic_vars = was_dynamic;
+        self.dynamic_depth = was_depth_dynamic;
 
         self.source_text = was_text;
         self.completion = was_completion;
@@ -7423,13 +7653,12 @@ impl Lowering {
         let Expression::Identifier(identifier) = callee else {
             return None;
         };
-        if identifier.name != "eval"
-            || self.resolves("eval")
-            || arguments.is_empty()
-            || arguments.iter().any(oxc_ast::ast::Argument::is_spread)
-        {
+        if identifier.name != "eval" || self.resolves("eval") || arguments.is_empty() {
             return None;
         }
+        // `eval(...xs)` is a direct eval too (D-446): the arguments are gathered into an array, as
+        // any spread call's are, and the text is its first element.
+        let spread = arguments.iter().any(oxc_ast::ast::Argument::is_spread);
         let mut names: Vec<String> = self
             .scopes
             .iter()
@@ -7484,11 +7713,16 @@ impl Lowering {
             let this_value = self.with_call_this(target);
             (value, this_value)
         };
-        let values: Vec<ValueId> = arguments
-            .iter()
-            .filter_map(oxc_ast::ast::Argument::as_expression)
-            .map(|argument| self.value_expression(argument))
-            .collect();
+        let (values, gathered) = if spread {
+            (Vec::new(), Some(self.spread_arguments(arguments)))
+        } else {
+            let values: Vec<ValueId> = arguments
+                .iter()
+                .filter_map(oxc_ast::ast::Argument::as_expression)
+                .map(|argument| self.value_expression(argument))
+                .collect();
+            (values, None)
+        };
         let answer = self.temporary();
         let is_eval = self.emit(
             Type::Bool,
@@ -7509,14 +7743,24 @@ impl Lowering {
         });
 
         self.switch_to(call_block);
-        let called = self.emit(
-            Type::Unknown,
-            Op::Call {
-                callee: callee_value,
-                this_value: call_this,
-                args: values.clone(),
-            },
-        );
+        let called = match gathered {
+            Some(array) => self.emit(
+                Type::Unknown,
+                Op::CallSpread {
+                    callee: callee_value,
+                    this_value: call_this,
+                    arguments: array,
+                },
+            ),
+            None => self.emit(
+                Type::Unknown,
+                Op::Call {
+                    callee: callee_value,
+                    this_value: call_this,
+                    args: values.clone(),
+                },
+            ),
+        };
         let called = self.propagate(called);
         self.emit_effect(Op::Store {
             slot: answer,
@@ -7607,7 +7851,10 @@ impl Lowering {
             elements.push(self.read(slot));
         }
         let entry = self.emit(Type::Object(None), Op::CreateArray { elements });
-        let arguments = self.emit(Type::Object(None), Op::CreateArray { elements: values });
+        let arguments = match gathered {
+            Some(array) => array,
+            None => self.emit(Type::Object(None), Op::CreateArray { elements: values }),
+        };
         let result = self.emit(
             Type::Unknown,
             Op::PrecompiledDynamic {
@@ -7634,6 +7881,39 @@ impl Lowering {
 
         self.switch_to(join);
         Some(self.emit(Type::Unknown, Op::Load { slot: answer }))
+    }
+
+    /// A spread call's arguments, gathered into a fresh array in order — `ArgumentListEvaluation`
+    /// with each `...xs` iterated (D-250).
+    fn spread_arguments(&mut self, arguments: &[oxc_ast::ast::Argument<'_>]) -> ValueId {
+        let array = self.emit(
+            Type::Object(None),
+            Op::CreateArray {
+                elements: Vec::new(),
+            },
+        );
+        for argument in arguments {
+            if let oxc_ast::ast::Argument::SpreadElement(element) = argument {
+                let value = self.expression(&element.argument);
+                let extended = self.emit(
+                    Type::Undefined,
+                    Op::ArrayExtend {
+                        array,
+                        value,
+                        spread: true,
+                    },
+                );
+                self.propagate(extended);
+            } else if let Some(expression) = argument.as_expression() {
+                let value = self.expression(expression);
+                self.emit_effect(Op::ArrayExtend {
+                    array,
+                    value,
+                    spread: false,
+                });
+            }
+        }
+        array
     }
 
     /// Whether assigning to `name` here is an **assignment to an unresolvable reference**: no
@@ -8873,9 +9153,15 @@ impl Lowering {
                 let label = labeled.label.name.to_string();
                 // A label on a loop or switch is attached to that construct's own `break`/`continue`
                 // targets, which it registers as it is lowered. A label on anything else is a
-                // `break`-only target that leaves the statement (D-262).
+                // `break`-only target that leaves the statement (D-262). A label set (`a: b: for
+                // …`) labels the loop with every one of its labels, so `continue a` resumes it too
+                // (D-446): the labels down to the construct all wait for it.
+                let mut construct = &labeled.body;
+                while let Statement::LabeledStatement(inner) = construct {
+                    construct = &inner.body;
+                }
                 if matches!(
-                    labeled.body,
+                    construct,
                     Statement::ForStatement(_)
                         | Statement::ForInStatement(_)
                         | Statement::ForOfStatement(_)
@@ -9096,7 +9382,10 @@ impl Lowering {
                                 key: PropertyKey::new(member.property.name.as_str()),
                             },
                         );
-                        (method, object)
+                        (
+                            self.method_before_arguments(method, &call.arguments),
+                            object,
+                        )
                     }
                     // `(a?.b)()`: the chain's last member keeps its receiver — `undefined`, like
                     // the method, when the chain short-circuits (D-432).
@@ -9113,7 +9402,10 @@ impl Lowering {
                         let object = self.expression(&member.object);
                         let (object, key) = self.computed_key_after(object, &member.expression);
                         let method = self.emit(Type::Unknown, Op::ComputedLoad { object, key });
-                        (method, object)
+                        (
+                            self.method_before_arguments(method, &call.arguments),
+                            object,
+                        )
                     }
                     // `this.#m()` is a method call too, so it passes its receiver — otherwise a
                     // private method that calls another (`this.#a()` inside `#b`) would run with
@@ -11096,6 +11388,7 @@ impl Lowering {
         let outer_parameters =
             self.in_parameters
                 .replace((index, binds_this, names_arguments(params)));
+        let outer_names = std::mem::replace(&mut self.parameter_names, parameter_names_of(params));
         for param in &params.items {
             match (&param.pattern, &param.initializer) {
                 (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) => {
@@ -11121,6 +11414,7 @@ impl Lowering {
             self.collect_binding_names(&rest.rest.argument, &mut parameter_names);
         }
         self.in_parameters = outer_parameters;
+        self.parameter_names = outer_names;
         for name in pending {
             self.leave_tdz(&name);
         }
@@ -12824,6 +13118,7 @@ impl Lowering {
         let outer_parameters =
             self.in_parameters
                 .replace((index, binds_this, names_arguments(params)));
+        let outer_names = std::mem::replace(&mut self.parameter_names, parameter_names_of(params));
         for param in &params.items {
             match (&param.pattern, &param.initializer) {
                 // A plain parameter with no default: its slot *is* the binding, and the incoming
@@ -12863,6 +13158,7 @@ impl Lowering {
             self.bind_pattern(&rest.rest.argument, gathered, false, rest.rest.span.start);
         }
         self.in_parameters = outer_parameters;
+        self.parameter_names = outer_names;
         for name in pending {
             self.leave_tdz(&name);
         }
@@ -15121,6 +15417,11 @@ impl Lowering {
             Key::NumericLiteral(literal) => {
                 Some(self.emit(Type::Number, Op::Const(Constant::Number(literal.value))))
             }
+            // `{ 1n: v }` names `"1"`: the parser's digits are the key (D-446).
+            Key::BigIntLiteral(literal) => Some(self.emit(
+                Type::String,
+                Op::Const(Constant::String(literal.value.to_string())),
+            )),
             other => other
                 .as_expression()
                 .map(|expression| self.expression(expression)),
@@ -15152,7 +15453,11 @@ impl Lowering {
                 .key
                 .as_expression()
                 .map(Expression::without_parentheses),
-            Some(Expression::StringLiteral(_) | Expression::NumericLiteral(_)) | None
+            Some(
+                Expression::StringLiteral(_)
+                    | Expression::NumericLiteral(_)
+                    | Expression::BigIntLiteral(_)
+            ) | None
         );
         if literal {
             return key;
@@ -15993,6 +16298,17 @@ fn skip_trivia(mut text: &str) -> &str {
 }
 
 /// Whether a parameter list binds the name `arguments` (D-431).
+fn parameter_names_of(params: &oxc_ast::ast::FormalParameters<'_>) -> Vec<String> {
+    let mut names = Vec::new();
+    for param in &params.items {
+        collect_binding_names(&param.pattern, &mut names);
+    }
+    if let Some(rest) = &params.rest {
+        collect_binding_names(&rest.rest.argument, &mut names);
+    }
+    names
+}
+
 fn names_arguments(params: &oxc_ast::ast::FormalParameters<'_>) -> bool {
     let mut names = Vec::new();
     for param in &params.items {

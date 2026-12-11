@@ -2265,6 +2265,7 @@ pub fn lower_script_graph(path: &Path, source: &str) -> Result<Lowered, ParseFai
             errors: regex_errors,
         });
     }
+    super::refuse_top_level_return(&parsed.program)?;
     let early = crate::early::early_errors(&parsed.program, crate::early::Unit::Script);
     if !early.is_empty() {
         return Err(ParseFailed { errors: early });
