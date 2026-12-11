@@ -13,7 +13,7 @@ mod verify;
 
 pub use function::{
     BinaryOp, Block, BlockId, CompareOp, Constant, Function, FunctionId, Instruction, Op,
-    Safepoint, Terminator, UnaryOp, ValueId,
+    RestParameter, Safepoint, SourceText, Terminator, UnaryOp, ValueId,
 };
 pub use types::Type;
 pub use verify::{VerifyError, verify, verify_module};

@@ -72,13 +72,45 @@ impl std::fmt::Display for CodegenError {
 
 impl std::error::Error for CodegenError {}
 
+/// Where a live value sits in a frame at one safepoint.
+///
+/// Cranelift **spills every live value to the frame** before a safepoint, which is the detail
+/// that makes precise collection tractable here: the collector needs to read stack slots and
+/// nothing else. Go's collector needed register maps as well, but only once it began preempting
+/// goroutines *mid-function* — safepoints at calls and allocations stay in the simpler regime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafepointMap {
+    /// Offset of the safepoint from the start of the function's machine code.
+    ///
+    /// The collector has a **return address**, so it looks up the instruction *after* the call.
+    /// This is that offset.
+    pub code_offset: u32,
+    /// How many bytes of stack this map covers.
+    ///
+    /// **Not a frame size, and not the distance from the frame pointer to the stack pointer.**
+    /// Cranelift calls this a span and measures every live offset from **SP**, so this cannot
+    /// be used to reach a slot from a frame pointer — the collector finds SP from the frame
+    /// chain instead. It is carried because a map covering no bytes describes nothing, which
+    /// is worth being able to see.
+    pub span: u32,
+    /// Byte offsets within the frame holding live values.
+    pub live_offsets: Vec<u32>,
+}
+
 /// What compiling one function produced.
 ///
 /// `stack_map_entries` exists because §M13's deliverable is *"stack map emission at
 /// safepoints"*, and a test that only checks the function compiled does not verify emission at
 /// all. Counting the entries makes the deliverable measurable rather than asserted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
+    /// Every safepoint in the function, with what is live at it.
+    ///
+    /// This is the table a precise collector needs. Extracting it is the whole reason D-87's
+    /// note — "`cranelift-object` does not write stack maps into a section" — is a statement
+    /// about the *writer* rather than about the information being unavailable: the compiled
+    /// buffer exposes it, and carrying it across is this crate's job.
+    pub safepoints: Vec<SafepointMap>,
     /// How many values were declared live across a safepoint.
     ///
     /// **This counts what was handed to Cranelift, not what reached the object file.**
@@ -117,6 +149,12 @@ pub trait Backend {
 /// is the defining list and a test here checks this against it.
 const HELPER_SYMBOLS: &[(BinaryOp, &str)] = &[
     (BinaryOp::Add, "crisol_add"),
+    // Subtract, multiply and divide are inlined as `f64` when the IR proves both operands
+    // numeric; these are the fallback for operands it cannot, where a BigInt or a coercion may
+    // be involved.
+    (BinaryOp::Subtract, "crisol_subtract"),
+    (BinaryOp::Multiply, "crisol_multiply"),
+    (BinaryOp::Divide, "crisol_divide"),
     (BinaryOp::Remainder, "crisol_remainder"),
     (BinaryOp::Exponent, "crisol_exponent"),
     (BinaryOp::BitAnd, "crisol_bit_and"),
@@ -125,7 +163,910 @@ const HELPER_SYMBOLS: &[(BinaryOp, &str)] = &[
     (BinaryOp::ShiftLeft, "crisol_shift_left"),
     (BinaryOp::ShiftRight, "crisol_shift_right"),
     (BinaryOp::UnsignedShiftRight, "crisol_unsigned_shift_right"),
+    (BinaryOp::InstanceOf, "crisol_instanceof"),
+    (BinaryOp::LooseEqual, "crisol_loose_equal"),
+    (BinaryOp::LooseNotEqual, "crisol_loose_not_equal"),
+    (BinaryOp::In, "crisol_in"),
+    (BinaryOp::Concat, "crisol_concat"),
+    // Private elements (D-417).
+    (BinaryOp::PrivateGet, "crisol_private_get"),
+    (BinaryOp::PrivateIn, "crisol_private_in"),
+    (BinaryOp::TemplateObject, "crisol_template_object"),
+    // Explicit resource management (D-419).
+    (BinaryOp::UsingAdd, "crisol_using_add"),
+    (BinaryOp::AwaitUsingAdd, "crisol_await_using_add"),
+    (BinaryOp::Dispose, "crisol_dispose"),
+    (BinaryOp::DisposeAsync, "crisol_dispose_async"),
+    // A for-in step skips a name deleted before its turn (D-437).
+    (BinaryOp::EnumerateLive, "crisol_enumerate_live"),
 ];
+
+/// The runtime symbols an object operation calls.
+///
+/// Separate from [`HELPER_SYMBOLS`] because these do not share the two-in-one-out shape of a
+/// binary operator: allocation takes nothing, a store takes four words and returns nothing.
+const CREATE_OBJECT_SYMBOL: &str = "crisol_create_object";
+const PROPERTY_STORE_SYMBOL: &str = "crisol_property_store";
+const DEFINE_ACCESSOR_SYMBOL: &str = "crisol_define_accessor";
+const COMPUTED_DEFINE_ACCESSOR_SYMBOL: &str = "crisol_computed_define_accessor";
+const PROPERTY_LOAD_SYMBOL: &str = "crisol_property_load";
+const CLOSURE_CAPTURE_SYMBOL: &str = "crisol_closure_capture";
+const CREATE_CLOSURE_SYMBOL: &str = "crisol_create_closure";
+const SET_CAPTURE_SYMBOL: &str = "crisol_closure_set_capture";
+const CLOSURE_CODE_SYMBOL: &str = "crisol_closure_code";
+const CONSTRUCT_THIS_SYMBOL: &str = "crisol_construct_this";
+const CONSTRUCT_CODE_SYMBOL: &str = "crisol_construct_code";
+const CONSTRUCT_RESULT_SYMBOL: &str = "crisol_construct_result";
+const CREATE_ARRAY_SYMBOL: &str = "crisol_create_array";
+const COMPUTED_LOAD_SYMBOL: &str = "crisol_computed_load";
+const COMPUTED_STORE_SYMBOL: &str = "crisol_computed_store";
+const STRICT_EQUAL_SYMBOL: &str = "crisol_strict_equal";
+const THROW_SYMBOL: &str = "crisol_throw";
+const PENDING_EXCEPTION_SYMBOL: &str = "crisol_pending_exception";
+const CREATE_STRING_SYMBOL: &str = "crisol_create_string";
+const CREATE_BIGINT_SYMBOL: &str = "crisol_create_bigint";
+const TRUTHY_SYMBOL: &str = "crisol_truthy";
+const GLOBAL_LOAD_SYMBOL: &str = "crisol_global_load";
+const DELETE_SYMBOL: &str = "crisol_delete";
+const SET_PROTOTYPE_SYMBOL: &str = "crisol_set_prototype";
+const NAME_CLOSURE_SYMBOL: &str = "crisol_name_closure";
+const NAME_COMPUTED_SYMBOL: &str = "crisol_name_computed";
+const MAKE_GENERATOR_SYMBOL: &str = "crisol_make_generator";
+const ENUMERATE_SYMBOL: &str = "crisol_enumerate";
+const ITERATE_SYMBOL: &str = "crisol_iterate";
+const ITERATE_OPEN_SYMBOL: &str = "crisol_iterate_open";
+const FUNCTION_KIND_SYMBOL: &str = "crisol_function_kind";
+const ITERATE_STEP_SYMBOL: &str = "crisol_iterate_step";
+const ITERATE_CLOSE_SYMBOL: &str = "crisol_iterate_close";
+const CREATE_REGEXP_SYMBOL: &str = "crisol_create_regexp";
+const ARRAY_EXTEND_SYMBOL: &str = "crisol_array_extend";
+const OBJECT_SPREAD_SYMBOL: &str = "crisol_object_spread";
+const APPLY_SYMBOL: &str = "crisol_apply";
+const APPLY_NEW_TARGET_SYMBOL: &str = "crisol_apply_new_target";
+const SLOPPY_THIS_SYMBOL: &str = "crisol_sloppy_this";
+const SUPER_RESULT_SYMBOL: &str = "crisol_super_result";
+const HIDE_MEMBERS_SYMBOL: &str = "crisol_hide_members";
+const PROPERTY_DEFINE_SYMBOL: &str = "crisol_property_define";
+const PRECOMPILED_DYNAMIC_SYMBOL: &str = "crisol_precompiled_dynamic";
+const ARRAY_INITIALIZE_SYMBOL: &str = "crisol_array_initialize";
+const COMPUTED_DEFINE_SYMBOL: &str = "crisol_computed_define";
+const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
+// A mapped-`arguments` function's parameter reads and writes (D-399).
+const PARAM_GET_SYMBOL: &str = "crisol_param_get";
+const PARAM_SET_SYMBOL: &str = "crisol_param_set";
+const REST_FROM_SYMBOL: &str = "crisol_rest_from";
+const GLOBAL_LOAD_OPTIONAL_SYMBOL: &str = "crisol_global_load_optional";
+const RELATIONAL_SYMBOL: &str = "crisol_relational";
+// The strict-code variants of the stores and `delete` (D-385): same signatures as the sloppy ones,
+// chosen when the IR is built, so a sloppy store calls exactly what it always called.
+const PROPERTY_STORE_STRICT_SYMBOL: &str = "crisol_property_store_strict";
+const COMPUTED_STORE_STRICT_SYMBOL: &str = "crisol_computed_store_strict";
+const DELETE_STRICT_SYMBOL: &str = "crisol_delete_strict";
+const GLOBAL_STORE_STRICT_SYMBOL: &str = "crisol_global_store_strict";
+const GLOBAL_STORE_SYMBOL: &str = "crisol_global_store";
+// A script's top-level `var` and function bindings, published on the global object (D-406).
+const BIND_GLOBAL_VAR_SYMBOL: &str = "crisol_bind_global_var";
+const BIND_GLOBAL_FUNCTION_SYMBOL: &str = "crisol_bind_global_function";
+/// The bit of a global binding's name length that marks a sloppy eval's binding (D-431): the same
+/// two helpers serve both, so a program with no eval imports nothing more. The runtime's
+/// `EVAL_BINDING` is the same bit.
+const EVAL_BINDING_FLAG: i64 = 1 << 62;
+// Whether an identifier inside a `with` body resolves on the statement's object (D-405).
+const WITH_HAS_SYMBOL: &str = "crisol_with_has";
+// A private element's `PrivateSet` and `PrivateFieldAdd` (D-417).
+const PRIVATE_SET_SYMBOL: &str = "crisol_private_set";
+const PRIVATE_ADD_SYMBOL: &str = "crisol_private_add";
+// A `super` property read and write (D-430).
+const SUPER_LOAD_SYMBOL: &str = "crisol_super_load";
+const SUPER_STORE_SYMBOL: &str = "crisol_super_store";
+const SUPER_STORE_STRICT_SYMBOL: &str = "crisol_super_store_strict";
+// The stack guard every compiled function's prologue runs (D-435): the lowest stack address the
+// thread's compiled code may run at — a data symbol, a `usize` — and the call that raises the
+// `RangeError` when the stack pointer is below it.
+const STACK_LIMIT_SYMBOL: &str = "crisol_stack_limit";
+const STACK_OVERFLOW_SYMBOL: &str = "crisol_stack_overflow";
+
+/// The runtime symbol each unary operator calls when its operand's type is not known.
+///
+/// A table rather than fields, because these all share one shape — one value in, one out — and
+/// the backend picks by operator exactly as it does for the binary helpers.
+const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
+    (crisol_ir::UnaryOp::Negate, "crisol_negate"),
+    (crisol_ir::UnaryOp::BitNot, "crisol_bit_not"),
+    (crisol_ir::UnaryOp::ToNumber, "crisol_to_number"),
+    (crisol_ir::UnaryOp::Not, "crisol_not"),
+    (crisol_ir::UnaryOp::TypeOf, "crisol_typeof"),
+    (crisol_ir::UnaryOp::AsyncStart, "crisol_async_start"),
+    (crisol_ir::UnaryOp::AsyncGenerator, "crisol_async_generator"),
+    (crisol_ir::UnaryOp::GeneratorFrame, "crisol_generator_frame"),
+    (crisol_ir::UnaryOp::ToObject, "crisol_to_object"),
+    (
+        crisol_ir::UnaryOp::ThrowConstAssign,
+        "crisol_throw_const_assign",
+    ),
+    (
+        crisol_ir::UnaryOp::ThrowUninitialized,
+        "crisol_throw_uninitialized",
+    ),
+    (crisol_ir::UnaryOp::PrivateNames, "crisol_private_names"),
+    (crisol_ir::UnaryOp::ToPropertyKey, "crisol_to_property_key"),
+    (crisol_ir::UnaryOp::ToNumeric, "crisol_to_numeric"),
+    (crisol_ir::UnaryOp::Increment, "crisol_increment"),
+    (crisol_ir::UnaryOp::Decrement, "crisol_decrement"),
+    (crisol_ir::UnaryOp::ClassHeritage, "crisol_class_heritage"),
+    (crisol_ir::UnaryOp::ToKey, "crisol_to_key"),
+    (crisol_ir::UnaryOp::TemplateCached, "crisol_template_cached"),
+    (
+        crisol_ir::UnaryOp::ThrowReferenceError,
+        "crisol_throw_reference_error",
+    ),
+    (crisol_ir::UnaryOp::SuperBase, "crisol_super_base"),
+    (
+        crisol_ir::UnaryOp::SuperConstructor,
+        "crisol_super_constructor",
+    ),
+    (
+        crisol_ir::UnaryOp::AsyncFromSyncIterator,
+        "crisol_async_from_sync_iterator",
+    ),
+    (
+        crisol_ir::UnaryOp::IsIntrinsicEval,
+        "crisol_is_intrinsic_eval",
+    ),
+    (
+        crisol_ir::UnaryOp::ThrowTypeError,
+        "crisol_throw_type_error",
+    ),
+];
+
+/// The symbol holding the addresses of the program's compiled functions.
+pub const FUNCTION_TABLE_SYMBOL: &str = "crisol_functions";
+
+/// Set in `crisol_create_closure`'s capture count for a closure without `[[Construct]]` (D-428);
+/// the runtime's `CLOSURE_NON_CONSTRUCTOR` is the same bit.
+const NON_CONSTRUCTOR_FLAG: i64 = 1 << 32;
+
+/// The bit of `crisol_create_closure`'s capture count that marks a sloppy-mode ordinary function
+/// (D-431); the runtime's `CLOSURE_SLOPPY` is the same bit.
+const SLOPPY_FLAG: i64 = 1 << 33;
+
+/// The runtime entry points objects and closures need, as declared in a module.
+#[derive(Clone, Debug)]
+struct ObjectHelpers<T> {
+    /// `crisol_create_object() -> value`
+    create: T,
+    /// `crisol_property_store(object, key, length, value)`
+    store: T,
+    /// `crisol_property_load(object, key, length) -> value`
+    load: T,
+    /// `crisol_define_accessor(object, key, length, getter, setter) -> undefined or the signal`
+    define_accessor: T,
+    /// `crisol_computed_define_accessor(object, key, getter, setter) -> undefined or the signal`
+    computed_define_accessor: T,
+    /// `crisol_closure_capture(closure, index) -> value`
+    capture: T,
+    /// `crisol_create_closure(function, captures) -> closure`
+    create_closure: T,
+    /// `crisol_closure_set_capture(closure, index, value)`
+    set_capture: T,
+    /// `crisol_closure_code(closure) -> address`
+    code: T,
+    /// `crisol_construct_this(callee) -> object or the exception signal`
+    construct_this: T,
+    /// `crisol_construct_code(callee, this) -> address`
+    construct_code: T,
+    /// `crisol_construct_result(this, returned) -> value`
+    construct_result: T,
+    /// `crisol_create_array(length) -> array`
+    create_array: T,
+    /// `crisol_computed_load(object, key) -> value`
+    computed_load: T,
+    /// `crisol_computed_store(object, key, value)`
+    computed_store: T,
+    /// `crisol_strict_equal(left, right) -> boolean`
+    strict_equal: T,
+    /// `crisol_throw(value) -> exception signal`
+    throw: T,
+    /// `crisol_pending_exception() -> value`
+    pending: T,
+    /// `crisol_create_string(text, length) -> string`
+    create_string: T,
+    /// `crisol_create_bigint(digits, length) -> bigint`
+    create_bigint: T,
+    /// One per unary operator that needs a runtime coercion.
+    unary: Vec<(crisol_ir::UnaryOp, T)>,
+    /// `crisol_truthy(value) -> boolean`
+    truthy: T,
+    /// `crisol_global_load(name, length) -> value`
+    global_load: T,
+    /// `crisol_delete(object, key) -> boolean`
+    delete: T,
+    /// `crisol_set_prototype(object, prototype) -> object`
+    set_prototype: T,
+    /// `crisol_name_closure(closure, name, length)`
+    name_closure: T,
+    /// `crisol_name_computed(closure, key)`
+    name_computed: T,
+    /// `crisol_make_generator(body, this, function) -> generator object`
+    make_generator: T,
+    /// `crisol_enumerate(object) -> array of names`
+    enumerate: T,
+    /// `crisol_iterate(value) -> something indexable`
+    iterate: T,
+    /// `crisol_iterate_open(value) -> record` — `for-of`'s `GetIterator` (D-392)
+    iterate_open: T,
+    /// `crisol_function_kind(closure, kind)` — a generator/async function's prototype (D-401)
+    function_kind: T,
+    /// `crisol_iterate_step(record, index) -> value | hole`
+    iterate_step: T,
+    /// `crisol_iterate_close(record, suppress)`
+    iterate_close: T,
+    /// `crisol_create_regexp(source, source_len, flags, flags_len) -> object`
+    create_regexp: T,
+    /// `crisol_array_extend(array, value, spread) -> exception or undefined`
+    array_extend: T,
+    /// `crisol_object_spread(object, source) -> exception or undefined` — `{ ...source }`
+    object_spread: T,
+    /// `crisol_apply(callee, this, arguments) -> value` — a spread call `f(...xs)`
+    apply: T,
+    /// `crisol_apply_new_target(callee, this, new_target, arguments) -> value` — `super(...xs)`
+    apply_new_target: T,
+    /// `crisol_sloppy_this(this) -> this` — a sloppy function's `this` binding
+    sloppy_this: T,
+    /// `crisol_super_result(callee, receiver, result) -> this` — the `this` after `super(...)`
+    super_result: T,
+    /// `crisol_hide_members(object, lock_prototype) -> undefined` — finishes a class body
+    hide_members: T,
+    /// `crisol_property_define(object, key, len, value)` — an object literal's `{ x: v }`
+    property_define: T,
+    /// `crisol_precompiled_dynamic(kind, entry, arguments)` — build-time-compiled `Function`/`eval`
+    precompiled_dynamic: T,
+    /// `crisol_array_initialize(array, index, value)` — an array literal's element, defined (D-388).
+    array_initialize: T,
+    /// `crisol_computed_define(object, key, value)` — an object literal's `{ [k]: v }`
+    computed_define: T,
+    /// `crisol_private_set(object, name, value)` — `PrivateSet` of a private field (D-417)
+    private_set: T,
+    /// `crisol_private_add(object, name, value)` — `PrivateFieldAdd` (D-417)
+    private_add: T,
+    /// `crisol_super_load(base, key, receiver)` — a `super` property read (D-430)
+    super_load: T,
+    /// `crisol_super_store(base, key, value, receiver)` — a sloppy `super` property write (D-430)
+    super_store: T,
+    /// `crisol_super_store_strict(base, key, value, receiver)` — a strict one
+    super_store_strict: T,
+    /// `crisol_create_arguments(argc, argv, callee, mode) -> arguments object` — `mode` 0 sloppy
+    /// unmapped, 1 strict (throwing `callee`), `2 + n` mapped over `n` parameters (D-399)
+    create_arguments: T,
+    /// `crisol_param_get(arguments, index) -> value` — a mapped function's parameter read
+    param_get: T,
+    /// `crisol_param_set(arguments, index, value)` — a mapped function's parameter write
+    param_set: T,
+    /// `crisol_rest_from(argc, argv, start) -> array` — a rest parameter
+    rest_from: T,
+    /// `crisol_global_load_optional(name, length) -> value or undefined`
+    global_load_optional: T,
+    /// `crisol_relational(left, right, which) -> boolean`
+    relational: T,
+    /// `crisol_property_store_strict(object, key, length, value)` — a strict-code store
+    store_strict: T,
+    /// `crisol_computed_store_strict(object, key, value)` — a strict-code computed store
+    computed_store_strict: T,
+    /// `crisol_delete_strict(object, key) -> boolean` — a strict-code `delete`
+    delete_strict: T,
+    /// `crisol_global_store_strict(name, length, value)` — a strict assignment to an unresolved name
+    global_store_strict: T,
+    /// `crisol_global_store(name, length, value)` — a sloppy assignment to an unresolved name: the
+    /// implicit global (D-403)
+    global_store: T,
+    /// `crisol_bind_global_var(name, length, cell)` — a script's top-level `var` (D-406)
+    bind_global_var: T,
+    /// `crisol_bind_global_function(name, length, cell)` — a script's top-level function (D-406)
+    bind_global_function: T,
+    /// `crisol_with_has(object, name, length) -> boolean` — a `with` body's identifier (D-405)
+    with_has: T,
+    /// `crisol_stack_overflow() -> exception signal` — the stack guard's cold path (D-435)
+    stack_overflow: T,
+}
+
+/// Declares the object helpers as imports in `module`.
+///
+/// Shared by both backends rather than written twice: the two lists drifting apart would mean
+/// a program that compiles to an object file and one that runs in-process disagree about what
+/// the runtime provides, and only one of them would be tested.
+fn declare_object_helpers<M: cranelift_module::Module>(
+    module: &mut M,
+) -> Result<ObjectHelpers<cranelift_module::FuncId>, CodegenError> {
+    let pointer = module.target_config().pointer_type();
+
+    let mut create = module.make_signature();
+    create.returns.push(AbiParam::new(types::I64));
+
+    let mut store = module.make_signature();
+    store.params.push(AbiParam::new(types::I64));
+    store.params.push(AbiParam::new(pointer));
+    store.params.push(AbiParam::new(types::I64));
+    store.params.push(AbiParam::new(types::I64));
+    store.returns.push(AbiParam::new(types::I64));
+
+    let mut define_accessor = module.make_signature();
+    define_accessor.params.push(AbiParam::new(types::I64));
+    define_accessor.params.push(AbiParam::new(pointer));
+    define_accessor.params.push(AbiParam::new(types::I64));
+    define_accessor.params.push(AbiParam::new(types::I64));
+    define_accessor.params.push(AbiParam::new(types::I64));
+    define_accessor.returns.push(AbiParam::new(types::I64));
+
+    // `crisol_computed_define_accessor(object, key, getter, setter)` — the key is a value, not an
+    // interned pointer-and-length, so there is no length argument (D-270).
+    let mut computed_define_accessor = module.make_signature();
+    computed_define_accessor
+        .params
+        .push(AbiParam::new(types::I64));
+    computed_define_accessor
+        .params
+        .push(AbiParam::new(types::I64));
+    computed_define_accessor
+        .params
+        .push(AbiParam::new(types::I64));
+    computed_define_accessor
+        .params
+        .push(AbiParam::new(types::I64));
+    computed_define_accessor
+        .returns
+        .push(AbiParam::new(types::I64));
+
+    let mut load = module.make_signature();
+    load.params.push(AbiParam::new(types::I64));
+    load.params.push(AbiParam::new(pointer));
+    load.params.push(AbiParam::new(types::I64));
+    load.returns.push(AbiParam::new(types::I64));
+
+    let mut capture = module.make_signature();
+    capture.params.push(AbiParam::new(types::I64));
+    capture.params.push(AbiParam::new(types::I64));
+    capture.returns.push(AbiParam::new(types::I64));
+
+    let mut create_closure = module.make_signature();
+    create_closure.params.push(AbiParam::new(types::I64));
+    create_closure.params.push(AbiParam::new(types::I64));
+    create_closure.returns.push(AbiParam::new(types::I64));
+
+    let mut set_capture = module.make_signature();
+    set_capture.params.push(AbiParam::new(types::I64));
+    set_capture.params.push(AbiParam::new(types::I64));
+    set_capture.params.push(AbiParam::new(types::I64));
+
+    let mut code = module.make_signature();
+    code.params.push(AbiParam::new(types::I64));
+    code.returns.push(AbiParam::new(pointer));
+
+    let mut construct_this = module.make_signature();
+    construct_this.params.push(AbiParam::new(types::I64));
+    construct_this.returns.push(AbiParam::new(types::I64));
+
+    let mut construct_code = module.make_signature();
+    construct_code.params.push(AbiParam::new(types::I64));
+    construct_code.params.push(AbiParam::new(types::I64));
+    construct_code.returns.push(AbiParam::new(pointer));
+
+    let mut construct_result = module.make_signature();
+    construct_result.params.push(AbiParam::new(types::I64));
+    construct_result.params.push(AbiParam::new(types::I64));
+    construct_result.returns.push(AbiParam::new(types::I64));
+
+    let mut create_array = module.make_signature();
+    create_array.params.push(AbiParam::new(types::I64));
+    create_array.returns.push(AbiParam::new(types::I64));
+
+    let mut computed_load = module.make_signature();
+    computed_load.params.push(AbiParam::new(types::I64));
+    computed_load.params.push(AbiParam::new(types::I64));
+    computed_load.returns.push(AbiParam::new(types::I64));
+
+    let mut computed_store = module.make_signature();
+    computed_store.params.push(AbiParam::new(types::I64));
+    computed_store.params.push(AbiParam::new(types::I64));
+    computed_store.params.push(AbiParam::new(types::I64));
+    computed_store.returns.push(AbiParam::new(types::I64));
+
+    let mut strict_equal = module.make_signature();
+    strict_equal.params.push(AbiParam::new(types::I64));
+    strict_equal.params.push(AbiParam::new(types::I64));
+    strict_equal.returns.push(AbiParam::new(types::I64));
+
+    let mut throw = module.make_signature();
+    throw.params.push(AbiParam::new(types::I64));
+    throw.returns.push(AbiParam::new(types::I64));
+
+    let mut pending = module.make_signature();
+    pending.returns.push(AbiParam::new(types::I64));
+
+    let mut create_string = module.make_signature();
+    create_string.params.push(AbiParam::new(pointer));
+    create_string.params.push(AbiParam::new(types::I64));
+    create_string.returns.push(AbiParam::new(types::I64));
+
+    // `crisol_create_bigint` takes the same (pointer, length) as `create_string` — the digits are
+    // base-10 text — and returns a BigInt-tagged value.
+    let mut create_bigint = module.make_signature();
+    create_bigint.params.push(AbiParam::new(pointer));
+    create_bigint.params.push(AbiParam::new(types::I64));
+    create_bigint.returns.push(AbiParam::new(types::I64));
+
+    let mut truthy = module.make_signature();
+    truthy.params.push(AbiParam::new(types::I64));
+    truthy.returns.push(AbiParam::new(types::I64));
+
+    let mut global_load = module.make_signature();
+    global_load.params.push(AbiParam::new(pointer));
+    global_load.params.push(AbiParam::new(types::I64));
+    global_load.returns.push(AbiParam::new(types::I64));
+
+    let mut delete = module.make_signature();
+    delete.params.push(AbiParam::new(types::I64));
+    delete.params.push(AbiParam::new(types::I64));
+    delete.returns.push(AbiParam::new(types::I64));
+
+    let mut set_prototype = module.make_signature();
+    set_prototype.params.push(AbiParam::new(types::I64));
+    set_prototype.params.push(AbiParam::new(types::I64));
+    set_prototype.returns.push(AbiParam::new(types::I64));
+
+    let mut name_closure = module.make_signature();
+    name_closure.params.push(AbiParam::new(types::I64));
+    name_closure.params.push(AbiParam::new(types::I64));
+    name_closure.params.push(AbiParam::new(types::I64));
+
+    let mut name_computed = module.make_signature();
+    name_computed.params.push(AbiParam::new(types::I64));
+    name_computed.params.push(AbiParam::new(types::I64));
+
+    let mut make_generator = module.make_signature();
+    make_generator.params.push(AbiParam::new(types::I64));
+    make_generator.params.push(AbiParam::new(types::I64));
+    make_generator.params.push(AbiParam::new(types::I64));
+    make_generator.returns.push(AbiParam::new(types::I64));
+
+    let mut enumerate = module.make_signature();
+    enumerate.params.push(AbiParam::new(types::I64));
+    enumerate.returns.push(AbiParam::new(types::I64));
+
+    let mut iterate = module.make_signature();
+    iterate.params.push(AbiParam::new(types::I64));
+    iterate.returns.push(AbiParam::new(types::I64));
+
+    let mut relational = module.make_signature();
+    relational.params.push(AbiParam::new(types::I64));
+    relational.params.push(AbiParam::new(types::I64));
+    relational.params.push(AbiParam::new(types::I64));
+    relational.returns.push(AbiParam::new(types::I64));
+
+    let mut global_store = module.make_signature();
+    global_store.params.push(AbiParam::new(pointer));
+    global_store.params.push(AbiParam::new(types::I64));
+    global_store.params.push(AbiParam::new(types::I64));
+    global_store.returns.push(AbiParam::new(types::I64));
+
+    let mut global_load_optional = module.make_signature();
+    global_load_optional.params.push(AbiParam::new(pointer));
+    global_load_optional.params.push(AbiParam::new(types::I64));
+    global_load_optional.returns.push(AbiParam::new(types::I64));
+
+    let mut create_arguments = module.make_signature();
+    create_arguments.params.push(AbiParam::new(types::I64));
+    create_arguments.params.push(AbiParam::new(pointer));
+    create_arguments.params.push(AbiParam::new(types::I64));
+    create_arguments.params.push(AbiParam::new(types::I64));
+    create_arguments.returns.push(AbiParam::new(types::I64));
+
+    let mut rest_from = module.make_signature();
+    rest_from.params.push(AbiParam::new(types::I64));
+    rest_from.params.push(AbiParam::new(pointer));
+    rest_from.params.push(AbiParam::new(types::I64));
+    rest_from.returns.push(AbiParam::new(types::I64));
+
+    let mut array_extend = module.make_signature();
+    array_extend.params.push(AbiParam::new(types::I64));
+    array_extend.params.push(AbiParam::new(types::I64));
+    array_extend.params.push(AbiParam::new(types::I64));
+    array_extend.returns.push(AbiParam::new(types::I64));
+
+    // `crisol_object_spread` takes the object under construction and a source; returns an
+    // exception or undefined.
+    let mut object_spread = module.make_signature();
+    object_spread.params.push(AbiParam::new(types::I64));
+    object_spread.params.push(AbiParam::new(types::I64));
+    object_spread.returns.push(AbiParam::new(types::I64));
+
+    // `crisol_apply` takes callee, `this` and an arguments array; returns the call's value.
+    let mut apply = module.make_signature();
+    apply.params.push(AbiParam::new(types::I64));
+    apply.params.push(AbiParam::new(types::I64));
+    apply.params.push(AbiParam::new(types::I64));
+    apply.returns.push(AbiParam::new(types::I64));
+
+    // `crisol_apply_new_target` adds the `new.target` a `super(...xs)` forwards.
+    let mut apply_new_target = module.make_signature();
+    for _ in 0..4 {
+        apply_new_target.params.push(AbiParam::new(types::I64));
+    }
+    apply_new_target.returns.push(AbiParam::new(types::I64));
+
+    // `crisol_sloppy_this` maps a sloppy function's incoming `this` (nullish → global, primitive →
+    // wrapper).
+    let mut sloppy_this = module.make_signature();
+    sloppy_this.params.push(AbiParam::new(types::I64));
+    sloppy_this.returns.push(AbiParam::new(types::I64));
+
+    // `crisol_super_result` decides the derived `this` from what the parent constructor returned.
+    let mut super_result = module.make_signature();
+    for _ in 0..3 {
+        super_result.params.push(AbiParam::new(types::I64));
+    }
+    super_result.returns.push(AbiParam::new(types::I64));
+
+    let mut hide_members = module.make_signature();
+    hide_members.params.push(AbiParam::new(types::I64));
+    hide_members.params.push(AbiParam::new(types::I64));
+    hide_members.returns.push(AbiParam::new(types::I64));
+
+    let mut create_regexp = module.make_signature();
+    create_regexp.params.push(AbiParam::new(pointer));
+    create_regexp.params.push(AbiParam::new(types::I64));
+    create_regexp.params.push(AbiParam::new(pointer));
+    create_regexp.params.push(AbiParam::new(types::I64));
+    create_regexp.returns.push(AbiParam::new(types::I64));
+
+    let mut unary_signature = module.make_signature();
+    unary_signature.params.push(AbiParam::new(types::I64));
+    unary_signature.returns.push(AbiParam::new(types::I64));
+    let mut unary = Vec::with_capacity(UNARY_SYMBOLS.len());
+    for (op, symbol) in UNARY_SYMBOLS {
+        unary.push((
+            *op,
+            module
+                .declare_function(symbol, Linkage::Import, &unary_signature)
+                .map_err(|error| CodegenError::Backend {
+                    message: error.to_string(),
+                })?,
+        ));
+    }
+
+    let mut declare = |symbol: &str, signature: &cranelift_codegen::ir::Signature| {
+        module
+            .declare_function(symbol, Linkage::Import, signature)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })
+    };
+    Ok(ObjectHelpers {
+        create: declare(CREATE_OBJECT_SYMBOL, &create)?,
+        store: declare(PROPERTY_STORE_SYMBOL, &store)?,
+        define_accessor: declare(DEFINE_ACCESSOR_SYMBOL, &define_accessor)?,
+        computed_define_accessor: declare(
+            COMPUTED_DEFINE_ACCESSOR_SYMBOL,
+            &computed_define_accessor,
+        )?,
+        load: declare(PROPERTY_LOAD_SYMBOL, &load)?,
+        capture: declare(CLOSURE_CAPTURE_SYMBOL, &capture)?,
+        create_closure: declare(CREATE_CLOSURE_SYMBOL, &create_closure)?,
+        set_capture: declare(SET_CAPTURE_SYMBOL, &set_capture)?,
+        code: declare(CLOSURE_CODE_SYMBOL, &code)?,
+        construct_this: declare(CONSTRUCT_THIS_SYMBOL, &construct_this)?,
+        construct_code: declare(CONSTRUCT_CODE_SYMBOL, &construct_code)?,
+        construct_result: declare(CONSTRUCT_RESULT_SYMBOL, &construct_result)?,
+        create_array: declare(CREATE_ARRAY_SYMBOL, &create_array)?,
+        computed_load: declare(COMPUTED_LOAD_SYMBOL, &computed_load)?,
+        computed_store: declare(COMPUTED_STORE_SYMBOL, &computed_store)?,
+        strict_equal: declare(STRICT_EQUAL_SYMBOL, &strict_equal)?,
+        throw: declare(THROW_SYMBOL, &throw)?,
+        pending: declare(PENDING_EXCEPTION_SYMBOL, &pending)?,
+        create_string: declare(CREATE_STRING_SYMBOL, &create_string)?,
+        create_bigint: declare(CREATE_BIGINT_SYMBOL, &create_bigint)?,
+        truthy: declare(TRUTHY_SYMBOL, &truthy)?,
+        global_load: declare(GLOBAL_LOAD_SYMBOL, &global_load)?,
+        delete: declare(DELETE_SYMBOL, &delete)?,
+        set_prototype: declare(SET_PROTOTYPE_SYMBOL, &set_prototype)?,
+        name_closure: declare(NAME_CLOSURE_SYMBOL, &name_closure)?,
+        name_computed: declare(NAME_COMPUTED_SYMBOL, &name_computed)?,
+        make_generator: declare(MAKE_GENERATOR_SYMBOL, &make_generator)?,
+        enumerate: declare(ENUMERATE_SYMBOL, &enumerate)?,
+        iterate: declare(ITERATE_SYMBOL, &iterate)?,
+        iterate_open: declare(ITERATE_OPEN_SYMBOL, &iterate)?,
+        function_kind: declare(FUNCTION_KIND_SYMBOL, &computed_load)?,
+        iterate_step: declare(ITERATE_STEP_SYMBOL, &computed_load)?,
+        iterate_close: declare(ITERATE_CLOSE_SYMBOL, &computed_load)?,
+        create_regexp: declare(CREATE_REGEXP_SYMBOL, &create_regexp)?,
+        array_extend: declare(ARRAY_EXTEND_SYMBOL, &array_extend)?,
+        object_spread: declare(OBJECT_SPREAD_SYMBOL, &object_spread)?,
+        apply: declare(APPLY_SYMBOL, &apply)?,
+        apply_new_target: declare(APPLY_NEW_TARGET_SYMBOL, &apply_new_target)?,
+        sloppy_this: declare(SLOPPY_THIS_SYMBOL, &sloppy_this)?,
+        super_result: declare(SUPER_RESULT_SYMBOL, &super_result)?,
+        hide_members: declare(HIDE_MEMBERS_SYMBOL, &hide_members)?,
+        // Same signatures as the store counterparts.
+        property_define: declare(PROPERTY_DEFINE_SYMBOL, &store)?,
+        // (kind, entry, arguments) -> value: the computed-store shape.
+        precompiled_dynamic: declare(PRECOMPILED_DYNAMIC_SYMBOL, &computed_store)?,
+        array_initialize: declare(ARRAY_INITIALIZE_SYMBOL, &computed_store)?,
+        computed_define: declare(COMPUTED_DEFINE_SYMBOL, &computed_store)?,
+        private_set: declare(PRIVATE_SET_SYMBOL, &computed_store)?,
+        private_add: declare(PRIVATE_ADD_SYMBOL, &computed_store)?,
+        super_load: declare(SUPER_LOAD_SYMBOL, &computed_store)?,
+        super_store: declare(SUPER_STORE_SYMBOL, &computed_define_accessor)?,
+        super_store_strict: declare(SUPER_STORE_STRICT_SYMBOL, &computed_define_accessor)?,
+        create_arguments: declare(CREATE_ARGUMENTS_SYMBOL, &create_arguments)?,
+        // (arguments, index) -> value and (arguments, index, value): the computed load/store shapes.
+        param_get: declare(PARAM_GET_SYMBOL, &computed_load)?,
+        param_set: declare(PARAM_SET_SYMBOL, &computed_store)?,
+        rest_from: declare(REST_FROM_SYMBOL, &rest_from)?,
+        global_load_optional: declare(GLOBAL_LOAD_OPTIONAL_SYMBOL, &global_load_optional)?,
+        relational: declare(RELATIONAL_SYMBOL, &relational)?,
+        store_strict: declare(PROPERTY_STORE_STRICT_SYMBOL, &store)?,
+        computed_store_strict: declare(COMPUTED_STORE_STRICT_SYMBOL, &computed_store)?,
+        delete_strict: declare(DELETE_STRICT_SYMBOL, &delete)?,
+        global_store_strict: declare(GLOBAL_STORE_STRICT_SYMBOL, &global_store)?,
+        global_store: declare(GLOBAL_STORE_SYMBOL, &global_store)?,
+        bind_global_var: declare(BIND_GLOBAL_VAR_SYMBOL, &global_store)?,
+        bind_global_function: declare(BIND_GLOBAL_FUNCTION_SYMBOL, &global_store)?,
+        // (object, name, length) -> boolean: the property load's shape.
+        with_has: declare(WITH_HAS_SYMBOL, &load)?,
+        // () -> exception signal: the allocation helper's shape.
+        stack_overflow: declare(STACK_OVERFLOW_SYMBOL, &create)?,
+        unary,
+    })
+}
+
+/// Declares the stack limit (D-435) as an imported data symbol in `module`.
+fn declare_stack_limit<M: cranelift_module::Module>(
+    module: &mut M,
+) -> Result<cranelift_module::DataId, CodegenError> {
+    module
+        .declare_data(STACK_LIMIT_SYMBOL, Linkage::Import, true, false)
+        .map_err(|error| CodegenError::Backend {
+            message: error.to_string(),
+        })
+}
+
+/// Appends the five operands every compiled function takes.
+///
+/// One function rather than written out at each backend, because the two must agree exactly:
+/// a mismatch would be a call frame read with the wrong layout, which is not a crash but a
+/// wrong value.
+fn push_fixed_params(signature: &mut cranelift_codegen::ir::Signature, pointer: types::Type) {
+    signature.params.push(AbiParam::new(types::I64)); // closure
+    signature.params.push(AbiParam::new(types::I64)); // this
+    signature.params.push(AbiParam::new(types::I64)); // new.target
+    signature.params.push(AbiParam::new(types::I64)); // argc
+    signature.params.push(AbiParam::new(pointer)); // argv
+    debug_assert_eq!(signature.params.len(), FIXED_PARAMS);
+}
+
+/// The linker symbol for a function.
+///
+/// Derived from the id, not the name. Source names are neither unique nor valid identifiers:
+/// two `function (x) {...}` expressions are both "anonymous", a method is "C.method", and a
+/// compiler temporary is " tmp0". Naming symbols after them made a program with two anonymous
+/// functions fail to compile with a duplicate-symbol error — and a program with two functions
+/// of the *same* source name would have been worse, because one would silently win.
+///
+/// Function zero keeps the name the C entry point calls. The rest carry their source name only
+/// as a suffix, so a disassembly is still readable.
+fn symbol_name(function: &Function) -> String {
+    if function.id.index() == 0 {
+        return function.name.clone();
+    }
+    let readable: String = function
+        .name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("crisol_fn{}_{readable}", function.id.index())
+}
+
+/// Every piece of text a function names, in the order first seen.
+///
+/// Property keys **and** string literals, because both become bytes in the object's data
+/// section and are reached the same way. Collected before lowering because defining data needs
+/// the module, which the lowering deliberately does not hold.
+fn keys_of(function: &Function) -> Vec<String> {
+    let mut keys = Vec::new();
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            let key = match &instruction.op {
+                Op::PropertyLoad { key, .. }
+                | Op::PropertyStore { key, .. }
+                | Op::PropertyDefine { key, .. }
+                | Op::DefineAccessor { key, .. }
+                | Op::GlobalLoad { name: key }
+                | Op::GlobalStore { name: key, .. }
+                | Op::BindGlobal { name: key, .. }
+                | Op::GlobalLoadOptional { name: key }
+                | Op::WithHas { name: key, .. } => key.as_str(),
+                Op::Const(Constant::String(text) | Constant::EscapedString(text)) => text.as_str(),
+                // A BigInt literal's digits are baked and interned exactly like a string's: the
+                // runtime takes a pointer and a length and parses them into a heap cell.
+                Op::Const(Constant::BigInt(digits)) => digits.as_str(),
+                // A pattern and its flags are interned the same way, so the data section holds
+                // one copy of each however often the literal appears.
+                Op::CreateRegExp { source, flags, .. } => {
+                    for text in [source, flags] {
+                        if !keys.iter().any(|seen: &String| seen == text) {
+                            keys.push(text.clone());
+                        }
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if !keys.iter().any(|seen: &String| seen == key) {
+                keys.push(key.to_owned());
+            }
+        }
+    }
+    keys
+}
+
+/// Emits a constant for every key `function` names that has not been emitted already.
+///
+/// The keys are `Local`, so two modules can each define their own `"length"` without the
+/// linker having to pick one. They are not NUL-terminated: the runtime takes a pointer *and* a
+/// length, which is what lets a key contain a NUL at all — `obj["a\0b"]` is a legal property
+/// name, and a C string could not express it.
+fn intern_keys<M: cranelift_module::Module>(
+    module: &mut M,
+    interned: &mut HashMap<String, cranelift_module::DataId>,
+    function: &Function,
+) -> Result<(), CodegenError> {
+    for text in keys_of(function) {
+        if interned.contains_key(&text) {
+            continue;
+        }
+        let mut description = cranelift_module::DataDescription::new();
+        description.define(text.as_bytes().to_vec().into_boxed_slice());
+        // Numbered rather than named after the key: a property name is any UTF-16 string, and
+        // most of them are not legal symbol names.
+        let symbol = format!("crisol_key_{}", interned.len());
+        let id = module
+            .declare_data(&symbol, Linkage::Local, false, false)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        module
+            .define_data(id, &description)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        interned.insert(text, id);
+    }
+    Ok(())
+}
+
+/// How many operands every compiled function takes before its JavaScript arguments.
+///
+/// `(closure, this, new.target, argc, argv)`. **Every** function takes exactly these, whatever
+/// its source arity, so a call site never has to know which function it is reaching — which it
+/// cannot know for a callback passed to `arr.map`. A convention with the arity baked into the
+/// signature cannot express a first-class function at all.
+///
+/// These five land in registers on all four targets simply by being the first parameters; that
+/// is the platform's own convention doing the work, not a choice made here.
+const FIXED_PARAMS: usize = 5;
+
+/// The smallest `argv` a caller may pass, in slots.
+///
+/// Public because the C entry point has to honour it, and it lives in another crate — a second
+/// copy of the number is a second thing to keep in step.
+///
+/// One, and it matters. A parameter is read as `argv[min(i, argc - 1 ... )]` guarded by
+/// `i < argc`, and the guard is a *select* rather than a branch — so the load happens either
+/// way and has to be in bounds even when the answer is discarded. Clamping the index to zero
+/// makes it in bounds for every arity, provided there is always a slot zero to read.
+///
+/// So a call passing no arguments still reserves one slot. That costs eight bytes of stack and
+/// removes a branch from every parameter of every function.
+pub const ARGV_MIN_SLOTS: usize = 1;
+
+/// Whether a value of this type could be a reference the collector must trace.
+///
+/// The slots are declared unconditionally because nothing there knows what they hold. Here the
+/// IR does, so a number or a boolean is left out — and that is a real narrowing rather than a
+/// guess: these are the types the lattice states, not an inference about bit patterns.
+///
+/// `Unknown` counts, because it means exactly that.
+const fn may_hold_a_reference(ty: crisol_ir::Type) -> bool {
+    match ty {
+        crisol_ir::Type::Never
+        | crisol_ir::Type::Undefined
+        | crisol_ir::Type::Null
+        | crisol_ir::Type::Bool
+        | crisol_ir::Type::Number => false,
+        crisol_ir::Type::String | crisol_ir::Type::Object(_) | crisol_ir::Type::Unknown => true,
+    }
+}
+
+/// A borrowed piece of interned text, so the two lookups read the same.
+struct TextRef<'a>(&'a str);
+
+/// What both emitted tables are aligned to.
+///
+/// They are arrays of 8-byte values — addresses and counts — and the runtime reads them as
+/// such. Eight rather than the natural alignment of a row so the count at element zero is
+/// aligned too.
+const TABLE_ALIGN: u64 = 8;
+
+/// The symbol holding the stack map table a compiled program's collector reads.
+pub const STACK_MAP_SYMBOL: &str = "crisol_stack_maps";
+
+/// The data symbol holding every function's source text (D-431), for
+/// `Function.prototype.toString`.
+pub const SOURCE_TABLE_SYMBOL: &str = "crisol_function_sources";
+
+/// The source table's bytes (D-431). Little-endian `u64` words: the row count `n`, then `n` rows
+/// indexed by `FunctionId`, each `offset << 32 | length` into the text that follows the rows (all
+/// ones for a function with no source text), then the text — each unit's source **once**, however
+/// many functions are ranges of it.
+#[must_use]
+pub fn source_table(sources: &[(u32, crisol_ir::SourceText)]) -> Vec<u8> {
+    let width = sources
+        .iter()
+        .map(|(index, _)| *index as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let mut rows = vec![u64::MAX; width];
+    let mut text: Vec<u8> = Vec::new();
+    let mut placed: Vec<(*const u8, usize)> = Vec::new();
+    for (index, source) in sources {
+        // The runtime reads a row's bytes back unchecked, so a range outside its own text is never
+        // written: that function prints as native code instead.
+        if source.start > source.end || source.end as usize > source.text.len() {
+            continue;
+        }
+        let key = source.text.as_ptr();
+        let base = if let Some((_, base)) = placed.iter().find(|(seen, _)| *seen == key) {
+            *base
+        } else {
+            let base = text.len();
+            text.extend_from_slice(source.text.as_bytes());
+            placed.push((key, base));
+            base
+        };
+        let start = base + source.start as usize;
+        let length = source.end.saturating_sub(source.start) as usize;
+        if let (Ok(start), Ok(length)) = (u32::try_from(start), u32::try_from(length)) {
+            rows[*index as usize] = (u64::from(start) << 32) | u64::from(length);
+        }
+    }
+    let mut bytes = Vec::with_capacity(8 + width * 8 + text.len());
+    bytes.extend_from_slice(&(width as u64).to_le_bytes());
+    for row in rows {
+        bytes.extend_from_slice(&row.to_le_bytes());
+    }
+    bytes.extend_from_slice(&text);
+    bytes
+}
+
+/// Reads the safepoint tables out of a compiled function.
+///
+/// Read after compilation rather than from the IR, because the offsets only exist once
+/// registers have been allocated and live values spilled — the IR knows *which* values are
+/// live, and only the machine code knows *where*.
+fn read_safepoints(context: &cranelift_codegen::Context) -> Vec<SafepointMap> {
+    let Some(compiled) = context.compiled_code() else {
+        return Vec::new();
+    };
+    compiled
+        .buffer
+        .user_stack_maps()
+        .iter()
+        .map(|(code_offset, span, map)| SafepointMap {
+            code_offset: *code_offset,
+            span: *span,
+            live_offsets: map.entries().map(|(_, offset)| offset).collect(),
+        })
+        .collect()
+}
 
 /// The runtime symbols the backend emits calls to.
 ///
@@ -137,6 +1078,87 @@ pub fn helper_symbols() -> Vec<&'static str> {
     HELPER_SYMBOLS.iter().map(|(_, symbol)| *symbol).collect()
 }
 
+/// **Every** runtime symbol generated code may call — the operators, the object helpers and the
+/// unary coercions.
+///
+/// What a JIT has to be handed ([`Jit::new`]): code compiled at run time cannot be linked, so each
+/// of these needs an address the caller looked up (D-381). A name missing from what it supplies is
+/// a call to address zero, so the runtime checks this list against its table before compiling.
+#[must_use]
+pub fn runtime_symbols() -> Vec<&'static str> {
+    let mut symbols = helper_symbols();
+    symbols.extend([
+        CREATE_OBJECT_SYMBOL,
+        PROPERTY_STORE_SYMBOL,
+        DEFINE_ACCESSOR_SYMBOL,
+        COMPUTED_DEFINE_ACCESSOR_SYMBOL,
+        PROPERTY_LOAD_SYMBOL,
+        CLOSURE_CAPTURE_SYMBOL,
+        CREATE_CLOSURE_SYMBOL,
+        SET_CAPTURE_SYMBOL,
+        CLOSURE_CODE_SYMBOL,
+        CONSTRUCT_THIS_SYMBOL,
+        CONSTRUCT_CODE_SYMBOL,
+        CONSTRUCT_RESULT_SYMBOL,
+        CREATE_ARRAY_SYMBOL,
+        COMPUTED_LOAD_SYMBOL,
+        COMPUTED_STORE_SYMBOL,
+        STRICT_EQUAL_SYMBOL,
+        THROW_SYMBOL,
+        PENDING_EXCEPTION_SYMBOL,
+        CREATE_STRING_SYMBOL,
+        CREATE_BIGINT_SYMBOL,
+        TRUTHY_SYMBOL,
+        GLOBAL_LOAD_SYMBOL,
+        DELETE_SYMBOL,
+        SET_PROTOTYPE_SYMBOL,
+        NAME_CLOSURE_SYMBOL,
+        NAME_COMPUTED_SYMBOL,
+        MAKE_GENERATOR_SYMBOL,
+        ENUMERATE_SYMBOL,
+        ITERATE_SYMBOL,
+        ITERATE_OPEN_SYMBOL,
+        FUNCTION_KIND_SYMBOL,
+        ITERATE_STEP_SYMBOL,
+        ITERATE_CLOSE_SYMBOL,
+        CREATE_REGEXP_SYMBOL,
+        ARRAY_EXTEND_SYMBOL,
+        OBJECT_SPREAD_SYMBOL,
+        APPLY_SYMBOL,
+        APPLY_NEW_TARGET_SYMBOL,
+        SLOPPY_THIS_SYMBOL,
+        SUPER_RESULT_SYMBOL,
+        HIDE_MEMBERS_SYMBOL,
+        PROPERTY_DEFINE_SYMBOL,
+        COMPUTED_DEFINE_SYMBOL,
+        PRECOMPILED_DYNAMIC_SYMBOL,
+        ARRAY_INITIALIZE_SYMBOL,
+        REST_FROM_SYMBOL,
+        CREATE_ARGUMENTS_SYMBOL,
+        PARAM_GET_SYMBOL,
+        PARAM_SET_SYMBOL,
+        GLOBAL_LOAD_OPTIONAL_SYMBOL,
+        RELATIONAL_SYMBOL,
+        PROPERTY_STORE_STRICT_SYMBOL,
+        COMPUTED_STORE_STRICT_SYMBOL,
+        DELETE_STRICT_SYMBOL,
+        GLOBAL_STORE_STRICT_SYMBOL,
+        GLOBAL_STORE_SYMBOL,
+        BIND_GLOBAL_VAR_SYMBOL,
+        BIND_GLOBAL_FUNCTION_SYMBOL,
+        WITH_HAS_SYMBOL,
+        PRIVATE_SET_SYMBOL,
+        PRIVATE_ADD_SYMBOL,
+        SUPER_LOAD_SYMBOL,
+        SUPER_STORE_SYMBOL,
+        SUPER_STORE_STRICT_SYMBOL,
+        STACK_LIMIT_SYMBOL,
+        STACK_OVERFLOW_SYMBOL,
+    ]);
+    symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
+    symbols
+}
+
 /// The Cranelift backend.
 ///
 /// `Debug` reports what it is targeting and nothing else: an `ObjectModule` holds every
@@ -144,6 +1166,9 @@ pub fn helper_symbols() -> Vec<&'static str> {
 /// machine code.
 pub struct Cranelift {
     triple: String,
+    /// One row per live value at one safepoint, accumulated until [`Backend::finish`] can
+    /// write them out with relocations.
+    rows: Vec<(cranelift_module::FuncId, u32, u32, u32)>,
     module: ObjectModule,
     context: FunctionBuilderContext,
     /// The runtime helpers, one per operator that cannot be a native instruction.
@@ -152,6 +1177,19 @@ pub struct Cranelift {
     /// runtime would be a branch the linker cannot see through, and a separate symbol is what
     /// lets a later pass replace an individual operator without touching the others.
     helpers: HashMap<BinaryOp, cranelift_module::FuncId>,
+    /// The object helpers, declared once for the module.
+    objects: ObjectHelpers<cranelift_module::FuncId>,
+    /// Property keys already emitted as data, so a key used twice is one constant.
+    keys: HashMap<String, cranelift_module::DataId>,
+    /// The stack limit every prologue compares against (D-435).
+    stack_limit: cranelift_module::DataId,
+    /// Each compiled function against the `FunctionId` it answers to.
+    ///
+    /// Kept by id rather than by compile order: `finish` writes them into a table the runtime
+    /// indexes with the id a closure carries, so the two have to agree on more than sequence.
+    functions: Vec<(u32, cranelift_module::FuncId)>,
+    /// Each compiled function's `[[SourceText]]`, against its `FunctionId` (D-431).
+    sources: Vec<(u32, crisol_ir::SourceText)>,
 }
 
 impl std::fmt::Debug for Cranelift {
@@ -186,6 +1224,15 @@ impl Cranelift {
         let mut flags = settings::builder();
         flags
             .set("is_pic", "true")
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        // Frame pointers, because the collector walks native frames to find return addresses
+        // and there is no other portable way to do it. Off by default — a frame pointer costs
+        // a register, which matters for code that is never unwound and does not matter at all
+        // for code that must be.
+        flags
+            .set("preserve_frame_pointers", "true")
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
@@ -224,30 +1271,176 @@ impl Cranelift {
                 })?;
             helpers.insert(*op, id);
         }
+        let objects = declare_object_helpers(&mut module)?;
+        let stack_limit = declare_stack_limit(&mut module)?;
 
         Ok(Self {
             triple: triple.to_owned(),
+            rows: Vec::new(),
             module,
             context: FunctionBuilderContext::new(),
             helpers,
+            objects,
+            keys: HashMap::new(),
+            stack_limit,
+            functions: Vec::new(),
+            sources: Vec::new(),
         })
+    }
+}
+
+impl Cranelift {
+    /// Writes the stack map table into the object as a data symbol.
+    ///
+    /// **One row per live value per safepoint**, flat, rather than a nested structure with
+    /// variable-length lists. A flat table costs a few bytes and needs no length-prefix parsing
+    /// in the runtime — and the runtime reading it will be walking a stack at a moment when the
+    /// heap is mid-collection, which is the worst possible place for a parser bug.
+    ///
+    /// The function address in each row is a **relocation**: the linker fills it in, because
+    /// nothing here knows where the code will land. That is the same job Go's linker does for
+    /// `pclntab`.
+    ///
+    /// Little-endian is written explicitly rather than using native byte order: the object is
+    /// for the *target*, which need not be the host. All four targets are little-endian today,
+    /// so this cannot currently be observed — which is exactly why it would be a difficult bug
+    /// to find later.
+    /// Writes the addresses of the compiled functions into the object as a data symbol.
+    ///
+    /// Indexed by `FunctionId`, because that is what a closure carries. A gap — an id nothing
+    /// compiled — stays zero rather than being left out, so the index still lines up; the
+    /// runtime turns a zero entry into `crisol_not_a_function`, which makes a hole a defined
+    /// outcome rather than a jump to address zero.
+    ///
+    /// Same layout as the stack map table: element zero is the count, the rows follow.
+    fn emit_function_table(&mut self) -> Result<(), CodegenError> {
+        let width = self
+            .functions
+            .iter()
+            .map(|(index, _)| *index as usize + 1)
+            .max()
+            .unwrap_or(0);
+
+        let mut description = cranelift_module::DataDescription::new();
+        description.set_align(TABLE_ALIGN);
+        let mut bytes = Vec::with_capacity(8 + width * 8);
+        bytes.extend_from_slice(&(width as u64).to_le_bytes());
+        bytes.extend_from_slice(&vec![0u8; width * 8]);
+        description.define(bytes.into_boxed_slice());
+
+        for (index, function) in &self.functions {
+            let at = 8 + *index as usize * 8;
+            let reference = self
+                .module
+                .declare_func_in_data(*function, &mut description);
+            description.write_function_addr(u32::try_from(at).unwrap_or(u32::MAX), reference);
+        }
+
+        let id = self
+            .module
+            .declare_data(FUNCTION_TABLE_SYMBOL, Linkage::Export, false, false)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        self.module
+            .define_data(id, &description)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        Ok(())
+    }
+
+    /// Writes every function's source text into the object as a data symbol (D-431) —
+    /// [`SOURCE_TABLE_SYMBOL`], laid out as [`source_table`] describes.
+    fn emit_source_table(&mut self) -> Result<(), CodegenError> {
+        let mut description = cranelift_module::DataDescription::new();
+        description.set_align(TABLE_ALIGN);
+        description.define(source_table(&self.sources).into_boxed_slice());
+        let id = self
+            .module
+            .declare_data(SOURCE_TABLE_SYMBOL, Linkage::Export, false, false)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        self.module
+            .define_data(id, &description)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        Ok(())
+    }
+
+    fn emit_stack_map_table(&mut self) -> Result<(), CodegenError> {
+        let mut description = cranelift_module::DataDescription::new();
+        // **Without this the symbol may land at an odd address.** Cranelift defaults a data
+        // object to no declared alignment, and both tables are read as arrays of 8-byte
+        // values — so the runtime's `from_raw_parts` asserts on a misaligned pointer, even for
+        // an empty table. It happened to land aligned for every program until one did not,
+        // which is the worst way for this to be found.
+        description.set_align(TABLE_ALIGN);
+        let count = u64::try_from(self.rows.len()).unwrap_or(0);
+        // **Twenty-four bytes per row**, matching `StackMapRow`'s `#[repr(C)]`: an eight-byte
+        // function pointer, three `u32`s (code offset, frame offset, frame size), and four bytes of
+        // padding so the next row's pointer stays eight-aligned.
+        let mut bytes = Vec::with_capacity(8 + self.rows.len() * 24);
+        bytes.extend_from_slice(&count.to_le_bytes());
+
+        // The function addresses are written as zeroes and then relocated; the offsets are
+        // known now.
+        let mut relocations = Vec::with_capacity(self.rows.len());
+        for (index, (function, code_offset, frame_offset, frame_size)) in
+            self.rows.iter().enumerate()
+        {
+            let at = 8 + index * 24;
+            bytes.extend_from_slice(&0u64.to_le_bytes());
+            bytes.extend_from_slice(&code_offset.to_le_bytes());
+            bytes.extend_from_slice(&frame_offset.to_le_bytes());
+            bytes.extend_from_slice(&frame_size.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            relocations.push((u32::try_from(at).unwrap_or(u32::MAX), *function));
+        }
+
+        description.define(bytes.into_boxed_slice());
+        for (at, function) in relocations {
+            let reference = self.module.declare_func_in_data(function, &mut description);
+            description.write_function_addr(at, reference);
+        }
+
+        let id = self
+            .module
+            .declare_data(STACK_MAP_SYMBOL, Linkage::Export, false, false)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        self.module
+            .define_data(id, &description)
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        Ok(())
     }
 }
 
 impl Backend for Cranelift {
     fn compile(&mut self, function: &Function) -> Result<Report, CodegenError> {
         let mut signature = self.module.make_signature();
-        for _ in &function.parameters {
-            signature.params.push(AbiParam::new(types::I64));
-        }
-        for _ in &function.captures {
-            signature.params.push(AbiParam::new(types::I64));
-        }
+        push_fixed_params(&mut signature, self.module.target_config().pointer_type());
         signature.returns.push(AbiParam::new(types::I64));
 
+        // **`Hidden`, not `Export`** — the stack map table holds a relocated pointer to each
+        // function, and `row.function + code_offset` must equal the *return address* the collector
+        // reads off a live frame. `Export` makes the symbol a preemptible global: in a PIE (the
+        // default link on Linux, and mandatory for a Windows PE), the absolute relocation that fills
+        // the table binds to the symbol's *dynamic* definition — a canonical/PLT address that is not
+        // where the function actually executes — so no row ever matches a frame and every value a
+        // running program held in a compiled frame is freed under GC stress (D-371). Mach-O's
+        // two-level namespace binds the same relocation locally, which is why macOS never saw it.
+        // `Hidden` keeps the symbol visible to the static linker (the C entry shim calls
+        // `crisol_program` by name) but non-preemptible and out of the dynamic table, so the
+        // relocation resolves to the real entry on every format.
         let id = self
             .module
-            .declare_function(&function.name, Linkage::Export, &signature)
+            .declare_function(&symbol_name(function), Linkage::Hidden, &signature)
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
@@ -265,14 +1458,259 @@ impl Backend for Cranelift {
                 )
             })
             .collect();
+        intern_keys(&mut self.module, &mut self.keys, function)?;
+        let interned: Vec<(String, cranelift_module::DataId)> = keys_of(function)
+            .into_iter()
+            .map(|text| {
+                let id = self.keys[&text];
+                (text, id)
+            })
+            .collect();
+        let keys: HashMap<String, cranelift_codegen::ir::GlobalValue> = interned
+            .into_iter()
+            .map(|(text, id)| {
+                (
+                    text,
+                    self.module.declare_data_in_func(id, &mut context.func),
+                )
+            })
+            .collect();
+        let stack_limit = self
+            .module
+            .declare_data_in_func(self.stack_limit, &mut context.func);
+        let objects = ObjectHelpers {
+            create: self
+                .module
+                .declare_func_in_func(self.objects.create, &mut context.func),
+            store: self
+                .module
+                .declare_func_in_func(self.objects.store, &mut context.func),
+            define_accessor: self
+                .module
+                .declare_func_in_func(self.objects.define_accessor, &mut context.func),
+            computed_define_accessor: self
+                .module
+                .declare_func_in_func(self.objects.computed_define_accessor, &mut context.func),
+            load: self
+                .module
+                .declare_func_in_func(self.objects.load, &mut context.func),
+            capture: self
+                .module
+                .declare_func_in_func(self.objects.capture, &mut context.func),
+            create_closure: self
+                .module
+                .declare_func_in_func(self.objects.create_closure, &mut context.func),
+            set_capture: self
+                .module
+                .declare_func_in_func(self.objects.set_capture, &mut context.func),
+            code: self
+                .module
+                .declare_func_in_func(self.objects.code, &mut context.func),
+            construct_this: self
+                .module
+                .declare_func_in_func(self.objects.construct_this, &mut context.func),
+            construct_code: self
+                .module
+                .declare_func_in_func(self.objects.construct_code, &mut context.func),
+            construct_result: self
+                .module
+                .declare_func_in_func(self.objects.construct_result, &mut context.func),
+            create_array: self
+                .module
+                .declare_func_in_func(self.objects.create_array, &mut context.func),
+            computed_load: self
+                .module
+                .declare_func_in_func(self.objects.computed_load, &mut context.func),
+            computed_store: self
+                .module
+                .declare_func_in_func(self.objects.computed_store, &mut context.func),
+            strict_equal: self
+                .module
+                .declare_func_in_func(self.objects.strict_equal, &mut context.func),
+            throw: self
+                .module
+                .declare_func_in_func(self.objects.throw, &mut context.func),
+            pending: self
+                .module
+                .declare_func_in_func(self.objects.pending, &mut context.func),
+            create_string: self
+                .module
+                .declare_func_in_func(self.objects.create_string, &mut context.func),
+            create_bigint: self
+                .module
+                .declare_func_in_func(self.objects.create_bigint, &mut context.func),
+            truthy: self
+                .module
+                .declare_func_in_func(self.objects.truthy, &mut context.func),
+            global_load: self
+                .module
+                .declare_func_in_func(self.objects.global_load, &mut context.func),
+            delete: self
+                .module
+                .declare_func_in_func(self.objects.delete, &mut context.func),
+            set_prototype: self
+                .module
+                .declare_func_in_func(self.objects.set_prototype, &mut context.func),
+            name_closure: self
+                .module
+                .declare_func_in_func(self.objects.name_closure, &mut context.func),
+            name_computed: self
+                .module
+                .declare_func_in_func(self.objects.name_computed, &mut context.func),
+            make_generator: self
+                .module
+                .declare_func_in_func(self.objects.make_generator, &mut context.func),
+            enumerate: self
+                .module
+                .declare_func_in_func(self.objects.enumerate, &mut context.func),
+            iterate: self
+                .module
+                .declare_func_in_func(self.objects.iterate, &mut context.func),
+            iterate_open: self
+                .module
+                .declare_func_in_func(self.objects.iterate_open, &mut context.func),
+            function_kind: self
+                .module
+                .declare_func_in_func(self.objects.function_kind, &mut context.func),
+            iterate_step: self
+                .module
+                .declare_func_in_func(self.objects.iterate_step, &mut context.func),
+            iterate_close: self
+                .module
+                .declare_func_in_func(self.objects.iterate_close, &mut context.func),
+            create_regexp: self
+                .module
+                .declare_func_in_func(self.objects.create_regexp, &mut context.func),
+            array_extend: self
+                .module
+                .declare_func_in_func(self.objects.array_extend, &mut context.func),
+            object_spread: self
+                .module
+                .declare_func_in_func(self.objects.object_spread, &mut context.func),
+            apply: self
+                .module
+                .declare_func_in_func(self.objects.apply, &mut context.func),
+            apply_new_target: self
+                .module
+                .declare_func_in_func(self.objects.apply_new_target, &mut context.func),
+            sloppy_this: self
+                .module
+                .declare_func_in_func(self.objects.sloppy_this, &mut context.func),
+            super_result: self
+                .module
+                .declare_func_in_func(self.objects.super_result, &mut context.func),
+            hide_members: self
+                .module
+                .declare_func_in_func(self.objects.hide_members, &mut context.func),
+            property_define: self
+                .module
+                .declare_func_in_func(self.objects.property_define, &mut context.func),
+            precompiled_dynamic: self
+                .module
+                .declare_func_in_func(self.objects.precompiled_dynamic, &mut context.func),
+            array_initialize: self
+                .module
+                .declare_func_in_func(self.objects.array_initialize, &mut context.func),
+            computed_define: self
+                .module
+                .declare_func_in_func(self.objects.computed_define, &mut context.func),
+            private_set: self
+                .module
+                .declare_func_in_func(self.objects.private_set, &mut context.func),
+            private_add: self
+                .module
+                .declare_func_in_func(self.objects.private_add, &mut context.func),
+            super_load: self
+                .module
+                .declare_func_in_func(self.objects.super_load, &mut context.func),
+            super_store: self
+                .module
+                .declare_func_in_func(self.objects.super_store, &mut context.func),
+            super_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.super_store_strict, &mut context.func),
+            create_arguments: self
+                .module
+                .declare_func_in_func(self.objects.create_arguments, &mut context.func),
+            param_get: self
+                .module
+                .declare_func_in_func(self.objects.param_get, &mut context.func),
+            param_set: self
+                .module
+                .declare_func_in_func(self.objects.param_set, &mut context.func),
+            rest_from: self
+                .module
+                .declare_func_in_func(self.objects.rest_from, &mut context.func),
+            global_load_optional: self
+                .module
+                .declare_func_in_func(self.objects.global_load_optional, &mut context.func),
+            relational: self
+                .module
+                .declare_func_in_func(self.objects.relational, &mut context.func),
+            store_strict: self
+                .module
+                .declare_func_in_func(self.objects.store_strict, &mut context.func),
+            computed_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.computed_store_strict, &mut context.func),
+            delete_strict: self
+                .module
+                .declare_func_in_func(self.objects.delete_strict, &mut context.func),
+            global_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.global_store_strict, &mut context.func),
+            global_store: self
+                .module
+                .declare_func_in_func(self.objects.global_store, &mut context.func),
+            bind_global_var: self
+                .module
+                .declare_func_in_func(self.objects.bind_global_var, &mut context.func),
+            bind_global_function: self
+                .module
+                .declare_func_in_func(self.objects.bind_global_function, &mut context.func),
+            with_has: self
+                .module
+                .declare_func_in_func(self.objects.with_has, &mut context.func),
+            stack_overflow: self
+                .module
+                .declare_func_in_func(self.objects.stack_overflow, &mut context.func),
+            unary: self
+                .objects
+                .unary
+                .iter()
+                .map(|(op, id)| {
+                    (
+                        *op,
+                        self.module.declare_func_in_func(*id, &mut context.func),
+                    )
+                })
+                .collect(),
+        };
+        let pointer = frontend_config.pointer_type();
+        // Every indirect call goes through this one signature. That it is the *same* signature
+        // every compiled function is defined with is the whole point of the convention — the
+        // two are built by `push_fixed_params` so they cannot drift apart.
+        let mut uniform = self.module.make_signature();
+        push_fixed_params(&mut uniform, pointer);
+        uniform.returns.push(AbiParam::new(types::I64));
+        let uniform = context.func.import_signature(uniform);
         let builder = FunctionBuilder::new(&mut context.func, &mut self.context);
         let mut lowering = Lowering {
             builder,
             slots: HashMap::new(),
             values: HashMap::new(),
+            closure: None,
             types: HashMap::new(),
             blocks: HashMap::new(),
             helpers,
+            objects,
+            keys,
+            stack_limit,
+            pointer,
+            uniform,
+            // Ahead of time a closure names its function by its own id: the table the program
+            // registers is indexed exactly that way.
+            function_base: 0,
         };
         lowering.lower(function)?;
         // `finalize` needs the target's frontend config in this version — it is what decides
@@ -295,10 +1733,35 @@ impl Backend for Cranelift {
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
-        Ok(Report { stack_map_entries })
+        self.functions.push((function.id.index(), id));
+        if let Some(source) = &function.source {
+            self.sources.push((function.id.index(), source.clone()));
+        }
+        let safepoints = read_safepoints(&context);
+        // `map.span` is the size of the stack region the safepoint's offsets are measured within —
+        // the function's frame size. It rides into each row so the collector can reach a live slot
+        // from this function's own frame pointer (`fp + 16 - span + frame_offset`) rather than its
+        // callee's, which on aarch64-linux does not keep its frame record at the top of its frame
+        // (D-371/D-144).
+        for map in &safepoints {
+            for offset in &map.live_offsets {
+                self.rows.push((id, map.code_offset, *offset, map.span));
+            }
+        }
+        Ok(Report {
+            safepoints,
+            stack_map_entries,
+        })
     }
 
-    fn finish(self) -> Result<Vec<u8>, CodegenError> {
+    fn finish(mut self) -> Result<Vec<u8>, CodegenError> {
+        self.emit_stack_map_table()?;
+        self.emit_function_table()?;
+        // Only a program that wrote a function has source text to keep (D-431); the entry point
+        // registers the table under the same condition.
+        if !self.sources.is_empty() {
+            self.emit_source_table()?;
+        }
         self.module
             .finish()
             .emit()
@@ -323,11 +1786,63 @@ struct Lowering<'a> {
     types: HashMap<u32, crisol_ir::Type>,
     /// IR block to Cranelift block.
     blocks: HashMap<u32, cranelift_codegen::ir::Block>,
+    /// The function's own closure, as it arrived — what a generator's outer stub hands
+    /// `crisol_make_generator` so the generator inherits the function's `prototype` (D-401).
+    closure: Option<ClifValue>,
     /// The declared helpers, resolved into this function.
     helpers: HashMap<BinaryOp, cranelift_codegen::ir::FuncRef>,
+    /// The object helpers, resolved into this function.
+    objects: ObjectHelpers<cranelift_codegen::ir::FuncRef>,
+    /// Each property key this function names, as the address of its constant.
+    keys: HashMap<String, cranelift_codegen::ir::GlobalValue>,
+    /// The address of the stack limit the prologue compares the stack pointer against (D-435).
+    stack_limit: cranelift_codegen::ir::GlobalValue,
+    /// The target's pointer type, for materialising those addresses.
+    pointer: cranelift_codegen::ir::Type,
+    /// The signature every indirect call goes through.
+    uniform: cranelift_codegen::ir::SigRef,
+    /// Added to every `FunctionId` a closure names. Zero ahead of time; for code compiled at run
+    /// time it moves the unit's functions into an index space of their own, so a closure the JIT
+    /// makes never names one of the program's functions (D-381).
+    function_base: u32,
 }
 
 impl Lowering<'_> {
+    /// The stack guard (D-435): one load, one compare and a branch to a cold block that raises the
+    /// `RangeError` and returns its exception signal, so deep recursion throws instead of running
+    /// off the end of the stack.
+    ///
+    /// The stack pointer is read once Cranelift's own prologue has set up the frame — this frame
+    /// included — and compared with the thread's limit, which the runtime places far enough above
+    /// the real end of the stack for the native code a call reaches (and the throw itself) to run.
+    /// A limit of zero, which a thread the runtime never set up has, never trips. Nothing is live
+    /// yet, so the cold call carries no stack map and the frame walk passes it like any other.
+    fn stack_guard(&mut self) {
+        let address = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.stack_limit);
+        let limit = self
+            .builder
+            .ins()
+            .load(self.pointer, MemFlagsData::trusted(), address, 0);
+        let stack = self.builder.ins().get_stack_pointer(self.pointer);
+        let exhausted = self.builder.ins().icmp(
+            cranelift_codegen::ir::condcodes::IntCC::UnsignedLessThan,
+            stack,
+            limit,
+        );
+        let overflow = self.builder.create_block();
+        let body = self.builder.create_block();
+        self.builder.ins().brif(exhausted, overflow, &[], body, &[]);
+        self.builder.set_cold_block(overflow);
+        self.builder.switch_to_block(overflow);
+        let call = self.builder.ins().call(self.objects.stack_overflow, &[]);
+        let signal = self.builder.inst_results(call)[0];
+        self.builder.ins().return_(&[signal]);
+        self.builder.switch_to_block(body);
+    }
+
     fn lower(&mut self, function: &Function) -> Result<(), CodegenError> {
         // Every IR block gets a Cranelift block up front, because a jump may target a block
         // that has not been lowered yet.
@@ -337,22 +1852,150 @@ impl Lowering<'_> {
                 .insert(u32::try_from(index).unwrap_or(u32::MAX), block);
         }
 
-        let entry = self.block(function.entry.index());
-        self.builder.append_block_params_for_function_params(entry);
-        self.builder.switch_to_block(entry);
+        // The prologue gets a block of its own, ahead of the IR's entry block.
+        //
+        // It cannot share one. Unpacking arguments emits real instructions, and the loop below
+        // walks the IR's blocks in index order — which need not start at the entry — so it
+        // would switch away from a half-filled block. Cranelift rejects that, and it is right
+        // to: the instructions would be stranded in a block nothing branches to.
+        let prologue = self.builder.create_block();
+        self.builder
+            .append_block_params_for_function_params(prologue);
+        self.builder.switch_to_block(prologue);
+        self.stack_guard();
 
-        // Parameters then captures, matching the signature and `Function`'s own ordering.
-        let incoming: Vec<ClifValue> = self.builder.block_params(entry).to_vec();
-        let arriving: Vec<u32> = function
-            .parameters
-            .iter()
-            .chain(function.captures.iter())
-            .copied()
-            .collect();
-        for (slot, value) in arriving.iter().zip(incoming) {
+        // The five fixed operands arrive as block parameters; everything else is unpacked.
+        let incoming: Vec<ClifValue> = self.builder.block_params(prologue).to_vec();
+        let closure = incoming[0];
+        // A generator's outer stub reads its own closure again at `MakeGenerator`, after
+        // allocations, so the collector has to see it there.
+        if function.blocks.iter().any(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|instruction| matches!(instruction.op, Op::MakeGenerator { .. }))
+        }) {
+            self.builder.declare_value_needs_stack_map(closure);
+        }
+        self.closure = Some(closure);
+        let argc = incoming[3];
+        let argv = incoming[4];
+        // `this` goes to the slot the function says holds it. An arrow has none: it captures
+        // the enclosing `this` instead, so the value arrives as a capture below and the one
+        // passed here is ignored.
+        if let Some(slot) = function.this_slot {
+            // A sloppy function's `this` is coerced on entry (`OrdinaryCallBindThis`): nullish is
+            // the global object and a primitive is boxed. A strict one binds the value as passed.
+            let this_value = if function.sloppy_this {
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.sloppy_this, &[incoming[1]]);
+                self.builder.inst_results(call)[0]
+            } else {
+                incoming[1]
+            };
+            let variable = self.variable(slot);
+            self.builder.def_var(variable, this_value);
+        }
+        // `incoming[2]` is `new.target` — the constructor for a `new` call, `undefined` otherwise.
+        // Bound only for a function whose body reads it, the same deal `this_slot` gets.
+        if let Some(slot) = function.new_target_slot {
+            let variable = self.variable(slot);
+            self.builder.def_var(variable, incoming[2]);
+        }
+
+        // `arguments`, built here because this is where `argc` and `argv` are. Only for a
+        // function whose body actually named it — the frontend leaves the slot unset otherwise,
+        // so nothing else pays an allocation in its prologue.
+        //
+        // An ordinary object, not an array (§10.4.4.6): its own indices, `length`,
+        // `Symbol.iterator`, and `callee` — the closure itself, or a thrower for a strict
+        // function or a non-simple parameter list.
+        //
+        // `mode` 0 is the sloppy unmapped object, 1 the strict one, and `2 + n` the **mapped** one over
+        // the first `n` parameters (D-399) — a constant, so an unmapped function's prologue is the
+        // call it always was.
+        if let Some(slot) = function.arguments_slot {
+            let mode = if function.strict_arguments {
+                1
+            } else if function.mapped_parameters != 0 {
+                2 + i64::from(function.mapped_parameters)
+            } else {
+                0
+            };
+            let mode = self.builder.ins().iconst(types::I64, mode);
+            let call = self
+                .builder
+                .ins()
+                .call(self.objects.create_arguments, &[argc, argv, closure, mode]);
+            let built = self.builder.inst_results(call)[0];
+            let variable = self.variable(slot);
+            self.builder.def_var(variable, built);
+        }
+        // A rest parameter — or an implicit derived constructor's forwarded arguments — gathered
+        // straight from `argv` into a fresh `Array`, independent of the `arguments` object.
+        if let Some(rest) = function.rest {
+            let start = self.builder.ins().iconst(types::I64, i64::from(rest.start));
+            let call = self
+                .builder
+                .ins()
+                .call(self.objects.rest_from, &[argc, argv, start]);
+            let built = self.builder.inst_results(call)[0];
+            let variable = self.variable(rest.slot);
+            self.builder.def_var(variable, built);
+        }
+
+        let undefined = self
+            .builder
+            .ins()
+            .iconst(types::I64, crisol_value::Value::UNDEFINED.to_bits() as i64);
+
+        // A parameter the caller did not pass is `undefined` — `f(1)` on `function f(a, b)`
+        // binds `b` to `undefined`, it is not an error. So each one is read under a guard.
+        //
+        // The guard is a pair of selects rather than a branch: the index is clamped to zero so
+        // the load is in bounds whatever the arity, the load always happens, and its result is
+        // then discarded if the parameter was never passed. `ARGV_MIN_SLOTS` is what makes the
+        // clamped load safe.
+        for (index, slot) in function.parameters.iter().enumerate() {
+            let position = i64::try_from(index).unwrap_or(i64::MAX);
+            let position = self.builder.ins().iconst(types::I64, position);
+            let passed = self.builder.ins().icmp(
+                cranelift_codegen::ir::condcodes::IntCC::UnsignedLessThan,
+                position,
+                argc,
+            );
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            let safe = self.builder.ins().select(passed, position, zero);
+            let byte_offset = self.builder.ins().imul_imm_u(safe, 8);
+            let address = self.builder.ins().iadd(argv, byte_offset);
+            let loaded = self
+                .builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), address, 0);
+            let value = self.builder.ins().select(passed, loaded, undefined);
             let variable = self.variable(*slot);
             self.builder.def_var(variable, value);
         }
+
+        // Captures come out of the closure, not off the argument list. They are positional and
+        // the pairing with `Op::Closure`'s `captures` is by index, which `verify_module` checks
+        // — it is the one rule that cannot be checked from a single function.
+        for (index, slot) in function.captures.iter().enumerate() {
+            let position = i64::try_from(index).unwrap_or(i64::MAX);
+            let position = self.builder.ins().iconst(types::I64, position);
+            let call = self
+                .builder
+                .ins()
+                .call(self.objects.capture, &[closure, position]);
+            let value = self.builder.inst_results(call)[0];
+            let variable = self.variable(*slot);
+            self.builder.def_var(variable, value);
+        }
+
+        let entry = self.block(function.entry.index());
+        self.builder.ins().jump(entry, &[]);
 
         for (index, block) in function.blocks.iter().enumerate() {
             let clif = self.block(u32::try_from(index).unwrap_or(u32::MAX));
@@ -381,6 +2024,16 @@ impl Lowering<'_> {
         }
         // Cranelift hands out the variable; it is not constructed from the slot number.
         let variable = self.builder.declare_var(types::I64);
+        // **Every slot is declared as needing a stack map**, because any of them may hold a
+        // reference and nothing here knows which. That sounds conservative and is not: a
+        // NaN-boxed value carries its own tag (D-53), so the collector reads each slot and
+        // asks what it is. A number in a slot is reported and then ignored — precisely, not
+        // heuristically, which is the difference from scanning the stack for things that look
+        // like pointers (ROADMAP §2.1).
+        //
+        // The cost is that every slot is spilled at every safepoint. Narrowing that needs the
+        // IR to carry which slots can hold references, which is M20's.
+        self.builder.declare_var_needs_stack_map(variable);
         self.slots.insert(slot, variable);
         variable
     }
@@ -460,10 +2113,50 @@ impl Lowering<'_> {
                 )]
                 Some(self.builder.ins().iconst(types::I64, bits as i64))
             }
+            Op::Const(Constant::String(text)) => {
+                // A call rather than a constant: a string is a heap cell, so it has to be
+                // allocated. The bytes are already in the data section — the same constant a
+                // property key of the same text would use, interned once.
+                let (pointer, length) = self.text_operands(text)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.create_string, &[pointer, length]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::Const(Constant::EscapedString(text)) => {
+                // A literal with a lone surrogate (D-395): the same call, with the length's top
+                // bit set to say the bytes are the parser's escape rather than plain UTF-8. No
+                // second entry point, and the ordinary literal pays nothing for the case.
+                let (pointer, length) = self.text_operands(text)?;
+                let flagged = self.builder.ins().bor_imm_s(length, i64::MIN);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.create_string, &[pointer, flagged]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::Const(Constant::BigInt(digits)) => {
+                // Same shape as a string constant: the digits are interned in the data section,
+                // and the runtime parses them into a heap cell.
+                let (pointer, length) = self.text_operands(digits)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.create_bigint, &[pointer, length]);
+                Some(self.builder.inst_results(call)[0])
+            }
             Op::Const(Constant::Undefined) => Some(
                 self.builder
                     .ins()
                     .iconst(types::I64, crisol_value::Value::UNDEFINED.to_bits() as i64),
+            ),
+            // The array-hole marker (D-282). Only ever written into an array element, where the
+            // reads and the hole-aware methods tell it from a stored `undefined`.
+            Op::Const(Constant::Empty) => Some(
+                self.builder
+                    .ins()
+                    .iconst(types::I64, crisol_value::Value::EMPTY.to_bits() as i64),
             ),
             Op::Const(Constant::Null) => Some(
                 self.builder
@@ -496,8 +2189,13 @@ impl Lowering<'_> {
                 if matches!(
                     op,
                     BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide
-                ) =>
+                ) && self.is_number(*left)
+                    && self.is_number(*right) =>
             {
+                // **Only when both operands are proven numbers.** A bitcast of a BigInt or a
+                // string to `f64` is a nonsense number rather than a coercion, so anything the IR
+                // cannot type falls through to the runtime helper below (which handles BigInt and
+                // `ToNumber`) exactly as `+` always does.
                 let left = self.value(*left);
                 let right = self.value(*right);
                 let left = self.as_f64(left);
@@ -535,10 +2233,69 @@ impl Lowering<'_> {
                         let negated = self.builder.ins().fneg(unpacked);
                         Some(self.box_f64(negated))
                     }
+                    // A key known to be a number is already what a keyed access wants (D-432).
+                    crisol_ir::UnaryOp::ToKey if self.is_number(*operand) => Some(value),
                     // `+x` on a number is the identity — `ToNumber` of a number is itself.
                     crisol_ir::UnaryOp::ToNumber if self.is_number(*operand) => Some(value),
+                    // `ToNumeric` of a number is itself, and a number's `++`/`--` is one add (D-427).
+                    crisol_ir::UnaryOp::ToNumeric if self.is_number(*operand) => Some(value),
+                    crisol_ir::UnaryOp::Increment | crisol_ir::UnaryOp::Decrement
+                        if self.is_number(*operand) =>
+                    {
+                        let unpacked = self.as_f64(value);
+                        let delta = if matches!(op, crisol_ir::UnaryOp::Increment) {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        let one = self.builder.ins().f64const(delta);
+                        let stepped = self.builder.ins().fadd(unpacked, one);
+                        Some(self.box_f64(stepped))
+                    }
                     // `void x` evaluates its operand and gives `undefined`. The operand was
                     // already emitted above, so its side effects have happened.
+                    crisol_ir::UnaryOp::Throw => {
+                        let call = self.builder.ins().call(self.objects.throw, &[value]);
+                        Some(self.builder.inst_results(call)[0])
+                    }
+                    // A plain bit comparison, and correct because the signal is a singleton —
+                    // none of `===`'s difficulties apply, since it is not a number and there
+                    // is exactly one of it.
+                    // `??`/`?.`: exactly `null` or `undefined`, two compares and no call (D-428).
+                    crisol_ir::UnaryOp::IsNullish => {
+                        let null = self
+                            .builder
+                            .ins()
+                            .iconst(types::I64, crisol_value::Value::NULL.to_bits() as i64);
+                        let undefined = self
+                            .builder
+                            .ins()
+                            .iconst(types::I64, crisol_value::Value::UNDEFINED.to_bits() as i64);
+                        let is_null = self.builder.ins().icmp(
+                            cranelift_codegen::ir::condcodes::IntCC::Equal,
+                            value,
+                            null,
+                        );
+                        let is_undefined = self.builder.ins().icmp(
+                            cranelift_codegen::ir::condcodes::IntCC::Equal,
+                            value,
+                            undefined,
+                        );
+                        let either = self.builder.ins().bor(is_null, is_undefined);
+                        Some(self.box_condition(either))
+                    }
+                    crisol_ir::UnaryOp::IsException => {
+                        let sentinel = self
+                            .builder
+                            .ins()
+                            .iconst(types::I64, crisol_value::Value::EXCEPTION.to_bits() as i64);
+                        let is = self.builder.ins().icmp(
+                            cranelift_codegen::ir::condcodes::IntCC::Equal,
+                            value,
+                            sentinel,
+                        );
+                        Some(self.box_condition(is))
+                    }
                     crisol_ir::UnaryOp::Void => Some(
                         self.builder
                             .ins()
@@ -558,12 +2315,20 @@ impl Lowering<'_> {
                         let inverted = self.builder.ins().bxor_imm_u(is_true, 1);
                         Some(self.box_condition(inverted))
                     }
-                    // `~`, `typeof`, and the coercing forms of the above need the runtime:
-                    // `~` needs modular `ToInt32` (D-87), and `typeof` produces a string.
+                    // Everything else is a call. The coercing forms of the above need
+                    // `ToNumber` or `ToBoolean`, and `typeof` produces a string — none of
+                    // which is an instruction. `~` is a call too: it needs modular `ToInt32`
+                    // (D-87), and a BigInt's complement allocates.
                     other => {
-                        return Err(CodegenError::Unsupported {
-                            operation: format!("unary operator {}", other.symbol()),
-                        });
+                        let Some((_, helper)) =
+                            self.objects.unary.iter().find(|(op, _)| *op == *other)
+                        else {
+                            return Err(CodegenError::Unsupported {
+                                operation: format!("unary operator {}", other.symbol()),
+                            });
+                        };
+                        let call = self.builder.ins().call(*helper, &[value]);
+                        Some(self.builder.inst_results(call)[0])
                     }
                 }
             }
@@ -574,14 +2339,44 @@ impl Lowering<'_> {
             } => {
                 let left = self.value(*left_id);
                 let right = self.value(*right_id);
-                let condition = match op {
+                let relational = matches!(
+                    op,
                     CompareOp::Less
-                    | CompareOp::LessEqual
-                    | CompareOp::Greater
-                    | CompareOp::GreaterEqual => {
-                        let left = self.as_f64(left);
-                        let right = self.as_f64(right);
-                        let cc = match op {
+                        | CompareOp::LessEqual
+                        | CompareOp::Greater
+                        | CompareOp::GreaterEqual
+                );
+                // A relational comparison of anything but two known numbers is a call: the answer
+                // depends on both runtime types. Its result is already a boxed boolean — or the
+                // exception signal, when `ToPrimitive` threw or a symbol met `ToNumeric` — so it
+                // is handed on as it is, for the check the frontend placed after it.
+                if relational && !(self.is_number(*left_id) && self.is_number(*right_id)) {
+                    let which = match op {
+                        CompareOp::Less => 0,
+                        CompareOp::LessEqual => 1,
+                        CompareOp::Greater => 2,
+                        _ => 3,
+                    };
+                    let which = self.builder.ins().iconst(types::I64, which);
+                    let call = self
+                        .builder
+                        .ins()
+                        .call(self.objects.relational, &[left, right, which]);
+                    Some(self.builder.inst_results(call)[0])
+                } else {
+                    let condition =
+                        match op {
+                            // **Only when both sides are known numbers** — the case above took the rest.
+                            // Two strings compare lexicographically, and coercing them to `f64` made every
+                            // string comparison a `NaN` comparison — false in both directions, so a sort
+                            // comparator written the ordinary way answered `0` for every pair.
+                            CompareOp::Less
+                            | CompareOp::LessEqual
+                            | CompareOp::Greater
+                            | CompareOp::GreaterEqual => {
+                                let left = self.as_f64(left);
+                                let right = self.as_f64(right);
+                                let cc = match op {
                             CompareOp::Less => cranelift_codegen::ir::condcodes::FloatCC::LessThan,
                             CompareOp::LessEqual => {
                                 cranelift_codegen::ir::condcodes::FloatCC::LessThanOrEqual
@@ -591,32 +2386,666 @@ impl Lowering<'_> {
                             }
                             _ => cranelift_codegen::ir::condcodes::FloatCC::GreaterThanOrEqual,
                         };
-                        self.builder.ins().fcmp(cc, left, right)
-                    }
-                    // On **numbers**, `===` is exactly `f64` equality: `NaN === NaN` is false
-                    // and `fcmp eq` on NaN is false; `+0 === -0` is true and `fcmp eq` on the
-                    // two zeroes is true. The IR's type lattice is what makes that reachable —
-                    // on boxed values of unknown type a bit comparison gets both of those
-                    // wrong, which is D-53's whole subject, so that case is still refused.
-                    CompareOp::StrictEqual | CompareOp::StrictNotEqual
-                        if self.is_number(*left_id) && self.is_number(*right_id) =>
-                    {
-                        let left = self.as_f64(left);
-                        let right = self.as_f64(right);
-                        let cc = if matches!(op, CompareOp::StrictEqual) {
-                            cranelift_codegen::ir::condcodes::FloatCC::Equal
-                        } else {
-                            cranelift_codegen::ir::condcodes::FloatCC::NotEqual
+                                self.builder.ins().fcmp(cc, left, right)
+                            }
+                            // On **numbers**, `===` is exactly `f64` equality: `NaN === NaN` is false
+                            // and `fcmp eq` on NaN is false; `+0 === -0` is true and `fcmp eq` on the
+                            // two zeroes is true. The IR's type lattice is what makes that reachable —
+                            // on boxed values of unknown type a bit comparison gets both of those
+                            // wrong, which is D-53's whole subject, so that case is still refused.
+                            CompareOp::StrictEqual | CompareOp::StrictNotEqual
+                                if self.is_number(*left_id) && self.is_number(*right_id) =>
+                            {
+                                let left = self.as_f64(left);
+                                let right = self.as_f64(right);
+                                let cc = if matches!(op, CompareOp::StrictEqual) {
+                                    cranelift_codegen::ir::condcodes::FloatCC::Equal
+                                } else {
+                                    cranelift_codegen::ir::condcodes::FloatCC::NotEqual
+                                };
+                                self.builder.ins().fcmp(cc, left, right)
+                            }
+                            // On values of unknown type this is a call, for D-53's reasons: `NaN` has
+                            // identical bits to itself and is not equal to itself, and `+0` and `-0`
+                            // have different bits and are. A bit comparison gets both wrong.
+                            CompareOp::StrictEqual | CompareOp::StrictNotEqual => {
+                                let call = self
+                                    .builder
+                                    .ins()
+                                    .call(self.objects.strict_equal, &[left, right]);
+                                let equal = self.builder.inst_results(call)[0];
+                                let boxed_true = self
+                                    .builder
+                                    .ins()
+                                    .iconst(types::I64, crisol_value::Value::TRUE.to_bits() as i64);
+                                let condition = if matches!(op, CompareOp::StrictEqual) {
+                                    cranelift_codegen::ir::condcodes::IntCC::Equal
+                                } else {
+                                    cranelift_codegen::ir::condcodes::IntCC::NotEqual
+                                };
+                                self.builder.ins().icmp(condition, equal, boxed_true)
+                            }
                         };
-                        self.builder.ins().fcmp(cc, left, right)
-                    }
-                    CompareOp::StrictEqual | CompareOp::StrictNotEqual => {
-                        return Err(CodegenError::Unsupported {
-                            operation: "strict equality on values of unknown type".to_owned(),
-                        });
-                    }
+                    Some(self.box_condition(condition))
+                }
+            }
+            Op::Closure {
+                function,
+                captures,
+                constructor,
+                sloppy,
+            } => {
+                // The captures are written one at a time rather than passed to the allocation.
+                // A variadic C call would need the backend and the runtime to agree on how the
+                // arguments were laid out, and those two only meet at link time — where a
+                // disagreement is silent.
+                let count = i64::try_from(captures.len()).unwrap_or(i64::MAX);
+                // A non-constructor travels in the count's high bits (D-428): the runtime makes
+                // it without `[[Construct]]` (or a `prototype` object), at no extra call.
+                let count = if *constructor {
+                    count
+                } else {
+                    count | NON_CONSTRUCTOR_FLAG
                 };
-                Some(self.box_condition(condition))
+                let count = if *sloppy { count | SLOPPY_FLAG } else { count };
+                let index = self.builder.ins().iconst(
+                    types::I64,
+                    i64::from(function.index()) + i64::from(self.function_base),
+                );
+                let count_value = self.builder.ins().iconst(types::I64, count);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.create_closure, &[index, count_value]);
+                let closure = self.builder.inst_results(call)[0];
+
+                for (position, capture) in captures.iter().enumerate() {
+                    let value = self.value(*capture);
+                    let position = i64::try_from(position).unwrap_or(i64::MAX);
+                    let position = self.builder.ins().iconst(types::I64, position);
+                    self.builder
+                        .ins()
+                        .call(self.objects.set_capture, &[closure, position, value]);
+                }
+                Some(closure)
+            }
+            Op::Call {
+                callee,
+                this_value,
+                args,
+            } => {
+                let callee = self.value(*callee);
+                let this_value = self.value(*this_value);
+
+                let (argv, argc) = self.build_arguments(args);
+                // `new.target` is `undefined` for an ordinary call — that is what distinguishes
+                // `f()` from `new f()` inside the callee.
+                let undefined = self.undefined();
+                Some(self.call_through(callee, this_value, undefined, argc, argv))
+            }
+            Op::SuperCall {
+                callee,
+                this_value,
+                new_target,
+                args,
+            } => {
+                let callee = self.value(*callee);
+                let this_value = self.value(*this_value);
+                // The explicit `new.target` this call forwards — the derived class reached `super`
+                // (D-284), rather than the `undefined` a plain call passes.
+                let new_target = self.value(*new_target);
+                let (argv, argc) = self.build_arguments(args);
+                let result = self.call_through(callee, this_value, new_target, argc, argv);
+                // The value of `super(...)` is the derived `this` it binds: the receiver, or the
+                // object the parent returned instead (D-375).
+                let bound = self
+                    .builder
+                    .ins()
+                    .call(self.objects.super_result, &[callee, this_value, result]);
+                Some(self.builder.inst_results(bound)[0])
+            }
+            Op::Construct { callee, args } => {
+                let callee = self.value(*callee);
+                // The receiver is allocated from `callee.prototype` before the constructor
+                // runs, which is `OrdinaryCreateFromConstructor` — establishing the prototype
+                // link here rather than in a separate step that could be omitted. It is also
+                // where **not everything callable can be constructed** is decided, because
+                // this is the last moment before the body could have side effects.
+                let created = self
+                    .builder
+                    .ins()
+                    .call(self.objects.construct_this, &[callee]);
+                let this_value = self.builder.inst_results(created)[0];
+
+                // **Resolved before the arguments are laid out, and the order matters.**
+                // `argv` points into this frame, and the collector reaches those words only
+                // while the callee holds them — a value written there and then left across
+                // an allocation is invisible. Allocating the receiver first keeps every
+                // argument a live SSA value over the one call that collects, which is what
+                // the stack map does cover. Reversing these two made
+                // `new P({y: 1}, {z: 2})` read `NaN` under stress.
+                //
+                // A refused `new` resolves to a body that runs nothing and hands the signal
+                // back, so there is no branch here for it.
+                let code = self
+                    .builder
+                    .ins()
+                    .call(self.objects.construct_code, &[callee, this_value]);
+                let code = self.builder.inst_results(code)[0];
+
+                let (argv, argc) = self.build_arguments(args);
+                // `new.target` is the constructor being invoked, which is what makes `new f()`
+                // distinguishable from `f()` inside the body.
+                let call = self.builder.ins().call_indirect(
+                    self.uniform,
+                    code,
+                    &[callee, this_value, callee, argc, argv],
+                );
+                let returned = self.builder.inst_results(call)[0];
+
+                // **A constructor returning an object replaces `this`; one returning a
+                // primitive does not.** The runtime decides, so the rule lives in one place
+                // rather than at every `new`.
+                let result = self
+                    .builder
+                    .ins()
+                    .call(self.objects.construct_result, &[this_value, returned]);
+                Some(self.builder.inst_results(result)[0])
+            }
+            Op::CreateArray { elements } => {
+                // Allocated at its final length and then filled, so the array never exists in
+                // a half-built state across a safepoint — each element's evaluation can
+                // allocate, and a shorter array would be a live object the collector traces
+                // with fewer elements than the program thinks it has.
+                let length = i64::try_from(elements.len()).unwrap_or(i64::MAX);
+                let length = self.builder.ins().iconst(types::I64, length);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.create_array, &[length]);
+                let array = self.builder.inst_results(call)[0];
+
+                for (position, element) in elements.iter().enumerate() {
+                    let value = self.value(*element);
+                    let position = i64::try_from(position).unwrap_or(i64::MAX);
+                    let index = self.builder.ins().iconst(types::I64, position);
+                    // **Defined, not assigned** (`CreateDataProperty`, D-388): a literal's element
+                    // is the array's own, whatever accessor `Array.prototype` has at that index —
+                    // the `[[Set]]` this was let an inherited getter swallow the element. A direct
+                    // element write, so it is also cheaper than the store's lookups; it cannot
+                    // throw, and returns nothing to check.
+                    self.builder
+                        .ins()
+                        .call(self.objects.array_initialize, &[array, index, value]);
+                }
+                Some(array)
+            }
+            Op::CreateRegExp {
+                source,
+                flags,
+                escaped,
+            } => {
+                // Both halves are interned like any other constant text, so a pattern used
+                // twice is stored once. An escaped pattern (D-437) sets the length's top bit, as
+                // an escaped string literal does (D-395).
+                let (source_pointer, source_length) = self.text_operands(source)?;
+                let source_length = if *escaped {
+                    self.builder.ins().bor_imm_s(source_length, i64::MIN)
+                } else {
+                    source_length
+                };
+                let (flags_pointer, flags_length) = self.text_operands(flags)?;
+                let call = self.builder.ins().call(
+                    self.objects.create_regexp,
+                    &[source_pointer, source_length, flags_pointer, flags_length],
+                );
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::ArrayExtend {
+                array,
+                value,
+                spread,
+            } => {
+                let array = self.value(*array);
+                let value = self.value(*value);
+                let spread = self.builder.ins().iconst(types::I64, i64::from(*spread));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.array_extend, &[array, value, spread]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::ObjectExtend { object, source } => {
+                let object = self.value(*object);
+                let source = self.value(*source);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.object_spread, &[object, source]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::CallSpread {
+                callee,
+                this_value,
+                arguments,
+            } => {
+                let callee = self.value(*callee);
+                let this_value = self.value(*this_value);
+                let arguments = self.value(*arguments);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.apply, &[callee, this_value, arguments]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::SuperCallSpread {
+                callee,
+                this_value,
+                new_target,
+                arguments,
+            } => {
+                let callee = self.value(*callee);
+                let this_value = self.value(*this_value);
+                let new_target = self.value(*new_target);
+                let arguments = self.value(*arguments);
+                let call = self.builder.ins().call(
+                    self.objects.apply_new_target,
+                    &[callee, this_value, new_target, arguments],
+                );
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::Iterate { object } => {
+                let object = self.value(*object);
+                let call = self.builder.ins().call(self.objects.iterate, &[object]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::FunctionKind { closure, kind } => {
+                let closure = self.value(*closure);
+                let kind = self.builder.ins().iconst(types::I64, i64::from(*kind));
+                self.builder
+                    .ins()
+                    .call(self.objects.function_kind, &[closure, kind]);
+                None
+            }
+            Op::IterateOpen { object } => {
+                let object = self.value(*object);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.iterate_open, &[object]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::IterateStep { record, index } => {
+                let record = self.value(*record);
+                let index = self.value(*index);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.iterate_step, &[record, index]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::IterateClose { record, suppress } => {
+                let record = self.value(*record);
+                let suppress = self.builder.ins().iconst(types::I64, i64::from(*suppress));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.iterate_close, &[record, suppress]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::Enumerate { object } => {
+                let object = self.value(*object);
+                let call = self.builder.ins().call(self.objects.enumerate, &[object]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::Delete {
+                object,
+                key,
+                strict,
+            } => {
+                let object = self.value(*object);
+                let key = self.value(*key);
+                let helper = if *strict {
+                    self.objects.delete_strict
+                } else {
+                    self.objects.delete
+                };
+                let call = self.builder.ins().call(helper, &[object, key]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::ParamGet { arguments, index } => {
+                let arguments = self.value(*arguments);
+                let index = self.builder.ins().iconst(types::I64, i64::from(*index));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.param_get, &[arguments, index]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::ParamSet {
+                arguments,
+                index,
+                value,
+            } => {
+                let arguments = self.value(*arguments);
+                let index = self.builder.ins().iconst(types::I64, i64::from(*index));
+                let value = self.value(*value);
+                self.builder
+                    .ins()
+                    .call(self.objects.param_set, &[arguments, index, value]);
+                None
+            }
+            Op::SetPrototype { object, prototype } => {
+                let object = self.value(*object);
+                let prototype = self.value(*prototype);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.set_prototype, &[object, prototype]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::NameClosure {
+                closure,
+                name,
+                length,
+            } => {
+                let closure = self.value(*closure);
+                let name = self.value(*name);
+                let length = self.value(*length);
+                self.builder
+                    .ins()
+                    .call(self.objects.name_closure, &[closure, name, length]);
+                None
+            }
+            Op::NameComputed { closure, key } => {
+                let closure = self.value(*closure);
+                let key = self.value(*key);
+                self.builder
+                    .ins()
+                    .call(self.objects.name_computed, &[closure, key]);
+                None
+            }
+            Op::MakeGenerator { body, this_value } => {
+                let body = self.value(*body);
+                let this_value = self.value(*this_value);
+                let function = match self.closure {
+                    Some(closure) => closure,
+                    None => self
+                        .builder
+                        .ins()
+                        .iconst(types::I64, crisol_value::Value::UNDEFINED.to_bits() as i64),
+                };
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.make_generator, &[body, this_value, function]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::ComputedLoad { object, key } => {
+                let object = self.value(*object);
+                let key = self.value(*key);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.computed_load, &[object, key]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::ComputedStore {
+                object,
+                key,
+                value,
+                strict,
+            } => {
+                let object = self.value(*object);
+                let key = self.value(*key);
+                let value = self.value(*value);
+                let helper = if *strict {
+                    self.objects.computed_store_strict
+                } else {
+                    self.objects.computed_store
+                };
+                let call = self.builder.ins().call(helper, &[object, key, value]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::SuperLoad {
+                base,
+                key,
+                receiver,
+            } => {
+                let base = self.value(*base);
+                let key = self.value(*key);
+                let receiver = self.value(*receiver);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.super_load, &[base, key, receiver]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::SuperStore {
+                base,
+                key,
+                value,
+                receiver,
+                strict,
+            } => {
+                let base = self.value(*base);
+                let key = self.value(*key);
+                let value = self.value(*value);
+                let receiver = self.value(*receiver);
+                let helper = if *strict {
+                    self.objects.super_store_strict
+                } else {
+                    self.objects.super_store
+                };
+                let call = self
+                    .builder
+                    .ins()
+                    .call(helper, &[base, key, value, receiver]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::GlobalLoad { name } => {
+                let (pointer, length) = self.key_operands(name)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.global_load, &[pointer, length]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::GlobalStore {
+                name,
+                value,
+                strict,
+            } => {
+                let value = self.value(*value);
+                let (pointer, length) = self.key_operands(name)?;
+                let helper = if *strict {
+                    self.objects.global_store_strict
+                } else {
+                    self.objects.global_store
+                };
+                let call = self.builder.ins().call(helper, &[pointer, length, value]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::BindGlobal {
+                name,
+                cell,
+                function,
+                eval,
+            } => {
+                let cell = self.value(*cell);
+                let (pointer, length) = self.key_operands(name)?;
+                let length = if *eval {
+                    self.builder.ins().bor_imm_s(length, EVAL_BINDING_FLAG)
+                } else {
+                    length
+                };
+                let helper = if *function {
+                    self.objects.bind_global_function
+                } else {
+                    self.objects.bind_global_var
+                };
+                let call = self.builder.ins().call(helper, &[pointer, length, cell]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::GlobalLoadOptional { name } => {
+                let (pointer, length) = self.key_operands(name)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.global_load_optional, &[pointer, length]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::WithHas { object, name } => {
+                let object = self.value(*object);
+                let (pointer, length) = self.key_operands(name)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.with_has, &[object, pointer, length]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::CaughtValue => {
+                let call = self.builder.ins().call(self.objects.pending, &[]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::CreateObject { .. } => {
+                // No shape argument: an object literal is empty until its first property is
+                // stored, and the lowering says so by allocating at the root shape and then
+                // emitting a `PropertyStore` per property (D-92). The `shape` the IR carries
+                // is the root of a throwaway table, so passing it would mean nothing.
+                let call = self.builder.ins().call(self.objects.create, &[]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::HideMembers {
+                object,
+                lock_prototype,
+            } => {
+                let object = self.value(*object);
+                let lock = self
+                    .builder
+                    .ins()
+                    .iconst(types::I64, i64::from(u8::from(*lock_prototype)));
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.hide_members, &[object, lock]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::PrecompiledDynamic {
+                kind,
+                entry,
+                arguments,
+            } => {
+                let kind = self.builder.ins().iconst(types::I64, i64::from(*kind));
+                let entry = self.value(*entry);
+                let arguments = self.value(*arguments);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.precompiled_dynamic, &[kind, entry, arguments]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::PropertyDefine { object, key, value } => {
+                let object = self.value(*object);
+                let value = self.value(*value);
+                let (pointer, length) = self.key_operands(key)?;
+                let call = self.builder.ins().call(
+                    self.objects.property_define,
+                    &[object, pointer, length, value],
+                );
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::ComputedDefine { object, key, value } => {
+                let object = self.value(*object);
+                let key = self.value(*key);
+                let value = self.value(*value);
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.computed_define, &[object, key, value]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::PrivateStore {
+                object,
+                name,
+                value,
+                add,
+            } => {
+                let object = self.value(*object);
+                let name = self.value(*name);
+                let value = self.value(*value);
+                let helper = if *add {
+                    self.objects.private_add
+                } else {
+                    self.objects.private_set
+                };
+                let call = self.builder.ins().call(helper, &[object, name, value]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::PropertyStore {
+                object,
+                key,
+                value,
+                strict,
+            } => {
+                let object = self.value(*object);
+                let value = self.value(*value);
+                let (pointer, length) = self.key_operands(key)?;
+                // The strictness was decided when the IR was built, so it picks the symbol here and
+                // costs a sloppy store nothing at run time (D-385).
+                let helper = if *strict {
+                    self.objects.store_strict
+                } else {
+                    self.objects.store
+                };
+                let call = self
+                    .builder
+                    .ins()
+                    .call(helper, &[object, pointer, length, value]);
+                // A store answers with the exception signal or `undefined`, because writing a
+                // property of `null` throws. The frontend checks it like any call.
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::DefineAccessor {
+                object,
+                key,
+                getter,
+                setter,
+            } => {
+                let object = self.value(*object);
+                let getter = self.value(*getter);
+                let setter = self.value(*setter);
+                let (pointer, length) = self.key_operands(key)?;
+                let call = self.builder.ins().call(
+                    self.objects.define_accessor,
+                    &[object, pointer, length, getter, setter],
+                );
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::ComputedDefineAccessor {
+                object,
+                key,
+                getter,
+                setter,
+            } => {
+                let object = self.value(*object);
+                let key = self.value(*key);
+                let getter = self.value(*getter);
+                let setter = self.value(*setter);
+                let call = self.builder.ins().call(
+                    self.objects.computed_define_accessor,
+                    &[object, key, getter, setter],
+                );
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::PropertyLoad { object, key } => {
+                let object = self.value(*object);
+                let (pointer, length) = self.key_operands(key)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.load, &[object, pointer, length]);
+                Some(self.builder.inst_results(call)[0])
             }
             other => {
                 return Err(CodegenError::Unsupported {
@@ -630,10 +3059,119 @@ impl Lowering<'_> {
         };
 
         if let (Some(result), Some(id)) = (produced, instruction.result) {
+            // A value that may hold a reference has to be in the stack map too, not only the
+            // slots. `[{v: 1}]` never stores the object in a slot — it is an SSA value used
+            // directly as an element — so with only slots declared the collector could not see
+            // it, and the allocation of the *array* freed it. Under stress every array of
+            // objects came back with stale elements; without stress nothing failed at all.
+            if may_hold_a_reference(instruction.ty) {
+                self.builder.declare_value_needs_stack_map(result);
+            }
             self.values.insert(id.index(), result);
             self.types.insert(id.index(), instruction.ty);
         }
         Ok(())
+    }
+
+    /// Boxed `undefined`, which several lowerings need.
+    fn undefined(&mut self) -> ClifValue {
+        self.builder
+            .ins()
+            .iconst(types::I64, crisol_value::Value::UNDEFINED.to_bits() as i64)
+    }
+
+    /// Lays out `args` for a call, returning where they are and how many there are.
+    ///
+    /// They go in a slot of this function's own frame. Not a heap list: that would allocate on
+    /// the hottest path in the language, and the arguments need no rooting of their own
+    /// because they are still live values at the call and so are in its stack map (D-94).
+    ///
+    /// **That is about the values, not about the slot.** Nothing scans these words. It holds
+    /// only because nothing allocates between filling them and the callee taking them — so
+    /// anything that wants to allocate in that gap has to root what it wrote here first, and
+    /// `Op::Construct` orders itself to avoid the gap entirely (D-208).
+    ///
+    /// Shared by `Op::Call` and `Op::Construct` rather than written twice. The two must agree
+    /// with the *callee's* prologue about the layout, and three copies of one contract is two
+    /// too many.
+    fn build_arguments(&mut self, args: &[crisol_ir::ValueId]) -> (ClifValue, ClifValue) {
+        let slots = args.len().max(ARGV_MIN_SLOTS);
+        let size = u32::try_from(slots * 8).unwrap_or(u32::MAX);
+        let argv_slot =
+            self.builder
+                .create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+                    size,
+                    3,
+                ));
+        for (position, argument) in args.iter().enumerate() {
+            let value = self.value(*argument);
+            let offset = i32::try_from(position * 8).unwrap_or(i32::MAX);
+            self.builder
+                .ins()
+                .stack_store(self.pointer, value, argv_slot, offset);
+        }
+        // Any slot past the last argument holds `undefined`. The callee never *uses* what it
+        // reads there — its guard discards it — but it does read it, and leaving stack garbage
+        // where a value belongs is how a later change that does trust it becomes very hard to
+        // debug.
+        let undefined = self.undefined();
+        for position in args.len()..slots {
+            let offset = i32::try_from(position * 8).unwrap_or(i32::MAX);
+            self.builder
+                .ins()
+                .stack_store(self.pointer, undefined, argv_slot, offset);
+        }
+        let argv = self.builder.ins().stack_addr(self.pointer, argv_slot, 0);
+        let argc = i64::try_from(args.len()).unwrap_or(i64::MAX);
+        let argc = self.builder.ins().iconst(types::I64, argc);
+        (argv, argc)
+    }
+
+    /// Calls whatever `callee` names, through the uniform convention.
+    fn call_through(
+        &mut self,
+        callee: ClifValue,
+        this_value: ClifValue,
+        new_target: ClifValue,
+        argc: ClifValue,
+        argv: ClifValue,
+    ) -> ClifValue {
+        let code = self.builder.ins().call(self.objects.code, &[callee]);
+        let code = self.builder.inst_results(code)[0];
+        let call = self.builder.ins().call_indirect(
+            self.uniform,
+            code,
+            &[callee, this_value, new_target, argc, argv],
+        );
+        self.builder.inst_results(call)[0]
+    }
+
+    /// A property key as the pair the runtime takes: where the constant is, and how long.
+    ///
+    /// The length is a separate operand rather than a NUL terminator because a property name
+    /// may contain a NUL — `obj["a\0b"]` is legal — and scanning for one would truncate it.
+    fn key_operands(
+        &mut self,
+        key: &crisol_value::PropertyKey,
+    ) -> Result<(ClifValue, ClifValue), CodegenError> {
+        self.text_operands(key.as_str())
+    }
+
+    /// Where a piece of interned text is, and how long.
+    fn text_operands(&mut self, text: &str) -> Result<(ClifValue, ClifValue), CodegenError> {
+        let key = TextRef(text);
+        let Some(global) = self.keys.get(key.0).copied() else {
+            // Unreachable unless `keys_of` and the lowering disagree about which operations
+            // name a key, which is exactly the kind of drift worth failing loudly on.
+            return Err(CodegenError::Backend {
+                message: format!("the text {:?} was never interned", key.0),
+            });
+        };
+        let address = self.builder.ins().symbol_value(self.pointer, global);
+        let length = i64::try_from(key.0.len()).unwrap_or(i64::MAX);
+        let length = self.builder.ins().iconst(types::I64, length);
+        Ok((address, length))
     }
 
     fn terminator(&mut self, terminator: &Terminator) -> Result<(), CodegenError> {
@@ -652,9 +3190,18 @@ impl Lowering<'_> {
                 else_block,
                 ..
             } => {
+                let known_boolean = self.is_boolean(*condition);
                 let condition = self.value(*condition);
-                // Truthiness is a bit comparison against boxed `true` only because the IR
-                // typed this `Bool`. A general `ToBoolean` is a runtime call.
+                // A bit comparison against boxed `true` is right **only** when the IR has
+                // proved this is a boolean. On anything else every truthy value that is not
+                // literally `true` — a non-empty string, a number, an object — would take the
+                // false branch, so `if (name)` and `x || y` are a `ToBoolean` call.
+                let condition = if known_boolean {
+                    condition
+                } else {
+                    let call = self.builder.ins().call(self.objects.truthy, &[condition]);
+                    self.builder.inst_results(call)[0]
+                };
                 let boxed_true = self
                     .builder
                     .ins()
@@ -710,7 +3257,23 @@ pub struct Jit {
     module: cranelift_jit::JITModule,
     context: FunctionBuilderContext,
     helpers: HashMap<BinaryOp, cranelift_module::FuncId>,
+    objects: ObjectHelpers<cranelift_module::FuncId>,
+    keys: HashMap<String, cranelift_module::DataId>,
+    /// The stack limit every prologue compares against (D-435).
+    stack_limit: cranelift_module::DataId,
     compiled: HashMap<String, *const u8>,
+    /// How many units [`Jit::compile_unit`] has compiled, which keeps their symbols distinct: every
+    /// unit has a function 0, and the module outlives all of them.
+    units: u32,
+}
+
+/// One function [`Jit::compile_unit`] put in memory.
+#[derive(Clone, Debug)]
+pub struct JitFunction {
+    /// Where its machine code starts — what a stack map row's function address is.
+    pub address: *const u8,
+    /// Its safepoints, measured from `address`.
+    pub report: Report,
 }
 
 impl std::fmt::Debug for Jit {
@@ -728,11 +3291,21 @@ impl Jit {
     ///
     /// [`CodegenError`] when the host ISA cannot be determined or a symbol cannot be declared.
     pub fn new(symbols: &[(&str, *const u8)]) -> Result<Self, CodegenError> {
+        // **Frame pointers, as ahead of time.** The collector finds the values a compiled frame
+        // holds by walking the frame-pointer chain (`walk_frames`), and code compiled at run time
+        // sits on the same stack as the program's — a frame without a record would end the walk
+        // there and hide every frame above it (D-381).
+        let mut flags = settings::builder();
+        flags
+            .set("preserve_frame_pointers", "true")
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
         let isa = cranelift_native::builder()
             .map_err(|message| CodegenError::UnknownTarget {
                 triple: message.to_owned(),
             })?
-            .finish(settings::Flags::new(settings::builder()))
+            .finish(settings::Flags::new(flags))
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
@@ -756,12 +3329,18 @@ impl Jit {
                 })?;
             helpers.insert(*op, id);
         }
+        let objects = declare_object_helpers(&mut module)?;
+        let stack_limit = declare_stack_limit(&mut module)?;
 
         Ok(Self {
             module,
             context: FunctionBuilderContext::new(),
             helpers,
+            objects,
+            keys: HashMap::new(),
+            stack_limit,
             compiled: HashMap::new(),
+            units: 0,
         })
     }
 
@@ -771,15 +3350,68 @@ impl Jit {
     ///
     /// [`CodegenError`] naming what it refused.
     pub fn compile(&mut self, function: &Function) -> Result<Report, CodegenError> {
-        let mut signature = self.module.make_signature();
-        for _ in function.parameters.iter().chain(function.captures.iter()) {
-            signature.params.push(AbiParam::new(types::I64));
+        let (id, report) = self.define(function, &symbol_name(function), 0)?;
+        self.module
+            .finalize_definitions()
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        self.compiled.insert(
+            function.name.clone(),
+            self.module.get_finalized_function(id),
+        );
+        Ok(report)
+    }
+
+    /// Compiles every function of one lowered program and makes them all callable (D-381).
+    ///
+    /// `function_base` is added to every `FunctionId` a closure in the unit names, so the runtime
+    /// can tell the unit's functions from the program's and from every other unit's. The code is
+    /// **never freed**: a closure over it can be held anywhere, for as long as the process runs.
+    ///
+    /// # Errors
+    ///
+    /// [`CodegenError`] naming what it refused. Nothing in the unit is callable then.
+    pub fn compile_unit(
+        &mut self,
+        functions: &[Function],
+        function_base: u32,
+    ) -> Result<Vec<JitFunction>, CodegenError> {
+        let unit = self.units;
+        self.units += 1;
+        let mut defined = Vec::with_capacity(functions.len());
+        for function in functions {
+            let symbol = format!("crisol_jit{unit}_{}", symbol_name(function));
+            defined.push(self.define(function, &symbol, function_base)?);
         }
+        self.module
+            .finalize_definitions()
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        Ok(defined
+            .into_iter()
+            .map(|(id, report)| JitFunction {
+                address: self.module.get_finalized_function(id),
+                report,
+            })
+            .collect())
+    }
+
+    /// Lowers `function` into the module under `symbol`, without finalizing it.
+    fn define(
+        &mut self,
+        function: &Function,
+        symbol: &str,
+        function_base: u32,
+    ) -> Result<(cranelift_module::FuncId, Report), CodegenError> {
+        let mut signature = self.module.make_signature();
+        push_fixed_params(&mut signature, self.module.target_config().pointer_type());
         signature.returns.push(AbiParam::new(types::I64));
 
         let id = self
             .module
-            .declare_function(&function.name, Linkage::Export, &signature)
+            .declare_function(symbol, Linkage::Hidden, &signature)
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
@@ -797,14 +3429,257 @@ impl Jit {
                 )
             })
             .collect();
+        intern_keys(&mut self.module, &mut self.keys, function)?;
+        let interned: Vec<(String, cranelift_module::DataId)> = keys_of(function)
+            .into_iter()
+            .map(|text| {
+                let id = self.keys[&text];
+                (text, id)
+            })
+            .collect();
+        let keys: HashMap<String, cranelift_codegen::ir::GlobalValue> = interned
+            .into_iter()
+            .map(|(text, id)| {
+                (
+                    text,
+                    self.module.declare_data_in_func(id, &mut context.func),
+                )
+            })
+            .collect();
+        let stack_limit = self
+            .module
+            .declare_data_in_func(self.stack_limit, &mut context.func);
+        let objects = ObjectHelpers {
+            create: self
+                .module
+                .declare_func_in_func(self.objects.create, &mut context.func),
+            store: self
+                .module
+                .declare_func_in_func(self.objects.store, &mut context.func),
+            define_accessor: self
+                .module
+                .declare_func_in_func(self.objects.define_accessor, &mut context.func),
+            computed_define_accessor: self
+                .module
+                .declare_func_in_func(self.objects.computed_define_accessor, &mut context.func),
+            load: self
+                .module
+                .declare_func_in_func(self.objects.load, &mut context.func),
+            capture: self
+                .module
+                .declare_func_in_func(self.objects.capture, &mut context.func),
+            create_closure: self
+                .module
+                .declare_func_in_func(self.objects.create_closure, &mut context.func),
+            set_capture: self
+                .module
+                .declare_func_in_func(self.objects.set_capture, &mut context.func),
+            code: self
+                .module
+                .declare_func_in_func(self.objects.code, &mut context.func),
+            construct_this: self
+                .module
+                .declare_func_in_func(self.objects.construct_this, &mut context.func),
+            construct_code: self
+                .module
+                .declare_func_in_func(self.objects.construct_code, &mut context.func),
+            construct_result: self
+                .module
+                .declare_func_in_func(self.objects.construct_result, &mut context.func),
+            create_array: self
+                .module
+                .declare_func_in_func(self.objects.create_array, &mut context.func),
+            computed_load: self
+                .module
+                .declare_func_in_func(self.objects.computed_load, &mut context.func),
+            computed_store: self
+                .module
+                .declare_func_in_func(self.objects.computed_store, &mut context.func),
+            strict_equal: self
+                .module
+                .declare_func_in_func(self.objects.strict_equal, &mut context.func),
+            throw: self
+                .module
+                .declare_func_in_func(self.objects.throw, &mut context.func),
+            pending: self
+                .module
+                .declare_func_in_func(self.objects.pending, &mut context.func),
+            create_string: self
+                .module
+                .declare_func_in_func(self.objects.create_string, &mut context.func),
+            create_bigint: self
+                .module
+                .declare_func_in_func(self.objects.create_bigint, &mut context.func),
+            truthy: self
+                .module
+                .declare_func_in_func(self.objects.truthy, &mut context.func),
+            global_load: self
+                .module
+                .declare_func_in_func(self.objects.global_load, &mut context.func),
+            delete: self
+                .module
+                .declare_func_in_func(self.objects.delete, &mut context.func),
+            set_prototype: self
+                .module
+                .declare_func_in_func(self.objects.set_prototype, &mut context.func),
+            name_closure: self
+                .module
+                .declare_func_in_func(self.objects.name_closure, &mut context.func),
+            name_computed: self
+                .module
+                .declare_func_in_func(self.objects.name_computed, &mut context.func),
+            make_generator: self
+                .module
+                .declare_func_in_func(self.objects.make_generator, &mut context.func),
+            enumerate: self
+                .module
+                .declare_func_in_func(self.objects.enumerate, &mut context.func),
+            iterate: self
+                .module
+                .declare_func_in_func(self.objects.iterate, &mut context.func),
+            iterate_open: self
+                .module
+                .declare_func_in_func(self.objects.iterate_open, &mut context.func),
+            function_kind: self
+                .module
+                .declare_func_in_func(self.objects.function_kind, &mut context.func),
+            iterate_step: self
+                .module
+                .declare_func_in_func(self.objects.iterate_step, &mut context.func),
+            iterate_close: self
+                .module
+                .declare_func_in_func(self.objects.iterate_close, &mut context.func),
+            create_regexp: self
+                .module
+                .declare_func_in_func(self.objects.create_regexp, &mut context.func),
+            array_extend: self
+                .module
+                .declare_func_in_func(self.objects.array_extend, &mut context.func),
+            object_spread: self
+                .module
+                .declare_func_in_func(self.objects.object_spread, &mut context.func),
+            apply: self
+                .module
+                .declare_func_in_func(self.objects.apply, &mut context.func),
+            apply_new_target: self
+                .module
+                .declare_func_in_func(self.objects.apply_new_target, &mut context.func),
+            sloppy_this: self
+                .module
+                .declare_func_in_func(self.objects.sloppy_this, &mut context.func),
+            super_result: self
+                .module
+                .declare_func_in_func(self.objects.super_result, &mut context.func),
+            hide_members: self
+                .module
+                .declare_func_in_func(self.objects.hide_members, &mut context.func),
+            property_define: self
+                .module
+                .declare_func_in_func(self.objects.property_define, &mut context.func),
+            precompiled_dynamic: self
+                .module
+                .declare_func_in_func(self.objects.precompiled_dynamic, &mut context.func),
+            array_initialize: self
+                .module
+                .declare_func_in_func(self.objects.array_initialize, &mut context.func),
+            computed_define: self
+                .module
+                .declare_func_in_func(self.objects.computed_define, &mut context.func),
+            private_set: self
+                .module
+                .declare_func_in_func(self.objects.private_set, &mut context.func),
+            private_add: self
+                .module
+                .declare_func_in_func(self.objects.private_add, &mut context.func),
+            super_load: self
+                .module
+                .declare_func_in_func(self.objects.super_load, &mut context.func),
+            super_store: self
+                .module
+                .declare_func_in_func(self.objects.super_store, &mut context.func),
+            super_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.super_store_strict, &mut context.func),
+            create_arguments: self
+                .module
+                .declare_func_in_func(self.objects.create_arguments, &mut context.func),
+            param_get: self
+                .module
+                .declare_func_in_func(self.objects.param_get, &mut context.func),
+            param_set: self
+                .module
+                .declare_func_in_func(self.objects.param_set, &mut context.func),
+            rest_from: self
+                .module
+                .declare_func_in_func(self.objects.rest_from, &mut context.func),
+            global_load_optional: self
+                .module
+                .declare_func_in_func(self.objects.global_load_optional, &mut context.func),
+            relational: self
+                .module
+                .declare_func_in_func(self.objects.relational, &mut context.func),
+            store_strict: self
+                .module
+                .declare_func_in_func(self.objects.store_strict, &mut context.func),
+            computed_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.computed_store_strict, &mut context.func),
+            delete_strict: self
+                .module
+                .declare_func_in_func(self.objects.delete_strict, &mut context.func),
+            global_store_strict: self
+                .module
+                .declare_func_in_func(self.objects.global_store_strict, &mut context.func),
+            global_store: self
+                .module
+                .declare_func_in_func(self.objects.global_store, &mut context.func),
+            bind_global_var: self
+                .module
+                .declare_func_in_func(self.objects.bind_global_var, &mut context.func),
+            bind_global_function: self
+                .module
+                .declare_func_in_func(self.objects.bind_global_function, &mut context.func),
+            with_has: self
+                .module
+                .declare_func_in_func(self.objects.with_has, &mut context.func),
+            stack_overflow: self
+                .module
+                .declare_func_in_func(self.objects.stack_overflow, &mut context.func),
+            unary: self
+                .objects
+                .unary
+                .iter()
+                .map(|(op, id)| {
+                    (
+                        *op,
+                        self.module.declare_func_in_func(*id, &mut context.func),
+                    )
+                })
+                .collect(),
+        };
+        let pointer = frontend_config.pointer_type();
+        // Every indirect call goes through this one signature. That it is the *same* signature
+        // every compiled function is defined with is the whole point of the convention — the
+        // two are built by `push_fixed_params` so they cannot drift apart.
+        let mut uniform = self.module.make_signature();
+        push_fixed_params(&mut uniform, pointer);
+        uniform.returns.push(AbiParam::new(types::I64));
+        let uniform = context.func.import_signature(uniform);
         let builder = FunctionBuilder::new(&mut context.func, &mut self.context);
         let mut lowering = Lowering {
             builder,
             slots: HashMap::new(),
             values: HashMap::new(),
+            closure: None,
             types: HashMap::new(),
             blocks: HashMap::new(),
             helpers,
+            objects,
+            keys,
+            stack_limit,
+            pointer,
+            uniform,
+            function_base,
         };
         lowering.lower(function)?;
         lowering.builder.finalize(frontend_config);
@@ -823,16 +3698,14 @@ impl Jit {
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
-        self.module
-            .finalize_definitions()
-            .map_err(|error| CodegenError::Backend {
-                message: error.to_string(),
-            })?;
-        self.compiled.insert(
-            function.name.clone(),
-            self.module.get_finalized_function(id),
-        );
-        Ok(Report { stack_map_entries })
+        let safepoints = read_safepoints(&context);
+        Ok((
+            id,
+            Report {
+                safepoints,
+                stack_map_entries,
+            },
+        ))
     }
 
     /// The address of a compiled function, if it was compiled.

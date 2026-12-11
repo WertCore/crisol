@@ -27,6 +27,10 @@ impl fmt::Display for Function {
             let slots: Vec<String> = self.captures.iter().map(|s| format!("${s}")).collect();
             write!(f, " captures [{}]", slots.join(", "))?;
         }
+        if self.mapped_parameters != 0 {
+            // A mapped `arguments` object (D-399): the parameters live on it, not in their slots.
+            write!(f, " mapped-arguments {}", self.mapped_parameters)?;
+        }
         writeln!(f, " {{")?;
         for (raw, block) in self.blocks.iter().enumerate() {
             let id = BlockId(u32::try_from(raw).unwrap_or(u32::MAX));
@@ -98,12 +102,187 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
                 args.join(", ")
             )
         }
+        Op::SuperCall {
+            callee,
+            this_value,
+            new_target,
+            args,
+        } => {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            write!(
+                f,
+                "super-call {callee}(this={this_value}, new.target={new_target}{}{})",
+                if args.is_empty() { "" } else { ", " },
+                args.join(", ")
+            )
+        }
+        Op::CallSpread {
+            callee,
+            this_value,
+            arguments,
+        } => write!(f, "call {callee}(this={this_value}, ...{arguments})"),
+        Op::SuperCallSpread {
+            callee,
+            this_value,
+            new_target,
+            arguments,
+        } => write!(
+            f,
+            "super-call {callee}(this={this_value}, new.target={new_target}, ...{arguments})"
+        ),
         // Quoted, because a property name is an arbitrary string: `obj[""]` and
         // `obj["a b"]` are both legal, and an unquoted dump of either is ambiguous exactly
         // where someone is squinting at it to work out what went wrong.
+        Op::HideMembers {
+            object,
+            lock_prototype,
+        } => write!(
+            f,
+            "hide-members {object} (lock prototype: {lock_prototype})"
+        ),
         Op::PropertyLoad { object, key } => write!(f, "get {object}.{key:?}"),
-        Op::PropertyStore { object, key, value } => write!(f, "set {object}.{key:?} = {value}"),
+        // A strict store is marked and a sloppy one is printed as it always was, so the flag is
+        // visible exactly where it changes what the store does (D-385).
+        Op::PropertyStore {
+            object,
+            key,
+            value,
+            strict,
+        } => write!(f, "set{} {object}.{key:?} = {value}", strict_mark(*strict)),
+        Op::PrecompiledDynamic {
+            kind,
+            entry,
+            arguments,
+        } => write!(f, "precompiled-dynamic#{kind} {entry}(...{arguments})"),
+        Op::PropertyDefine { object, key, value } => {
+            write!(f, "define {object}.{key:?} = {value}")
+        }
+        Op::ComputedDefine { object, key, value } => write!(f, "define {object}[{key}] = {value}"),
+        Op::PrivateStore {
+            object,
+            name,
+            value,
+            add,
+        } => {
+            let verb = if *add { "private-add" } else { "private-set" };
+            write!(f, "{verb} {object}[{name}] = {value}")
+        }
+        Op::DefineAccessor {
+            object,
+            key,
+            getter,
+            setter,
+        } => write!(f, "accessor {object}.{key:?} get {getter} set {setter}"),
+        Op::ComputedDefineAccessor {
+            object,
+            key,
+            getter,
+            setter,
+        } => write!(f, "accessor {object}[{key}] get {getter} set {setter}"),
+        Op::ComputedLoad { object, key } => write!(f, "get {object}[{key}]"),
+        Op::Delete {
+            object,
+            key,
+            strict,
+        } => write!(f, "delete{} {object}[{key}]", strict_mark(*strict)),
+        Op::Enumerate { object } => write!(f, "enumerate {object}"),
+        Op::Iterate { object } => write!(f, "iterate {object}"),
+        Op::IterateOpen { object } => write!(f, "iterate_open {object}"),
+        Op::FunctionKind { closure, kind } => write!(f, "function_kind {closure}, {kind}"),
+        Op::IterateStep { record, index } => write!(f, "iterate_step {record}, {index}"),
+        Op::IterateClose { record, suppress } => {
+            write!(f, "iterate_close {record}, suppress={suppress}")
+        }
+        Op::ArrayExtend {
+            array,
+            value,
+            spread,
+        } => {
+            if *spread {
+                write!(f, "extend {array}, ...{value}")
+            } else {
+                write!(f, "extend {array}, {value}")
+            }
+        }
+        Op::ObjectExtend { object, source } => write!(f, "extend {object}, ...{source}"),
+        Op::CreateRegExp {
+            source,
+            flags,
+            escaped,
+        } => {
+            write!(f, "regexp /{source}/{flags}")?;
+            if *escaped {
+                write!(f, " escaped")?;
+            }
+            Ok(())
+        }
+        Op::ComputedStore {
+            object,
+            key,
+            value,
+            strict,
+        } => write!(f, "set{} {object}[{key}] = {value}", strict_mark(*strict)),
+        Op::SuperLoad {
+            base,
+            key,
+            receiver,
+        } => write!(f, "super-get {base}[{key}] this={receiver}"),
+        Op::SuperStore {
+            base,
+            key,
+            value,
+            receiver,
+            strict,
+        } => write!(
+            f,
+            "super-set{} {base}[{key}] = {value} this={receiver}",
+            strict_mark(*strict)
+        ),
+        Op::SetPrototype { object, prototype } => {
+            write!(f, "set-prototype {object} <- {prototype}")
+        }
+        Op::ParamGet { arguments, index } => write!(f, "param-get {arguments}#{index}"),
+        Op::ParamSet {
+            arguments,
+            index,
+            value,
+        } => write!(f, "param-set {arguments}#{index} = {value}"),
+        Op::NameClosure {
+            closure,
+            name,
+            length,
+        } => {
+            write!(f, "name-closure {closure} name={name} length={length}")
+        }
+        Op::NameComputed { closure, key } => {
+            write!(f, "name-computed {closure} key={key}")
+        }
+        Op::MakeGenerator { body, this_value } => {
+            write!(f, "make-generator {body} this={this_value}")
+        }
         Op::CreateObject { shape } => write!(f, "object #{}", shape.index()),
+        Op::CaughtValue => write!(f, "caught"),
+        Op::GlobalLoad { name } => write!(f, "global {name:?}"),
+        Op::GlobalLoadOptional { name } => write!(f, "global? {name:?}"),
+        Op::WithHas { object, name } => write!(f, "with-has {object} {name:?}"),
+        Op::GlobalStore {
+            name,
+            value,
+            strict,
+        } => {
+            let mode = if *strict { ".strict" } else { "" };
+            write!(f, "set-global{mode} {name:?} = {value}")
+        }
+        Op::BindGlobal {
+            name,
+            cell,
+            function,
+            eval,
+        } => {
+            let kind = if *function { "function" } else { "var" };
+            let mode = if *eval { ".eval" } else { "" };
+            write!(f, "bind-global.{kind}{mode} {name:?} = {cell}")
+        }
         Op::Construct { callee, args } => {
             let args: Vec<String> = args.iter().map(ToString::to_string).collect();
             write!(f, "new {callee}({})", args.join(", "))
@@ -112,9 +291,15 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             let elements: Vec<String> = elements.iter().map(ToString::to_string).collect();
             write!(f, "array [{}]", elements.join(", "))
         }
-        Op::Closure { function, captures } => {
+        Op::Closure {
+            function,
+            captures,
+            constructor,
+            ..
+        } => {
             let captures: Vec<String> = captures.iter().map(ToString::to_string).collect();
-            write!(f, "closure @{} [{}]", function.0, captures.join(", "))
+            let kind = if *constructor { "" } else { " non-constructor" };
+            write!(f, "closure @{} [{}]{kind}", function.0, captures.join(", "))
         }
         Op::Await { value } => write!(f, "await {value}"),
         Op::Compare { op, left, right } => write!(f, "{} {left}, {right}", CompareName(*op)),
@@ -164,6 +349,7 @@ impl fmt::Display for Literal<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.0 {
             Constant::Undefined => f.write_str("undefined"),
+            Constant::Empty => f.write_str("empty"),
             Constant::Null => f.write_str("null"),
             Constant::Bool(value) => write!(f, "{value}"),
             // `{:?}` rather than `{}` so that a whole number prints as `1.0` and not `1`. The
@@ -172,6 +358,8 @@ impl fmt::Display for Literal<'_> {
             // about.
             Constant::Number(value) => write!(f, "{value:?}"),
             Constant::String(value) => write!(f, "{value:?}"),
+            Constant::EscapedString(value) => write!(f, "wtf16{value:?}"),
+            Constant::BigInt(digits) => write!(f, "{digits}n"),
         }
     }
 }
@@ -197,3 +385,8 @@ const _: fn() = || {
     fn assert_display<T: fmt::Display>() {}
     assert_display::<Type>();
 };
+
+/// The suffix a strict store or `delete` is printed with — nothing for sloppy code.
+const fn strict_mark(strict: bool) -> &'static str {
+    if strict { ".strict" } else { "" }
+}

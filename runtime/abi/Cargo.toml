@@ -12,8 +12,72 @@ repository.workspace = true
 # archive it can pass to `cc`, and an rlib is not one.
 crate-type = ["lib", "staticlib"]
 
+[features]
+# The run-time compiler: oxc and Cranelift in the runtime archive, so `eval` and `new Function` can
+# compile source text while the program runs (D-381). It is reached only through
+# `crisol_enable_dynamic_code`, which a program's entry point calls only when it uses `eval`/`Function`
+# (or is built with `--dynamic-code`), so every other program dead-strips it away (D-382). Without the
+# feature both answer an `EvalError`.
+default = ["jit", "intl", "temporal"]
+jit = ["dep:crisol-codegen", "dep:crisol-frontend", "dep:crisol-ir"]
+# `Intl` through ICU4X (D-426). Reached only through `crisol_enable_intl`, which a program's entry
+# point calls only when the program names `Intl` or a locale-sensitive method, so every other
+# program dead-strips the bindings and their data. Without the feature `Intl` is simply absent.
+intl = [
+  "dep:icu_locale",
+  "dep:icu_locale_core",
+  "dep:icu_decimal",
+  "dep:icu_plurals",
+  "dep:icu_collator",
+  "dep:icu_segmenter",
+  "dep:icu_list",
+  "dep:icu_datetime",
+  "dep:icu_calendar",
+  "dep:icu_casemap",
+  "dep:icu_time",
+  "dep:icu_provider",
+  "dep:icu_experimental",
+  "dep:fixed_decimal",
+  "dep:writeable",
+  "dep:icu_collections",
+  "dep:zerovec",
+]
+# `Temporal` through `temporal_rs` (D-425). Reached only through `crisol_enable_temporal`, which a
+# program's entry point calls only when the program can reach `Temporal`, so every other program
+# dead-strips it. Without the feature `Temporal` is not defined.
+temporal = ["dep:temporal_rs"]
+
 [lints]
 workspace = true
 
 [dependencies]
+crisol-builtins.workspace = true
+# The compiler, linked into the runtime so source text can be compiled while the program runs —
+# `eval` and `new Function` (D-381). The same frontend and backend the build uses, so run-time code
+# and the program cannot disagree about what a construct means.
+crisol-codegen = { workspace = true, optional = true }
+crisol-frontend = { workspace = true, optional = true }
+crisol-ir = { workspace = true, optional = true }
+crisol-gc.workspace = true
 crisol-value.workspace = true
+num-bigint.workspace = true
+num-traits.workspace = true
+icu_normalizer.workspace = true
+icu_locale = { workspace = true, optional = true }
+icu_locale_core = { workspace = true, optional = true }
+icu_decimal = { workspace = true, optional = true }
+icu_plurals = { workspace = true, optional = true }
+icu_collator = { workspace = true, optional = true }
+icu_segmenter = { workspace = true, optional = true }
+icu_list = { workspace = true, optional = true }
+icu_datetime = { workspace = true, optional = true }
+icu_calendar = { workspace = true, optional = true }
+icu_casemap = { workspace = true, optional = true }
+icu_time = { workspace = true, optional = true }
+icu_provider = { workspace = true, optional = true }
+icu_experimental = { workspace = true, optional = true }
+fixed_decimal = { workspace = true, optional = true }
+writeable = { workspace = true, optional = true }
+icu_collections = { workspace = true, optional = true }
+zerovec = { workspace = true, optional = true }
+temporal_rs = { workspace = true, optional = true }

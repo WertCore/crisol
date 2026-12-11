@@ -42,9 +42,59 @@ pub struct ShapeId(u32);
 
 impl ShapeId {
     /// The index, for a caller keeping its own side table.
+    #[inline]
     #[must_use]
     pub const fn index(self) -> u32 {
         self.0
+    }
+}
+
+/// What a property permits, beyond holding a value.
+///
+/// **Assignment and `defineProperty` default to opposite ends of this.** `o.x = 1` creates a
+/// property that is writable, enumerable and configurable; `Object.defineProperty(o, "x", {})`
+/// creates one that is none of those. Getting that backwards makes a defined property behave
+/// like an assigned one, which every test of the difference catches and nothing else does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Attributes {
+    /// Whether a write is allowed. A write to a non-writable property is silently ignored
+    /// outside strict mode, which is why it is not an error here.
+    pub writable: bool,
+    /// Whether `Object.keys` and `for-in` see it.
+    pub enumerable: bool,
+    /// Whether it can be deleted or redefined.
+    pub configurable: bool,
+    /// Whether the slot holds a getter and setter rather than a value.
+    ///
+    /// **An accessor is a property whose value is computed**, so the slot cannot hold what the
+    /// program sees — it holds the pair of functions that produce and receive it. Reading and
+    /// writing such a property means *calling* something, which is why this has to be known at
+    /// the point of access rather than inferred from what the slot contains.
+    pub accessor: bool,
+}
+
+impl Attributes {
+    /// What `o.x = 1` creates: everything permitted.
+    pub const DATA: Self = Self {
+        writable: true,
+        enumerable: true,
+        configurable: true,
+        accessor: false,
+    };
+
+    /// What `Object.defineProperty` creates when the descriptor says nothing: nothing
+    /// permitted.
+    pub const DEFINED: Self = Self {
+        writable: false,
+        enumerable: false,
+        configurable: false,
+        accessor: false,
+    };
+}
+
+impl Default for Attributes {
+    fn default() -> Self {
+        Self::DATA
     }
 }
 
@@ -54,6 +104,7 @@ pub struct Slot(u32);
 
 impl Slot {
     /// The index into the object's values.
+    #[inline]
     #[must_use]
     pub const fn index(self) -> u32 {
         self.0
@@ -76,6 +127,28 @@ struct ShapeData {
     transitions: HashMap<PropertyKey, ShapeId>,
     /// Whether property access on this object has to take the slow path (ROADMAP §3.2).
     exotic: bool,
+    /// The [`ChainIndex`] that answers [`Shapes::lookup`] for this shape, once it has
+    /// [`INDEX_FROM`] properties (D-443).
+    index: Option<u32>,
+}
+
+/// Every property of one chain of shapes, by key (D-443).
+///
+/// **One table serves the whole chain.** Slots are handed out in order along a chain, so a shape
+/// with `count` properties has exactly the table's entries whose slot is below `count` — its
+/// ancestors can answer from the table its descendant extended. A child of the table's tip takes
+/// the table over and adds its own key; a child of any other shape (a branch) starts a table of its
+/// own. That keeps the memory one entry per property per branch, not the O(n²) of a map per shape
+/// the module docs reject, and makes a miss — which the walk paid for in full, and which the memo
+/// cannot help on a shape that was just made — one hash probe.
+///
+/// Each key maps to the shape that added it, whose `added` holds the slot: the same map type as
+/// [`ShapeData::transitions`], so no second instantiation of the hash table is linked.
+#[derive(Debug)]
+struct ChainIndex {
+    adders: HashMap<PropertyKey, ShapeId>,
+    /// How many properties the table holds: the `count` of the shape that last extended it.
+    tip: u32,
 }
 
 /// Every shape in a runtime.
@@ -87,7 +160,24 @@ pub struct Shapes {
     shapes: Vec<ShapeData>,
     ordinary_root: ShapeId,
     exotic_root: ShapeId,
+    /// A memo of [`Shapes::lookup`] on shapes with many properties (D-439): `(shape, key)` →
+    /// slot, absent answers included. A shape never changes once made, so an entry never goes
+    /// stale; it is direct-mapped on the key's hash and the shape, so a collision only replaces.
+    lookups: std::cell::RefCell<Vec<Option<Memo>>>,
+    /// The chains' tables (D-443), named by [`ShapeData::index`].
+    indexes: Vec<ChainIndex>,
 }
+
+/// One remembered lookup: the shape, the key, and where it is (or that it is absent).
+type Memo = (ShapeId, PropertyKey, Option<Slot>);
+
+/// How many entries [`Shapes::lookup`]'s memo holds (a power of two).
+const LOOKUP_MEMO: usize = 1024;
+/// Shapes with at most this many properties are walked without the memo: the walk is as cheap.
+const LOOKUP_WALK: u32 = 8;
+/// Shapes with at least this many properties answer from a [`ChainIndex`] (D-443): the global
+/// object, the built-in prototypes, and anything else that grows that large.
+const INDEX_FROM: u32 = 32;
 
 impl Shapes {
     /// A table with the two roots in it.
@@ -98,6 +188,8 @@ impl Shapes {
             shapes,
             ordinary_root: ShapeId(0),
             exotic_root: ShapeId(1),
+            lookups: std::cell::RefCell::new(Vec::new()),
+            indexes: Vec::new(),
         }
     }
 
@@ -154,17 +246,48 @@ impl Shapes {
         let exotic = parent.exotic;
 
         let id = ShapeId(u32::try_from(self.shapes.len()).expect("shapes fit in u32"));
+        let index = (count >= INDEX_FROM).then(|| self.index_for(shape, key, id));
         self.shapes.push(ShapeData {
             parent: Some(shape),
             added: Some((key.clone(), slot)),
             count,
             transitions: HashMap::new(),
             exotic,
+            index,
         });
         self.shapes[shape.0 as usize]
             .transitions
             .insert(key.clone(), id);
         id
+    }
+
+    /// The table for `child`, a child of `parent` that adds `key` (D-443): the parent's, extended,
+    /// when the parent is that table's tip; otherwise a new one holding the parent's properties and
+    /// `key`.
+    fn index_for(&mut self, parent: ShapeId, key: &PropertyKey, child: ShapeId) -> u32 {
+        let data = self.data(parent);
+        let tip = data.count + 1;
+        if let Some(at) = data.index
+            && self.indexes[at as usize].tip == data.count
+        {
+            let table = &mut self.indexes[at as usize];
+            table.adders.insert(key.clone(), child);
+            table.tip = tip;
+            return at;
+        }
+        let mut adders = HashMap::new();
+        adders.insert(key.clone(), child);
+        let mut current = Some(parent);
+        while let Some(id) = current {
+            let data = self.data(id);
+            if let Some((name, _)) = &data.added {
+                adders.insert(name.clone(), id);
+            }
+            current = data.parent;
+        }
+        let at = u32::try_from(self.indexes.len()).expect("indexes fit in u32");
+        self.indexes.push(ChainIndex { adders, tip });
+        at
     }
 
     /// The slot `key` occupies in `shape`, if it has one.
@@ -173,6 +296,49 @@ impl Shapes {
     /// the cache that hides it belongs.
     #[must_use]
     pub fn lookup(&self, shape: ShapeId, key: &PropertyKey) -> Option<Slot> {
+        // A built-in prototype or the global object has dozens to hundreds of properties, and
+        // the walk below visits each: `new Date(); d.setTime(t)` walked the global object and
+        // `Date.prototype` on every call (`dst-offset-caching-*`). Those answers are memoised.
+        let data = self.data(shape);
+        if data.count <= LOOKUP_WALK {
+            return self.walk(shape, key);
+        }
+        // A large shape's chain table (D-443): the entries below its count are its properties.
+        if let Some(at) = data.index {
+            let adder = *self.indexes[at as usize].adders.get(key)?;
+            return self
+                .data(adder)
+                .added
+                .as_ref()
+                .map(|(_, slot)| *slot)
+                .filter(|slot| slot.0 < data.count);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "only the low bits pick the entry"
+        )]
+        let at = (key.hash_value() ^ u64::from(shape.0).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+            as usize
+            & (LOOKUP_MEMO - 1);
+        if let Ok(memo) = self.lookups.try_borrow()
+            && let Some(Some((known, name, slot))) = memo.get(at)
+            && *known == shape
+            && name == key
+        {
+            return *slot;
+        }
+        let found = self.walk(shape, key);
+        if let Ok(mut memo) = self.lookups.try_borrow_mut() {
+            if memo.is_empty() {
+                memo.resize(LOOKUP_MEMO, None);
+            }
+            memo[at] = Some((shape, key.clone(), found));
+        }
+        found
+    }
+
+    /// [`Shapes::lookup`] without the memo: the walk to the root.
+    fn walk(&self, shape: ShapeId, key: &PropertyKey) -> Option<Slot> {
         let mut current = Some(shape);
         while let Some(id) = current {
             let data = self.data(id);
@@ -231,6 +397,7 @@ impl ShapeData {
             count: 0,
             transitions: HashMap::new(),
             exotic,
+            index: None,
         }
     }
 }

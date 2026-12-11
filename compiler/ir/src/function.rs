@@ -98,6 +98,10 @@ impl FunctionId {
 pub enum Constant {
     /// `undefined`.
     Undefined,
+    /// An array *hole* — the absent element of `[1, , 3]`, stored so a sparse literal keeps its
+    /// gaps rather than filling them with `undefined` (D-282). Only ever an array element; it reads
+    /// back as `undefined` but `in`, `hasOwnProperty`, and the hole-skipping methods tell it apart.
+    Empty,
     /// `null`.
     Null,
     /// A boolean.
@@ -106,6 +110,14 @@ pub enum Constant {
     Number(f64),
     /// A string.
     String(String),
+    /// A string holding a lone surrogate, which Rust's `String` cannot (D-395). Carried in the
+    /// parser's escape — U+FFFD then the code unit as four hex digits, and U+FFFD itself as
+    /// `\u{FFFD}fffd` — and decoded into WTF-8 by the runtime when the literal is evaluated.
+    EscapedString(String),
+    /// A BigInt, as the base-10 digit string the parser normalised the literal to (`0xFFn`
+    /// arrives here as `"255"`). Kept as text because the value is unbounded — it cannot be a
+    /// machine word — and the runtime is what turns it into a heap cell (D-248).
+    BigInt(String),
 }
 
 impl Constant {
@@ -114,10 +126,16 @@ impl Constant {
     pub const fn type_of(&self) -> Type {
         match self {
             Self::Undefined => Type::Undefined,
+            // A hole reads as `undefined`, so that is its type everywhere the optimiser looks
+            // (D-282).
+            Self::Empty => Type::Undefined,
             Self::Null => Type::Null,
             Self::Bool(_) => Type::Bool,
             Self::Number(_) => Type::Number,
-            Self::String(_) => Type::String,
+            Self::String(_) | Self::EscapedString(_) => Type::String,
+            // No `Type::BigInt` in the lattice, as there is none for symbols either: the
+            // optimiser treats a BigInt as an opaque value rather than reasoning about it.
+            Self::BigInt(_) => Type::Unknown,
         }
     }
 }
@@ -159,16 +177,101 @@ pub enum BinaryOp {
     ShiftRight,
     /// `>>>`, zero-filling, on **uint32** — the one operator whose result can exceed `i32::MAX`.
     UnsignedShiftRight,
+    /// `instanceof` — whether the right side's `prototype` is in the left side's chain.
+    ///
+    /// A binary operator rather than a comparison: it answers a question about the prototype
+    /// chain, not about ordering or equality, and it is not symmetric in any sense `CompareOp`
+    /// would suggest.
+    InstanceOf,
+    /// `==` — equality **after** coercion.
+    ///
+    /// A binary operator rather than a [`CompareOp`] on purpose. Every `CompareOp` has a
+    /// machine instruction behind it when both sides are numbers; `==` never does, because
+    /// deciding what to compare means reading both types first. Putting it here keeps the
+    /// comparison lattice honest about which comparisons can be lowered to a `fcmp`.
+    LooseEqual,
+    /// `!=`.
+    LooseNotEqual,
+    /// `in` — whether a property is on the object or anywhere up its chain.
+    In,
+    /// A template literal's substitution: the string `left` followed by `ToString(right)` (D-398).
+    ///
+    /// Not [`BinaryOp::Add`], whose `ToPrimitive` takes the *default* hint — `valueOf` first —
+    /// where a substitution takes the string hint, `toString` first. Either can throw.
+    Concat,
+    /// `PrivateGet` of a private field, or the brand check before a private method or accessor
+    /// (D-417): the value `left` holds under the private name `right`, or a `TypeError` when it
+    /// has none. No proxy trap and no prototype chain. Internal, like [`BinaryOp::Concat`].
+    PrivateGet,
+    /// `#x in obj` (D-417): whether `right` holds the private name `left` — a `TypeError` when
+    /// `right` is not an object.
+    PrivateIn,
+    /// A tagged template's site object (D-432): `left` is the site's number, `right` the cooked
+    /// strings array with its `raw` array already stored on it. Makes `raw` non-enumerable,
+    /// non-writable and non-configurable, freezes both arrays, records the result as the site's
+    /// object in the realm's template registry and answers it. Internal.
+    TemplateObject,
+    /// A `using` declaration's `AddDisposableResource` (D-419): records `right` on the scope's
+    /// resource stack `left` (`undefined` until the first resource) and answers the stack — or a
+    /// `TypeError` when `right` is neither nullish nor an object with a callable
+    /// `[Symbol.dispose]`. Internal, like [`BinaryOp::Concat`].
+    UsingAdd,
+    /// [`BinaryOp::UsingAdd`] for `await using`: `[Symbol.asyncDispose]`, falling back to
+    /// `[Symbol.dispose]`, and a nullish value is still recorded (its disposal awaits).
+    AwaitUsingAdd,
+    /// `DisposeResources` when a `using` scope is left (D-419): disposes the stack `left` in
+    /// reverse order. `right` is the exception the scope is being left by, or the hole marker;
+    /// answers `undefined`, or the exception signal carrying the (possibly `SuppressedError`-
+    /// wrapped) error.
+    Dispose,
+    /// [`BinaryOp::Dispose`] for a scope holding an `await using`: the hole marker when it finished
+    /// without needing to await (the error, if any, already thrown), else a promise the scope
+    /// awaits, settling once each disposal has been awaited in turn.
+    DisposeAsync,
+    /// A `for-in` step's check that the name `left`, gathered up front, is still a property of the
+    /// loop's object `right` (D-437): a name deleted before its turn is skipped. `true` for a
+    /// primitive subject or when a proxy is on the chain (no trap is run). Internal; never throws.
+    EnumerateLive,
 }
 
 impl BinaryOp {
     /// Whether the result is always a number.
     ///
-    /// True for everything except [`BinaryOp::Add`], which may concatenate. This is the
-    /// distinction codegen needs before it can emit a float instruction.
+    /// This is the distinction codegen needs before it can emit a float instruction, so it is
+    /// **listed rather than negated**. It was `!matches!(self, Self::Add)`, which is true of
+    /// the arithmetic and also of `instanceof` — an operator that answers a boolean and was
+    /// therefore typed `number` from the day it was added. Writing the true cases out means a
+    /// new operator has to be classified rather than inheriting the answer for arithmetic.
     #[must_use]
     pub const fn is_always_numeric(self) -> bool {
-        !matches!(self, Self::Add)
+        matches!(
+            self,
+            Self::Subtract
+                | Self::Multiply
+                | Self::Divide
+                | Self::Remainder
+                | Self::Exponent
+                | Self::BitAnd
+                | Self::BitOr
+                | Self::BitXor
+                | Self::ShiftLeft
+                | Self::ShiftRight
+                | Self::UnsignedShiftRight
+        )
+    }
+
+    /// Whether the result is always a boolean.
+    #[must_use]
+    pub const fn is_always_boolean(self) -> bool {
+        matches!(
+            self,
+            Self::InstanceOf
+                | Self::LooseEqual
+                | Self::LooseNotEqual
+                | Self::In
+                | Self::PrivateIn
+                | Self::EnumerateLive
+        )
     }
 
     /// The symbol, for the text dump.
@@ -187,6 +290,19 @@ impl BinaryOp {
             Self::ShiftLeft => "<<",
             Self::ShiftRight => ">>",
             Self::UnsignedShiftRight => ">>>",
+            Self::InstanceOf => "instanceof",
+            Self::LooseEqual => "==",
+            Self::LooseNotEqual => "!=",
+            Self::In => "in",
+            Self::Concat => "concat",
+            Self::PrivateGet => "private-get",
+            Self::PrivateIn => "private-in",
+            Self::TemplateObject => "template-object",
+            Self::UsingAdd => "using-add",
+            Self::AwaitUsingAdd => "await-using-add",
+            Self::Dispose => "dispose",
+            Self::DisposeAsync => "dispose-async",
+            Self::EnumerateLive => "enumerate-live",
         }
     }
 }
@@ -206,6 +322,95 @@ pub enum UnaryOp {
     TypeOf,
     /// `void` — evaluates its operand and gives `undefined`.
     Void,
+    /// `throw` — records the operand as the value in flight and yields the exception signal.
+    ///
+    /// An operation rather than a terminator, so that a `throw` inside a `try` is followed by
+    /// the same check every call is. One propagation path rather than two means a handler
+    /// cannot be reached by one and missed by the other.
+    Throw,
+    /// Whether the operand is the exception signal rather than a value.
+    ///
+    /// **This is how explicit propagation is written down.** A call returns the signal instead
+    /// of a result, and the frontend follows every call with this test and a branch — so the
+    /// unwinding is ordinary control flow the verifier already checks, rather than metadata a
+    /// backend has to honour.
+    IsException,
+    /// Starts an async function's body (a generator, D-249) and returns the promise it settles.
+    /// Not a JavaScript operator — an internal one-in, one-out call, like [`UnaryOp::Throw`].
+    AsyncStart,
+    /// Turns a freshly-made generator into an async generator (D-267): sets its brand and async
+    /// prototype, then returns it. Internal, like [`UnaryOp::AsyncStart`].
+    AsyncGenerator,
+    /// The frame of a freshly-made generator (D-435): the engine-owned object its body runs on,
+    /// where a generator function's outer stub stores the parameters. Never reaches the program.
+    /// A slot read; never fails.
+    GeneratorFrame,
+    /// `ToObject` — the object a `with` statement binds (D-405): an object unchanged, a primitive
+    /// wrapped, `null`/`undefined` a `TypeError` (the exception signal). Internal, like
+    /// [`UnaryOp::AsyncStart`].
+    ToObject,
+    /// An assignment to an immutable binding — a `const`, a class's own name, or a strict named
+    /// function expression's own name (D-408): a `TypeError`, the exception signal. The operand is
+    /// the binding's name. Internal, like [`UnaryOp::AsyncStart`].
+    ThrowConstAssign,
+    /// A read or write of a `let`, `const` or `class` binding before its declaration ran — its
+    /// temporal dead zone (D-409): a `ReferenceError`. The operand is the binding's name.
+    ThrowUninitialized,
+    /// A table of fresh private names (D-417, D-423) — one per private field, plus the brands, per
+    /// class evaluation, the keys their elements live under. The operand is how many; the result
+    /// is an engine array indexed by [`Op::ComputedLoad`], never reachable by the program.
+    PrivateNames,
+    /// A private element used against its kind (D-417) — assigning to a private method or a
+    /// getter-only accessor, reading a setter-only one: a `TypeError`. The operand is the message.
+    ThrowTypeError,
+    /// `ToPropertyKey` — a class field's computed key, evaluated once at definition (D-423):
+    /// `ToPrimitive` with the string hint, a symbol kept, anything else `ToString`ed. Either step
+    /// can throw (the exception signal). Internal, like [`UnaryOp::AsyncStart`].
+    ToPropertyKey,
+    /// `ToNumeric` — the old value an update expression steps and a postfix one answers: a number
+    /// or a BigInt. An object converts with the number hint and may throw (D-427).
+    ToNumeric,
+    /// `++`'s step: `ToNumeric`, then plus one of the matching kind, so a BigInt stays a BigInt
+    /// (D-427).
+    Increment,
+    /// `--`'s step, as [`UnaryOp::Increment`] (D-427).
+    Decrement,
+    /// Whether the operand is exactly `null` or `undefined` — what `??` and `?.` test. Not `==
+    /// null`, which the `[[IsHTMLDDA]]` object also satisfies (D-428). Two bit compares; never fails.
+    IsNullish,
+    /// A derived class's heritage (D-428): the operand is the `extends` value; the result is the
+    /// prototype its `prototype` inherits from — `null` for `extends null`, else the superclass's
+    /// `prototype`, which must be an object or `null`. A non-constructor or a bad `prototype` is
+    /// a `TypeError`, and the `prototype` getter may throw.
+    ClassHeritage,
+    /// A computed member key converted **once**, for a reference read and then written (`o[k] += v`,
+    /// `o[k]++`, D-432): an object goes through `ToPropertyKey` (`ToPrimitive` with the string
+    /// hint — observable, and may throw); any other value is kept as it is, since every keyed
+    /// access converts a primitive to the same key without anything observable — so a number
+    /// index stays a number and takes the indexed path.
+    ToKey,
+    /// A `ReferenceError` carrying the operand as its message — a strict-mode write or read of a
+    /// `with` object's binding that vanished after the reference was resolved (D-432).
+    ThrowReferenceError,
+    /// The object the realm's template registry holds for the tagged template site the operand
+    /// numbers, or `undefined` before the site's first evaluation (D-432). A lookup; never fails.
+    TemplateCached,
+    /// `GetSuperBase` (D-430): the operand is a method's `[[HomeObject]]`; the result is its
+    /// `[[Prototype]]` — read when the `super` reference is made, so a prototype changed since the
+    /// method was defined is the one used. Never fails.
+    SuperBase,
+    /// `super(...)`'s `IsConstructor` test (D-430): the operand — what [`UnaryOp::SuperBase`] found
+    /// as the active class's `[[Prototype]]` — unchanged when it is a constructor, otherwise a
+    /// `TypeError`.
+    SuperConstructor,
+    /// `CreateAsyncFromSyncIterator` (D-433): the operand is a sync iterator `for await` or an async
+    /// generator's `yield*` fell back to; the result is an async iterator whose `next`/`return`/
+    /// `throw` answer promises, awaiting each value and closing the sync iterator when one rejects.
+    /// Reads the iterator's `next`, which may throw.
+    AsyncFromSyncIterator,
+    /// Whether the operand is the realm's own `%eval%` (D-437): `eval(x)` with computed text is a
+    /// direct eval only then, and otherwise an ordinary call. A comparison; never fails.
+    IsIntrinsicEval,
 }
 
 impl UnaryOp {
@@ -219,6 +424,29 @@ impl UnaryOp {
             Self::BitNot => "~",
             Self::TypeOf => "typeof",
             Self::Void => "void",
+            Self::Throw => "throw",
+            Self::IsException => "is-exception",
+            Self::AsyncStart => "async-start",
+            Self::AsyncGenerator => "async-generator",
+            Self::GeneratorFrame => "generator-frame",
+            Self::ToObject => "to-object",
+            Self::ThrowConstAssign => "throw-const-assign",
+            Self::ThrowUninitialized => "throw-uninitialized",
+            Self::PrivateNames => "private-names",
+            Self::ThrowTypeError => "throw-type-error",
+            Self::ToPropertyKey => "to-property-key",
+            Self::ToNumeric => "to-numeric",
+            Self::Increment => "++",
+            Self::Decrement => "--",
+            Self::IsNullish => "is-nullish",
+            Self::ClassHeritage => "class-heritage",
+            Self::ToKey => "to-key",
+            Self::ThrowReferenceError => "throw-reference-error",
+            Self::TemplateCached => "template-cached",
+            Self::SuperBase => "super-base",
+            Self::SuperConstructor => "super-constructor",
+            Self::AsyncFromSyncIterator => "async-from-sync-iterator",
+            Self::IsIntrinsicEval => "is-intrinsic-eval",
         }
     }
 }
@@ -272,12 +500,262 @@ pub enum Op {
         /// Its arguments.
         args: Vec<ValueId>,
     },
+    /// [`Op::Call`] that carries an explicit `new.target` — `super(args)` in a derived constructor.
+    /// A plain call forces `new.target` to `undefined`; a `super` call must pass on the one its own
+    /// frame received, so that a base constructor reached through `super()` sees the derived class
+    /// that was `new`ed rather than `undefined` (D-284). The receiver is the `this` being built, as
+    /// with any constructor call.
+    SuperCall {
+        /// The parent constructor.
+        callee: ValueId,
+        /// The receiver — the instance being constructed, shared down the chain.
+        this_value: ValueId,
+        /// The `new.target` to pass on: the current frame's own.
+        new_target: ValueId,
+        /// Its arguments.
+        args: Vec<ValueId>,
+    },
+    /// Calls `callee` with `this_value` as the receiver and the elements of `arguments` (an
+    /// array) spread as its arguments — `f(...xs)`. Separate from [`Op::Call`] (D-250) because the
+    /// argument count is known only at runtime, so they arrive as one array the runtime unpacks
+    /// rather than as a fixed operand list.
+    CallSpread {
+        /// What is being called.
+        callee: ValueId,
+        /// The receiver.
+        this_value: ValueId,
+        /// An array whose elements are the arguments.
+        arguments: ValueId,
+    },
+    /// [`Op::CallSpread`] that carries an explicit `new.target` — `super(...args)`, and the implicit
+    /// derived constructor's `super(...arguments)`. A spread call otherwise passes `undefined`, so a
+    /// native parent (`RegExp`, `Map`, `Error`) reached that way saw a plain call and built a
+    /// separate object instead of initializing the derived `this`.
+    SuperCallSpread {
+        /// The parent constructor.
+        callee: ValueId,
+        /// The receiver — the instance being constructed.
+        this_value: ValueId,
+        /// The `new.target` to pass on: the current frame's own.
+        new_target: ValueId,
+        /// An array whose elements are the arguments.
+        arguments: ValueId,
+    },
+    /// Finishes a class body (D-377): every own property of `object` becomes non-enumerable — a
+    /// class's methods, accessors and `prototype.constructor` are, unlike an object literal's — and,
+    /// with `lock_prototype`, its `prototype` becomes non-writable and non-configurable.
+    HideMembers {
+        /// The prototype object or the constructor.
+        object: ValueId,
+        /// Whether to lock `object.prototype` (the constructor's case).
+        lock_prototype: bool,
+    },
     /// Reads a property.
     PropertyLoad {
         /// The receiver.
         object: ValueId,
         /// The name.
         key: PropertyKey,
+    },
+    /// The names a `for-in` over `object` visits, as an array.
+    ///
+    /// Computed once, before the loop runs. The specification allows a property deleted during
+    /// the loop to be skipped and one added not to be visited; taking the list up front is
+    /// within that, and it means the loop cannot be affected by its own body in a way that
+    /// depends on enumeration order.
+    Enumerate {
+        /// What to enumerate.
+        object: ValueId,
+    },
+    /// What a `for-of` over `object` walks, as something indexable.
+    ///
+    /// An array is itself, indexed live; a string becomes an array of its code points. Anything
+    /// else raises, because without `Symbol.iterator` there is nothing to ask.
+    Iterate {
+        /// What to iterate.
+        object: ValueId,
+    },
+    /// Gives a generator (1), async (2) or async generator (3) function its `[[Prototype]]`
+    /// (`%GeneratorFunction.prototype%` and its siblings, D-401), right after its closure is made.
+    FunctionKind {
+        /// The closure just made.
+        closure: ValueId,
+        /// 1 generator, 2 async, 3 async generator.
+        kind: u8,
+    },
+    /// `for-of`'s `GetIterator` (D-392): the subject itself when it is an array walked by index, a
+    /// string's code points as an array, otherwise an iteration record holding the iterator and its
+    /// `next`. Raises on a non-iterable.
+    IterateOpen {
+        /// What to iterate.
+        object: ValueId,
+    },
+    /// One `for-of` step over what [`Op::IterateOpen`] answered: the next value, or the hole marker
+    /// when the walk is done. `index` counts the steps taken, which an array walk reads.
+    IterateStep {
+        /// The array or iteration record.
+        record: ValueId,
+        /// Steps taken so far.
+        index: ValueId,
+    },
+    /// `IteratorClose` for a `for-of` left before its iterator was done. `suppress` for a throw
+    /// completion, whose own exception wins over anything `return()` does.
+    IterateClose {
+        /// The array or iteration record.
+        record: ValueId,
+        /// Whether the loop is being left by a throw.
+        suppress: bool,
+    },
+    /// `/source/flags` — a regular expression object.
+    ///
+    /// The pattern and flags are constants, so they ride in the operation rather than as
+    /// operands: a literal's pattern cannot be computed.
+    CreateRegExp {
+        /// The pattern, without its delimiters.
+        source: String,
+        /// The flag letters.
+        flags: String,
+        /// Whether `source` is in the parser's lone-surrogate escape (`wtf8::to_escaped`), as a
+        /// pattern from run-time text with a lone surrogate is (D-437); otherwise plain UTF-8.
+        escaped: bool,
+    },
+    /// Appends to an array being built by a literal.
+    ///
+    /// **Two jobs in one operation because they differ by one bit at the call site.** With
+    /// `spread`, every element of the operand is appended; without it, the operand itself is.
+    /// `[...a]` and `[a]` differ in exactly that and nothing else.
+    ArrayExtend {
+        /// The array under construction.
+        array: ValueId,
+        /// What to append, or to append the elements of.
+        value: ValueId,
+        /// Whether `value` is spread.
+        spread: bool,
+    },
+    /// Copies `source`'s own enumerable properties onto `object` — the `...src` of an object
+    /// literal (D-250). The counterpart of [`Op::ArrayExtend`] for `{ ...src }`.
+    ObjectExtend {
+        /// The object literal under construction.
+        object: ValueId,
+        /// What to copy the own enumerable properties of.
+        source: ValueId,
+    },
+    /// `delete object[key]`.
+    ///
+    /// One operation for both spellings, because `delete o.x` and `delete o["x"]` are the same
+    /// thing — the frontend makes a string constant for the static form rather than the IR
+    /// carrying two shapes of the same question.
+    Delete {
+        /// The receiver.
+        object: ValueId,
+        /// The key, as a value.
+        key: ValueId,
+        /// Whether the `delete` is strict code, where a refusal (a non-configurable property) is a
+        /// `TypeError` rather than `false` (D-385). Known when the IR is built, so it selects a
+        /// different runtime entry point instead of being asked at run time.
+        strict: bool,
+    },
+    /// Assigns to a name that resolves to no binding (`PutValue` on an unresolvable reference).
+    /// Strict code (D-385) writes the global's property when the global object has one and throws a
+    /// `ReferenceError` when it does not; sloppy code (D-403) creates or writes the global object's
+    /// property — the implicit global.
+    GlobalStore {
+        /// The name.
+        name: PropertyKey,
+        /// What to write.
+        value: ValueId,
+        /// Whether the assignment is strict code.
+        strict: bool,
+    },
+    /// Publishes a script's top-level `var` or function binding on the global object (D-406): an
+    /// accessor over the binding's `cell`, so the script's own reads and writes stay cell accesses
+    /// while `this.name`, `globalThis.name` and run-time code see the same storage.
+    BindGlobal {
+        /// The name.
+        name: PropertyKey,
+        /// The binding's cell.
+        cell: ValueId,
+        /// Whether a function declaration made it (`CreateGlobalFunctionBinding`) rather than a
+        /// `var` (`CreateGlobalVarBinding`).
+        function: bool,
+        /// Whether sloppy `eval` code declares it (D-431): the binding is then **deletable**
+        /// (configurable), and one the global object cannot take is a `TypeError`. A `cell` that
+        /// is not an object only *checks* that the binding can be made — the pass
+        /// `EvalDeclarationInstantiation` runs over every name before it creates any.
+        eval: bool,
+    },
+    /// Reads a name that resolves to no binding: a global, answering `undefined` when it is
+    /// absent instead of raising.
+    ///
+    /// **Only `typeof` may ask this way.** Every other read of a missing global is a
+    /// `ReferenceError`, and `typeof` is the one operator the specification exempts — which is
+    /// why `typeof somethingUndeclared` is `"undefined"` and not a thrown error.
+    GlobalLoadOptional {
+        /// The name.
+        name: PropertyKey,
+    },
+    /// Reads a name that resolves to no binding: a global.
+    ///
+    /// Distinct from [`Op::Load`] because a global is not a slot — it is a property of an
+    /// object the runtime owns, and it may not exist, which is a `ReferenceError` rather than
+    /// `undefined`. Making it look like a local read is what turned `Object` into a fresh
+    /// empty variable.
+    GlobalLoad {
+        /// The name.
+        name: PropertyKey,
+    },
+    /// The value a `catch` binds — whatever the throw in flight is carrying.
+    ///
+    /// Nullary, because the value is not in any register the IR can name: it was recorded by
+    /// the `throw` and the frames between have already returned.
+    CaughtValue,
+    /// Reads a property whose name is computed: `o[k]`.
+    ///
+    /// Separate from [`Op::PropertyLoad`] because the key is a *value*, not a name known when
+    /// the IR is built. JavaScript makes no distinction between `a[0]` and `a["0"]` — element
+    /// access **is** property access with a computed key — so one operation covers both, and
+    /// the runtime decides whether the key names an element or a property.
+    ComputedLoad {
+        /// The receiver.
+        object: ValueId,
+        /// The key, as a value.
+        key: ValueId,
+    },
+    /// Writes a property whose name is computed: `o[k] = v`.
+    ComputedStore {
+        /// The receiver.
+        object: ValueId,
+        /// The key, as a value.
+        key: ValueId,
+        /// What to store.
+        value: ValueId,
+        /// Whether the store is strict code — see [`Op::PropertyStore`]'s `strict`.
+        strict: bool,
+    },
+    /// A `super` property read (D-430): `base.[[Get]](ToPropertyKey(key), receiver)`, `base` being
+    /// what [`UnaryOp::SuperBase`] answered and `receiver` the current `this` — so a getter on the
+    /// parent prototype sees the instance. A `null` base is a `TypeError`.
+    SuperLoad {
+        /// The home object's prototype.
+        base: ValueId,
+        /// The key, as a value (a string constant for `super.x`).
+        key: ValueId,
+        /// The `this` the property is read for.
+        receiver: ValueId,
+    },
+    /// A `super` property write (D-430): `base.[[Set]](ToPropertyKey(key), value, receiver)`. A
+    /// refused write is a `TypeError` in strict code and ignored in sloppy code.
+    SuperStore {
+        /// The home object's prototype.
+        base: ValueId,
+        /// The key, as a value.
+        key: ValueId,
+        /// What to write.
+        value: ValueId,
+        /// The `this` the property is written for.
+        receiver: ValueId,
+        /// Whether the write is strict code.
+        strict: bool,
     },
     /// Writes a property.
     PropertyStore {
@@ -287,6 +765,152 @@ pub enum Op {
         key: PropertyKey,
         /// What to write.
         value: ValueId,
+        /// Whether the store is strict code, where a refused write (non-writable, non-extensible,
+        /// getter-only, a primitive receiver) is a `TypeError` instead of silently doing nothing
+        /// (D-385). Known when the IR is built, so it picks the runtime entry point; a sloppy store
+        /// calls exactly what it always has.
+        strict: bool,
+    },
+    /// Defines an own enumerable/writable/configurable data property — an object literal's
+    /// `{ x: v }` (`CreateDataPropertyOrThrow`). Unlike [`Op::PropertyStore`] it runs no inherited
+    /// setter and ignores an inherited non-writable property (D-379).
+    PropertyDefine {
+        /// The object being built.
+        object: ValueId,
+        /// The name.
+        key: PropertyKey,
+        /// The value.
+        value: ValueId,
+    },
+    /// [`Op::PropertyDefine`] with a computed key — `{ [k]: v }`.
+    ComputedDefine {
+        /// The object being built.
+        object: ValueId,
+        /// The key, coerced with `ToPropertyKey`.
+        key: ValueId,
+        /// The value.
+        value: ValueId,
+    },
+    /// Defines an accessor property — `{get x() {…}}` and `{set x(v) {…}}`.
+    ///
+    /// **Not a `PropertyStore` of a function.** A getter is *called* on read and a data
+    /// property holding a function is not, so lowering one as the other is a wrong answer
+    /// rather than a missing feature: `({get x() { return 1; }}).x` was the function.
+    ///
+    /// One operation for both halves, because `{get x() {…}, set x(v) {…}}` is a single
+    /// property with two functions on it — defining them separately would make the second
+    /// replace the first.
+    DefineAccessor {
+        /// The receiver.
+        object: ValueId,
+        /// The name.
+        key: PropertyKey,
+        /// The getter, or `undefined` when there is none.
+        getter: ValueId,
+        /// The setter, or `undefined` when there is none.
+        setter: ValueId,
+    },
+    /// [`DefineAccessor`](Self::DefineAccessor) with the name computed at run time —
+    /// `{ get [k]() {…} }` and `class { get [k]() {…} }`. The key is a value rather than an
+    /// interned name, so it coerces through `ToPropertyKey` and may be a symbol; a partial
+    /// descriptor merges with any accessor already there, so a `get [k]` and a `set [k]` on the
+    /// same key become one property (D-270).
+    ComputedDefineAccessor {
+        /// The receiver.
+        object: ValueId,
+        /// The key, as a value.
+        key: ValueId,
+        /// The getter, or `undefined` when there is none.
+        getter: ValueId,
+        /// The setter, or `undefined` when there is none.
+        setter: ValueId,
+    },
+    /// Reads parameter `index` of a function whose `arguments` object is **mapped** (D-399): the
+    /// object's own index property while the index is still mapped, the object's private parameter
+    /// store once it is not (or when the argument never arrived). Only a function
+    /// [`Function::mapped_parameters`] marks reads its parameters this way; every other function
+    /// keeps them in slots.
+    ParamGet {
+        /// The function's own mapped `arguments` object.
+        arguments: ValueId,
+        /// Which parameter, by position.
+        index: u32,
+    },
+    /// Writes parameter `index` of a mapped-`arguments` function — see [`Op::ParamGet`]. A write
+    /// while the index is mapped is seen as `arguments[index]`.
+    ParamSet {
+        /// The function's own mapped `arguments` object.
+        arguments: ValueId,
+        /// Which parameter, by position.
+        index: u32,
+        /// What to write.
+        value: ValueId,
+    },
+    /// Writes a private element (D-417): `PrivateSet` of a private field — a `TypeError` when
+    /// `object` does not have it — or, with `add`, `PrivateFieldAdd` (a field initialiser, or a
+    /// class's brand) — a `TypeError` when `object` already has it or is not extensible. No proxy
+    /// trap, no prototype chain, and never visible to reflection.
+    PrivateStore {
+        /// The object holding the element.
+        object: ValueId,
+        /// The private name (an entry of a [`UnaryOp::PrivateNames`] table).
+        name: ValueId,
+        /// What to write.
+        value: ValueId,
+        /// `PrivateFieldAdd` rather than `PrivateSet`.
+        add: bool,
+    },
+    /// Sets `object`'s `[[Prototype]]`. `class B extends A` links `B.prototype` to `A.prototype`
+    /// and `B` to `A`, which is what makes an instance inherit the parent's methods and a static
+    /// call reach the parent's statics.
+    SetPrototype {
+        /// The object whose prototype changes.
+        object: ValueId,
+        /// The new prototype.
+        prototype: ValueId,
+    },
+    /// Stamps a freshly made closure with its JavaScript-visible `name` and `length`, each a
+    /// non-enumerable, non-writable, configurable own property (D-298). Emitted right after
+    /// [`Op::Closure`]; `name` is a string and `length` a number the frontend computed from the source.
+    NameClosure {
+        /// The closure to name.
+        closure: ValueId,
+        /// Its `.name`.
+        name: ValueId,
+        /// Its `.length`.
+        length: ValueId,
+    },
+    /// Names a closure from a computed key — `{ [k]() {…} }` and `class { [k]() {…} }` (D-324).
+    /// Unlike [`Op::NameClosure`], whose name is a constant the frontend spelled, the name here is the
+    /// property key rendered at run time (a string as itself, a symbol as `"[description]"`), so the
+    /// frontend emits only the closure and the key and the runtime does the rendering. The `.length`
+    /// the closure already carries is left as it is.
+    NameComputed {
+        /// The closure to name.
+        closure: ValueId,
+        /// The property key its name is rendered from.
+        key: ValueId,
+    },
+    /// Builds the generator object a `function*` returns: an object carrying the state-machine
+    /// `body` closure and the caller's `this_value`, with `%GeneratorPrototype%` and the initial
+    /// resume state. The outer function stores the parameters on it and returns it; the body runs
+    /// only when `next` is first called.
+    MakeGenerator {
+        /// The state-machine body closure.
+        body: ValueId,
+        /// The `this` the generator was called with, kept for the body to read.
+        this_value: ValueId,
+    },
+    /// Whether the name `name` resolves on `object`, the object of an enclosing `with` statement
+    /// (D-405): `HasProperty(object, name)` — a proxy's `has` trap runs — and then, when present,
+    /// that `object[Symbol.unscopables]` does not name it truthily. Answers a boolean, or the
+    /// exception signal when a trap, getter or `@@unscopables` lookup throws. Only an identifier
+    /// inside a `with` body is lowered through this; no other code emits it.
+    WithHas {
+        /// The `with` statement's object (already `ToObject`ed).
+        object: ValueId,
+        /// The identifier being resolved.
+        name: PropertyKey,
     },
     /// Allocates an object.
     CreateObject {
@@ -298,12 +922,33 @@ pub enum Op {
         /// Its initial elements.
         elements: Vec<ValueId>,
     },
+    /// `Function(…)`, `new Function(…)` or `eval(…)` whose source text was compiled **at build time**
+    /// (D-383): `entry` is the precompiled unit's program function (it returns the new function, or
+    /// the eval's completion value). The runtime checks that the global `Function`/`eval` is still
+    /// the built-in — then it runs `entry` — and otherwise calls or constructs whatever the global now
+    /// is with `arguments`, the original strings.
+    PrecompiledDynamic {
+        /// 0 `Function(…)`, 1 `new Function(…)`, 2 `eval(…)` of literal text (inlined); a direct
+        /// `eval` of computed text (D-437) is 3 from a sloppy function, 4 from strict code, 5 from
+        /// sloppy global code, with `entry` the `[environment, this]` pair.
+        kind: u8,
+        /// A closure over the precompiled unit's entry function.
+        entry: ValueId,
+        /// The call's arguments, as an array.
+        arguments: ValueId,
+    },
     /// Allocates a closure.
     Closure {
         /// The function it runs.
         function: FunctionId,
         /// The values it captures.
         captures: Vec<ValueId>,
+        /// Whether the closure has `[[Construct]]` — false for an arrow, a method, an accessor, a
+        /// generator or an async function, which `new` and `extends` refuse (D-428).
+        constructor: bool,
+        /// Whether it is a **sloppy-mode ordinary function** — a non-strict `function`, the one
+        /// kind the legacy `caller`/`arguments` extension applies to (D-431).
+        sloppy: bool,
     },
     /// `new callee(args)`.
     ///
@@ -369,16 +1014,82 @@ impl Op {
         matches!(
             self,
             Self::Call { .. }
-                // `+` reaches `ToPrimitive`, which calls `valueOf` or `toString` — user code,
-                // which can allocate. The other operators coerce primitives that already exist.
-                | Self::Binary { op: BinaryOp::Add, .. }
+                | Self::SuperCall { .. }
+                | Self::CallSpread { .. }
+                | Self::SuperCallSpread { .. }
+                // **Every operator that can reach user code or allocate.** `+`, template
+                // concatenation, the relational and loose comparisons and `ToNumber` reach
+                // `ToPrimitive`, which calls `valueOf`/`toString`/`@@toPrimitive`; `instanceof`
+                // calls `@@hasInstance`, `in` a proxy's `has` trap; arithmetic on BigInts allocates
+                // its result. Marking one too many costs a spill at a call; missing one let a value
+                // live only across it be collected under the program's feet.
+                | Self::Binary { .. }
+                | Self::Unary {
+                    op: UnaryOp::Negate
+                        | UnaryOp::ToNumber
+                        | UnaryOp::BitNot
+                        | UnaryOp::ToObject
+                        | UnaryOp::ThrowConstAssign
+                        | UnaryOp::ThrowUninitialized
+                        | UnaryOp::PrivateNames
+                        | UnaryOp::ThrowTypeError
+                        | UnaryOp::ToPropertyKey
+                        | UnaryOp::ToNumeric
+                        | UnaryOp::Increment
+                        | UnaryOp::Decrement
+                        | UnaryOp::ClassHeritage
+                        | UnaryOp::ToKey
+                        | UnaryOp::ThrowReferenceError
+                        | UnaryOp::SuperConstructor
+                        | UnaryOp::AsyncFromSyncIterator,
+                    ..
+                }
+                // Adding an element can grow the object; a refusal allocates its `TypeError`.
+                | Self::PrivateStore { .. }
+                // A proxy's `has` trap, a getter on `@@unscopables`, or one on the unscopables
+                // object itself — all user code (D-405).
+                | Self::WithHas { .. }
+                | Self::Compare {
+                    op: CompareOp::Less
+                        | CompareOp::LessEqual
+                        | CompareOp::Greater
+                        | CompareOp::GreaterEqual,
+                    ..
+                }
+                // A global can be an accessor (`Object.defineProperty(globalThis, …)`), and its
+                // getter is user code.
+                | Self::GlobalLoad { .. }
+                | Self::GlobalLoadOptional { .. }
                 | Self::PropertyLoad { .. }
                 | Self::PropertyStore { .. }
+                | Self::PropertyDefine { .. }
+                | Self::PrecompiledDynamic { .. }
+                | Self::ComputedDefine { .. }
+                | Self::DefineAccessor { .. }
+                | Self::ComputedDefineAccessor { .. }
+                | Self::ComputedLoad { .. }
+                | Self::ComputedStore { .. }
+                | Self::SuperLoad { .. }
+                | Self::SuperStore { .. }
+                | Self::Delete { .. }
+                | Self::GlobalStore { .. }
+                | Self::BindGlobal { .. }
+                | Self::Enumerate { .. }
+                | Self::Iterate { .. }
+                | Self::IterateOpen { .. }
+                | Self::IterateStep { .. }
+                | Self::IterateClose { .. }
+                | Self::CreateRegExp { .. }
+                | Self::ArrayExtend { .. }
+                | Self::ObjectExtend { .. }
                 | Self::Construct { .. }
                 | Self::CreateObject { .. }
                 | Self::CreateArray { .. }
                 | Self::Closure { .. }
                 | Self::Await { .. }
+                | Self::MakeGenerator { .. }
+                | Self::NameClosure { .. }
+                | Self::NameComputed { .. }
         )
     }
 
@@ -386,8 +1097,19 @@ impl Op {
     #[must_use]
     pub fn operands(&self) -> Vec<ValueId> {
         match self {
-            Self::Const(_) | Self::Load { .. } | Self::CreateObject { .. } => Vec::new(),
-            Self::Store { value, .. } | Self::Await { value } => vec![*value],
+            Self::Const(_)
+            | Self::Load { .. }
+            | Self::CreateObject { .. }
+            | Self::CreateRegExp { .. }
+            | Self::CaughtValue
+            | Self::GlobalLoad { .. }
+            | Self::GlobalLoadOptional { .. } => Vec::new(),
+            Self::Store { value, .. }
+            | Self::Await { value }
+            | Self::GlobalStore { value, .. }
+            | Self::BindGlobal { cell: value, .. } => {
+                vec![*value]
+            }
             Self::Call {
                 callee,
                 this_value,
@@ -397,8 +1119,92 @@ impl Op {
                 all.extend(args);
                 all
             }
-            Self::PropertyLoad { object, .. } => vec![*object],
+            Self::SuperCall {
+                callee,
+                this_value,
+                new_target,
+                args,
+            } => {
+                let mut all = vec![*callee, *this_value, *new_target];
+                all.extend(args);
+                all
+            }
+            Self::CallSpread {
+                callee,
+                this_value,
+                arguments,
+            } => vec![*callee, *this_value, *arguments],
+            Self::SuperCallSpread {
+                callee,
+                this_value,
+                new_target,
+                arguments,
+            } => vec![*callee, *this_value, *new_target, *arguments],
+            Self::HideMembers { object, .. } => vec![*object],
+            Self::PropertyLoad { object, .. }
+            | Self::WithHas { object, .. }
+            | Self::Enumerate { object }
+            | Self::Iterate { object }
+            | Self::IterateOpen { object } => vec![*object],
+            Self::IterateStep { record, index } => vec![*record, *index],
+            Self::FunctionKind { closure, .. } => vec![*closure],
+            Self::IterateClose { record, .. } => vec![*record],
             Self::PropertyStore { object, value, .. } => vec![*object, *value],
+            Self::PropertyDefine { object, value, .. } => vec![*object, *value],
+            Self::PrecompiledDynamic {
+                entry, arguments, ..
+            } => vec![*entry, *arguments],
+            Self::ComputedDefine { object, key, value } => vec![*object, *key, *value],
+            Self::SetPrototype { object, prototype } => vec![*object, *prototype],
+            Self::PrivateStore {
+                object,
+                name,
+                value,
+                ..
+            } => vec![*object, *name, *value],
+            Self::ParamGet { arguments, .. } => vec![*arguments],
+            Self::ParamSet {
+                arguments, value, ..
+            } => vec![*arguments, *value],
+            Self::NameClosure {
+                closure,
+                name,
+                length,
+            } => vec![*closure, *name, *length],
+            Self::NameComputed { closure, key } => vec![*closure, *key],
+            Self::MakeGenerator { body, this_value } => vec![*body, *this_value],
+            Self::DefineAccessor {
+                object,
+                getter,
+                setter,
+                ..
+            } => vec![*object, *getter, *setter],
+            Self::ComputedDefineAccessor {
+                object,
+                key,
+                getter,
+                setter,
+            } => vec![*object, *key, *getter, *setter],
+            Self::ComputedLoad { object, key } | Self::Delete { object, key, .. } => {
+                vec![*object, *key]
+            }
+            Self::ArrayExtend { array, value, .. } => vec![*array, *value],
+            Self::ObjectExtend { object, source } => vec![*object, *source],
+            Self::ComputedStore {
+                object, key, value, ..
+            } => vec![*object, *key, *value],
+            Self::SuperLoad {
+                base,
+                key,
+                receiver,
+            } => vec![*base, *key, *receiver],
+            Self::SuperStore {
+                base,
+                key,
+                value,
+                receiver,
+                ..
+            } => vec![*base, *key, *value, *receiver],
             Self::CreateArray { elements } => elements.clone(),
             Self::Construct { callee, args } => {
                 let mut all = vec![*callee];
@@ -410,6 +1216,132 @@ impl Op {
                 vec![*left, *right]
             }
             Self::Unary { operand, .. } => vec![*operand],
+        }
+    }
+
+    /// Every value this operation reads, mutably — the same values, in the same order, as
+    /// [`Self::operands`], for a pass that renames a use.
+    pub fn operands_mut(&mut self) -> Vec<&mut ValueId> {
+        match self {
+            Self::Const(_)
+            | Self::Load { .. }
+            | Self::CreateObject { .. }
+            | Self::CreateRegExp { .. }
+            | Self::CaughtValue
+            | Self::GlobalLoad { .. }
+            | Self::GlobalLoadOptional { .. } => Vec::new(),
+            Self::Store { value, .. }
+            | Self::Await { value }
+            | Self::GlobalStore { value, .. }
+            | Self::BindGlobal { cell: value, .. } => {
+                vec![value]
+            }
+            Self::Call {
+                callee,
+                this_value,
+                args,
+            } => {
+                let mut all = vec![callee, this_value];
+                all.extend(args.iter_mut());
+                all
+            }
+            Self::SuperCall {
+                callee,
+                this_value,
+                new_target,
+                args,
+            } => {
+                let mut all = vec![callee, this_value, new_target];
+                all.extend(args.iter_mut());
+                all
+            }
+            Self::CallSpread {
+                callee,
+                this_value,
+                arguments,
+            } => vec![callee, this_value, arguments],
+            Self::SuperCallSpread {
+                callee,
+                this_value,
+                new_target,
+                arguments,
+            } => vec![callee, this_value, new_target, arguments],
+            Self::HideMembers { object, .. } => vec![object],
+            Self::PropertyLoad { object, .. }
+            | Self::WithHas { object, .. }
+            | Self::Enumerate { object }
+            | Self::Iterate { object }
+            | Self::IterateOpen { object } => vec![object],
+            Self::IterateStep { record, index } => vec![record, index],
+            Self::FunctionKind { closure, .. } => vec![closure],
+            Self::IterateClose { record, .. } => vec![record],
+            Self::PropertyStore { object, value, .. } => vec![object, value],
+            Self::PropertyDefine { object, value, .. } => vec![object, value],
+            Self::PrecompiledDynamic {
+                entry, arguments, ..
+            } => vec![entry, arguments],
+            Self::ComputedDefine { object, key, value } => vec![object, key, value],
+            Self::SetPrototype { object, prototype } => vec![object, prototype],
+            Self::PrivateStore {
+                object,
+                name,
+                value,
+                ..
+            } => vec![object, name, value],
+            Self::ParamGet { arguments, .. } => vec![arguments],
+            Self::ParamSet {
+                arguments, value, ..
+            } => vec![arguments, value],
+            Self::NameClosure {
+                closure,
+                name,
+                length,
+            } => vec![closure, name, length],
+            Self::NameComputed { closure, key } => vec![closure, key],
+            Self::MakeGenerator { body, this_value } => vec![body, this_value],
+            Self::DefineAccessor {
+                object,
+                getter,
+                setter,
+                ..
+            } => vec![object, getter, setter],
+            Self::ComputedDefineAccessor {
+                object,
+                key,
+                getter,
+                setter,
+            } => vec![object, key, getter, setter],
+            Self::ComputedLoad { object, key } | Self::Delete { object, key, .. } => {
+                vec![object, key]
+            }
+            Self::ArrayExtend { array, value, .. } => vec![array, value],
+            Self::ObjectExtend { object, source } => vec![object, source],
+            Self::ComputedStore {
+                object, key, value, ..
+            } => vec![object, key, value],
+            Self::SuperLoad {
+                base,
+                key,
+                receiver,
+            } => vec![base, key, receiver],
+            Self::SuperStore {
+                base,
+                key,
+                value,
+                receiver,
+                ..
+            } => vec![base, key, value, receiver],
+            Self::CreateArray { elements } => elements.iter_mut().collect(),
+            Self::Construct { callee, args } => {
+                let mut all = vec![callee];
+                all.extend(args.iter_mut());
+                all
+            }
+            Self::Closure { captures, .. } => captures.iter_mut().collect(),
+            Self::Compare { left, right, .. } | Self::Binary { left, right, .. } => {
+                vec![left, right]
+            }
+            Self::Unary { operand, .. } => vec![operand],
         }
     }
 }
@@ -498,6 +1430,26 @@ impl Terminator {
             Self::Throw(value) => vec![*value],
         }
     }
+
+    /// Every value this reads, mutably, in [`Self::operands`]' order.
+    pub fn operands_mut(&mut self) -> Vec<&mut ValueId> {
+        match self {
+            Self::Jump { args, .. } => args.iter_mut().collect(),
+            Self::Branch {
+                condition,
+                then_args,
+                else_args,
+                ..
+            } => {
+                let mut all = vec![condition];
+                all.extend(then_args.iter_mut());
+                all.extend(else_args.iter_mut());
+                all
+            }
+            Self::Return(value) => value.iter_mut().collect(),
+            Self::Throw(value) => vec![value],
+        }
+    }
 }
 
 /// A basic block.
@@ -516,12 +1468,79 @@ pub struct Block {
 pub struct Function {
     /// For the text dump.
     pub name: String,
+    /// The JavaScript-visible `.name` of the function the user gets — `""` for an anonymous function
+    /// or arrow, the bare method name for a method, the class name for a constructor (D-298). Distinct
+    /// from `name`, which is a debug label like `"C.m"` or `"arrow"`.
+    pub js_name: String,
+    /// The JavaScript-visible `.length`: the count of formal parameters before the first one with a
+    /// default or a rest parameter (ECMAScript ExpectedArgumentCount) (D-298).
+    pub arity: u32,
     /// Slots that receive the arguments, in declaration order.
     ///
     /// Slots rather than block parameters because locals live in slots until `mem2reg`
     /// (D-59), and a parameter is a local that arrives pre-assigned. When that pass lands
     /// these become entry-block parameters and this list goes away.
     pub parameters: Vec<u32>,
+    /// Its own index in the module's function list.
+    ///
+    /// [`Op::Closure`] names a callee by [`FunctionId`], and a backend has to turn that into
+    /// the right compiled function. It could instead rely on compiling them in order and
+    /// counting — which is true today and is exactly the kind of coupling that breaks quietly
+    /// the first time anything compiles them in a different order or skips one.
+    ///
+    /// [`crate::verify_module`] checks `functions[i].id == i`, so the field cannot drift from
+    /// the position it claims.
+    pub id: FunctionId,
+    /// The slot holding `this`, when the function binds one.
+    ///
+    /// `None` for an arrow function, which does not bind its own `this` but captures the
+    /// enclosing one — so for an arrow, `this` arrives as a capture like any other value.
+    ///
+    /// Recorded rather than left implicit. The frontend declares `this` ahead of the
+    /// parameters, so it is slot zero in every ordinary function, and the backend could simply
+    /// assume that. It would be right today and wrong the first time anything is declared
+    /// earlier, and the failure would be a `this` bound to some other local — a plausible
+    /// value, not a crash.
+    pub this_slot: Option<u32>,
+    /// Whether the incoming `this` is coerced on entry, as a **sloppy-mode** function's is:
+    /// `undefined`/`null` become the global object and a primitive is boxed (`OrdinaryCallBindThis`).
+    /// `false` for strict code (modules, classes, `"use strict"`), arrows (no own `this`), and a
+    /// generator's body (whose `this` is the generator object).
+    pub sloppy_this: bool,
+    /// The slot holding `arguments`, for a function whose body names it.
+    ///
+    /// `None` when the body never mentions it, which is almost every function — **building the
+    /// array unconditionally would put an allocation in the prologue of every call**, and the
+    /// collector would have to trace it, for a binding nothing reads.
+    ///
+    /// On the function rather than inferred from position, for the same reason `this_slot` is:
+    /// the backend has to know which slot to fill, and guessing would bind a plausible wrong
+    /// value rather than fail.
+    pub arguments_slot: Option<u32>,
+    /// Whether the `arguments` object is the specification's **unmapped** kind with a throwing
+    /// `callee` — a strict function, or one whose parameters are not simple. A sloppy function
+    /// with simple parameters gets `callee` set to itself.
+    pub strict_arguments: bool,
+    /// How many parameters the `arguments` object **maps** (D-399) — non-zero only for a sloppy,
+    /// plain function with a simple parameter list whose body names `arguments` and holds no nested
+    /// function. Such a function reads and writes its parameters through [`Op::ParamGet`] and
+    /// [`Op::ParamSet`], so `arguments[0] = 1` changes `a` and `a = 1` changes `arguments[0]`.
+    /// Zero everywhere else: those functions keep their parameters in slots and get the unmapped
+    /// object, exactly as before.
+    pub mapped_parameters: u32,
+    /// A slot filled in the prologue with a fresh `Array` of the arguments from `start` on —
+    /// a rest parameter (`...rest`, `start` = the fixed parameter count), or an implicit derived
+    /// constructor forwarding everything (`start` = 0).
+    ///
+    /// Separate from [`Function::arguments_slot`]: the `arguments` object is an ordinary object
+    /// a program can observe and change, so gathering a rest parameter from it (by calling its
+    /// `slice`) would read whatever the program put there.
+    pub rest: Option<RestParameter>,
+    /// The slot holding `new.target`, for a non-arrow function whose body reads it. The backend
+    /// fills it from the third incoming argument, exactly as `this_slot` is filled from the
+    /// second — `None` when the body never mentions it, so no call pays to bind what it will not
+    /// read. An arrow has none and captures the enclosing one, the same way it does `this`.
+    pub new_target_slot: Option<u32>,
     /// Slots that receive the captured values, positionally matching [`Op::Closure`]'s
     /// `captures`.
     ///
@@ -540,6 +1559,41 @@ pub struct Function {
     pub blocks: Vec<Block>,
     /// How many SSA values have been handed out.
     pub values: u32,
+    /// The function's **source text** (`[[SourceText]]`), which `Function.prototype.toString`
+    /// answers (D-431): a byte range of the unit's source. `None` for a function the program did
+    /// not write — a generator's body, an initialiser — which nothing can call `toString` on.
+    pub source: Option<SourceText>,
+}
+
+/// A byte range of a unit's source text — the text shared by every function of the unit, so
+/// the backend stores it once however deeply the functions nest (D-431).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceText {
+    /// The whole source of the unit the function was written in.
+    pub text: std::sync::Arc<str>,
+    /// Byte offset of the first character of the function's text.
+    pub start: u32,
+    /// Byte offset just past its last character.
+    pub end: u32,
+}
+
+impl SourceText {
+    /// The function's own text.
+    #[must_use]
+    pub fn slice(&self) -> &str {
+        self.text
+            .get(self.start as usize..self.end as usize)
+            .unwrap_or_default()
+    }
+}
+
+/// Where a function's prologue gathers trailing arguments into an `Array` — see [`Function::rest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestParameter {
+    /// The slot that receives the array.
+    pub slot: u32,
+    /// The index of the first argument gathered.
+    pub start: u32,
 }
 
 impl Function {
@@ -547,8 +1601,18 @@ impl Function {
     #[must_use]
     pub fn new(name: &str) -> Self {
         Self {
+            id: FunctionId(0),
             name: name.to_owned(),
+            js_name: String::new(),
+            arity: 0,
             parameters: Vec::new(),
+            this_slot: None,
+            sloppy_this: false,
+            arguments_slot: None,
+            strict_arguments: false,
+            mapped_parameters: 0,
+            rest: None,
+            new_target_slot: None,
             captures: Vec::new(),
             entry: BlockId(0),
             blocks: vec![Block {
@@ -557,6 +1621,7 @@ impl Function {
                 terminator: Terminator::Return(None),
             }],
             values: 0,
+            source: None,
         }
     }
 

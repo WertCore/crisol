@@ -207,3 +207,63 @@ fn an_empty_name_is_a_name() {
     assert!(shapes.lookup(shape, &key("")).is_some());
     assert!(shapes.lookup(shapes.root(), &key("")).is_none());
 }
+
+/// An internal slot's key (D-435) is a property of its own: no string — its own spelling included —
+/// and no symbol or private name addresses it, and two slots of the same name are one property.
+#[test]
+fn an_internal_slot_is_not_the_property_its_name_spells() {
+    let slot = PropertyKey::internal("__target");
+    assert_eq!(slot, PropertyKey::internal("__target"));
+    assert_ne!(slot, key("__target"));
+    assert_ne!(slot, PropertyKey::internal("__boundThis"));
+    assert!(slot.is_internal() && slot.is_private() && slot.is_symbol());
+    assert!(slot.symbol_address().is_none());
+    assert!(!key("__target").is_internal());
+
+    let mut shapes = Shapes::new();
+    let with_slot = shapes.add(shapes.root(), &slot);
+    assert!(shapes.lookup(with_slot, &key("__target")).is_none());
+    let both = shapes.add(with_slot, &key("__target"));
+    assert_ne!(
+        shapes.lookup(both, &slot),
+        shapes.lookup(both, &key("__target"))
+    );
+}
+
+// ---- large shapes answer from a chain table (D-443) -----------------------------------
+
+/// Every shape along a long chain, and along a branch taken from its middle, answers exactly its
+/// own properties: an ancestor sharing its descendant's table must not see the descendant's keys,
+/// and a branch must not see the keys of the chain it left.
+#[test]
+fn a_long_chain_and_its_branches_each_see_only_their_own_properties() {
+    let mut shapes = Shapes::new();
+    let names: Vec<String> = (0..200).map(|index| format!("p{index}")).collect();
+    let mut chain = vec![shapes.root()];
+    for name in &names {
+        let next = shapes.add(*chain.last().expect("a root"), &key(name));
+        chain.push(next);
+    }
+    // A branch off the 100-property shape, whose table the chain has already extended past it.
+    let mut branch = chain[100];
+    for index in 0..60 {
+        branch = shapes.add(branch, &key(&format!("q{index}")));
+    }
+    for (count, shape) in chain.iter().enumerate() {
+        for (index, name) in names.iter().enumerate() {
+            let found = shapes.lookup(*shape, &key(name)).map(|slot| slot.index());
+            let expected = (index < count).then(|| u32::try_from(index).expect("small"));
+            assert_eq!(found, expected, "p{index} on the {count}-property shape");
+        }
+        assert_eq!(shapes.lookup(*shape, &key("q0")), None);
+    }
+    for (index, name) in names.iter().enumerate() {
+        let found = shapes.lookup(branch, &key(name)).map(|slot| slot.index());
+        let expected = (index < 100).then(|| u32::try_from(index).expect("small"));
+        assert_eq!(found, expected, "p{index} on the branch");
+    }
+    for index in 0..60u32 {
+        let found = shapes.lookup(branch, &key(&format!("q{index}")));
+        assert_eq!(found.map(|slot| slot.index()), Some(100 + index));
+    }
+}
