@@ -12396,3 +12396,53 @@ passes. `cargo test -p crisol --test build regexp` 36/36 (the new `regexp_global
 covers ASCII and BMP subjects, alternating subjects, empty `u` steps, a long subject, the private loop's
 effects and its guards), `crisol-builtins --test regexp` 28/28 (`exec_ascii` against `exec`), `cargo fmt
 --all --check`, `cargo clippy --workspace --all-targets --all-features -D warnings`.
+
+## D-445
+
+**Classes and `super`: an escaped `static`/`get`/`set` is a field name (a patched `oxc_parser`); a
+direct `eval` may name `super.x` only with a home object; a generator's `new.target` is `undefined`
+everywhere inside it; `super.x` is a destructuring target; a bound function's prototype is its
+target's.**
+
+Status: Accepted
+
+The last 42 class/`super` cases in the whole-corpus CI run, five root causes:
+
+- **Escaped modifiers (32 cases, `class/elements/escaped-{get,set,static}-field-asi-*`): oxc.**
+  `oxc_parser` 0.150 took an escaped keyword token as a modifier, so `static⏎ a = 1` was
+  `static a = 1` with an "escaped keyword" error, and `get⏎ m() {}` a getter. A keyword spelled
+  with an escape is only ever an identifier (§12.7.1), so each is a field named `static`/`get`/`set`
+  ended by ASI. Upstream fixed it in oxc 3dbf1409ab (#28748, 2026-11-03): `try_parse_modifier` and
+  `parse_contextual_modifier` leave an escaped token alone. That is two conditions, so it is
+  backported, not worked around: `oxc_parser` 0.150.0 (as published, from 5a6e37e5cf, MIT `LICENSE`
+  kept) is copied into `vendor/oxc_parser` and named in `[patch.crates-io]`, outside the workspace
+  like `vendor/regress` and `vendor/ixdtf` (D-440, D-442), each change marked `crisol:`. The
+  copy goes when the workspace moves to an oxc release with the fix (oxc 0.16x; the rest of that
+  move is AST churn and not this decision's).
+- **`super.x` in a direct `eval` (5 `eval-code/direct/super-prop*`, `staging/sm/class/
+  superPropEvalInsideNested`).** PerformEval's `inMethod`: the eval text may contain a
+  `SuperProperty` only when the caller's `this` environment has a home object. The inline eval was
+  checked with `super.x` always allowed, so `eval('super.x')` at the top level, in a plain function
+  or in a function nested in a method compiled and threw a `TypeError` at run time — and
+  `super[evaluated = true]` evaluated its key first. `EvalPermits` (D-423) now carries
+  `super_property`, and `Unit::DirectEval` with it: set for a method, accessor or class
+  constructor (a `method_pending` flag set where one is lowered — `lower_method`, the explicit
+  constructor, an object literal's method function expression — and taken by the function lowered
+  next), a field initialiser and a static block; an arrow keeps its function's, any other function
+  starts without. A run-time direct eval (D-437) was already checked as global code.
+- **A generator's `new.target` (`staging/sm/class/newTargetGenerators`).** A generator or async body
+  was left out of `binds_new_target` (it is never constructed, so `new.target` is a constant
+  `undefined` there). That also meant `eval('new.target')` in it was a `SyntaxError` — the eval saw
+  no function — and an arrow inside a generator nested in a function walked out to that function's
+  `new.target`. The body now pushes `NO_NEW_TARGET`: it has a `new.target`, and every reader —
+  directly, in an arrow, in an inline eval — answers `undefined`.
+- **`super.x` as a destructuring target (`staging/sm/class/superPropDestructuring`,
+  `staging/sm/destructuring/order-super`, both refused "super").** `target_reference` evaluated a
+  member target's object, and `super` is no expression. It now answers a `TargetRef`: a member's
+  object and key, or a `super` reference (`this`, key, then the home object's prototype — D-430's
+  order), made before the element's value is read as §13.15.5.5 orders it; `put_reference` stores
+  through `super_put`. Array elements, renamed properties, defaults and both rests.
+- **`bind` (`staging/sm/class/boundFunctionSubclassing`).** `BoundFunctionCreate` gives the bound
+  function its target's `[[GetPrototypeOf]]()`; crisol gave it `%Function.prototype%`, so a bound
+  `Function` subclass instance was not an instance of the subclass. `function_bind` asks first (a
+  proxy's trap runs before `length` and `name` are read) and sets it.
