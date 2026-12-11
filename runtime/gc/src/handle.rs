@@ -42,12 +42,14 @@ impl GcRef {
     ///
     /// Public because a stale handle and a live one for the same slot are a thing worth being
     /// able to see; it exposes no invariant, since reading through a handle is checked.
+    #[inline]
     #[must_use]
     pub const fn slot(self) -> u32 {
         self.slot
     }
 
     /// How many times this slot had been freed when the handle was made.
+    #[inline]
     #[must_use]
     pub const fn generation(self) -> u16 {
         self.generation
@@ -58,6 +60,7 @@ impl GcRef {
     /// A slot wider than `SLOT_BITS` would overlap the generation and silently name the wrong
     /// object; it cannot happen — two billion slots is more memory than exists — but the debug
     /// assertion says so out loud rather than leaving a truncation to be discovered downstream.
+    #[inline]
     #[must_use]
     pub fn to_address(self) -> Address {
         debug_assert!(
@@ -69,6 +72,7 @@ impl GcRef {
     }
 
     /// Unpacks a handle written by [`GcRef::to_address`].
+    #[inline]
     #[must_use]
     pub fn from_address(address: Address) -> Self {
         let raw = address.get();
@@ -79,6 +83,7 @@ impl GcRef {
     }
 
     /// The handle as an object [`Value`].
+    #[inline]
     #[must_use]
     pub fn to_value(self) -> Value {
         Value::object(self.to_address())

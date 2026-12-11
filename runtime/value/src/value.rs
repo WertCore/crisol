@@ -95,6 +95,7 @@ impl Address {
     pub const MAX: u64 = PAYLOAD_MASK;
 
     /// Wraps `raw`, or `None` if it does not fit in [`ADDRESS_BITS`].
+    #[inline]
     #[must_use]
     pub const fn new(raw: u64) -> Option<Self> {
         if raw > Self::MAX {
@@ -104,6 +105,7 @@ impl Address {
     }
 
     /// The address as an integer.
+    #[inline]
     #[must_use]
     pub const fn get(self) -> u64 {
         self.0
@@ -187,6 +189,7 @@ impl Value {
     pub const GENERATOR_MARKER: Self = Self::singleton(SINGLETON_GENERATOR);
 
     /// Whether this is the [`Value::EMPTY`] hole marker.
+    #[inline]
     #[must_use]
     pub fn is_empty(self) -> bool {
         self.bits == Self::EMPTY.bits
@@ -211,6 +214,7 @@ impl Value {
     /// tag bits set and would then be read back as an object, with the mantissa as its
     /// address. Rewriting it to one known NaN costs a predictable branch and removes the
     /// entire class of confusion. JavaScript cannot tell two NaNs apart, so nothing is lost.
+    #[inline]
     #[must_use]
     pub fn number(value: f64) -> Self {
         if value.is_nan() {
@@ -224,30 +228,35 @@ impl Value {
     }
 
     /// `true` or `false`.
+    #[inline]
     #[must_use]
     pub const fn boolean(value: bool) -> Self {
         if value { Self::TRUE } else { Self::FALSE }
     }
 
     /// An object, by address.
+    #[inline]
     #[must_use]
     pub const fn object(address: Address) -> Self {
         Self::pointer(TAG_OBJECT, address)
     }
 
     /// A string, by address.
+    #[inline]
     #[must_use]
     pub const fn string(address: Address) -> Self {
         Self::pointer(TAG_STRING, address)
     }
 
     /// A symbol, by address.
+    #[inline]
     #[must_use]
     pub const fn symbol(address: Address) -> Self {
         Self::pointer(TAG_SYMBOL, address)
     }
 
     /// A BigInt, by address.
+    #[inline]
     #[must_use]
     pub const fn bigint(address: Address) -> Self {
         Self::pointer(TAG_BIGINT, address)
@@ -257,12 +266,14 @@ impl Value {
     ///
     /// The whole discrimination, and it is one mask and one compare. Every other predicate
     /// below is this question answered first.
+    #[inline]
     #[must_use]
     pub const fn is_number(self) -> bool {
         self.bits & TAG_BASE != TAG_BASE
     }
 
     /// What this value is.
+    #[inline]
     #[must_use]
     pub const fn kind(self) -> Kind {
         if self.is_number() {
@@ -286,18 +297,21 @@ impl Value {
     }
 
     /// Whether this is the [`Value::EXCEPTION`] signal rather than a value.
+    #[inline]
     #[must_use]
     pub const fn is_exception(self) -> bool {
         self.bits == Self::EXCEPTION.bits
     }
 
     /// The number, if this is one.
+    #[inline]
     #[must_use]
     pub fn as_number(self) -> Option<f64> {
         self.is_number().then(|| f64::from_bits(self.bits))
     }
 
     /// The boolean, if this is one.
+    #[inline]
     #[must_use]
     pub const fn as_boolean(self) -> Option<bool> {
         if self.bits == Self::TRUE.bits {
@@ -310,6 +324,7 @@ impl Value {
     }
 
     /// Whether this is a BigInt.
+    #[inline]
     #[must_use]
     pub const fn is_bigint(self) -> bool {
         !self.is_number() && (self.bits & TAG_MASK) == TAG_BIGINT
@@ -320,6 +335,7 @@ impl Value {
     /// Objects, strings, symbols and BigInts all do; nothing else does. A collector walks these
     /// and only these, which is why the question is asked once here rather than four times at
     /// every call site.
+    #[inline]
     #[must_use]
     pub const fn as_address(self) -> Option<Address> {
         if self.is_number() {
@@ -334,12 +350,14 @@ impl Value {
     }
 
     /// Whether this is `undefined`.
+    #[inline]
     #[must_use]
     pub const fn is_undefined(self) -> bool {
         self.bits == Self::UNDEFINED.bits
     }
 
     /// Whether this is `null`.
+    #[inline]
     #[must_use]
     pub const fn is_null(self) -> bool {
         self.bits == Self::NULL.bits
@@ -347,12 +365,14 @@ impl Value {
 
     /// Whether this is `null` or `undefined`, which JavaScript treats together more often
     /// than it treats them apart.
+    #[inline]
     #[must_use]
     pub const fn is_nullish(self) -> bool {
         self.is_null() || self.is_undefined()
     }
 
     /// The raw bits, for a collector or a code generator that needs them.
+    #[inline]
     #[must_use]
     pub const fn to_bits(self) -> u64 {
         self.bits
@@ -364,6 +384,7 @@ impl Value {
     /// some payload — so this cannot fail. It can still produce a value that no safe
     /// constructor would, which is why [`Value::kind`] has a total answer for every pattern
     /// rather than a panic for the ones it does not expect.
+    #[inline]
     #[must_use]
     pub const fn from_bits(bits: u64) -> Self {
         Self { bits }

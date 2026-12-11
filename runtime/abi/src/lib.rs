@@ -837,6 +837,33 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
     if left_kind == crisol_value::Kind::Symbol || right_kind == crisol_value::Kind::Symbol {
         return raise("a symbol cannot be converted", "TypeError");
     }
+    // **Two well-formed strings are joined where they lie** (D-443): one buffer, nothing to root —
+    // nothing allocates on the heap until the result does, and by then the operands are read.
+    if left_kind == crisol_value::Kind::String
+        && right_kind == crisol_value::Kind::String
+        && let (Some(a), Some(b)) = (
+            Value::from_bits(left).as_address(),
+            Value::from_bits(right).as_address(),
+        )
+    {
+        let joined = with_runtime(|runtime| {
+            let heap = &runtime.heap;
+            heap.with_wtf8(GcRef::from_address(a), |first, first_ok| {
+                heap.with_wtf8(GcRef::from_address(b), |second, second_ok| {
+                    (first_ok && second_ok).then(|| {
+                        let mut text = Vec::with_capacity(first.len() + second.len());
+                        text.extend_from_slice(first);
+                        text.extend_from_slice(second);
+                        text
+                    })
+                })
+            })
+        });
+        if let Some(Some(Some(bytes))) = joined {
+            // SAFETY: two well-formed strings' bytes are UTF-8, and so is the two joined.
+            return new_string(unsafe { std::str::from_utf8_unchecked(&bytes) });
+        }
+    }
     if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
         // **Both operands are rooted across the conversion.** `to_text` of an object allocates —
         // an array joins its elements into a fresh string — and that allocation can collect. The
@@ -14664,9 +14691,9 @@ pub unsafe extern "C" fn crisol_define_accessor(
     with_rooted(&[object, getter, setter], || {
         // The accessor functions are named `"get x"`/`"set x"` before anything else, while both are
         // still rooted here and before the descriptor allocation (D-320).
-        name_accessor(getter, setter, &name);
+        name_accessor(getter, setter, name);
         let descriptor = crisol_create_object();
-        let named = with_rooted(&[descriptor, getter, setter], || new_string(&name));
+        let named = with_rooted(&[descriptor, getter, setter], || new_string(name));
         with_rooted(&[descriptor, getter, setter, named], || {
             let Some(into) = handle_of(descriptor) else {
                 return Value::UNDEFINED.to_bits();
@@ -15295,7 +15322,20 @@ fn uri_encode(argc: u64, argv: *const u64, extra: &str) -> u64 {
 /// invalid UTF-8 — an overlong form, a surrogate, past U+10FFFF — is a `URIError`.
 fn uri_decode(argc: u64, argv: *const u64, preserve: &str) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let units = match argument_units(unsafe { argument(argc, argv, 0) }) {
+    let encoded = unsafe { argument(argc, argv, 0) };
+    // **A well-formed string is decoded as the UTF-8 it is stored as** (D-443), straight into the
+    // result's text — no code-unit copy of the argument, no buffer per escape, no UTF-16 round trip.
+    if let Some(decoded) = with_string_bytes(encoded, |bytes, well_formed| {
+        well_formed.then(|| uri_decode_utf8(bytes, preserve))
+    })
+    .flatten()
+    {
+        return match decoded {
+            Some(text) => new_string(&text),
+            None => raise("URI malformed", "URIError"),
+        };
+    }
+    let units = match argument_units(encoded) {
         Ok(units) => units,
         Err(thrown) => return thrown,
     };
@@ -15357,6 +15397,59 @@ fn uri_decode(argc: u64, argv: *const u64, preserve: &str) -> u64 {
         at += count * 3;
     }
     new_string_units(&out)
+}
+
+/// [`uri_decode`] over a well-formed string's UTF-8 (D-443): the decoded text, or `None` for a
+/// malformed escape or invalid UTF-8 — the same rules as the code-unit path, which the bytes of
+/// anything but an escape pass through unchanged.
+fn uri_decode_utf8(bytes: &[u8], preserve: &str) -> Option<String> {
+    let byte_at = |at: usize| -> Option<u8> {
+        if bytes.get(at) != Some(&b'%') {
+            return None;
+        }
+        let digit = |byte: Option<&u8>| byte.and_then(|&byte| char::from(byte).to_digit(16));
+        let (high, low) = (digit(bytes.get(at + 1))?, digit(bytes.get(at + 2))?);
+        u8::try_from(high * 16 + low).ok()
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let Some(start) = bytes[at..].iter().position(|&byte| byte == b'%') else {
+            out.extend_from_slice(&bytes[at..]);
+            break;
+        };
+        out.extend_from_slice(&bytes[at..at + start]);
+        at += start;
+        let lead = byte_at(at)?;
+        if lead < 0x80 {
+            if preserve.contains(char::from(lead)) {
+                out.extend_from_slice(&bytes[at..at + 3]);
+            } else {
+                out.push(lead);
+            }
+            at += 3;
+            continue;
+        }
+        let count = match lead {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => return None,
+        };
+        let mut sequence = [lead, 0, 0, 0];
+        for (index, byte) in sequence.iter_mut().enumerate().take(count).skip(1) {
+            match byte_at(at + index * 3) {
+                Some(next) if next & 0xC0 == 0x80 => *byte = next,
+                _ => return None,
+            }
+        }
+        // `from_utf8` rejects exactly what the specification does: overlong forms, surrogates and
+        // anything past U+10FFFF.
+        std::str::from_utf8(&sequence[..count]).ok()?;
+        out.extend_from_slice(&sequence[..count]);
+        at += count * 3;
+    }
+    String::from_utf8(out).ok()
 }
 
 /// `encodeURI(uri)`.
@@ -20112,7 +20205,7 @@ pub unsafe extern "C" fn crisol_property_define(
     let Some(name) = (unsafe { key_text(key, length) }) else {
         return Value::UNDEFINED.to_bits();
     };
-    define_literal_property(object, &PropertyKey::new(&name), value)
+    define_literal_property(object, &PropertyKey::new(name), value)
 }
 
 /// `{ [key]: value }` in an object literal — the key through `ToPropertyKey`.
@@ -24685,7 +24778,24 @@ pub struct Runtime {
     pub heap: Heap,
     /// The shape tree every object's layout is drawn from.
     pub shapes: RefCell<Shapes>,
+    /// [`own_data`]'s cache (D-443): by the key's address and the shape, where the key is in
+    /// that shape (or that it is not).
+    own_slots: RefCell<Vec<Option<OwnSlot>>>,
 }
+
+/// One remembered own-property lookup (D-443): the shape, the key, and its slot in that shape —
+/// `None` when the shape does not have it.
+#[derive(Clone, Debug)]
+struct OwnSlot {
+    shape: crisol_value::ShapeId,
+    key: PropertyKey,
+    slot: Option<u32>,
+    /// Whether the shape leaves the object extensible.
+    extensible: bool,
+}
+
+/// How many entries [`Runtime::own_slots`] holds (a power of two).
+const OWN_SLOTS: usize = 1024;
 
 impl Runtime {
     fn new() -> Self {
@@ -24709,6 +24819,7 @@ impl Runtime {
         let runtime = Self {
             heap,
             shapes: RefCell::new(Shapes::new()),
+            own_slots: RefCell::new(Vec::new()),
         };
         runtime.build_intrinsics();
         // The program's own `$262` carries `global` and `evalScript` too, as a created realm's
@@ -27744,7 +27855,7 @@ unsafe fn property_store<const STRICT: bool>(
         let Some(name) = (unsafe { key_text(key, length) }) else {
             return Value::UNDEFINED.to_bits();
         };
-        return proxy_store::<STRICT>(object, target, handler, &PropertyKey::new(&name), value);
+        return proxy_store::<STRICT>(object, target, handler, &PropertyKey::new(name), value);
     }
     // **A primitive receiver has nowhere to put a property** (`OrdinarySet` with a non-object
     // receiver), so strict code raises unless a setter up the wrapper's chain takes the write.
@@ -27754,25 +27865,67 @@ unsafe fn property_store<const STRICT: bool>(
         let Some(name) = (unsafe { key_text(key, length) }) else {
             return Value::UNDEFINED.to_bits();
         };
-        return primitive_store::<STRICT>(object, &PropertyKey::new(&name), value);
+        return primitive_store::<STRICT>(object, &PropertyKey::new(name), value);
     }
     let Some(handle) = handle_of(object) else {
         return nullish_access(object);
     };
+    // A writable own data property takes the value in its slot (D-443): `OrdinarySet` finds it
+    // before any setter or typed array up the chain, and the object's extensibility cannot matter.
+    // A property an extensible receiver lacks, and nothing up its chain has, is added to it — what
+    // the general path below does after walking the chain, asking for indices and typed arrays, and
+    // checking extensibility, none of which can say otherwise for such a key.
+    if let Ok(width) = usize::try_from(length)
+        && !key.is_null()
+    {
+        // SAFETY: the caller promises `length` readable bytes at `key`.
+        let bytes = unsafe { std::slice::from_raw_parts(key, width) };
+        let stored = with_runtime(|runtime| match own_data(runtime, handle, bytes)? {
+            Own::Slot(slot) => {
+                let attributes = runtime.heap.attributes_of(handle, slot);
+                if attributes.accessor || !attributes.writable {
+                    return None;
+                }
+                runtime.heap.set(handle, slot, Value::from_bits(value));
+                Some(())
+            }
+            Own::Absent { key, extensible } => {
+                if !extensible || !chain_lacks(runtime, handle, bytes) {
+                    return None;
+                }
+                let current = runtime.heap.shape_of(handle)?;
+                let (shape, slot, width) = {
+                    let mut shapes = runtime.shapes.try_borrow_mut().ok()?;
+                    let shape = shapes.add(current, &key);
+                    let slot = shapes.lookup(shape, &key)?;
+                    (shape, slot.index(), shapes.len(shape) as usize)
+                };
+                if shape == current {
+                    return None;
+                }
+                runtime.heap.transition(handle, shape, width);
+                runtime.heap.set(handle, slot, Value::from_bits(value));
+                Some(())
+            }
+        });
+        if stored.is_some() {
+            return Value::UNDEFINED.to_bits();
+        }
+    }
     // SAFETY: the caller promises `key` names `length` readable bytes of UTF-8.
     let Some(name) = (unsafe { key_text(key, length) }) else {
         return Value::UNDEFINED.to_bits();
     };
-    let key = PropertyKey::new(&name);
+    let key = PropertyKey::new(name);
 
     // **A typed array's integer index writes its buffer, not a slot.** Digit-leading only, as
     // the load is. The coercion of `value` runs even for an out-of-range index — it can observe a
     // `valueOf` — so a canonical index defers to `typed_array_element_store`, which coerces first
     // and only then checks the range, and a digit-leading non-index coerces and discards.
-    if is_typed_numeric_key(&name) && is_typed_array(object) {
+    if is_typed_numeric_key(name) && is_typed_array(object) {
         // A numeric key that names no element still coerces the value (`ToNumber` or `ToBigInt`
         // by kind) and then writes nothing.
-        let index = canonical_index(&name).unwrap_or(usize::MAX);
+        let index = canonical_index(name).unwrap_or(usize::MAX);
         if typed_array_is_immutable(object) {
             // Nothing is written or coerced; strict code hears of a write to a present element.
             let present = typed_array_parts(object).is_some_and(|(_, _, length, _)| index < length);
@@ -27864,7 +28017,7 @@ unsafe fn property_store<const STRICT: bool>(
     // the extensibility check below, because that one asks about *slots*: an element has none,
     // so it read as absent and a non-extensible array refused a write to an element it
     // already had.
-    if let Some(index) = canonical_index(&name)
+    if let Some(index) = canonical_index(name)
         && !index_store_intercepted(object, index)
     {
         match store_element(object, index, value) {
@@ -27882,7 +28035,7 @@ unsafe fn property_store<const STRICT: bool>(
     // A typed array up the chain owns a numeric key (D-422): an index it does not cover is a
     // successful no-op, and one it does is an ordinary store on this object, which no setter
     // further up sees.
-    let typed_parent = typed_array_on_chain(object, &name);
+    let typed_parent = typed_array_on_chain(object, name);
     if typed_parent.is_some_and(|(_, valid)| !valid) {
         return Value::UNDEFINED.to_bits();
     }
@@ -27949,7 +28102,7 @@ unsafe fn property_store<const STRICT: bool>(
         }
         Write::Store => {
             // An index the chain had no say over is still an element of an array.
-            if let Some(index) = canonical_index(&name) {
+            if let Some(index) = canonical_index(name) {
                 match store_element(object, index, value) {
                     ElementStore::Stored => return Value::UNDEFINED.to_bits(),
                     ElementStore::Refused => {
@@ -27986,7 +28139,7 @@ unsafe fn property_store<const STRICT: bool>(
     // outside strict mode — the same rule a non-writable property follows, and the reason
     // `Object.freeze` is worth anything at all. Asked after the walk: an inherited setter (the
     // `__proto__` one among them) still receives the write.
-    if own_property(object, &name).is_none() && !is_extensible(object) {
+    if own_property(object, name).is_none() && !is_extensible(object) {
         return refused::<STRICT>(|| {
             format!("cannot add property {name}: object is not extensible")
         });
@@ -28137,6 +28290,100 @@ fn primitive_store<const STRICT: bool>(object: u64, key: &PropertyKey, value: u6
     raise(&format!("cannot create {name} on {what}"), "TypeError")
 }
 
+/// What [`own_data`] found (D-443).
+enum Own {
+    /// The property is in this slot (and not deleted) — a data property or an accessor.
+    Slot(u32),
+    /// The object's shape does not have the key; `extensible` when the shape does not mark the
+    /// object non-extensible either.
+    Absent { key: PropertyKey, extensible: bool },
+}
+
+/// An **ordinary object's own property** named by `bytes`, by its shape (D-443) — or `None` when
+/// the shape cannot answer: a deleted property, a proxy, an exotic shape, or a key some object
+/// answers without its shape (`length`, an index, a typed array's numeric key).
+///
+/// The named load and store paths spell the key out, make a [`PropertyKey`], rule out every special
+/// case and walk the shape — the cost of every `o.x`, and of every read of a variable a closure
+/// shares (a cell's `value`), was that much. A compiled program passes the same key bytes from the
+/// same address every time, so the answer is remembered by that address and the receiver's shape,
+/// and checked against the key's text (a key from a temporary buffer may reuse an address). A shape
+/// never changes once made, so an entry never goes stale; a deletion or an attribute change leaves
+/// the shape alone, which is why those are read from the object on every hit.
+fn own_data(runtime: &Runtime, handle: GcRef, bytes: &[u8]) -> Option<Own> {
+    let shape = runtime.heap.shape_of(handle)?;
+    let at = ((bytes.as_ptr() as usize >> 3) ^ (shape.index() as usize).wrapping_mul(0x9E37_79B9))
+        & (OWN_SLOTS - 1);
+    let found = {
+        let mut cache = runtime.own_slots.try_borrow_mut().ok()?;
+        if cache.is_empty() {
+            cache.resize(OWN_SLOTS, None);
+        }
+        match &cache[at] {
+            Some(known) if known.shape == shape && known.key.as_str().as_bytes() == bytes => {
+                match known.slot {
+                    Some(slot) => Own::Slot(slot),
+                    None => Own::Absent {
+                        key: known.key.clone(),
+                        extensible: known.extensible,
+                    },
+                }
+            }
+            _ => {
+                let name = std::str::from_utf8(bytes).ok()?;
+                let special = name == "length"
+                    || name.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    || is_typed_numeric_key(name);
+                let shapes = runtime.shapes.try_borrow().ok()?;
+                if special || shapes.is_exotic(shape) {
+                    return None;
+                }
+                let key = PropertyKey::new(name);
+                let slot = shapes.lookup(shape, &key).map(|slot| slot.index());
+                // Marked non-extensible by a slot that is never removed, so its presence in the
+                // shape is the answer (a shape without it is an extensible object's).
+                let extensible = shapes.lookup(shape, &NOT_EXTENSIBLE.key()).is_none();
+                cache[at] = Some(OwnSlot {
+                    shape,
+                    key: key.clone(),
+                    slot,
+                    extensible,
+                });
+                match slot {
+                    Some(slot) => Own::Slot(slot),
+                    None => Own::Absent { key, extensible },
+                }
+            }
+        }
+    };
+    if runtime.heap.internal(handle, 0) == Some(PROXY_MARKER) {
+        return None;
+    }
+    if let Own::Slot(slot) = found
+        && runtime.heap.is_deleted(handle, slot)
+    {
+        return None;
+    }
+    Some(found)
+}
+
+/// Whether nothing up `handle`'s prototype chain has the property `bytes` names, nor could
+/// intercept a write of it — no proxy, no exotic object (D-443). A `[[Set]]` of a property the
+/// receiver lacks then defines it on the receiver, whatever the chain's own extensibility.
+fn chain_lacks(runtime: &Runtime, handle: GcRef, bytes: &[u8]) -> bool {
+    let mut current = runtime.heap.prototype_of(handle);
+    for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+        let Some(object) = current else {
+            return true;
+        };
+        if !matches!(own_data(runtime, object, bytes), Some(Own::Absent { .. })) {
+            return false;
+        }
+        current = runtime.heap.prototype_of(object);
+    }
+    false
+}
+
 /// `object[key]`, or `undefined` if it has no such property.
 ///
 /// Missing is `undefined` rather than an error, which is the specification's behaviour and not
@@ -28156,7 +28403,28 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
         let Some(name) = (unsafe { key_text(key, length) }) else {
             return Value::UNDEFINED.to_bits();
         };
-        return proxy_load(object, target, handler, &PropertyKey::new(&name));
+        return proxy_load(object, target, handler, &PropertyKey::new(name));
+    }
+    // An ordinary object's own data property, straight from its slot (D-443).
+    if Value::from_bits(object).kind() == crisol_value::Kind::Object
+        && let Some(handle) = handle_of(object)
+        && let Ok(width) = usize::try_from(length)
+        && !key.is_null()
+    {
+        // SAFETY: the caller promises `length` readable bytes at `key`.
+        let bytes = unsafe { std::slice::from_raw_parts(key, width) };
+        let found = with_runtime(|runtime| {
+            let Own::Slot(slot) = own_data(runtime, handle, bytes)? else {
+                return None;
+            };
+            if runtime.heap.attributes_of(handle, slot).accessor {
+                return None;
+            }
+            runtime.heap.get(handle, slot)
+        });
+        if let Some(value) = found {
+            return value.to_bits();
+        }
     }
     /// What the chain walk found: a value to hand back, or an accessor still to be called.
     ///
@@ -28210,7 +28478,7 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
             // or a property further up, `toLocaleString` on `Object.prototype`) takes the
             // general walk below with the primitive as receiver.
             let found = runtime.heap.shape_of(prototype).and_then(|shape| {
-                let key = PropertyKey::new(&name);
+                let key = PropertyKey::new(name);
                 runtime.shapes.borrow().lookup(shape, &key)
             });
             match found {
@@ -28226,15 +28494,13 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
                 _ => Err(prototype.to_value().to_bits()),
             }
         })
-        .unwrap_or_else(|prototype| {
-            get_with_receiver(prototype, &PropertyKey::new(&name), object)
-        });
+        .unwrap_or_else(|prototype| get_with_receiver(prototype, &PropertyKey::new(name), object));
     };
     // SAFETY: as above.
     let Some(name) = (unsafe { key_text(key, length) }) else {
         return Value::UNDEFINED.to_bits();
     };
-    let key = PropertyKey::new(&name);
+    let key = PropertyKey::new(name);
 
     // **A symbol has no realm** (D-433): its cell links the `Symbol.prototype` of the realm that
     // made it, but a property read on the primitive goes through `ToObject` in the *current* realm.
@@ -28249,8 +28515,8 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
     // **A typed array's integer index reads its buffer, not a slot.** Only a digit-leading key
     // can name an element — `length`, `buffer` and the methods are found by the ordinary walk on
     // the prototype — so the brand check stays off every named load and every ordinary object.
-    if is_typed_numeric_key(&name) && is_typed_array(object) {
-        return match canonical_index(&name) {
+    if is_typed_numeric_key(name) && is_typed_array(object) {
+        return match canonical_index(name) {
             Some(index) => typed_array_element_load(object, index),
             // A numeric string that is not an index ("1.5", "-0", "-1") names no element on a
             // typed array: `undefined`, and never the prototype. ("01" is not numeric, so it is
@@ -28307,7 +28573,7 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
         // name — `Object.values`, `Object.entries`, `Object.assign` — saw `undefined` for
         // every element an array has. The computed path handles a *number* key; nothing
         // handled the string one, and the two spellings have to agree.
-        if let Some(index) = canonical_index(&name)
+        if let Some(index) = canonical_index(name)
             && let Some(value) = runtime.heap.element(handle, index)
             && !value.is_empty()
         {
@@ -28362,7 +28628,7 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
         // Bounded rather than "until the chain ends": `a.__proto__ = b; b.__proto__ = a` is a
         // cycle the specification forbids, and nothing has rejected it yet. An unbounded walk
         // would hang inside a property read, which is a far worse failure than a miss.
-        let element_index = canonical_index(&name);
+        let element_index = canonical_index(name);
         let mut current = Some(handle);
         for _ in 0..PROTOTYPE_CHAIN_LIMIT {
             let Some(object) = current else { break };
@@ -28690,14 +28956,15 @@ unsafe fn construct_with(callee: u64, new_target: u64, argc: u64, argv: *const u
 /// # Safety
 ///
 /// `key` must point to `length` readable bytes when it is not null.
-unsafe fn key_text(key: *const u8, length: u64) -> Option<String> {
+unsafe fn key_text<'a>(key: *const u8, length: u64) -> Option<&'a str> {
     if key.is_null() {
         return None;
     }
     let length = usize::try_from(length).ok()?;
-    // SAFETY: the caller promises `length` readable bytes at `key`.
+    // SAFETY: the caller promises `length` readable bytes at `key`, alive as long as it uses them —
+    // borrowed rather than copied (D-443): every named property access came through here.
     let bytes = unsafe { std::slice::from_raw_parts(key, length) };
-    std::str::from_utf8(bytes).ok().map(ToOwned::to_owned)
+    std::str::from_utf8(bytes).ok()
 }
 
 /// The value a closure captured at `index`.
@@ -32098,6 +32365,25 @@ pub extern "C" fn crisol_computed_load(object: u64, key: u64) -> u64 {
     };
     let key = Value::from_bits(key);
 
+    // **A primitive string indexed by a number is its code unit** (D-443) — a string has no own
+    // property an index could name before its characters. The general path below spelled the index
+    // out as text, made a key of it, and parsed it back: `hex[n & 0xf]` was most of a loop's time.
+    if Value::from_bits(object).kind() == crisol_value::Kind::String
+        && let Some(index) = as_index(key)
+        && let Some(Some(unit)) = with_runtime(|runtime| {
+            runtime
+                .heap
+                .with_wtf8(handle, |bytes, _| unit_at(bytes, index))
+        })
+    {
+        if let Ok(byte) = u8::try_from(unit)
+            && byte.is_ascii()
+        {
+            return new_string(char::from(byte).encode_utf8(&mut [0; 4]));
+        }
+        return new_string_units(&[unit]);
+    }
+
     let element = with_runtime(|runtime| {
         as_index(key)
             .and_then(|index| runtime.heap.element(handle, index))
@@ -33147,7 +33433,7 @@ pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64
     let Some(text) = (unsafe { key_text(name, length) }) else {
         return Value::UNDEFINED.to_bits();
     };
-    let key = PropertyKey::new(&text);
+    let key = PropertyKey::new(text);
     // **Inside `with_runtime`, and that is load-bearing.** `GLOBALS` is filled while the
     // runtime is constructed, and the runtime is constructed lazily on first use — so reading
     // the cell first finds `None` whenever a global is the first thing a program touches,
@@ -33198,7 +33484,7 @@ pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64
             if Value::from_bits(global).is_undefined() {
                 return raise(&format!("{text} is not defined"), "ReferenceError");
             }
-            let name_bits = with_rooted(&[global], || new_string(&text));
+            let name_bits = with_rooted(&[global], || new_string(text));
             let present = with_rooted(&[global, name_bits], || crisol_in(name_bits, global));
             if Value::from_bits(present).is_exception() {
                 return present;
@@ -33206,7 +33492,7 @@ pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64
             if present != Value::TRUE.to_bits() {
                 return raise(&format!("{text} is not defined"), "ReferenceError");
             }
-            with_rooted(&[global], || property_of(global, &text))
+            with_rooted(&[global], || property_of(global, text))
         }
     }
 }
@@ -33294,7 +33580,7 @@ pub unsafe extern "C" fn crisol_global_store_strict(
         return Value::UNDEFINED.to_bits();
     };
     let global = crisol_global_object();
-    if Value::from_bits(global).is_undefined() || own_property(global, &text).is_none() {
+    if Value::from_bits(global).is_undefined() || own_property(global, text).is_none() {
         return raise(&format!("{text} is not defined"), "ReferenceError");
     }
     with_rooted(&[global, value], || {
@@ -33435,7 +33721,7 @@ unsafe fn bind_global(
     if Value::from_bits(global).is_undefined() || handle_of(cell).is_none() {
         return Value::UNDEFINED.to_bits();
     }
-    let key = PropertyKey::new(&text);
+    let key = PropertyKey::new(text);
     with_rooted(&[global, cell], || {
         let current = crisol_builtins::Target::own_property(&HeapTarget(global), &key);
         match current {
@@ -33547,7 +33833,7 @@ unsafe fn bind_eval(name: *const u8, length: u64, cell: u64, function: bool) -> 
         if let Some(text) = unsafe { key_text(name, length) } {
             let global = crisol_global_object();
             if !Value::from_bits(global).is_undefined()
-                && let Some(existing) = binding_cell_of_key(global, &PropertyKey::new(&text))
+                && let Some(existing) = binding_cell_of_key(global, &PropertyKey::new(text))
             {
                 return existing;
             }
@@ -33564,7 +33850,7 @@ unsafe fn bind_eval(name: *const u8, length: u64, cell: u64, function: bool) -> 
     if Value::from_bits(global).is_undefined() {
         return Value::UNDEFINED.to_bits();
     }
-    let key = PropertyKey::new(&text);
+    let key = PropertyKey::new(text);
     let current = with_rooted(&[global], || {
         crisol_builtins::Target::own_property(&HeapTarget(global), &key)
     });
@@ -40175,7 +40461,12 @@ pub unsafe extern "C" fn crisol_create_regexp(
     let Some(flags_text) = (unsafe { key_text(flags, flags_len) }) else {
         return raise("a regular expression needs its flags", "SyntaxError");
     };
-    initialize_regexp(None, literal_pattern(&source, escaped), flags_text, true)
+    initialize_regexp(
+        None,
+        literal_pattern(source, escaped),
+        flags_text.to_owned(),
+        true,
+    )
 }
 
 /// The **pattern text** of a literal (D-437). Pattern text is how the runtime carries a pattern as a
@@ -41612,7 +41903,7 @@ pub unsafe extern "C" fn crisol_with_has(object: u64, name: *const u8, length: u
         return Value::FALSE.to_bits();
     };
     with_rooted(&[object], || {
-        let key = new_string(&text);
+        let key = new_string(text);
         let found = with_rooted(&[key], || crisol_in(key, object));
         if found != Value::TRUE.to_bits() {
             // `false`, or the exception a `has` trap raised.

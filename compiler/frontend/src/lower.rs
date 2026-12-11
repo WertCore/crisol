@@ -574,6 +574,54 @@ fn makes_run_time_direct_eval(statements: &[Statement<'_>]) -> bool {
     find.0
 }
 
+/// Every name referred to inside a function, arrow or class anywhere in `body` (D-443) — the names
+/// a closure might capture. Over-approximate: shadowed names and names a nested scope declares count
+/// too.
+fn names_mentioned_in_functions(body: &[Statement<'_>]) -> std::collections::HashSet<String> {
+    use oxc_ast_visit::{Visit, walk};
+    struct Mentions {
+        depth: usize,
+        names: std::collections::HashSet<String>,
+    }
+    impl<'a> Visit<'a> for Mentions {
+        fn visit_function(
+            &mut self,
+            function: &oxc_ast::ast::Function<'a>,
+            flags: oxc_syntax::scope::ScopeFlags,
+        ) {
+            self.depth += 1;
+            walk::walk_function(self, function, flags);
+            self.depth -= 1;
+        }
+        fn visit_arrow_function_expression(
+            &mut self,
+            arrow: &oxc_ast::ast::ArrowFunctionExpression<'a>,
+        ) {
+            self.depth += 1;
+            walk::walk_arrow_function_expression(self, arrow);
+            self.depth -= 1;
+        }
+        fn visit_class(&mut self, class: &oxc_ast::ast::Class<'a>) {
+            self.depth += 1;
+            walk::walk_class(self, class);
+            self.depth -= 1;
+        }
+        fn visit_identifier_reference(&mut self, it: &oxc_ast::ast::IdentifierReference<'a>) {
+            if self.depth > 0 {
+                self.names.insert(it.name.to_string());
+            }
+        }
+    }
+    let mut pass = Mentions {
+        depth: 0,
+        names: std::collections::HashSet::new(),
+    };
+    for statement in body {
+        pass.visit_statement(statement);
+    }
+    pass.names
+}
+
 /// The `let`/`const`/`class` names a script declares at its top level.
 fn top_level_lexical_names(body: &[Statement<'_>]) -> Vec<String> {
     let mut names = Vec::new();
@@ -1727,6 +1775,12 @@ struct Lowering {
     unsupported: Vec<Unsupported>,
     /// Names a closure must share rather than copy, from [`crate::escape`].
     shared: std::collections::HashSet<String>,
+    /// A script's top-level `var`s whose cells are made where they are bound rather than where they
+    /// are hoisted (D-443): handed to the program's [`Lowering::hoist`], which takes it so no nested
+    /// hoist sees it.
+    defer_cells: std::collections::HashSet<String>,
+    /// The slots of the `var`s [`Lowering::hoist`] left without a cell, made by the binding loop.
+    deferred_cells: HashMap<String, u32>,
     /// The computed key an anonymous class about to be lowered is named from (`{ [k]: class {} }`,
     /// NamedEvaluation at run time, D-430) — taken by the class, so a nested one never sees it.
     class_name_key: Option<ValueId>,
@@ -2025,6 +2079,8 @@ impl Lowering {
         let mut lowering = Self {
             functions: vec![function],
             shared: std::collections::HashSet::new(),
+            defer_cells: std::collections::HashSet::new(),
+            deferred_cells: HashMap::new(),
             class_name_key: None,
             function_kinds: HashMap::new(),
             non_constructors: std::collections::HashSet::new(),
@@ -2890,6 +2946,24 @@ impl Lowering {
             self.check_global_declarations(&global_functions, &global_vars, &annex_names);
         }
         self.hoist_annexb(&program.body, &std::collections::HashSet::new());
+        // **A `var` no function names gets its cell where it is bound** (D-443). Hoisting made every
+        // cell first and bound them all afterwards, so each cell sat in its slot — a stack-map root —
+        // across every allocation and binding between: N `var`s, N² stack-map entries. 7,800 of them
+        // (`language/identifiers/start-unicode-*`) made a 2.2 GB object file. Only a function lowered
+        // by the hoist can capture a cell before the binding loop runs, so a name no function
+        // mentions (over-approximate: any function, arrow or class anywhere; `eval` mentioned in one
+        // keeps every cell eager) is safe to make there; making a cell is not observable.
+        if self.script_globals && !eval_globals {
+            let mentioned = names_mentioned_in_functions(&program.body);
+            if !mentioned.contains("eval") {
+                self.defer_cells = global_vars
+                    .iter()
+                    .filter(|name| !mentioned.contains(name.as_str()))
+                    .filter(|name| !annex_names.contains(name))
+                    .cloned()
+                    .collect();
+            }
+        }
         self.hoist(&program.body);
         // `GlobalDeclarationInstantiation`: the lexical names are checked and bound before any
         // `var` is (D-438).
@@ -2904,6 +2978,9 @@ impl Lowering {
             for name in names {
                 if !bound.insert(name.clone()) {
                     continue;
+                }
+                if !function && let Some(slot) = self.deferred_cells.remove(name) {
+                    self.make_cell(slot);
                 }
                 let slot = self.slot(name);
                 let cell = self.emit(Type::Object(None), Op::Load { slot });
@@ -6191,6 +6268,8 @@ impl Lowering {
         // load, and the case failed with `__getOwnPropertyDescriptor is not defined`.
         let mut names = Vec::new();
         collect_var_names(statements, &mut names);
+        // Taken, so the hoist of a function lowered below sees none (D-443).
+        let defer = std::mem::take(&mut self.defer_cells);
         for name in names {
             if self.scope().slots.contains_key(&name) || self.is_dynamic_var(&name) {
                 continue;
@@ -6200,7 +6279,9 @@ impl Lowering {
             // runs gives `undefined`, which is what distinguishes `var` from `let`.
             let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
             self.write(slot, undefined);
-            if self.shared.contains(&name) {
+            if defer.contains(&name) {
+                self.deferred_cells.insert(name, slot);
+            } else if self.shared.contains(&name) {
                 self.make_cell(slot);
             }
         }

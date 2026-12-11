@@ -19207,3 +19207,85 @@ fn link_on_use_built_ins_follow_the_names_a_program_uses() {
         "object",
     );
 }
+
+/// A top-level `var` no function names gets its cell where it is bound (D-443): the bindings keep
+/// their order on the global object (functions, then `var`s), a `var` a hoisted function reads is
+/// still the one it sees, and thousands of them build into a small program — made first and bound
+/// afterwards, each cell was a stack-map root at every binding between, and 7,800 `var`s made a
+/// 2.2 GB object file.
+#[test]
+fn top_level_vars_bind_without_a_quadratic_stack_map() {
+    check(
+        "deferred-global-cells",
+        "var r = []; var a = 1; var b; function f() { return a + c; } var c = 3; \
+         r.push(f(), b, c); this.b = 5; r.push(b); b = 6; r.push(globalThis.b); \
+         var d = Object.getOwnPropertyDescriptor(globalThis, 'c'); r.push(d.writable, d.configurable); \
+         r.push(Object.keys(globalThis).filter(k => k.length === 1 && 'frabc'.includes(k)).join('')); \
+         return r.join();",
+        "4,,3,5,6,true,false,frabc",
+    );
+    let mut source: String = (0..3000).map(|index| format!("var v{index};\n")).collect();
+    source.push_str(
+        "v1234 = 7; return [Object.keys(globalThis).length >= 3000, globalThis.v1234].join();",
+    );
+    let Some(output) = build_and_run("many-global-vars", &source) else {
+        return;
+    };
+    assert_eq!(output, "true,7");
+    let binary = std::env::temp_dir()
+        .join("crisol-acceptance-many-global-vars")
+        .join("main");
+    let size = std::fs::metadata(&binary).map_or(0, |metadata| metadata.len());
+    assert!(
+        size < 64 << 20,
+        "3,000 top-level vars made a {size}-byte program"
+    );
+    if let Some(directory) = binary.parent() {
+        let _ = std::fs::remove_dir_all(directory);
+    }
+}
+
+/// The named load and store fast paths (D-443) answer exactly what the general paths do: an own data
+/// property, an accessor, a read-only property (silently in sloppy code, a `TypeError` in strict),
+/// a deleted property brought back, a non-extensible object, a setter or read-only property up the
+/// chain intercepting the first write, a proxy's traps and a closure's shared cell.
+#[test]
+fn named_access_fast_paths_keep_every_rule() {
+    check(
+        "named-fast-paths",
+        "var r = []; var o = { x: 1 }; o.x = 2; r.push(o.x); \
+         Object.defineProperty(o, 'y', { get() { return 'g'; }, set(v) { r.push('set' + v); } }); \
+         o.y = 3; r.push(o.y); Object.defineProperty(o, 'z', { value: 4, writable: false }); o.z = 5; r.push(o.z); \
+         try { (function () { 'use strict'; o.z = 6; })(); } catch (e) { r.push(e.constructor.name); } \
+         delete o.x; r.push(o.x); o.x = 7; r.push(Object.keys(o).join('')); \
+         var s = Object.preventExtensions({ p: 1 }); s.q = 2; s.p = 3; r.push(s.q, s.p); \
+         var proto = {}; Object.defineProperty(proto, 'w', { set(v) { r.push('proto' + v); } }); \
+         var child = Object.create(proto); child.w = 8; r.push(Object.keys(child).length); \
+         var fixed = Object.create(Object.freeze({ k: 1 })); fixed.k = 9; r.push(fixed.k, fixed.hasOwnProperty('k')); \
+         var p = new Proxy({}, { get(t, k) { return 'trap:' + String(k); }, set(t, k, v) { r.push('pset' + v); return true; } }); \
+         r.push(p.anything); p.anything = 10; \
+         var cell = 0; function bump() { cell++; } bump(); bump(); r.push(cell); \
+         return r.join();",
+        "2,set3,g,4,TypeError,,x,,3,proto8,0,1,false,trap:anything,pset10,2",
+    );
+}
+
+/// A string indexed by a number, two strings joined and `decodeURI` over stored UTF-8 (D-443)
+/// keep their edge cases: an index past the end reaches `String.prototype`, a lone surrogate joins
+/// its partner, a reserved escape stays escaped, and a malformed one is a `URIError`.
+#[test]
+fn string_fast_paths_keep_their_edge_cases() {
+    check(
+        "string-fast-paths",
+        "var r = []; var s = 'a\\u00e9\\ud83d\\ude00'; r.push(s[0], s[1], s[2].charCodeAt(0), s[4]); \
+         String.prototype[9] = 'proto'; r.push('ab'[9]); delete String.prototype[9]; \
+         var joined = '\\ud83d' + '\\ude00'; r.push(joined.length, joined.codePointAt(0)); \
+         r.push('x' + 'y' + 1, decodeURI('%41%2F%23%C3%A9%F0%9F%98%80'), decodeURIComponent('%2F%23')); \
+         for (var bad of ['%', '%G0', '%C0%80', '%ED%A0%80', '%F4%90%80%80', '%E0%A4']) { \
+           try { decodeURI(bad); r.push('no'); } catch (e) { r.push(e.name); } } \
+         r.push(decodeURI('\\ud800%41').length); \
+         return r.join();",
+        "a,\u{e9},55357,,proto,2,128512,xy1,A%2F%23\u{e9}\u{1f600},/#,\
+         URIError,URIError,URIError,URIError,URIError,URIError,2",
+    );
+}

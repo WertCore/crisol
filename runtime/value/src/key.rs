@@ -49,12 +49,50 @@ impl PropertyKey {
     const NOT_A_SYMBOL: u64 = u64::MAX;
 
     /// Interns `name`.
+    ///
+    /// **Through a small per-thread table** (D-443): the runtime makes a key from the name's bytes on
+    /// every named property access, and an allocation for each — `o.x` in a loop, a global's `value`
+    /// cell read — was a fifth of a string-heavy loop's time. A name seen recently hands back the
+    /// same allocation, which also makes the pointer compare in [`PartialEq`] the whole comparison.
+    /// Direct-mapped on the hash, short names only, so it holds at most a few kilobytes.
     #[must_use]
     pub fn new(name: &str) -> Self {
+        let hash = fnv1a(name.as_bytes());
+        if name.len() > INTERN_LONGEST {
+            return Self::fresh(name, hash);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "only the low bits pick the entry"
+        )]
+        let at = hash as usize & (INTERN_ENTRIES - 1);
+        INTERNED
+            .try_with(|table| {
+                let Ok(mut table) = table.try_borrow_mut() else {
+                    return Self::fresh(name, hash);
+                };
+                if table.is_empty() {
+                    table.resize(INTERN_ENTRIES, None);
+                }
+                if let Some(known) = &table[at]
+                    && known.hash == hash
+                    && &*known.text == name
+                {
+                    return known.clone();
+                }
+                let key = Self::fresh(name, hash);
+                table[at] = Some(key.clone());
+                key
+            })
+            .unwrap_or_else(|_| Self::fresh(name, hash))
+    }
+
+    /// A string key with its own allocation.
+    fn fresh(name: &str, hash: u64) -> Self {
         Self {
             text: Arc::from(name),
             symbol: Self::NOT_A_SYMBOL,
-            hash: fnv1a(name.as_bytes()),
+            hash,
         }
     }
 
@@ -75,12 +113,14 @@ impl PropertyKey {
     ///
     /// **Not an identity.** See the type's documentation: check [`PropertyKey::is_symbol`]
     /// before deciding anything from this.
+    #[inline]
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
     }
 
     /// Whether this names a symbol rather than a string.
+    #[inline]
     #[must_use]
     pub const fn is_symbol(&self) -> bool {
         self.symbol != Self::NOT_A_SYMBOL
@@ -152,6 +192,7 @@ impl PropertyKey {
     }
 
     /// The cached hash.
+    #[inline]
     #[must_use]
     pub const fn hash_value(&self) -> u64 {
         self.hash
@@ -205,7 +246,16 @@ impl From<&str> for PropertyKey {
     }
 }
 
+/// How many names [`PropertyKey::new`]'s table holds (a power of two).
+const INTERN_ENTRIES: usize = 512;
+/// The longest name [`PropertyKey::new`] keeps: property names are short, and a long string used as
+/// a key should not stay alive in the table.
+const INTERN_LONGEST: usize = 32;
+
 thread_local! {
+    /// [`PropertyKey::new`]'s recently made string keys, by hash (D-443).
+    static INTERNED: std::cell::RefCell<Vec<Option<PropertyKey>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     /// The text every private key shares: a private element is looked up on every `this.#x`, and an
     /// allocation per lookup for a description nothing reads would be most of the cost of one.
     static PRIVATE_TEXT: Arc<str> = Arc::from("#");
