@@ -90,7 +90,7 @@ pub(super) fn function(runtime: &Runtime, slot: usize, index: usize) -> GcRef {
 /// new RegExp with whether `%RegExp%` itself made it and its realm.
 pub(super) struct LegacyRegExpHooks {
     /// `legacy_regexp::record_match`.
-    pub(super) record: fn(u64, Contents, Option<Vec<u16>>, crisol_builtins::Captured),
+    pub(super) record: fn(u64, std::rc::Rc<MatchSubject>, crisol_builtins::Captured),
     /// `legacy_regexp::mark`.
     pub(super) mark: fn(GcRef, bool),
 }

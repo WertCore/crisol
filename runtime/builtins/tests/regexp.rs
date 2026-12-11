@@ -294,3 +294,26 @@ fn a_lead_escape_then_a_braced_escape_do_not_pair() {
     let mut pair = re(r"🐸", "u");
     assert!(pair.exec_units(&[0xD83D, 0xDC38]).is_some());
 }
+
+#[test]
+fn an_ascii_exec_agrees_with_exec_and_keeps_the_cursor() {
+    // `exec_ascii` is `exec` without the offset conversions (D-444): over ASCII the two must find
+    // the same matches and move `lastIndex` the same way, misses and the sticky flag included.
+    let text = "ab12cd345 x9";
+    for (pattern, flags) in [
+        (r"\d+", "g"),
+        (r"(\d)(\d)?", "g"),
+        (r"\d", "y"),
+        (r"[a-z]+", ""),
+    ] {
+        let (mut slow, mut fast) = (re(pattern, flags), re(pattern, flags));
+        for _ in 0..6 {
+            assert_eq!(slow.exec(text), fast.exec_ascii(text), "/{pattern}/{flags}");
+            assert_eq!(slow.last_index(), fast.last_index(), "/{pattern}/{flags}");
+        }
+    }
+    let mut past = re("a", "g");
+    past.set_last_index(4);
+    assert!(past.exec_ascii("aaa").is_none());
+    assert_eq!(past.last_index(), 0, "past the end resets the cursor");
+}

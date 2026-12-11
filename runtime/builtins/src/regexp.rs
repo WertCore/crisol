@@ -335,6 +335,35 @@ impl JsRegExp {
         } else {
             self.regex.find_from_ucs2(units, start).next()
         };
+        self.settle(found, start)
+    }
+
+    /// [`JsRegExp::exec`] over text the caller knows is ASCII, where a byte offset **is** a
+    /// code-unit index: `lastIndex` goes in and the match comes out with no conversion, so a call
+    /// costs the search and nothing proportional to the text (D-444). [`JsRegExp::exec`] measures
+    /// the prefix on both sides of every search, which made a global match loop quadratic. Every
+    /// offset in the result is both a byte offset and a code-unit index. The caller checks that
+    /// the text is ASCII (once per string, not per call — it is a scan); this does not.
+    pub fn exec_ascii(&mut self, text: &str) -> Option<Captured> {
+        let start = if self.flags.uses_last_index() {
+            self.last_index
+        } else {
+            0
+        };
+        if start > text.len() {
+            if self.flags.uses_last_index() {
+                self.last_index = 0;
+            }
+            return None;
+        }
+        let found = self.regex.find_from(text, start).next();
+        self.settle(found, start)
+    }
+
+    /// The common tail of [`JsRegExp::exec_units`] and [`JsRegExp::exec_ascii`], whose offsets are
+    /// code-unit indices: the `lastIndex` update and the [`Captured`] of a search from `start`.
+    #[inline(always)]
+    fn settle(&mut self, found: Option<regress::Match>, start: usize) -> Option<Captured> {
         let Some(found) = found else {
             if self.flags.uses_last_index() {
                 self.last_index = 0;

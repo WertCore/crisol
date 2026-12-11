@@ -11,20 +11,30 @@ use super::*;
 
 /// One realm's `%RegExp%` legacy slots.
 struct Statics {
-    /// `[[RegExpInput]]`, `None` once invalidated.
-    input: Option<Contents>,
+    /// `[[RegExpInput]]`, `None` once invalidated. Shared with the match that set it, so recording
+    /// a match copies no text (D-444).
+    input: Option<Input>,
     /// Whether the match-derived slots hold values; `false` once invalidated.
     valid: bool,
-    /// The last legacy-enabled match: its subject (and its UTF-16 units when it was matched by
-    /// unit), and where it and its groups were.
-    last: Option<(Contents, Option<Vec<u16>>, crisol_builtins::Captured)>,
+    /// The last legacy-enabled match: its subject, and where it and its groups were (in code units).
+    last: Option<(std::rc::Rc<MatchSubject>, crisol_builtins::Captured)>,
+}
+
+/// `[[RegExpInput]]` while valid.
+enum Input {
+    /// The empty string a realm starts with.
+    Empty,
+    /// The subject of the last match, shared with it.
+    Matched(std::rc::Rc<MatchSubject>),
+    /// A string assigned to `RegExp.input`.
+    Assigned(Contents),
 }
 
 impl Statics {
     /// Every slot the empty string, as a realm starts.
     const fn initial() -> Self {
         Self {
-            input: Some(Contents::Text(String::new())),
+            input: Some(Input::Empty),
             valid: true,
             last: None,
         }
@@ -92,16 +102,15 @@ fn legacy_enabled(regexp: u64) -> bool {
 /// successful match of `regexp` against `subject`.
 pub(super) fn record_match(
     regexp: u64,
-    subject: Contents,
-    units: Option<Vec<u16>>,
+    subject: std::rc::Rc<MatchSubject>,
     found: crisol_builtins::Captured,
 ) {
     let enabled = legacy_enabled(regexp);
     with_statics(|statics| {
         if enabled {
-            statics.input = Some(subject.clone());
+            statics.input = Some(Input::Matched(std::rc::Rc::clone(&subject)));
             statics.valid = true;
-            statics.last = Some((subject, units, found));
+            statics.last = Some((subject, found));
         } else {
             statics.input = None;
             statics.valid = false;
@@ -136,12 +145,16 @@ fn get_static(this_value: u64, slot: Static) -> u64 {
     // is made after, since making it allocates.
     let text = with_statics(|statics| -> Option<Piece> {
         if let Static::Input = slot {
-            return statics.input.clone().map(Piece::Contents);
+            return statics.input.as_ref().map(|input| match input {
+                Input::Empty => Piece::Contents(Contents::default()),
+                Input::Matched(subject) => Piece::Contents(subject.contents.clone()),
+                Input::Assigned(text) => Piece::Contents(text.clone()),
+            });
         }
         if !statics.valid {
             return None;
         }
-        let Some((subject, units, found)) = &statics.last else {
+        let Some((subject, found)) = &statics.last else {
             return Some(Piece::Contents(Contents::Text(String::new())));
         };
         let (start, end) = match slot {
@@ -149,19 +162,21 @@ fn get_static(this_value: u64, slot: Static) -> u64 {
             Static::LeftContext => Some((0, found.start)),
             Static::RightContext => Some((
                 found.end,
-                units
+                subject
+                    .units
                     .as_ref()
-                    .map_or_else(|| subject.as_text().map_or(0, str::len), Vec::len),
+                    .map_or_else(|| subject.contents.as_text().map_or(0, str::len), Vec::len),
             )),
             Static::LastParen => found.groups.last().copied().flatten(),
             Static::Paren(index) => found.groups.get(index - 1).copied().flatten(),
             Static::Input => None,
         }
         .unwrap_or((0, 0));
-        Some(match units {
+        Some(match &subject.units {
             Some(units) => Piece::Units(units.get(start..end).unwrap_or_default().to_vec()),
             None => Piece::Contents(Contents::Text(
                 subject
+                    .contents
                     .as_text()
                     .and_then(|text| text.get(start..end))
                     .unwrap_or_default()
@@ -211,7 +226,7 @@ extern "C" fn set_input(
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     match argument_contents(unsafe { argument(argc, argv, 0) }) {
         Ok(text) => {
-            with_statics(|statics| statics.input = Some(text));
+            with_statics(|statics| statics.input = Some(Input::Assigned(text)));
             Value::UNDEFINED.to_bits()
         }
         Err(thrown) => thrown,

@@ -1030,6 +1030,70 @@ fn regexp_lastindex_is_in_code_units() {
     );
 }
 
+/// **A global loop reuses its subject** (D-444): the string `exec` was given is matched without being
+/// copied, scanned or converted again per call, and is the result's `input` itself. ASCII is
+/// matched by bytes, anything else by code units — the offsets must come out the same either way,
+/// and a second string matched in between must not be mistaken for the first.
+#[test]
+fn regexp_global_loops_reuse_the_subject() {
+    check(
+        "subject-reuse-ascii",
+        "var s = 'ab12cd345'; var m = /\\d+/g.exec(s); \
+         return [m.input === s, m.index, s.match(/\\d+/g).join(), s.replace(/\\d/g, '#'), \
+                 s.split(/\\d+/).join('|')].join(';');",
+        "true;2;12,345;ab##cd###;ab|cd|",
+    );
+    check(
+        "subject-reuse-bmp",
+        "var s = 'é1ü22€333'; var r = /\\d+/g; var out = []; var m; \
+         while ((m = r.exec(s)) !== null) out.push(m.index + ':' + m[0] + '@' + r.lastIndex); \
+         return out.join() + ';' + s.replace(/(\\d+)/g, (x, g, p) => '<' + p + '>') + ';' + \
+                [...s.matchAll(/\\D/g)].map((m) => m.index).join();",
+        "1:1@2,3:22@5,6:333@9;é<1>ü<3>€<6>;0,2,5",
+    );
+    check(
+        "subject-alternating",
+        "var a = 'x1x2', b = 'yy3'; var r = /\\d/g; var out = []; \
+         out.push(r.exec(a).index, r.exec(b).index, r.exec(a), r.exec(b)); \
+         return out.join();",
+        "1,2,2,",
+    );
+    check(
+        "subject-empty-unicode-steps",
+        "return '\\ud834\\udf06é'.replace(/(?:)/gu, '-') + ';' + 'aé'.match(/(?:)/g).length;",
+        "-\u{1d306}-é-;3",
+    );
+    // The private loop of a global `@@match`/`@@replace` (D-444) leaves what the specification's
+    // does: `lastIndex` at 0, the legacy statics at the last match, named groups for a replacer.
+    check(
+        "private-loop-effects",
+        "var r = /(\\w)(\\d)/g; r.lastIndex = 3; var m = 'a1 b2 c3'.match(r).join(); \
+         var x = 'a1 b2'.replace(/(?<l>\\w)(\\d)/g, (s, l, d, p, all, g) => g.l + p); \
+         return [m, r.lastIndex, RegExp.$1, RegExp.lastMatch, x, \
+                 'a1b2'.replace(/(\\w)(\\d)/g, '[$2$1$`]')].join(';');",
+        "a1,b2,c3;0;b;b2;a0 b3;[1a][2ba1]",
+    );
+    // Anything that could see the steps takes the specification's path.
+    check(
+        "private-loop-guards",
+        "var log = []; var r = /a/g; r.exec = function (s) { log.push(this.lastIndex); \
+           return RegExp.prototype.exec.call(this, s); }; \
+         var m = 'aa'.match(r).length; \
+         class R extends RegExp { exec(s) { log.push('sub'); return super.exec(s); } } \
+         var n = 'aa'.replace(new R('a', 'g'), 'b'); \
+         var p = /a/g; Object.defineProperty(p, 'lastIndex', { value: 0, writable: false }); \
+         var t; try { 'aa'.match(p); t = 'no'; } catch (e) { t = e.name; } \
+         return [m, log.join(' '), n, t].join(';');",
+        "2;0 1 2 sub sub sub;bb;TypeError",
+    );
+    check(
+        "subject-long-global",
+        "var s = 'ab '.repeat(30000); return s.match(/\\w+/g).length + ',' + \
+         s.replace(/b/g, 'c').length + ',' + s.split(/\\s/).length;",
+        "30000,90000,30001",
+    );
+}
+
 /// **`RegExp.prototype[Symbol.split]` runs on `RegExpExec`** (D-359) — a `y`-flagged splitter clone
 /// driven by `exec`, walking in code units. Captures are appended as `exec` yields them; the species
 /// constructor is consulted (defaulting to `RegExp`); and `AdvanceStringIndex` steps a whole astral

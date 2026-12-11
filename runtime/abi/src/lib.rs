@@ -1802,8 +1802,24 @@ thread_local! {
     /// generation, so a collected object's slot reused by another never inherits the entry.
     static RAW_JSON: RefCell<std::collections::HashMap<GcRef, String>> =
         RefCell::new(std::collections::HashMap::new());
-    static PATTERNS: RefCell<std::collections::HashMap<(String, String), crisol_builtins::JsRegExp>> =
-        RefCell::new(std::collections::HashMap::new());
+    static PATTERNS: RefCell<RegExpCache> = RefCell::new(RegExpCache::default());
+}
+
+/// The compiled patterns, by `(source, flags)`, and the last string matched against (D-444).
+#[derive(Default)]
+struct RegExpCache {
+    /// Every pattern compiled so far.
+    patterns: std::collections::HashMap<(String, String), crisol_builtins::JsRegExp>,
+    /// The last string matched against, keyed by its cell and where its bytes lie.
+    ///
+    /// **A global match loop hands `exec` the same string on every call**, and copying it out of
+    /// the heap, scanning it for ASCII and converting it to code units each time made `@@match`,
+    /// `@@replace`, `@@split` and `matchAll` cost the length of the string per match — quadratic.
+    /// A string cell never changes once made, and a freed cell's handle comes back with a new
+    /// generation, so the handle names these contents for as long as it is live; the byte
+    /// pointer and length are checked too, as a guard that costs nothing. Kept beside the patterns
+    /// rather than in a thread-local of its own, which every program would carry.
+    last_subject: Option<(SubjectKey, std::rc::Rc<MatchSubject>)>,
 }
 
 /// An intrinsic cell: one of the thread-locals above holding a built-in object.
@@ -16122,19 +16138,11 @@ fn with_pattern<T>(
     // is not a usable pattern.
     let global_or_sticky = flags_text.contains('g') || flags_text.contains('y');
 
-    let (outcome, moved) = PATTERNS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let key = (source.clone(), flags_text.clone());
-        if !cache.contains_key(&key) {
-            let flags = crisol_builtins::Flags::parse(&flags_text).ok()?;
-            let compiled = crisol_builtins::JsRegExp::new(&source, flags).ok()?;
-            cache.insert(key.clone(), compiled);
-        }
-        let pattern = cache.get_mut(&key)?;
+    let (outcome, moved) = with_compiled(source, flags_text, |pattern| {
         let start = if global_or_sticky { cursor } else { 0 };
         pattern.set_last_index(start);
         let outcome = body(pattern);
-        Some((outcome, pattern.last_index()))
+        (outcome, pattern.last_index())
     })?;
 
     // **A global or sticky match writes `lastIndex` back with `Throw`** — a non-writable `lastIndex`
@@ -16148,6 +16156,136 @@ fn with_pattern<T>(
         }
     }
     Some(Ok(outcome))
+}
+
+/// Runs `body` over the compiled matcher for `source`/`flags_text`, compiling it on first use;
+/// `None` when the pair does not compile.
+fn with_compiled<T>(
+    source: String,
+    flags_text: String,
+    body: impl FnOnce(&mut crisol_builtins::JsRegExp) -> T,
+) -> Option<T> {
+    PATTERNS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let key = (source, flags_text);
+        if !cache.patterns.contains_key(&key) {
+            let flags = crisol_builtins::Flags::parse(&key.1).ok()?;
+            let compiled = crisol_builtins::JsRegExp::new(&key.0, flags).ok()?;
+            cache.patterns.insert(key.clone(), compiled);
+        }
+        cache.patterns.get_mut(&key).map(body)
+    })
+}
+
+/// Whether `rx` is a RegExp a global `@@match` may match privately (D-444): one of this realm's
+/// RegExps, whose `exec` is the built-in `RegExp.prototype.exec` reached as an ordinary data
+/// property of `%RegExp.prototype%` (nothing of its own named `exec`), and whose own `lastIndex`
+/// is a writable data property holding a number.
+///
+/// **What makes the shortcut unobservable.** The specification's loop does `Get(rx, "exec")`,
+/// `Get`/`Set` of `lastIndex` and `Get(result, "0")` once per match, and builds an `exec` result
+/// object each time. With these guards every one of those reads a data property (no getter, no
+/// proxy trap, no `valueOf`), every `Set` writes one, and no program code runs between two
+/// matches, so the steps can only be seen through their final effect: the matched strings, and
+/// `lastIndex` left at `0`. The guard is the same shape as the array-iteration fast path's
+/// (D-194, D-423): the receiver's prototype is the intrinsic, and the intrinsic still holds the
+/// built-in. Original flags without `g` (a redefined `flags` getter reporting one) take the
+/// specification's path.
+fn match_privately(rx: u64) -> bool {
+    let (Some(handle), Some(prototype)) =
+        (handle_of(rx), REGEXP_PROTOTYPE.with(std::cell::Cell::get))
+    else {
+        return false;
+    };
+    if own_slot(rx, REGEXP_ORIGINAL_SOURCE).is_none()
+        || !slot_text(rx, REGEXP_ORIGINAL_FLAGS).is_some_and(|flags| flags.contains('g'))
+        || with_runtime(|runtime| runtime.heap.prototype_of(handle)) != Some(prototype)
+    {
+        return false;
+    }
+    let builtin: Native = regexp_exec;
+    own_property_keyed(rx, &PropertyKey::new("exec")).is_none()
+        && own_property_keyed(prototype.to_value().to_bits(), &PropertyKey::new("exec"))
+            .is_some_and(|(_, exec)| {
+                // An accessor's slot holds its getter/setter pair, never the method itself.
+                is_callable(exec.to_bits())
+                    && std::ptr::eq(closure_code(exec.to_bits()), builtin as *const u8)
+            })
+        && own_property_keyed(rx, &PropertyKey::new("lastIndex"))
+            .is_some_and(|(_, value)| value.as_number().is_some())
+        && !own_non_writable_data(rx, "lastIndex")
+}
+
+/// The `exec` loop of a global `@@match` or `@@replace` over a RegExp [`match_privately`] accepts,
+/// from just after its `Set(rx, "lastIndex", 0)`: every match of the compiled matcher, stepping
+/// over an empty match by `AdvanceStringIndex`; then `lastIndex` set to `0`, as the failing `exec`
+/// that ends the specification's loop leaves it, and the legacy statics updated for the last match
+/// as its `exec` would have. Offsets are code-unit indices. `Ok(None)` when the matcher is missing,
+/// for the caller to take the specification's path, which reports it.
+fn find_all_privately(
+    rx: u64,
+    text: &std::rc::Rc<MatchSubject>,
+    unicode: bool,
+) -> Result<Option<Vec<crisol_builtins::Captured>>, u64> {
+    let (Some(source), Some(flags_text)) = (
+        slot_pattern(rx, REGEXP_ORIGINAL_SOURCE),
+        slot_text(rx, REGEXP_ORIGINAL_FLAGS),
+    ) else {
+        return Ok(None);
+    };
+    // Nothing allocates on the heap while the matcher is borrowed: the matches are found first.
+    let Some(found) = with_compiled(source, flags_text, |pattern| {
+        let mut found: Vec<crisol_builtins::Captured> = Vec::new();
+        let mut at = 0;
+        loop {
+            pattern.set_last_index(at);
+            let Some(next) = run_pattern(pattern, text) else {
+                break;
+            };
+            at = if next.start == next.end {
+                text.advance(next.end, unicode)
+            } else {
+                next.end
+            };
+            found.push(next);
+        }
+        found
+    }) else {
+        return Ok(None);
+    };
+    if let Some(thrown) = set_honoring(rx, "lastIndex", Value::number(0.0).to_bits()) {
+        return Err(thrown);
+    }
+    if let (Some(last), Some(hooks)) = (found.last(), extensions::LEGACY_REGEXP_HOOKS.get()) {
+        (hooks.record)(rx, std::rc::Rc::clone(text), last.clone());
+    }
+    Ok(Some(found))
+}
+
+/// A global `@@match` over a RegExp [`match_privately`] accepts ([`find_all_privately`]): the array
+/// of matched strings, or `null` for none. `Ok(None)` is the caller's cue to take the
+/// specification's path.
+fn match_all_privately(rx: u64, subject: u64, unicode: bool) -> Result<Option<u64>, u64> {
+    let (text, _) = match_subject(subject)?;
+    let Some(found) = find_all_privately(rx, &text, unicode)? else {
+        return Ok(None);
+    };
+    // **No matches at all is `null`, not an empty array**, as on the specification's path.
+    if found.is_empty() {
+        return Ok(Some(Value::NULL.to_bits()));
+    }
+    let view = text.view();
+    Ok(Some(with_growing_roots(|keep| {
+        let pieces: Vec<u64> = found
+            .iter()
+            .map(|found| {
+                let piece = view.slice(found.start, found.end);
+                keep(piece);
+                piece
+            })
+            .collect();
+        array_of_values(&pieces)
+    })))
 }
 
 /// A named property of `object`, as text, or `None` if it is not there.
@@ -16201,31 +16339,34 @@ extern "C" fn regexp_test(
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     // **`ToString(string)` propagates** (spec step 3): a subject whose `toString` throws is the
     // answer, not swallowed to `""` (`exec`/`test` `A1_T7`/`A1_T8`, which `throw` a string).
-    let text = match argument_contents(unsafe { argument(argc, argv, 0) }) {
-        Ok(text) => text,
+    let given = unsafe { argument(argc, argv, 0) };
+    let (text, string) = match with_rooted(&[this_value, given], || match_subject(given)) {
+        Ok(subject) => subject,
         Err(thrown) => return thrown,
     };
     // `RegExpExec(R, S)`: a callable `exec` other than the built-in one is asked instead, and its
     // answer must be an object or `null` (D-433).
     if Value::from_bits(this_value).kind() == crisol_value::Kind::Object {
-        let exec = with_rooted(&[this_value], || property_of(this_value, "exec"));
+        let exec = with_rooted(&[this_value, string], || property_of(this_value, "exec"));
         if Value::from_bits(exec).is_exception() {
             return exec;
         }
         let builtin: Native = regexp_exec;
         if is_callable(exec) && !std::ptr::eq(closure_code(exec), builtin as *const u8) {
-            let subject = with_rooted(&[this_value, exec], || text.into_value());
-            let result = call_user_exec(this_value, exec, subject);
+            let result = call_user_exec(this_value, exec, string);
             if Value::from_bits(result).is_exception() {
                 return result;
             }
             return boolean(is_object(result)).to_bits();
         }
     }
-    match with_pattern(this_value, |pattern| run_pattern(pattern, &text)) {
-        Some(Ok(Some((found, units)))) => {
+    let outcome = with_rooted(&[this_value, string], || {
+        with_pattern(this_value, |pattern| run_pattern(pattern, &text))
+    });
+    match outcome {
+        Some(Ok(Some(found))) => {
             if let Some(hooks) = extensions::LEGACY_REGEXP_HOOKS.get() {
-                (hooks.record)(this_value, text, units, found);
+                (hooks.record)(this_value, text, found);
             }
             Value::TRUE.to_bits()
         }
@@ -16237,30 +16378,129 @@ extern "C" fn regexp_test(
     }
 }
 
-/// One `RegExpBuiltinExec` match against `text`, by bytes when that agrees with the
-/// specification and in UTF-16 code units when it does not (D-395) — the units come back with the
-/// match, whose offsets then index them.
-fn run_pattern(
-    pattern: &mut crisol_builtins::JsRegExp,
-    text: &Contents,
-) -> Option<(crisol_builtins::Captured, Option<Vec<u16>>)> {
-    match text.as_text() {
-        Some(plain) if !pattern.wants_units(plain.as_bytes(), true) => {
-            pattern.exec(plain).map(|found| (found, None))
+/// A `RegExpBuiltinExec` subject as the matcher reads it (D-444): the contents copied out of the
+/// heap, and — unless every byte is ASCII, where a byte offset already is a code-unit index — its
+/// UTF-16 code units. Either way, every offset a match against it reports is a code-unit index.
+pub(crate) struct MatchSubject {
+    /// The string, faithfully (D-395).
+    contents: Contents,
+    /// The code units the matcher searches; `None` exactly when the contents are ASCII and are
+    /// searched as they are.
+    units: Option<Vec<u16>>,
+}
+
+impl MatchSubject {
+    /// Classifies `contents` — one scan, and one conversion when it is not ASCII.
+    fn new(contents: Contents) -> Self {
+        let ascii = contents.as_text().is_some_and(str::is_ascii);
+        let units = (!ascii).then(|| contents.units());
+        Self { contents, units }
+    }
+
+    /// `AdvanceStringIndex(S, index, unicode)`: past a whole surrogate pair when `unicode`.
+    fn advance(&self, index: usize, unicode: bool) -> usize {
+        match &self.units {
+            Some(units) => advance_unit_index(units, index, unicode),
+            None => index + 1,
         }
-        _ => {
-            let units = text.units();
-            pattern.exec_units(&units).map(|found| (found, Some(units)))
+    }
+
+    /// The offsets a match reports, as a [`Subject`].
+    fn view(&self) -> Subject<'_> {
+        match &self.units {
+            Some(units) => Subject::Units(units),
+            None => Subject::Ascii(self.contents.as_text().unwrap_or_default()),
         }
     }
 }
 
-/// The string a match was found in, in the offsets its `Captured` uses: bytes of a `str`, or
-/// UTF-16 code units for a subject matched by [`run_pattern`]'s unit path (D-395).
+/// What [`RegExpCache::last_subject`] is keyed by: a string's cell, and the address and length of its bytes.
+type SubjectKey = (GcRef, usize, usize);
+
+/// `ToString(string)` for `RegExpBuiltinExec`: the string value `S` — the argument itself when it
+/// is a string — and `S` as a [`MatchSubject`], reused from [`RegExpCache::last_subject`] when it
+/// is the string matched last. Anything else is coerced (a throwing `toString` propagates) and
+/// classified afresh.
+fn match_subject(bits: u64) -> Result<(std::rc::Rc<MatchSubject>, u64), u64> {
+    let value = Value::from_bits(bits);
+    if value.kind() != crisol_value::Kind::String {
+        let contents = argument_contents(bits)?;
+        let string = contents.clone().into_value();
+        return Ok((std::rc::Rc::new(MatchSubject::new(contents)), string));
+    }
+    let Some(handle) = value.as_address().map(GcRef::from_address) else {
+        return Ok((
+            std::rc::Rc::new(MatchSubject::new(Contents::default())),
+            bits,
+        ));
+    };
+    let Some(key) = with_string_bytes(bits, |bytes, _| {
+        (handle, bytes.as_ptr() as usize, bytes.len())
+    }) else {
+        return Ok((
+            std::rc::Rc::new(MatchSubject::new(Contents::default())),
+            bits,
+        ));
+    };
+    let cached = PATTERNS.with(|cache| {
+        cache
+            .borrow()
+            .last_subject
+            .as_ref()
+            .filter(|(cached, _)| *cached == key)
+            .map(|(_, subject)| std::rc::Rc::clone(subject))
+    });
+    let subject = match cached {
+        Some(subject) => subject,
+        None => {
+            let subject =
+                std::rc::Rc::new(MatchSubject::new(contents_of(bits).unwrap_or_default()));
+            PATTERNS.with(|cache| {
+                cache.borrow_mut().last_subject = Some((key, std::rc::Rc::clone(&subject)));
+            });
+            subject
+        }
+    };
+    Ok((subject, bits))
+}
+
+/// One `RegExpBuiltinExec` match against `subject`: an ASCII string by bytes, which are its code
+/// units, and anything else by UTF-16 code units (D-395, D-444). A Unicode-mode pattern reads the
+/// units as code points, so a well-formed string matches as it would as text — including a
+/// `lastIndex` between the halves of a pair, which starts the search after the pair, as the text
+/// search this replaced did (a well-formed string has no lone trail to start on).
+fn run_pattern(
+    pattern: &mut crisol_builtins::JsRegExp,
+    subject: &MatchSubject,
+) -> Option<crisol_builtins::Captured> {
+    match &subject.units {
+        Some(units) => {
+            let flags = pattern.flags();
+            let at = pattern.last_index();
+            if (flags.unicode || flags.unicode_sets)
+                && flags.uses_last_index()
+                && subject.contents.as_text().is_some()
+                && at > 0
+                && units
+                    .get(at)
+                    .is_some_and(|unit| (0xDC00..0xE000).contains(unit))
+                && (0xD800..0xDC00).contains(&units[at - 1])
+            {
+                pattern.set_last_index(at + 1);
+            }
+            pattern.exec_units(units)
+        }
+        None => pattern.exec_ascii(subject.contents.as_text().unwrap_or_default()),
+    }
+}
+
+/// The string a match was found in, in the offsets its `Captured` uses.
 #[derive(Clone, Copy)]
 enum Subject<'a> {
     /// Byte offsets into well-formed text.
     Text(&'a str),
+    /// ASCII text, whose byte offsets are code-unit indices (D-444).
+    Ascii(&'a str),
     /// Code-unit offsets.
     Units(&'a [u16]),
 }
@@ -16269,7 +16509,9 @@ impl Subject<'_> {
     /// The string between two offsets.
     fn slice(self, start: usize, end: usize) -> u64 {
         match self {
-            Self::Text(text) => new_string(text.get(start..end).unwrap_or_default()),
+            Self::Text(text) | Self::Ascii(text) => {
+                new_string(text.get(start..end).unwrap_or_default())
+            }
             Self::Units(units) => new_string_units(units.get(start..end).unwrap_or_default()),
         }
     }
@@ -16278,15 +16520,7 @@ impl Subject<'_> {
     fn unit_index(self, offset: usize) -> usize {
         match self {
             Self::Text(text) => wtf8::utf16_len(text.get(..offset).unwrap_or_default().as_bytes()),
-            Self::Units(_) => offset,
-        }
-    }
-
-    /// The whole string.
-    fn whole(self) -> u64 {
-        match self {
-            Self::Text(text) => new_string(text),
-            Self::Units(units) => new_string_units(units),
+            Self::Ascii(_) | Self::Units(_) => offset,
         }
     }
 }
@@ -16307,28 +16541,30 @@ extern "C" fn regexp_exec(
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     // **`ToString(string)` propagates** (spec step 3): a subject whose `toString` throws is the
     // answer, not swallowed to `""` (`exec`/`test` `A1_T7`/`A1_T8`, which `throw` a string).
-    let text = match argument_contents(unsafe { argument(argc, argv, 0) }) {
-        Ok(text) => text,
+    let given = unsafe { argument(argc, argv, 0) };
+    let (text, string) = match with_rooted(&[this_value, given], || match_subject(given)) {
+        Ok(subject) => subject,
         Err(thrown) => return thrown,
     };
     // `hasIndices` is read from the original flags for the same reason the matcher is: the result's
     // shape is fixed at construction, not by a shadowed `flags` property.
     let has_indices = original_flags(this_value).is_some_and(|flags| flags.contains('d'));
     // Rooted across the array's allocation: `this_value` reached here in a register and the
-    // text came out of it.
-    match with_pattern(this_value, |pattern| run_pattern(pattern, &text)) {
-        Some(Ok(Some((found, units)))) => {
-            let result = with_rooted(&[this_value], || {
-                let subject = match (&units, &text) {
-                    (Some(units), _) => Subject::Units(units),
-                    (None, text) => Subject::Text(text.as_text().unwrap_or_default()),
-                };
-                match_result(subject, &found, has_indices)
+    // text came out of it. `S` too, which a coerced argument made, across a `lastIndex` whose
+    // `valueOf` allocates.
+    let outcome = with_rooted(&[this_value, string], || {
+        with_pattern(this_value, |pattern| run_pattern(pattern, &text))
+    });
+    match outcome {
+        Some(Ok(Some(found))) => {
+            // `input` is `S` itself — the string `exec` was given, not a copy of it (D-444).
+            let result = with_rooted(&[this_value, string], || {
+                match_result(text.view(), &found, has_indices, string)
             });
             if !Value::from_bits(result).is_exception()
                 && let Some(hooks) = extensions::LEGACY_REGEXP_HOOKS.get()
             {
-                (hooks.record)(this_value, text, units, found);
+                (hooks.record)(this_value, text, found);
             }
             result
         }
@@ -17216,57 +17452,79 @@ extern "C" fn regexp_symbol_match(
         if let Some(thrown) = set_honoring(this_value, "lastIndex", Value::number(0.0).to_bits()) {
             return thrown;
         }
-        let mut collected: Vec<u64> = Vec::new();
-        loop {
-            let result = with_rooted(&collected, || regexp_exec_value(this_value, subject));
-            if Value::from_bits(result).is_exception() {
-                return result;
-            }
-            if Value::from_bits(result).kind() == crisol_value::Kind::Null {
-                break;
-            }
-            let first = with_rooted(&collected, || indexed_get(result, 0));
-            // **A throwing `Get(result, "0")` aborts too** (`g-get-result-err`): the exception
-            // sentinel stringified to `""`, an empty match, so the loop stepped `lastIndex` and called
-            // the same poisoned `exec` again — for ever.
-            if Value::from_bits(first).is_exception() {
-                return first;
-            }
-            // **A throwing `ToString(result[0])` aborts the match** (spec 21.2.5.6 step 8.g.iv), it is
-            // not swallowed to `""` (D-353) — on an `exec` that never returns `null`, swallowing it was
-            // the only exit the loop had, so it spun forever and the process was killed.
-            let matched = match with_rooted(&collected, || argument_contents(first)) {
-                Ok(matched) => matched,
+        let unicode = flags_text.contains('u') || flags_text.contains('v');
+        // A RegExp whose `exec` and `lastIndex` are as built matches privately (D-444).
+        if match_privately(this_value) {
+            match match_all_privately(this_value, subject, unicode) {
+                Ok(Some(answer)) => return answer,
+                Ok(None) => {}
                 Err(thrown) => return thrown,
-            };
-            let empty = matched.bytes().is_empty();
-            let piece = with_rooted(&collected, || matched.into_value());
-            collected.push(piece);
-            // **An empty match has to be stepped over by hand**, because it leaves
-            // `lastIndex` where it was and the next call would find it again, for ever. The index is
-            // `ToLength(? Get(rx, "lastIndex"))` — propagating a throwing coercion
-            // (`g-match-empty-coerce-lastindex-err`) — then `AdvanceStringIndex`, which steps a whole
-            // surrogate pair under `u`/`v`.
-            if empty {
-                let unicode = flags_text.contains('u') || flags_text.contains('v');
-                let at_bits = with_rooted(&collected, || property_of(this_value, "lastIndex"));
-                if Value::from_bits(at_bits).is_exception() {
-                    return at_bits;
-                }
-                let at = match to_length_bits(at_bits) {
-                    Ok(at) => at,
-                    Err(thrown) => return thrown,
-                };
-                let subject_units = contents_of(subject).unwrap_or_default().units();
-                let next = advance_unit_index(&subject_units, at, unicode);
-                #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
-                let next = Value::number(next as f64).to_bits();
-                // Also a throwing `Set` (the specification advances `lastIndex` with `Throw`).
-                if let Some(thrown) = set_honoring(this_value, "lastIndex", next) {
-                    return thrown;
-                }
             }
         }
+        // Each match is rooted once, as it is collected (D-444).
+        let collected = with_growing_roots(|keep| {
+            let mut collected: Vec<u64> = Vec::new();
+            loop {
+                let result = regexp_exec_value(this_value, subject);
+                if Value::from_bits(result).is_exception() {
+                    return Err(result);
+                }
+                if Value::from_bits(result).kind() == crisol_value::Kind::Null {
+                    return Ok(collected);
+                }
+                let first = with_rooted(&[result], || indexed_get(result, 0));
+                // **A throwing `Get(result, "0")` aborts too** (`g-get-result-err`): the exception
+                // sentinel stringified to `""`, an empty match, so the loop stepped `lastIndex` and
+                // called the same poisoned `exec` again — for ever.
+                if Value::from_bits(first).is_exception() {
+                    return Err(first);
+                }
+                // **A throwing `ToString(result[0])` aborts the match** (spec 21.2.5.6 step 8.g.iv),
+                // it is not swallowed to `""` (D-353) — on an `exec` that never returns `null`,
+                // swallowing it was the only exit the loop had, so it spun forever and the process
+                // was killed. A string is its own `ToString`, kept as it is rather than copied.
+                let piece = if Value::from_bits(first).kind() == crisol_value::Kind::String {
+                    first
+                } else {
+                    match with_rooted(&[first], || argument_contents(first)) {
+                        Ok(matched) => matched.into_value(),
+                        Err(thrown) => return Err(thrown),
+                    }
+                };
+                keep(piece);
+                collected.push(piece);
+                let empty = with_string_bytes(piece, |bytes, _| bytes.is_empty()).unwrap_or(true);
+                // **An empty match has to be stepped over by hand**, because it leaves
+                // `lastIndex` where it was and the next call would find it again, for ever. The
+                // index is `ToLength(? Get(rx, "lastIndex"))` — propagating a throwing coercion
+                // (`g-match-empty-coerce-lastindex-err`) — then `AdvanceStringIndex`, which steps a
+                // whole surrogate pair under `u`/`v`.
+                if empty {
+                    let at_bits = property_of(this_value, "lastIndex");
+                    if Value::from_bits(at_bits).is_exception() {
+                        return Err(at_bits);
+                    }
+                    let at = match to_length_bits(at_bits) {
+                        Ok(at) => at,
+                        Err(thrown) => return Err(thrown),
+                    };
+                    let next = match match_subject(subject) {
+                        Ok((text, _)) => text.advance(at, unicode),
+                        Err(thrown) => return Err(thrown),
+                    };
+                    #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
+                    let next = Value::number(next as f64).to_bits();
+                    // Also a throwing `Set` (the specification advances `lastIndex` with `Throw`).
+                    if let Some(thrown) = set_honoring(this_value, "lastIndex", next) {
+                        return Err(thrown);
+                    }
+                }
+            }
+        });
+        let collected = match collected {
+            Ok(collected) => collected,
+            Err(thrown) => return thrown,
+        };
         // **No matches at all is `null`, not an empty array** — `if (s.match(/x/g))` is how a
         // program asks, and an empty array is truthy.
         if collected.is_empty() {
@@ -17639,172 +17897,269 @@ fn replace_via_exec(text: &[u16], rx: u64, replacement: u64) -> u64 {
     if global && let Some(thrown) = set_honoring(rx, "lastIndex", Value::number(0.0).to_bits()) {
         return thrown;
     }
-    let mut results: Vec<u64> = Vec::new();
-    loop {
-        let result = with_rooted(&results, || {
-            with_rooted(&[rx, replacement, subject], || {
-                regexp_exec_value(rx, subject)
-            })
+    // A global replace with a RegExp whose `exec` and `lastIndex` are as built matches privately
+    // (D-444); the replacement is then applied exactly as below.
+    if global && match_privately(rx) {
+        let found = with_rooted(&[rx, replacement, subject], || {
+            let (matched, _) = match_subject(subject)?;
+            find_all_privately(rx, &matched, unicode)
         });
-        if Value::from_bits(result).is_exception() {
-            return result;
-        }
-        if Value::from_bits(result).kind() == crisol_value::Kind::Null {
-            break;
-        }
-        results.push(result);
-        if !global {
-            break;
-        }
-        let first = with_rooted(&results, || {
-            with_rooted(&[subject], || indexed_get(result, 0))
-        });
-        // A throwing `result[0]` getter is the answer (`result-get-matched-err`).
-        if Value::from_bits(first).is_exception() {
-            return first;
-        }
-        let matched = match with_rooted(&results, || {
-            with_rooted(&[subject], || argument_units(first))
-        }) {
-            Ok(matched) => matched,
+        match found {
+            Ok(Some(found)) => {
+                return with_rooted(&[rx, replacement, subject], || {
+                    replace_found(text, &found, subject, replacement, &template)
+                });
+            }
+            Ok(None) => {}
             Err(thrown) => return thrown,
-        };
-        if matched.is_empty() {
-            // `thisIndex = ToLength(? Get(rx, "lastIndex"))` — `ToLength`, not a bare number read, so a
-            // throwing coercion propagates (`coerce-lastindex-err`) and a huge `lastIndex` the `exec`
-            // left behind caps at 2^53-1 then advances (`coerce-lastindex`).
-            let last_bits = with_rooted(&results, || property_of(rx, "lastIndex"));
-            if Value::from_bits(last_bits).is_exception() {
-                return last_bits;
-            }
-            let last = match to_length_bits(last_bits) {
-                Ok(last) => last,
-                Err(thrown) => return thrown,
-            };
-            let next = advance_unit_index(text, last, unicode);
-            #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
-            let next = Value::number(next as f64).to_bits();
-            if let Some(thrown) = set_honoring(rx, "lastIndex", next) {
-                return thrown;
-            }
         }
     }
-    let span = text.len();
-    let mut accumulated: Vec<u16> = Vec::with_capacity(span);
-    let mut next_source = 0usize;
-    for index in 0..results.len() {
-        let result = results[index];
-        let length_bits = with_rooted(&results, || {
-            with_rooted(&[subject], || property_of(result, "length"))
-        });
-        if Value::from_bits(length_bits).is_exception() {
-            return length_bits;
-        }
-        let captures_count = match to_length_bits(length_bits) {
-            Ok(total) => total.saturating_sub(1),
-            Err(thrown) => return thrown,
-        };
-        let first = with_rooted(&results, || {
-            with_rooted(&[subject], || indexed_get(result, 0))
-        });
-        // A throwing `result[0]` getter is the answer (`result-get-matched-err`).
-        if Value::from_bits(first).is_exception() {
-            return first;
-        }
-        let matched = match with_rooted(&results, || {
-            with_rooted(&[subject], || argument_units(first))
-        }) {
-            Ok(matched) => matched,
-            Err(thrown) => return thrown,
-        };
-        let match_len = matched.len();
-        let index_bits = with_rooted(&results, || {
-            with_rooted(&[subject], || property_of(result, "index"))
-        });
-        if Value::from_bits(index_bits).is_exception() {
-            return index_bits;
-        }
-        let position = match coerce_number(index_bits) {
-            Ok(number) if number.is_finite() && number > 0.0 => {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    clippy::cast_sign_loss,
-                    reason = "checked finite and positive just above"
-                )]
-                let position = number as usize;
-                position.min(span)
-            }
-            Ok(_) => 0,
-            Err(thrown) => return thrown,
-        };
-        let mut captures: Vec<Option<Vec<u16>>> = Vec::with_capacity(captures_count);
-        for capture_index in 1..=captures_count {
-            let capture = with_rooted(&results, || {
-                with_rooted(&[subject], || indexed_get(result, capture_index))
+    // Each result is rooted once, as it is collected, and the subject with them (D-444).
+    with_growing_roots(|keep| {
+        keep(subject);
+        let mut results: Vec<u64> = Vec::new();
+        loop {
+            let result = with_rooted(&[rx, replacement, subject], || {
+                regexp_exec_value(rx, subject)
             });
-            // A throwing `result[n]` getter is the answer (`result-get-capture-err`).
-            if Value::from_bits(capture).is_exception() {
-                return capture;
+            if Value::from_bits(result).is_exception() {
+                return result;
             }
-            if Value::from_bits(capture).is_undefined() {
-                captures.push(None);
-            } else {
-                match with_rooted(&results, || {
-                    with_rooted(&[subject], || argument_units(capture))
-                }) {
-                    Ok(group) => captures.push(Some(group)),
+            if Value::from_bits(result).kind() == crisol_value::Kind::Null {
+                break;
+            }
+            results.push(result);
+            keep(result);
+            if !global {
+                break;
+            }
+            let first = indexed_get(result, 0);
+            // A throwing `result[0]` getter is the answer (`result-get-matched-err`).
+            if Value::from_bits(first).is_exception() {
+                return first;
+            }
+            let matched = match argument_units(first) {
+                Ok(matched) => matched,
+                Err(thrown) => return thrown,
+            };
+            if matched.is_empty() {
+                // `thisIndex = ToLength(? Get(rx, "lastIndex"))` — `ToLength`, not a bare number read, so a
+                // throwing coercion propagates (`coerce-lastindex-err`) and a huge `lastIndex` the `exec`
+                // left behind caps at 2^53-1 then advances (`coerce-lastindex`).
+                let last_bits = property_of(rx, "lastIndex");
+                if Value::from_bits(last_bits).is_exception() {
+                    return last_bits;
+                }
+                let last = match to_length_bits(last_bits) {
+                    Ok(last) => last,
                     Err(thrown) => return thrown,
+                };
+                let next = advance_unit_index(text, last, unicode);
+                #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
+                let next = Value::number(next as f64).to_bits();
+                if let Some(thrown) = set_honoring(rx, "lastIndex", next) {
+                    return thrown;
                 }
             }
         }
-        let named = with_rooted(&results, || {
-            with_rooted(&[subject], || property_of(result, "groups"))
-        });
-        if Value::from_bits(named).is_exception() {
-            return named;
-        }
-        let has_named = !Value::from_bits(named).is_undefined();
-        // String replacement does `ToObject(namedCaptures)` when it is not undefined, and
-        // `ToObject(null)` is a `TypeError` (`result-coerce-groups-err`). A RegExp result's `groups`
-        // is an object, `null`, or `undefined`, so `null` is the only coercion that throws here.
-        if !functional && has_named && Value::from_bits(named).kind() == crisol_value::Kind::Null {
-            return raise("cannot convert null groups to an object", "TypeError");
-        }
-        let piece = if functional {
-            match with_rooted(&results, || {
-                call_exec_replacer(
-                    &matched,
-                    &captures,
-                    position,
-                    subject,
-                    named,
-                    has_named,
-                    replacement,
-                )
-            }) {
+        let span = text.len();
+        let mut accumulated: Vec<u16> = Vec::with_capacity(span);
+        let mut next_source = 0usize;
+        for &result in &results {
+            let length_bits = property_of(result, "length");
+            if Value::from_bits(length_bits).is_exception() {
+                return length_bits;
+            }
+            let captures_count = match to_length_bits(length_bits) {
+                Ok(total) => total.saturating_sub(1),
+                Err(thrown) => return thrown,
+            };
+            let first = indexed_get(result, 0);
+            // A throwing `result[0]` getter is the answer (`result-get-matched-err`).
+            if Value::from_bits(first).is_exception() {
+                return first;
+            }
+            let matched = match argument_units(first) {
+                Ok(matched) => matched,
+                Err(thrown) => return thrown,
+            };
+            let match_len = matched.len();
+            let index_bits = property_of(result, "index");
+            if Value::from_bits(index_bits).is_exception() {
+                return index_bits;
+            }
+            let position = match coerce_number(index_bits) {
+                Ok(number) if number.is_finite() && number > 0.0 => {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "checked finite and positive just above"
+                    )]
+                    let position = number as usize;
+                    position.min(span)
+                }
+                Ok(_) => 0,
+                Err(thrown) => return thrown,
+            };
+            let mut captures: Vec<Option<Vec<u16>>> = Vec::with_capacity(captures_count);
+            for capture_index in 1..=captures_count {
+                let capture = indexed_get(result, capture_index);
+                // A throwing `result[n]` getter is the answer (`result-get-capture-err`).
+                if Value::from_bits(capture).is_exception() {
+                    return capture;
+                }
+                if Value::from_bits(capture).is_undefined() {
+                    captures.push(None);
+                } else {
+                    match argument_units(capture) {
+                        Ok(group) => captures.push(Some(group)),
+                        Err(thrown) => return thrown,
+                    }
+                }
+            }
+            let named = property_of(result, "groups");
+            if Value::from_bits(named).is_exception() {
+                return named;
+            }
+            let has_named = !Value::from_bits(named).is_undefined();
+            // String replacement does `ToObject(namedCaptures)` when it is not undefined, and
+            // `ToObject(null)` is a `TypeError` (`result-coerce-groups-err`). A RegExp result's `groups`
+            // is an object, `null`, or `undefined`, so `null` is the only coercion that throws here.
+            if !functional
+                && has_named
+                && Value::from_bits(named).kind() == crisol_value::Kind::Null
+            {
+                return raise("cannot convert null groups to an object", "TypeError");
+            }
+            let replacer = Replacer {
+                text,
+                subject,
+                replacement,
+                functional,
+                template: &template,
+            };
+            let piece = match replacer.piece(&matched, position, &captures, named, has_named) {
                 Ok(piece) => piece,
                 Err(thrown) => return thrown,
+            };
+            if position >= next_source {
+                accumulated.extend_from_slice(&text[next_source..position]);
+                accumulated.extend_from_slice(&piece);
+                next_source = position + match_len;
             }
+        }
+        if next_source < span {
+            accumulated.extend_from_slice(&text[next_source..]);
+        }
+        with_rooted(&[rx, replacement], || new_string_units(&accumulated))
+    })
+}
+
+/// What one match of a `@@replace` is replaced by: the replacer's answer, or `GetSubstitution` of
+/// the template — the one step both halves of `@@replace` (D-444) share.
+struct Replacer<'a> {
+    /// The subject, in code units.
+    text: &'a [u16],
+    /// The subject as a string value, handed to a replacer.
+    subject: u64,
+    /// The replacement: a function, or what `template` was read from.
+    replacement: u64,
+    /// Whether `replacement` is called.
+    functional: bool,
+    /// The template's code units; empty for a function replacement.
+    template: &'a [u16],
+}
+
+impl Replacer<'_> {
+    /// The replacement for `matched` at `position` with these captures and `groups` (`named`).
+    fn piece(
+        &self,
+        matched: &[u16],
+        position: usize,
+        captures: &[Option<Vec<u16>>],
+        named: u64,
+        has_named: bool,
+    ) -> Result<Vec<u16>, u64> {
+        if self.functional {
+            call_exec_replacer(
+                matched,
+                captures,
+                position,
+                self.subject,
+                named,
+                has_named,
+                self.replacement,
+            )
         } else {
-            match with_rooted(&results, || {
-                substitution_from_exec(
-                    &matched, text, position, match_len, &captures, named, has_named, &template,
-                )
-            }) {
-                Ok(piece) => piece,
-                Err(thrown) => return thrown,
-            }
+            substitution_from_exec(
+                matched,
+                self.text,
+                position,
+                matched.len(),
+                captures,
+                named,
+                has_named,
+                self.template,
+            )
+        }
+    }
+}
+
+/// The second half of a global `@@replace` over the matches [`find_all_privately`] found (D-444):
+/// for each, what the specification reads back from its `exec` result — the matched text, its
+/// position, the captures and the `groups` object (made only when the pattern names a group, as
+/// `exec` makes it) — then `GetSubstitution` or the replacer's call, spliced in order. `template` is
+/// empty for a function replacement. The caller keeps `subject` and `replacement` rooted.
+fn replace_found(
+    text: &[u16],
+    found: &[crisol_builtins::Captured],
+    subject: u64,
+    replacement: u64,
+    template: &[u16],
+) -> u64 {
+    let functional = is_callable(replacement);
+    let span = text.len();
+    let slice = |(start, end): (usize, usize)| text.get(start..end).unwrap_or_default().to_vec();
+    let mut accumulated: Vec<u16> = Vec::with_capacity(span);
+    let mut next_source = 0usize;
+    for capture in found {
+        let matched = slice((capture.start, capture.end));
+        let position = capture.start.min(span);
+        let captures: Vec<Option<Vec<u16>>> = capture
+            .groups
+            .iter()
+            .map(|group| group.map(slice))
+            .collect();
+        let has_named = !capture.named.is_empty();
+        let named = if has_named {
+            named_groups_object(Subject::Units(text), capture)
+        } else {
+            Value::UNDEFINED.to_bits()
+        };
+        let replacer = Replacer {
+            text,
+            subject,
+            replacement,
+            functional,
+            template,
+        };
+        let piece = with_rooted(&[named], || {
+            replacer.piece(&matched, position, &captures, named, has_named)
+        });
+        let piece = match piece {
+            Ok(piece) => piece,
+            Err(thrown) => return thrown,
         };
         if position >= next_source {
             accumulated.extend_from_slice(&text[next_source..position]);
             accumulated.extend_from_slice(&piece);
-            next_source = position + match_len;
+            next_source = position + matched.len();
         }
     }
     if next_source < span {
         accumulated.extend_from_slice(&text[next_source..]);
     }
-    with_rooted(&[rx, replacement], || new_string_units(&accumulated))
+    new_string_units(&accumulated)
 }
 
 /// `RegExp.prototype[Symbol.replace]`.
@@ -17976,92 +18331,86 @@ fn split_from(text: &Contents, rx: u64, limit: u64, species: Option<u64>) -> u64
         return with_new_array(0, |array| array.to_value().to_bits());
     }
 
-    let mut p = 0usize;
-    let mut q = 0usize;
-    while q < size {
-        #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
-        let at = Value::number(q as f64).to_bits();
-        if let Some(thrown) = with_rooted(&pieces, || {
-            with_rooted(&[splitter, subject], || {
+    // Each piece is rooted once, as it is made (D-444).
+    with_growing_roots(|keep| {
+        keep(splitter);
+        keep(subject);
+        let mut p = 0usize;
+        let mut q = 0usize;
+        while q < size {
+            #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
+            let at = Value::number(q as f64).to_bits();
+            if let Some(thrown) = with_rooted(&[splitter, subject], || {
                 set_honoring(splitter, "lastIndex", at)
-            })
-        }) {
-            return thrown;
-        }
-        let matched = with_rooted(&pieces, || {
-            with_rooted(&[splitter, subject], || {
+            }) {
+                return thrown;
+            }
+            let matched = with_rooted(&[splitter, subject], || {
                 regexp_exec_value(splitter, subject)
-            })
-        });
-        if Value::from_bits(matched).is_exception() {
-            return matched;
-        }
-        if Value::from_bits(matched).kind() == crisol_value::Kind::Null {
-            q = advance_unit_index(&units, q, unicode);
-            continue;
-        }
-        let last = with_rooted(&pieces, || {
-            with_rooted(&[splitter, subject, matched], || {
-                property_of(splitter, "lastIndex")
-            })
-        });
-        if Value::from_bits(last).is_exception() {
-            return last;
-        }
-        let end = match to_length_bits(last) {
-            Ok(end) => end.min(size),
-            Err(thrown) => return thrown,
-        };
-        if end == p {
-            q = advance_unit_index(&units, q, unicode);
-            continue;
-        }
-        let piece = with_rooted(&pieces, || {
-            with_rooted(&[splitter, subject, matched], || {
-                new_string_units(units.get(p..q).unwrap_or_default())
-            })
-        });
-        pieces.push(piece);
-        if pieces.len() >= cap {
-            return with_rooted(&pieces, || array_of_values(&pieces));
-        }
-        p = end;
-        let total = with_rooted(&pieces, || {
-            with_rooted(&[splitter, subject, matched], || {
-                property_of(matched, "length")
-            })
-        });
-        if Value::from_bits(total).is_exception() {
-            return total;
-        }
-        let captures = match to_length_bits(total) {
-            Ok(total) => total.saturating_sub(1),
-            Err(thrown) => return thrown,
-        };
-        for capture_index in 1..=captures {
-            let capture = with_rooted(&pieces, || {
-                with_rooted(&[splitter, subject, matched], || {
-                    indexed_get(matched, capture_index)
-                })
             });
-            // A throwing capture getter on the `exec` result propagates (`str-result-get-capture-err`).
-            if Value::from_bits(capture).is_exception() {
-                return capture;
+            if Value::from_bits(matched).is_exception() {
+                return matched;
             }
-            pieces.push(capture);
+            if Value::from_bits(matched).kind() == crisol_value::Kind::Null {
+                q = advance_unit_index(&units, q, unicode);
+                continue;
+            }
+            let last = with_rooted(&[splitter, subject, matched], || {
+                property_of(splitter, "lastIndex")
+            });
+            if Value::from_bits(last).is_exception() {
+                return last;
+            }
+            let end = match to_length_bits(last) {
+                Ok(end) => end.min(size),
+                Err(thrown) => return thrown,
+            };
+            if end == p {
+                q = advance_unit_index(&units, q, unicode);
+                continue;
+            }
+            let piece = with_rooted(&[splitter, subject, matched], || {
+                new_string_units(units.get(p..q).unwrap_or_default())
+            });
+            keep(piece);
+            pieces.push(piece);
             if pieces.len() >= cap {
-                return with_rooted(&pieces, || array_of_values(&pieces));
+                return array_of_values(&pieces);
             }
+            p = end;
+            let total = with_rooted(&[splitter, subject, matched], || {
+                property_of(matched, "length")
+            });
+            if Value::from_bits(total).is_exception() {
+                return total;
+            }
+            let captures = match to_length_bits(total) {
+                Ok(total) => total.saturating_sub(1),
+                Err(thrown) => return thrown,
+            };
+            for capture_index in 1..=captures {
+                let capture = with_rooted(&[splitter, subject, matched], || {
+                    indexed_get(matched, capture_index)
+                });
+                // A throwing capture getter on the `exec` result propagates (`str-result-get-capture-err`).
+                if Value::from_bits(capture).is_exception() {
+                    return capture;
+                }
+                keep(capture);
+                pieces.push(capture);
+                if pieces.len() >= cap {
+                    return array_of_values(&pieces);
+                }
+            }
+            q = p;
         }
-        q = p;
-    }
-    let piece = with_rooted(&pieces, || {
-        with_rooted(&[splitter, subject], || {
+        let piece = with_rooted(&[splitter, subject], || {
             new_string_units(units.get(p..).unwrap_or_default())
-        })
-    });
-    pieces.push(piece);
-    with_rooted(&pieces, || array_of_values(&pieces))
+        });
+        keep(piece);
+        pieces.push(piece);
+        array_of_values(&pieces)
+    })
 }
 
 /// `RegExp.prototype[Symbol.split]`.
@@ -18804,8 +19153,14 @@ fn match_indices_array(subject: Subject<'_>, found: &crisol_builtins::Captured) 
 /// `input`, `groups` (the named-capture object), and — under the `d` flag — `indices`.
 ///
 /// Shared by `exec` and `match`, because a caller that compares the two — and test262 does,
-/// repeatedly — is comparing objects rather than the text in them.
-fn match_result(subject: Subject<'_>, found: &crisol_builtins::Captured, has_indices: bool) -> u64 {
+/// repeatedly — is comparing objects rather than the text in them. `input` is the subject string
+/// value, which the caller holds rooted.
+fn match_result(
+    subject: Subject<'_>,
+    found: &crisol_builtins::Captured,
+    has_indices: bool,
+    input: u64,
+) -> u64 {
     with_new_array(found.groups.len() + 1, |array| {
         let whole = subject.slice(found.start, found.end);
         with_runtime(|runtime| {
@@ -18824,7 +19179,6 @@ fn match_result(subject: Subject<'_>, found: &crisol_builtins::Captured, has_ind
         }
         #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
         let index = Value::number(subject.unit_index(found.start) as f64);
-        let input = subject.whole();
         with_runtime(|runtime| {
             runtime.define(array, "index", index);
             runtime.define(array, "input", Value::from_bits(input));
@@ -29412,6 +29766,27 @@ fn with_rooted<R>(values: &[u64], body: impl FnOnce() -> R) -> R {
             .map(|address| scope.root(GcRef::from_address(address)))
             .collect();
         body()
+    })
+}
+
+/// Runs `body` with a root list it can grow: every value handed to the `keep` function it receives
+/// stays rooted until `body` returns.
+///
+/// **For a loop that accumulates values** — the matches of a global `@@match`, the results of a
+/// global `@@replace`, the pieces of a `@@split`. Wrapping each step in [`with_rooted`] over
+/// everything collected so far re-roots the whole list per step, which is quadratic in the number
+/// of matches (D-444); this roots each value once. Sound because scopes nest: every scope opened
+/// inside `body` is closed again before `keep` is next called, so this scope's roots sit below all
+/// of theirs and none of their truncations reach them.
+fn with_growing_roots<R>(body: impl FnOnce(&dyn Fn(u64)) -> R) -> R {
+    with_runtime(|runtime| {
+        let scope = runtime.heap.scope();
+        let keep = |value: u64| {
+            if let Some(address) = Value::from_bits(value).as_address() {
+                let _ = scope.root(GcRef::from_address(address));
+            }
+        };
+        body(&keep)
     })
 }
 
@@ -40474,6 +40849,7 @@ fn initialize_regexp(
     PATTERNS.with(|cache| {
         cache
             .borrow_mut()
+            .patterns
             .insert((source.clone(), flags_text.clone()), compiled);
     });
 

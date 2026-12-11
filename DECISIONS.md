@@ -12301,3 +12301,98 @@ of the `transitions` map type are what keep the rest from growing it.
 *Not done.* The escape analysis is still by name (shadowing boxes both), so a function's locals that
 share a name with any captured, assigned name elsewhere are cells — `decimalToPercentHexString`'s `n`
 and `hex` allocate two cells per call. Scope-aware escape analysis would remove most of what is left.
+
+## D-444
+
+**RegExp: a global match costs the length of its subject once, not per match — the subject is
+matched where it is, and a pristine RegExp's `@@match`/`@@replace` loop runs privately.**
+
+Status: Accepted
+
+D-440 measured `/\w+/g` over 120 KB (20,003 matches) at ~7.5 s and `replace` with groups at ~7.9 s, and
+recorded it as the global loop's per-`exec` cost. Profiled (`sample`, release), the loop was quadratic:
+
+- `JsRegExp::exec` converted between code units and bytes by walking the text — `code_unit_len`,
+  `byte_of_code_unit` and `code_unit_of_byte` on every call — about half the time;
+- `wants_units` scanned every byte of the subject on every call;
+- every `exec` copied the subject out of the heap (`argument_contents`), `match_result` made a second
+  copy for `input`, and the legacy statics (D-433) cloned a third;
+- `@@match`, `@@replace` and `@@split` re-rooted everything collected so far on every step
+  (`with_rooted(&collected, …)`), quadratic in the number of matches;
+- an empty match in `@@match` converted the whole subject to UTF-16 again.
+
+*The subject.* `RegExpBuiltinExec` reads its subject as a `MatchSubject`: the contents, and the code
+units unless every byte is ASCII. `PATTERNS` (the compiled-pattern cache, a thread-local every program
+already has) keeps the last one, keyed by the string's cell — a string never changes once made and a
+freed cell's handle comes back with a new generation — and the address and length of its bytes. ASCII is
+matched by bytes with `JsRegExp::exec_ascii`, where a byte offset is a code-unit index, so `lastIndex`
+needs no conversion either way; anything else is matched by code units (`exec_units`, D-395), the same
+for every offset. A well-formed subject in a Unicode mode with `lastIndex` between the halves of a pair
+starts after the pair, as the byte search it replaces did. `input` is `S` itself, the string `exec` was
+given; the legacy statics share the subject (`Rc<MatchSubject>`). `exec` and `wants_units` (the
+converting paths) stay in `crisol-builtins` for its other callers and tests.
+
+*Rooting.* `with_growing_roots` hands a loop a `keep` that roots a value once in a scope opened for the
+loop; inner scopes close before the next `keep`, so their truncations never reach it. `@@match`,
+`@@replace` and `@@split` collect through it.
+
+*The private loop.* Linear, the loop still built an `exec` result per match and read it back through
+generic property paths — about 4 µs a match. A global `@@match` or `@@replace` whose receiver
+`match_privately` accepts runs the matcher directly (`find_all_privately`): a RegExp of this realm
+(`[[OriginalSource]]`, original flags with `g`), whose prototype is `%RegExp.prototype%`, with no own
+`exec`, whose prototype's own `exec` is the built-in (a data property — an accessor's slot holds its
+pair, never the function) and whose own `lastIndex` is a writable data property holding a number.
+Under those guards every step the specification takes between two matches — `Get(rx, "exec")`,
+`Get`/`Set` of `lastIndex`, the result object, `Get(result, "0")` — reads or writes a data property and
+runs no program code, so only its end is observable: the matched strings, `lastIndex` left at `0` (the
+failing `exec`'s write), and the legacy statics at the last match. `@@replace` then applies each match
+exactly as the specification's second loop does (`Replacer::piece`, shared by both paths), the replacer
+called after every match is found, `groups` made only when the pattern names a group. The `flags` read,
+the first `Set(lastIndex, 0)`, `@@species` and everything else before the loop are unchanged. A
+subclass, an overridden `exec`, another realm's RegExp, a non-writable `lastIndex` take the
+specification's path, as do `@@split`, `matchAll` and `@@search` (linear now, not private).
+
+*Measured* (release, macOS arm64, before = bfe2f62, after = this; each program run alternately with the
+other, three rounds at 120 KB and one at 1.2 MB, a host under load from other builds; `>120 s` is the
+harness's limit; ms inside the program):
+
+| | before | after |
+|---|---|---|
+| `s.match(/\w+/g)`, 120 KB ASCII (20,003 matches) | 19.1–20.9 s | 9–12 ms |
+| same, 120 KB with `é` (24,004 matches) | 25.9–33.3 s | 11–22 ms |
+| same, 1.2 MB | >120 s | 89 ms |
+| `matchAll(/(\w)(\w*)/g)`, 120 KB ASCII / `é` | 10.2–13.9 / 13.5–18.5 s | 144–337 / 190–475 ms |
+| same, 1.2 MB | >120 s | 1.0 s |
+| `replace(/\w+/g, fn)`, 120 KB ASCII / `é` | 40.9–58.3 / 59.3–69.0 s | 36–41 / 37–39 ms |
+| same, 1.2 MB | >120 s | 372 ms |
+| `replace(/(\w+)/g, '<$1>')`, 120 KB ASCII / `é` | 48.9–53.5 / 69.6–72.4 s (once >120 s) | 17–71 / 15–21 ms |
+| same, 1.2 MB | >120 s | 134 ms |
+| `split(/\s+/)`, 120 KB ASCII / `é` | 90.3–115.2 s (once >120 s) / 97.4–111.4 s | 539–773 / 524–697 ms |
+| same, 1.2 MB | >120 s | 3.9 s |
+
+Every output (match counts, lengths) is the same before and after. `matchAll` (an iterator object per
+step) and `split` (a sticky `exec` at every position) are linear but still take the specification's
+steps per position; a private path for them is the obvious next step.
+
+*Size.* Release, both linked from one archive path under the release lock, against bfe2f62: hello world
+2,800,392 → 2,800,216 bytes; a program using `exec`/`replace`/`split` 2,818,616 → 2,801,912. Every
+program carries the RegExp natives (the prototype is always built), so the new code is weighed there:
+`__text` shrinks (the converting paths are gone) and the cache lives in `PATTERNS` rather than a
+thread-local of its own, whose symbols alone made a first cut 800 bytes larger. `regress` stays linked
+on use (`PATTERN_REWRITE`).
+
+*Verified* (local test262, debug runtime, per-case limit raised to 60 s for a loaded host):
+`built-ins/RegExp` 1945/1945, `String.prototype.{match,matchAll,replace,replaceAll,search,split}`
+345/345, `annexB/built-ins/RegExp` + `staging/sm/RegExp` 153/153 — no failure, so none new against
+bfe2f62. A run at the default 10 s limit under a load average of 60–160 reported seven crashes (six
+`CharacterClassEscapes/*-cases` and `property-escapes/generated/Alphabetic`): each passes on its own,
+before and after alike — debug 7.8–9.1 s before, 7.7–9.1 s after; release 7.0–10.0 s before, 6.4–7.5 s
+after; peak resident 84–275 MB against the 1,536 MB cap — so they were the 10 s limit, not memory and not
+this change; their time is `buildString` concatenating 1.1 M code points, not matching. A first cut
+matched a non-ASCII well-formed subject by units without the mid-pair rule above, and
+`matchAll/regexp-prototype-matchAll-v-u-flag` found an empty match between the halves of a pair
+(`matchAll`'s own empty-match step is `+1`, not `AdvanceStringIndex` — unchanged here); with the rule it
+passes. `cargo test -p crisol --test build regexp` 36/36 (the new `regexp_global_loops_reuse_the_subject`
+covers ASCII and BMP subjects, alternating subjects, empty `u` steps, a long subject, the private loop's
+effects and its guards), `crisol-builtins --test regexp` 28/28 (`exec_ascii` against `exec`), `cargo fmt
+--all --check`, `cargo clippy --workspace --all-targets --all-features -D warnings`.
