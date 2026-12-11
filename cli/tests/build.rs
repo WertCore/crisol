@@ -1423,6 +1423,56 @@ fn super_property_references_use_the_home_object() {
     );
 }
 
+/// D-445: `super.x` is a destructuring assignment target like any member, its reference made before
+/// the value is read; a direct `eval` may name `super.x` only where the caller has a home object
+/// (a method, accessor, constructor, field or static block, or an arrow in one); a generator's
+/// `new.target` — in an `eval` or an arrow inside it — is `undefined`; a bound function's
+/// prototype is its target's; an escaped `static`/`get`/`set` is a field name.
+#[test]
+fn super_targets_eval_permits_and_escaped_modifiers() {
+    check(
+        "super-destructuring-targets",
+        "var log = []; \
+         class B { set a(v) { log.push('a' + v); } set b(v) { log.push('b' + v); } } \
+         class D extends B { m() { \
+           [super.a, super['b']] = [1, 2]; ({ x: super.a, y: super['b'] } = { x: 3, y: 4 }); \
+           [...super.a] = [5, 6]; [super.b = 7] = []; } } \
+         new D().m(); \
+         var o = { __proto__: { set z(v) { log.push('z' + v); } }, m() { [super.z] = [8]; } }; \
+         o.m(); return log.join();",
+        "a1,b2,a3,b4,a5,6,b7,z8",
+    );
+    check(
+        "super-in-direct-eval",
+        "function t(f) { try { return String(f()); } catch (e) { return e.constructor.name; } } \
+         var proto = { x: 1 }; \
+         var r = [t(() => eval('super.x')), t(function () { return eval('super.x'); }), \
+           t(() => ({ __proto__: proto, m() { return eval('super.x'); } }).m()), \
+           t(() => ({ __proto__: proto, m() { return (() => eval('super.x'))(); } }).m()), \
+           t(() => ({ __proto__: proto, m() { return (function () { return eval('super.x'); })(); } }).m()), \
+           t(() => ({ __proto__: proto, get g() { return eval('super.x'); } }).g)]; \
+         class A { static s = 2; } \
+         class C extends A { static f = eval('super.s'); g = eval('super.constructor === A'); \
+           *gen() { yield eval('super.constructor === A'); } } \
+         r.push(C.f, new C().g, new C().gen().next().value); \
+         return r.join();",
+        "SyntaxError,SyntaxError,1,1,SyntaxError,1,2,true,true",
+    );
+    check(
+        "generator-new-target-and-bound-prototype",
+        "function* g() { yield eval('new.target'); yield (() => new.target)(); } \
+         function F() { function* inner() { yield (() => new.target)(); } return inner(); } \
+         var it = g(); var r = [it.next().value, it.next().value, new F().next().value]; \
+         var proto = {}; function t() {} Object.setPrototypeOf(t, proto); \
+         r.push(Object.getPrototypeOf(Function.prototype.bind.call(t)) === proto); \
+         class E extends Function {} r.push(new E().bind() instanceof E); \
+         class K { \\u0073tatic\n a = 1; static g\\u0065t\n b() { return 2; } } \
+         r.push(Object.keys(new K()).join('+'), Object.keys(K).join('+'), K.prototype.b()); \
+         return r.map(String).join();",
+        "undefined,undefined,undefined,true,true,static+a,get,2",
+    );
+}
+
 /// `accessor x = v` (D-430): a getter and setter on the prototype over a private storage field.
 #[test]
 fn an_auto_accessor_is_a_getter_and_setter_over_private_storage() {

@@ -4328,19 +4328,17 @@ impl Lowering {
             return Some(TargetRef::Super(self.super_reference(&key)));
         }
         match target {
-            Target::StaticMemberExpression(member) => Some(TargetRef::Member(
-                self.expression(&member.object),
-                None,
-            )),
+            Target::StaticMemberExpression(member) => {
+                Some(TargetRef::Member(self.expression(&member.object), None))
+            }
             Target::ComputedMemberExpression(member) => {
                 let object = self.expression(&member.object);
                 let key = self.expression(&member.expression);
                 Some(TargetRef::Member(object, Some(key)))
             }
-            Target::PrivateFieldExpression(member) => Some(TargetRef::Member(
-                self.expression(&member.object),
-                None,
-            )),
+            Target::PrivateFieldExpression(member) => {
+                Some(TargetRef::Member(self.expression(&member.object), None))
+            }
             _ => None,
         }
     }
