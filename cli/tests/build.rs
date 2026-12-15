@@ -19407,6 +19407,19 @@ fn string_fast_paths_keep_their_edge_cases() {
     );
 }
 
+/// **An object rest in run-time code** (D-446): code compiled by `eval` reaches `crisol_object_rest`
+/// through the run-time compiler's symbol table, as compiled code does through the linker.
+#[test]
+fn an_object_rest_compiles_at_run_time() {
+    check(
+        "object-rest-in-eval",
+        "var o = { a: 1, b: 2, c: 3 }; var src = 'var { a, ...rest } = o; JSON.stringify(rest) + a'; \
+         var viaEval = eval(src); var viaFunction = Function('o', 'var { b, ...r } = o; return JSON.stringify(r);')(o); \
+         return viaEval + ';' + viaFunction;",
+        "{\"b\":2,\"c\":3}1;{\"a\":1,\"c\":3}",
+    );
+}
+
 /// **References and evaluation order** (D-446): a literal eval's new `var` is a binding made when the
 /// eval runs, so a reference resolved before it keeps the outer binding; `eval(...xs)` is direct; the
 /// method is read before the arguments; a label set labels its loop; mapped `arguments` survives a

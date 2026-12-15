@@ -117,6 +117,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_create_regexp,
         crisol_array_extend,
         crisol_object_spread,
+        crisol_object_rest,
         crisol_apply,
         crisol_apply_new_target,
         crisol_sloppy_this,

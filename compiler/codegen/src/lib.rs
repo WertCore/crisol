@@ -1134,6 +1134,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         CREATE_REGEXP_SYMBOL,
         ARRAY_EXTEND_SYMBOL,
         OBJECT_SPREAD_SYMBOL,
+        OBJECT_REST_SYMBOL,
         APPLY_SYMBOL,
         APPLY_NEW_TARGET_SYMBOL,
         SLOPPY_THIS_SYMBOL,

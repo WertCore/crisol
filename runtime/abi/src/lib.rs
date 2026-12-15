@@ -205,6 +205,7 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_array_extend",
     "crisol_apply",
     "crisol_object_spread",
+    "crisol_object_rest",
     "crisol_create_arguments",
     "crisol_param_get",
     "crisol_param_set",
