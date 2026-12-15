@@ -490,7 +490,10 @@ jobs:
       - name: Fetch the test262 corpus
         shell: bash
         env:
-          TEST262_REF: main
+          # Pinned so every shard of a run, and successive runs, measure the same corpus: with
+          # `main`, upstream additions surfaced as regressions and shards started minutes apart
+          # could disagree. Move the pin on purpose, in its own commit.
+          TEST262_REF: 85c7677fb4647b05c43ae06a1badf64278899033
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/test262"
