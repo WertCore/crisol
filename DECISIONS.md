@@ -12446,3 +12446,22 @@ The last 42 class/`super` cases in the whole-corpus CI run, five root causes:
   function its target's `[[GetPrototypeOf]]()`; crisol gave it `%Function.prototype%`, so a bound
   `Function` subclass instance was not an instance of the subclass. `function_bind` asks first (a
   proxy's trap runs before `length` and `name` are read) and sets it.
+
+*Size.* Release hello world, macOS arm64, both linked from one archive path
+(`$TMPDIR/target-rel/release`) under the release lock: 140fc9b 2,784,776 → 2,784,776 bytes. The
+parser runs at build time only, and `bind` is linked on use (D-439).
+
+*Verified* (local test262 with the debug runtime; cases missing from or older in the local checkout
+fetched from upstream), compared per path with CI's whole-corpus run on 140fc9b: `language/eval-code`
+344/347; `language/expressions/super`, `staging/sm/class` and `staging/sm/destructuring` 195/195;
+`language/statements/class/subclass` 111/111; `language/expressions/class/elements` 1477/1477; the
+first 505 cases of `language/expressions/class` 505/505; all 32 `escaped-*-field-asi-*` cases (both
+`class/elements` directories) 32/32. All 42 target cases pass, and nothing that passes in CI fails
+here. The three failures left (`arrow-fn-body-cntns-arguments-var-bind-…-incl-def-param-arrow-arguments`,
+`var-env-{func,var}-init-local-new-delete`) failed on 140fc9b too and are unrelated: an eval's `var
+arguments` in an arrow's parameter scope, and deleting an eval-created binding. Not run locally: the
+rest of `language/{expressions,statements}/class`, which the whole-corpus CI run covers. New acceptance
+test `super_targets_eval_permits_and_escaped_modifiers` (destructuring through `super`, `super.x` in
+an eval from each kind of caller, a generator's `new.target`, bound prototypes, escaped field names);
+`cargo test -p crisol-frontend` (the IR corpus is unchanged); `cargo fmt --all --check`; `cargo clippy
+--workspace --all-targets --all-features -D warnings`.
