@@ -106,6 +106,18 @@ pub fn build(source: &Path, output: &Path, runtime: &Path) -> Result<(), BuildEr
     build_with(source, output, runtime, false)
 }
 
+/// [`build`] for an ECMAScript **Script** (D-446), as test262 runs its cases: a `return` outside
+/// every function is the `SyntaxError` it is in the language. [`build`] keeps reading a program file
+/// as a function body (as Node reads CommonJS), so a top-level `return` ends the program with its
+/// value — which the acceptance tests rely on.
+///
+/// # Errors
+///
+/// [`BuildError`], naming the stage that stopped.
+pub fn build_script(source: &Path, output: &Path, runtime: &Path) -> Result<(), BuildError> {
+    build_mode(source, output, runtime, false, true)
+}
+
 /// [`build`], with `dynamic_code` forcing the run-time compiler in even where the program does not
 /// visibly refer to `eval` or `Function` (D-382) — for code that reaches them indirectly, such as
 /// `(function () {}).constructor("…")`.
@@ -119,6 +131,16 @@ pub fn build_with(
     runtime: &Path,
     dynamic_code: bool,
 ) -> Result<(), BuildError> {
+    build_mode(source, output, runtime, dynamic_code, false)
+}
+
+fn build_mode(
+    source: &Path,
+    output: &Path,
+    runtime: &Path,
+    dynamic_code: bool,
+    script: bool,
+) -> Result<(), BuildError> {
     let text = std::fs::read_to_string(source).map_err(|error| BuildError::Unreadable {
         path: source.to_path_buf(),
         message: error.to_string(),
@@ -128,9 +150,16 @@ pub fn build_with(
     // it can import is compiled in as a lazily evaluated module. Any other script lowers exactly as
     // it always has.
     let lowered = if crisol_frontend::uses_dynamic_import(&text) {
+        if script {
+            crisol_frontend::refuse_top_level_return(&text).map_err(|error| BuildError::Parse {
+                messages: error.errors,
+            })?;
+        }
         crisol_frontend::lower_script_graph(source, &text)
-    } else {
+    } else if script {
         crisol_frontend::lower_program("crisol_program", &text)
+    } else {
+        crisol_frontend::lower("crisol_program", &text)
     }
     .map_err(|error| BuildError::Parse {
         messages: error.errors,

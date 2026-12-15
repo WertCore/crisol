@@ -19403,3 +19403,121 @@ fn string_fast_paths_keep_their_edge_cases() {
          URIError,URIError,URIError,URIError,URIError,URIError,2",
     );
 }
+
+/// **References and evaluation order** (D-446): a literal eval's new `var` is a binding made when the
+/// eval runs, so a reference resolved before it keeps the outer binding; `eval(...xs)` is direct; the
+/// method is read before the arguments; a label set labels its loop; mapped `arguments` survives a
+/// closure that names no parameter; `var arguments` keeps the object; `new F` with a primitive
+/// `prototype` inherits `Object.prototype`; a BigInt key is its decimal text; an object rest never asks
+/// about the keys it leaves out.
+#[test]
+fn references_resolve_before_the_right_side() {
+    check(
+        "literal-eval-new-var",
+        "function t1() { var x = 3; var inner = (function () { x *= (eval('var x = 2;'), 4); \
+         return x; })(); return inner + ',' + x; } \
+         function t2() { var x = 0; var inner = (function () { x = (eval('var x;'), 1); \
+         return x; })(); return inner + ',' + x; } \
+         function t3() { eval('var y = 5'); var r = y; var d = delete y; return r + ',' + d + ',' + typeof y; } \
+         function t4() { var z = 1; eval('var z = 2; function g() { return z; }'); return z + ',' + g(); } \
+         function t5() { for (var i = 0; i < 2; i++) { eval('var w = i'); } return w; } \
+         return [t1(), t2(), t3(), t4(), t5()].join(';');",
+        "2,12;undefined,1;5,true,undefined;2,2;1",
+    );
+    check(
+        "eval-shadows-eval",
+        "var count = 0; (function () { \
+         function f(n) { 'use strict'; if (n === 0) { count++; return; } return eval(n - 1); } \
+         eval('var eval = f;'); f(50); })(); return count;",
+        "1",
+    );
+    check(
+        "eval-spread",
+        "var x = 'global'; var r = (function () { var x = 'local'; eval(...['x = 1;', 'x = 2;']); \
+         var a = x; eval(...[], 'x = 3;'); return a + ',' + x + ',' + eval(...[]); })(); \
+         return r + ',' + x;",
+        "1,3,undefined,global",
+    );
+    check(
+        "method-before-arguments",
+        "var called = false; var o = {}; var e; try { o.bar.gar(called = true); } catch (error) { e = error.name; } \
+         var k; try { o.bar[k = 'm'](called = true); } catch (error) {} \
+         return e + ',' + called + ',' + k;",
+        "TypeError,false,m",
+    );
+    check(
+        "label-set-continue",
+        "var n = 0, i; a: b: for (i = 0; i < 3; i++) { n++; continue a; } \
+         var m = 0; a: b: c: for (i = 0; i < 3; i++) { d: for (;;) { m++; continue b; } } \
+         return n + ',' + m;",
+        "3,3",
+    );
+    check(
+        "mapped-arguments-with-closures",
+        "function f(a) { Object.defineProperty(arguments, '0', { configurable: false }); \
+         var args = arguments; var threw = false; \
+         try { (function () { 'use strict'; delete args[0]; })(); } catch (e) { threw = e instanceof TypeError; } \
+         a = 2; var first = arguments[0]; arguments[0] = 3; \
+         return [threw, first, a, (() => arguments[0])()].join(); } \
+         return f(1);",
+        "true,2,3,3",
+    );
+    check(
+        "var-arguments-and-prototype",
+        "function h() { var t = typeof arguments; var arguments; return t + ',' + arguments.length; } \
+         function F() {} F.prototype = 1; var d = new F(); \
+         return h(1, 2) + ',' + (Object.getPrototypeOf(d) === Object.prototype);",
+        "object,2,true",
+    );
+    check(
+        "bigint-keys",
+        "var o = { 999999999999999999n: 1, 2n() { return 'm'; } }; var { 2n: m } = o; var k = 3n; \
+         var p = { '3': 'three' }; return Object.keys(o).join() + ',' + typeof m + ',' + p[k] + ',' + p[3n];",
+        "2,999999999999999999,function,three,three",
+    );
+    check(
+        "object-rest-excluded-keys",
+        "var asked = []; var s = Symbol('s'); var p = new Proxy({ a: 1, b: 2, [s]: 3, c: 4 }, \
+         { getOwnPropertyDescriptor(t, k) { asked.push(String(k)); return Reflect.getOwnPropertyDescriptor(t, k); } }); \
+         var { a, [s]: x, ...rest } = p; var r2; ({ b: r2, ...rest2 } = { b: 1, d: 2 }); var rest2; \
+         return asked.join() + ';' + Object.keys(rest).join() + ';' + JSON.stringify(rest2);",
+        "b,c;b,c;{\"d\":2}",
+    );
+}
+
+/// **A Script's early errors** (D-446): a top-level `return` (in the Script mode test262 builds in;
+/// a program file keeps its function-body reading), a labelled function as an `if` branch, and an
+/// eval in a parameter list declaring a parameter's name.
+#[test]
+fn script_early_errors_of_references() {
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let directory = std::env::temp_dir().join("crisol-acceptance-script-return");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a working directory");
+    let file = directory.join("main.js");
+    std::fs::write(&file, "var x = 1; return;").expect("write the source");
+    let binary = directory.join("main");
+    assert!(matches!(
+        crisol::build::build_script(&file, &binary, &runtime),
+        Err(crisol::build::BuildError::Parse { .. })
+    ));
+    crisol::build::build(&file, &binary, &runtime).expect("a program file may return");
+    let _ = std::fs::remove_dir_all(&directory);
+
+    check_build_fails("if-labelled-function", "if (true) l: function f() {}");
+    check_build_fails(
+        "if-else-labelled-function",
+        "if (false) ; else l: m: function f() {}",
+    );
+    check(
+        "eval-parameter-name",
+        "function f(a = eval('var a = 42')) { return 'body'; } \
+         var o = { m(b = eval('var b = 1')) { return 'body'; } }; \
+         var g = (c = eval('var d = 1')) => 'ok'; var out = []; \
+         try { f(); } catch (e) { out.push(e.name); } try { o.m(); } catch (e) { out.push(e.name); } \
+         out.push(g()); return out.join();",
+        "SyntaxError,SyntaxError,ok",
+    );
+}

@@ -234,7 +234,8 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
         .negative
         .as_ref()
         .is_some_and(|(phase, _)| phase == "parse" || phase == "early");
-    let outcome = match crisol::build::build(&file, &binary, &runtime_archive()?) {
+    // A case is a Script, where a top-level `return` is a `SyntaxError` (D-446).
+    let outcome = match crisol::build::build_script(&file, &binary, &runtime_archive()?) {
         // **Only a parse error is the pass.** A construct the compiler does not handle yet is a gap,
         // not the `SyntaxError` the case asks for — crediting it counted every refusal of an
         // unimplemented feature as a conformance pass.

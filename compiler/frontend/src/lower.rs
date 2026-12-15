@@ -108,9 +108,9 @@ pub fn lower(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
     lower_unit(name, source, true)
 }
 
-/// [`lower`] for a program file — a Script, where a `return` outside every function is the
-/// `SyntaxError` it is in the language (D-446). [`lower`] keeps reading its text as a function
-/// body, which is what the IR corpus and the lowering's own tests write.
+/// [`lower`] for an ECMAScript Script, where a `return` outside every function is the `SyntaxError`
+/// it is in the language (D-446). [`lower`] keeps reading its text as a function body, as the build
+/// does for a program file, the IR corpus and the acceptance tests.
 ///
 /// # Errors
 ///
@@ -144,7 +144,7 @@ fn lower_unit(name: &str, source: &str, allow_return: bool) -> Result<Lowered, P
         });
     }
     if !allow_return {
-        refuse_top_level_return(&parsed.program)?;
+        refuse_top_level_return_in(&parsed.program)?;
     }
     // The static-semantics early errors the parser leaves to a later pass (D-410).
     let early = crate::early::early_errors(&parsed.program, crate::early::Unit::Script);
@@ -216,9 +216,24 @@ fn refuse_module_declarations(program: &Program<'_>) -> Result<(), ParseFailed> 
     Ok(())
 }
 
+/// Whether `source`, read as a Script, has a `return` outside every function (D-446) — for a
+/// Script lowered by a path that reads it as a function body (the `import()` graph).
+///
+/// # Errors
+///
+/// [`ParseFailed`] naming the `return`; a text that does not parse is left to the lowering.
+pub fn refuse_top_level_return(source: &str) -> Result<(), ParseFailed> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
+    if !parsed.diagnostics.is_empty() {
+        return Ok(());
+    }
+    refuse_top_level_return_in(&parsed.program)
+}
+
 /// A `return` outside every function is a `SyntaxError` in a Script (D-446) — the parser, given
 /// CommonJS or `allow_return_outside_function`, lets it through.
-pub(crate) fn refuse_top_level_return(program: &Program<'_>) -> Result<(), ParseFailed> {
+fn refuse_top_level_return_in(program: &Program<'_>) -> Result<(), ParseFailed> {
     use oxc_ast_visit::Visit;
 
     struct TopLevelReturn(bool);
@@ -266,7 +281,7 @@ fn parse_eval_with_new_target<'a>(
         });
     }
     refuse_module_declarations(&parsed.program)?;
-    refuse_top_level_return(&parsed.program)?;
+    refuse_top_level_return_in(&parsed.program)?;
     let regex_errors = regex_diagnostics(&parsed.program);
     if !regex_errors.is_empty() {
         return Err(ParseFailed {
