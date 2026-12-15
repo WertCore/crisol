@@ -10642,8 +10642,11 @@ fn sloppy_arguments_are_mapped_to_the_parameters() {
          function cl(a) { function inner() { return 0; } arguments[0] = 9; return a + inner(); } \
          function df(a = 0) { arguments[0] = 9; return a; } \
          function up(a) { a = 4; return arguments[0]; } \
-         return [st(1), ar(1), cl(1), df(1), up(1)].join();",
-        "1,1,1,1,4",
+         function nm(a) { var g = function () { return a; }; arguments[0] = 9; return g(); } \
+         return [st(1), ar(1), cl(1), df(1), up(1), nm(1)].join();",
+        // A closure that names no parameter keeps the mapping (D-446): `ar` and `cl` see the write.
+        // One that names a parameter still makes the function unmapped (D-399's deferral).
+        "1,9,9,1,4,1",
     );
 }
 

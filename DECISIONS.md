@@ -12465,3 +12465,124 @@ test `super_targets_eval_permits_and_escaped_modifiers` (destructuring through `
 an eval from each kind of caller, a generator's `new.target`, bound prototypes, escaped field names);
 `cargo test -p crisol-frontend` (the IR corpus is unchanged); `cargo fmt --all --check`; `cargo clippy
 --workspace --all-targets --all-features -D warnings`.
+
+## D-446
+
+**References and evaluation order: a literal eval's new `var` is a binding made when it runs, a reference
+is resolved before its right side, a label set labels the loop, a `return` outside a function is a
+Script's error, mapped `arguments` survives closures that do not name a parameter, and an object rest never
+asks about the keys it leaves out.**
+
+Status: Accepted
+
+The whole-corpus CI run at 140fc9b left 46 failures (44 FAIL, 2 REFUSED) around references and the
+order things are evaluated in. Grouped by root cause:
+
+*A literal direct eval's `var` in a function (13: `S11.13.1_A6_T1`/`T2`, the eleven
+`S11.13.2_A6.*_T1`; and `call/tco-non-eval-function-dynamic`).* `(function () { x *= (eval("var x =
+2"), 4); return x; })()` with an outer `x`: the eval runs in the middle of the assignment, and its `var
+x` is a **new** binding of the inner function, made when the eval runs — the reference `x *=` resolved
+before it, so the outer `x` is read and written, and only `return x` sees the new one. D-387 lowers a
+literal eval inline, and its `var`s became slots of the function — and a name the function had already
+captured (the `x` the assignment's read had just made a capture) *was* that slot, so the eval's `var x
+= 2` assigned the outer `x`. The run-time half already existed (D-438: an **eval-variables object**,
+a declarative `with` scope over the body, asked first by every name the function does not bind
+itself). Now a sloppy function whose body makes a direct eval of literal text that declares a `var` or
+function the function does not bind itself (`introduces_eval_vars`: its parameters, `var`s, top-level
+functions and `arguments` are its own) gets the object as well, and the inline eval makes each such
+name dynamic for its own code (`dynamic_vars` at the caller's depth, `dynamic_depth`), defining it on
+the object first (`CreateMutableBinding`) — a capture of an outer binding no longer counts as the
+function's own (`is_dynamic_var`). So a reference resolved before the eval keeps the outer binding (a
+`with` reference is resolved once, D-405, and the object did not have the name then), everything after
+it — the function's code, its closures, later evals — sees the new one, and `delete` removes it, as for
+a run-time eval. `tco-non-eval-function-dynamic` is the same root: `eval("var eval = f")` declared a
+slot no closure lowered earlier could see, so `f`'s `eval(n - 1)` reached `%eval%`; through the object,
+`f` finds the new `eval` and the call is an ordinary one. A function whose literal evals only assign
+its own names lowers exactly as before (no object); so does every function without such an eval.
+
+*`eval(...args)` (3: `call/eval-spread*`).* A spread argument list kept the call off the direct-eval
+path, so it was an indirect eval that wrote the global `x`. `run_time_direct_eval` now gathers the
+arguments into an array (`spread_arguments`, the spread call's own lowering) and hands that array to
+the direct eval, or to `CallSpread` when the callee is not `%eval%`. One with a `yield` in its
+arguments stays an ordinary call, as before.
+
+*Eval in a parameter list declaring a parameter's name (4: `function`/method/generator-method/
+async-generator-method `eval-var-scope-syntax-err`).* With parameter expressions the parameters live in
+an environment between the eval and the function's variable environment, so `f(a = eval("var a =
+42"))` is a `SyntaxError` (EvalDeclarationInstantiation step 3.d). The check D-431 made for `var
+arguments` now covers every parameter name (`parameter_names`).
+
+*The method is read before the arguments (1: `call/11.2.3-3_3`).* `o.bar.gar(foo())` with `o.bar`
+undefined: the `PropertyLoad` of `gar` was an exception value that nothing checked until the call, so
+`foo()` ran first. A method read (`o.m(…)`, `o[k](…)`) is now propagated before the arguments when
+there are any; with none there is nothing in between and the call passes the exception on as before.
+
+*A label set (2 REFUSED: `continue/labeled-continue-label-set*`, fetched from upstream).* In `a: b:
+for (…) { continue a; }` only the innermost label was attached to the loop; `a` labelled the labelled
+statement, a `break`-only target, and `continue a` was refused. Every label down to the loop now waits
+for it.
+
+*Early errors (13).* `return` outside a function (`return/S12.9_A1_T1`–`T10`; `global-code/return`
+too): a program file is read as a function body (the parser's `allow_return_outside_function`, as Node
+reads CommonJS) — the IR corpus and the acceptance tests rely on a top-level `return` ending the
+program with its value, so that reading stays. A test262 case is an ECMAScript **Script**, so the runner
+now builds with `crisol::build::build_script`, which lowers through `lower_program`: a top-level
+`return` is a parse error there (`refuse_top_level_return`, shared with the `new.target` eval path,
+and checked before the `import()` graph path). `if (x) l: function f() {}` (`if/labelled-fn-stmt-*`):
+`IsLabelledFunction` was checked for a loop body only; it is for an `if` branch too.
+
+*Mapped `arguments` and closures (4: `mapped-arguments-nonconfigurable-strict-delete-2`–`4`,
+`nonconfigurable-descriptors-define-failure`).* D-399 maps a function only if it holds no nested
+function at all — every one of these holds `assert.throws` callbacks — so `a = 2` did not reach
+`arguments[0]`. A closure that does not **name** a parameter cannot capture its slot, so it no longer
+refuses the mapping: `maps_arguments` refuses only a nested function, arrow or class that mentions a
+parameter's name (shadowed or not), a `with` inside one, or a direct `eval` anywhere; an arrow's
+`arguments` still counts as a mention of the function's. `sloppy_arguments_are_mapped_to_the_parameters` pinned the old
+conservatism (an arrow or a nested function that never names `a` left `a` unmapped); it now expects
+the write to reach `a`, and pins that a closure naming `a` still leaves it unmapped.
+
+*`var arguments` (1: `function/S13_A15_T4`).* Hoisting declared a fresh slot holding `undefined`, so
+`typeof arguments` before `var arguments = …` was `"undefined"`. In a function with an `arguments`
+object the declaration names that binding; the hoist now binds it (as a first mention would).
+
+*`new F` with a primitive `F.prototype` (2: `function/S13.2.2_A3_T1`/`T2`).* The single-realm fallback
+left the receiver with no prototype, relying on a built-in's body to supply its default. A compiled
+function's default is `%Object.prototype%` (GetPrototypeFromConstructor step 4); the receiver now
+inherits it unless the constructor is a native, which still recognises the unlinked receiver.
+
+*BigInt property keys (1: `object/literal-property-name-bigint`).* A literal BigInt key — `{ 1n: v }`,
+`{ 1n() {} }`, `{ 1n: a } = …`, a class method — is now the string constant of its digits (the
+parser normalises `0x1n` to decimal); the destructuring form read through `ToPropertyKey` of the
+BigInt, which the runtime's `key_of` does not convert. Converting there too (`o[k]` with `k` a BigInt
+at run time) was tried: `key_of` is in every program and the BigInt-to-text path it pulls in cost the
+hello world 192–272 bytes, so it is left (*Not done*).
+
+*Object rest and a proxy (1: `object/dstr/object-rest-proxy-gopd-not-called-on-excluded-keys`).* The
+rest element copied everything (`{ ...source }`) and deleted the named keys afterwards, so a proxy's
+`getOwnPropertyDescriptor` trap saw every excluded key. `Op::ObjectRest { object, source, excluded }`
+(`crisol_object_rest`) is `CopyDataProperties` with its excluded list: an excluded key is skipped before
+the source is asked about it. A rest with no named keys keeps `ObjectExtend`.
+
+*Measured (test262).* The 46 cases, run by the runner from a private root (the two `continue` label-set
+cases fetched from upstream, which the local checkout lacks): 46 of 46 pass (at 140fc9b: 44 fail, 2
+refused). Whole directories, after, against CI's whole-corpus run at 140fc9b (run 48746854620; a path
+passed before only if both its runs passed), local test262 checkout: `expressions/compound-assignment`
+454/454, `expressions/assignment` 485/485, `statements/return` + `expressions/call` 108/108,
+`expressions/object` 1,170/1,170, `arguments-object` 263/263, `statements/with`/`if`/`continue`/
+`labeled` + `global-code` 336/340, `eval-code` + `annexB/language/eval-code` + `statements/function`
+1,261/1,267 — **no case that passed before fails**; the ten failing are the ones that failed before
+(`global-code/export`/`import`, `labeled/value-yield-strict*`, five `eval-code/direct/super-prop*`
+and one `arrow-fn-body-cntns-arguments-…`). Beyond the list, `global-code/return` and
+`eval-code/direct/var-env-func-init-local-new-delete` (a D-438 *Remaining*) pass now.
+
+*Size.* Release hello world, both linked from one archive path (`$TMPDIR/target-rel/release`) under
+the release lock: 2,784,552 bytes at 140fc9b, 2,784,552 now. A run-time BigInt case in `key_of` made it
+2,784,744 (`BigInt::to_string`) or 2,784,824 (through `to_text`) and was dropped. `crisol_object_rest` is
+linked only by a program with an object rest; the method-read check is code in programs that call
+methods with arguments, nothing in the runtime. The IR corpus is unchanged.
+
+*Not done.* `o[k]` with `k` a BigInt computed at run time still names nothing (see above). A literal
+eval whose `var` shadows a name is now dynamic in its function, and every free name of that function
+asks the eval-variables object first — the cost D-438 accepted for a run-time eval, now paid by these
+functions too. A mapped function still may not hold a closure that names a parameter (D-399's
+deferred aliasing).
