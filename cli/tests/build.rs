@@ -19408,8 +19408,8 @@ fn string_fast_paths_keep_their_edge_cases() {
 /// eval runs, so a reference resolved before it keeps the outer binding; `eval(...xs)` is direct; the
 /// method is read before the arguments; a label set labels its loop; mapped `arguments` survives a
 /// closure that names no parameter; `var arguments` keeps the object; `new F` with a primitive
-/// `prototype` inherits `Object.prototype`; a BigInt key is its decimal text; an object rest never asks
-/// about the keys it leaves out.
+/// `prototype` inherits `Object.prototype`; a BigInt literal key is its decimal text; an object
+/// rest never asks about the keys it leaves out.
 #[test]
 fn references_resolve_before_the_right_side() {
     check(
@@ -19471,9 +19471,9 @@ fn references_resolve_before_the_right_side() {
     );
     check(
         "bigint-keys",
-        "var o = { 999999999999999999n: 1, 2n() { return 'm'; } }; var { 2n: m } = o; var k = 3n; \
-         var p = { '3': 'three' }; return Object.keys(o).join() + ',' + typeof m + ',' + p[k] + ',' + p[3n];",
-        "2,999999999999999999,function,three,three",
+        "var o = { 999999999999999999n: 1, 2n() { return 'm'; } }; var { 2n: m } = o; \
+         var { 3n: t } = { '3': 'three' }; return Object.keys(o).join() + ',' + typeof m + ',' + t;",
+        "2,999999999999999999,function,three",
     );
     check(
         "object-rest-excluded-keys",

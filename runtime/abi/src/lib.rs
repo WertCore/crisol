@@ -32572,10 +32572,6 @@ fn key_of(key: Value) -> Option<PropertyKey> {
             crisol_value::Kind::Symbol => key
                 .as_address()
                 .map(|address| PropertyKey::symbol(address, "")),
-            // `ToPropertyKey(1n)` is `ToString(1n)`, `"1"` (D-446): `o[1n]` read nothing.
-            crisol_value::Kind::BigInt => {
-                bigint_of(key.to_bits()).map(|value| PropertyKey::new(&value.to_string()))
-            }
             _ => None,
         },
         |number| Some(PropertyKey::new(&number_text(number))),
