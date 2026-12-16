@@ -12749,3 +12749,149 @@ use; a local `eval` takes the run-time compiler only when `%eval%` can reach it.
   parameterNames) expects the opposite. Both cannot pass; the specification's reading is kept.
 - `extensions/arguments-property-access-in-function` (`f.arguments` of an active call) needs call-stack
   tracking of arguments objects, which crisol does not keep.
+
+## D-448
+
+**Built-ins: a `DataView` out of bounds answers 0; typed arrays enumerate, refuse writes over an
+immutable buffer, and gain `Float16Array`; the function-kind constructors compile when reached through
+a binding and parse before they read `new.target.prototype`; `v`-mode case folding; a proxy's
+`[[Construct]]` and `GetFunctionRealm`; and three binding bugs a closure could see.**
+
+Status: Accepted
+
+The whole-corpus CI run at 740737d left 149 failures; this takes the built-ins half (D-447 has the
+language/parse/eval/`arguments` half). The local test262 checkout is older than CI's pin
+(tc39/test262@85c7677), so every target case, the harness and `harness/sm` were fetched at the pin into
+a private root and run there. Grouped by root cause:
+
+*`DataView` (6: `byteLength`/`byteOffset` `detached-buffer`, `resizable-array-buffer-{auto,fixed}`).*
+The getters now return +0 when `IsViewOutOfBounds` (detached, or a resize left the view outside the
+buffer) instead of throwing — the current spec and the tests at the pin. The older checkout still has
+the throwing versions; those six (and the removed `instance-has-detached-buffer`) fail against it.
+
+*Typed arrays (6 `internals/*/immutable-buffer*`, 3 `staging/built-ins/*/*-variable-length-typed-arrays`,
+`for-in/resizable-buffer`, `sm/TypedArray/{seal-and-freeze,test-integrity-level,sort-negative-nan,toString}`).*
+- `for-in` over a typed array visited nothing: `enumerable_keys` asked the shape (or the array/string
+  derived properties) about each own key, and a typed array's elements are neither. A valid numeric key
+  of a typed array now counts as enumerable. (That also broke `propertyHelper`'s `isEnumerable`, the
+  `GetOwnProperty/immutable-buffer` failure.)
+- `[[Set]]` over an immutable buffer answers false for **every** canonical numeric key, whoever the
+  receiver and whether or not the index is in range (the immutable-ArrayBuffer proposal's step 1.b.ii):
+  `set_with_receiver`, the strict/sloppy store fast path (strict now throws for an out-of-range index
+  too), and an ordinary object whose prototype is such a view (`typed_array_on_chain`) unless the object
+  holds the key itself.
+- `same_value` compared BigInts by handle, so `Reflect.defineProperty(ta, "0", { value: 0n })` on an
+  immutable `BigInt64Array` was refused and `Object.is(5n, 5n)` was false; two BigInts now compare by
+  value (through `crisol_strict_equal`, already in every program that has BigInts).
+- `IsTypedArrayFixedLength` counted any buffer with a maximum as variable; a growable
+  `SharedArrayBuffer` only grows, so a fixed-length view over one is fixed-length
+  (`preventExtensions`/`seal` succeed).
+- A failed `Object.seal`/`freeze` of a non-empty view threw before `[[PreventExtensions]]`, which
+  `SetIntegrityLevel` does first; the view is now left non-extensible.
+- **`Float16Array`** (`sort-negative-nan`, `toString` use it unguarded). `ElementKind::F16`, tag 11 after
+  the BigInt kinds so no tag moves, reading and writing through the binary16 conversion `getFloat16`/
+  `setFloat16`/`Math.f16round` already had (ties to even, never through `f32`). One global native, one
+  name, and the 11-element typed-array tables become 12. With it defined, test262's `testTypedArray.js`
+  harness adds it to `floatArrayConstructors`, so every typed-array case now also runs it:
+  `built-ins/TypedArray` + `TypedArrayConstructors` (+ the few `Float16Array` mentions elsewhere) 2191/2191.
+
+*Run-time function constructors (`AsyncFunction/instance-construct-throws`, `toString/AsyncFunction`,
+`toString/AsyncGenerator`, `GeneratorFunction/instance-restricted-properties`,
+`sm/async-functions/constructor`; four `*/create-function-parse-before-getprototype`).*
+- The runtime could already compile all four kinds; these programs got the "not enabled" `EvalError`
+  because the build did not link the run-time compiler. D-401's check saw `constructor` read off a
+  closure or a call given one, but not off a function held in a variable (`async function f() {} …
+  f.constructor`). `reaches_a_function_kind_constructor` now follows a function through slots (unified
+  with the slots they are copied to, and a closure's captures with the callee's capture slots, by
+  union-find), a shared variable's cell (its contents are its slot's), named properties (by name,
+  not the cell key) and globals, to a fixpoint over the program. It stays a build-time question; a
+  program that never reads `constructor` off something that may be a function links nothing new.
+- `CreateDynamicFunction` parses the text before `GetPrototypeFromConstructor`: `Function` and its three
+  siblings join the `defers_receiver_prototype` constructors (D-422), so `new` makes their receiver
+  unlinked and the body reads `new.target.prototype` after compiling.
+
+*Proxies and realms (`sm/ArrayBuffer/slice-species`, `sm/Error/constructor-ordering`,
+`sm/Proxy/revoked-get-function-realm-typeerror`, `sm/Reflect/argumentsList`).* `new P()` for a proxy
+read `P.prototype` while allocating a receiver the proxy never uses, then again in its target's
+`[[Construct]]`; `allocate_receiver_reading` now makes nothing of a proxy constructor. With one realm,
+`GetFunctionRealm` was "realm 0" without looking — a proxy revoked by its own `get` trap during
+`GetPrototypeFromConstructor` must throw; `function_realm`, `default_prototype` and `relink_to_realm_of`
+now walk the proxy chain for a revoked handler (`single_realm_function_realm`). `Reflect.construct`
+took a string or symbol argument list (they have a heap cell) — `CreateListFromArrayLike` wants an object.
+
+*Three binding bugs (`sm/Proxy/revoke-as-side-effect`, `sm/Reflect/set`, `sm/Symbol/as-base-value`).*
+Each left a closure reading a stale copy:
+- `for (var x of …)`/`for (var x in …)` lowered the head as `let`'s per-iteration `bind`, which makes a
+  captured name a fresh cell each turn; it now writes the hoisted `var` (`write_var`, as `var x = v`
+  does), patterns included.
+- The escape pass (`escape.rs`) counted neither a `for-in`/`for-of` head nor a destructuring assignment
+  (`[a] = …`, `({ b: a } = …)`) as assigning, nor a `var` destructuring declaration's names, so a
+  function declared earlier captured the hoisted `undefined` — `var { proxy, revoke } =
+  Proxy.revocable(t, { get() { revoke(); } })` called `undefined`. All three now count (a pattern's
+  every identifier, over-approximating as the pass does by design).
+
+*Iterator helpers (`sm/Iterator/from/proxy-*`, `take-drop-throw-eagerly-on-non-integer`).*
+`Iterator.from`'s `OrdinaryHasInstance(%Iterator%, it)` read the heap prototype chain; a proxy's
+`getPrototypeOf` trap now runs (`inherits_iterator_prototype_checked`). `take`/`drop` coerced the limit
+with the lenient `ToNumber`, so `0n` was a `NaN` `RangeError`; it is `coerce_number_strict`'s `TypeError`.
+
+*Temporal (2).* `Duration.from("P18446744073709551615D")` was `-P1D`: `ixdtf` parses days and the time
+units as `u64` and `temporal_rs` casts them with `as i64`. The vendored `ixdtf` (D-442) now refuses a
+duration value above `i64::MAX` (marked `crisol:`); anything that large is out of range anyway (upstream
+tc39/test262 a0d14da652). `PlainMonthDay.from({ year: 1000000000000004, monthCode: "M02", day: 29 })`
+saturated the year to an `i32`, a common year; with the ISO calendar the year only decides leap-ness, so
+it is mapped to 2000 + (year mod 400) before `temporal_rs` sees it.
+
+*RegExp `v` with `i` (3 `unicodeSets/*-ignorecase`).* `MaybeSimpleCaseFolding` was applied only to the
+final class, after the set operations, and `\P` complemented before folding. In the vendored `regress`
+(`crisol:`-marked, licence kept) a class set built with both flags now takes every operand closed under
+simple case folding (a character, an escape, a one-character string; a longer string has each character
+folded) before union, intersection or difference, and a nested class is closed before it is
+complemented. A closed set stands for its folded image (each is the other's preimage/image, and the set
+operations commute with taking the preimage), so `[\p{Any}--\q{K}]` removes `k`, `\q{ſK}` subtracts
+`\q{sk}`, and `\P{ASCII}` (in or out of a class) is the complement of the closed set. A one-character
+string in a class is that character, which also fixes `[^\q{a}]` dropping the `^`.
+
+*Smaller ones.* `Math.atanh` is fdlibm's (on `|x|`, sign restored): Rust's `0.5 * ln_1p(2x/(1-x))` on a
+negative `x` near -1 cancels (`sm/Math/atanh-approx`). `GetSubstitution` refuses to build a string past
+`MAX_STRING_UNITS` (bytes counted, as `join` does) with a `RangeError` — `sm/String/replace-math` asked
+for 2^36 characters and was killed on memory. `%GeneratorPrototype%` had its own `[Symbol.iterator]`
+from before `%Iterator.prototype%` existed; it inherits it now (`sm/generators/runtime`). `delete
+o[key]` converts an object key with `ToPropertyKey` (to a symbol, too; `sm/expressions/
+ToPropertyKey-symbols`). A computed or numeric class field (`128 = class {}`) names its anonymous
+initialiser from the key at run time with `NameComputed`, as a computed method is
+(`sm/fields/numeric-fields`, `sm/Function/function-name-computed-02`).
+
+*Size.* Release hello world, macOS arm64, both linked from one archive path
+(`$TMPDIR/target-rel/release`) under the release lock: 740737d 2,784,824 → 2,785,272 bytes (+448). What
+is new in it: the `Float16Array` row of the global natives (`make_float16_array`), BigInt `same_value`,
+the one-realm `GetFunctionRealm` walk, `data_view_record` in place of `data_view_parts`, and the
+`regress` folding helper (the regexp parser is linked for every program). A first version converted
+`delete`'s object key with `crisol_to_property_key`, whose `ToString` goes through `crisol_add` and so
+the BigInt arithmetic: +35,824 bytes; it uses `to_primitive_text` and `key_of` instead.
+
+*Verified.* The 104 non-`language` failures plus `language/statements/for-in/resizable-buffer`, at the
+pin: 55 pass (were 0) — every target above, and four in D-447's area that these fixes carried along
+(`sm/regress/regress-646820-{1,2,3}`, `sm/strict/8.12.7-2`; not investigated one by one). Regression runs against the local checkout, compared with
+CI's run at 740737d: `GeneratorFunction`, `AsyncFunction`, `AsyncGeneratorFunction`, `Reflect`,
+`Proxy/construct`, `Object/{seal,freeze,preventExtensions}`, `DataView/prototype/byte*`,
+`TypedArrayConstructors/internals`, `Function/prototype/toString` 772/784 (the twelve: six old-spec
+`DataView` cases, see above, and six `proto-from-ctor-realm*` that failed before); `RegExp/unicodeSets`,
+`String/prototype/replace`, `RegExp/prototype/Symbol.replace`, `Math/atanh`, `GeneratorPrototype`,
+`Iterator/prototype/Symbol.iterator` 368/368; `Temporal/{PlainMonthDay,Duration}/from`,
+`Iterator/{from,prototype/take,prototype/drop}` 176/176; `expressions/delete` and the class field
+naming/computed-key directories 484/484; typed arrays with `Float16Array` 2191/2191. New acceptance
+tests `typed_arrays_data_views_and_proxies_follow_d448`, `loop_heads_and_patterns_write_shared_bindings`,
+`iterators_regexps_and_dynamic_constructors_follow_d448`, `temporal_duration_range_and_month_day_year_follow_d448`;
+the acceptance slices for typed arrays, proxies, generators, regexps, closures, captures, destructuring,
+`for-of`, Temporal, dynamic code, iterators, `Reflect` and atomics (114); `cargo test -p crisol-frontend`
+(the IR corpus is unchanged); `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
+--all-features -D warnings`.
+
+*Not done.* The realm cases (`*/proto-from-ctor-realm*`, `Function/internals/Construct/*-realm`,
+`sm/Error/AggregateError`'s cross-realm `errors` prototype): each needs the constructor's default
+prototype taken from `new.target`'s realm through a path this did not touch (run-time-compiled
+functions, derived-constructor errors raised in the callee's realm, `AggregateError`'s list) — a realm
+pass of its own. `sm/Date/{non-iso,two-digit-years}` pin SpiderMonkey's fallback date heuristics
+(`1997-3-8 1:1:1`, two-digit years, written months in any order), which the spec leaves to the
+implementation; not taken on. `types/reference/get-value-prop-base-primitive-realm` is D-447's area.

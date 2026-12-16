@@ -34369,11 +34369,17 @@ pub extern "C" fn crisol_delete(object: u64, key: u64) -> u64 {
         return nullish_access(object);
     };
     // `ToPropertyKey` of an object key, which may answer a symbol (D-448): `key_of` alone read
-    // `{ toString() { return sym; } }` as no key at all, and `delete o[key]` deleted nothing.
+    // `{ toString() { return sym; } }` as no key at all, and `delete o[key]` deleted nothing. The
+    // string-hint primitive is enough — `key_of` names a number or a string as it is — and keeps
+    // `crisol_to_property_key`'s `ToString` (through `+`) out of every program that deletes.
     let key = if Value::from_bits(key).kind() == crisol_value::Kind::Object {
-        let converted = with_rooted(&[object, key], || crisol_to_property_key(key));
-        if Value::from_bits(converted).is_exception() {
+        let converted = with_rooted(&[object, key], || to_primitive_text(key));
+        let held = Value::from_bits(converted);
+        if held.is_exception() {
             return converted;
+        }
+        if held.kind() == crisol_value::Kind::Object {
+            return raise("cannot convert the value to a property key", "TypeError");
         }
         converted
     } else {
