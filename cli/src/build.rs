@@ -390,7 +390,9 @@ fn reaches_a_function_kind_constructor(lowered: &crisol_frontend::Lowered) -> bo
     use std::collections::{HashMap, HashSet};
 
     let functions = &lowered.functions;
-    fn instructions(function: &crisol_ir::Function) -> impl Iterator<Item = &crisol_ir::Instruction> {
+    fn instructions(
+        function: &crisol_ir::Function,
+    ) -> impl Iterator<Item = &crisol_ir::Instruction> {
         function.blocks.iter().flat_map(|block| &block.instructions)
     }
     // What each value is a plain `Load` of, per function.
@@ -468,9 +470,9 @@ fn reaches_a_function_kind_constructor(lowered: &crisol_frontend::Lowered) -> bo
                     Op::PropertyLoad { object, key } => {
                         held_keys.contains(key.as_str())
                             || (key.as_str() == CELL_KEY
-                                && loads[index].get(object).is_some_and(|slot| {
-                                    holds_slot(&mut slots, &held_slots, *slot)
-                                }))
+                                && loads[index]
+                                    .get(object)
+                                    .is_some_and(|slot| holds_slot(&mut slots, &held_slots, *slot)))
                     }
                     Op::PropertyStore {
                         object, key, value, ..

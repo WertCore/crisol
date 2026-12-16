@@ -17261,7 +17261,10 @@ fn expand_replacement(
                 at += 2;
             }
             b'&' => {
-                push_capped(out, text.get(capture.start..capture.end).unwrap_or_default())?;
+                push_capped(
+                    out,
+                    text.get(capture.start..capture.end).unwrap_or_default(),
+                )?;
                 at += 2;
             }
             b'`' => {
@@ -17829,7 +17832,10 @@ fn substitution_from_exec(
                 at += 2;
             }
             b'`' => {
-                extend_capped(&mut out, text.get(..position.min(text.len())).unwrap_or_default())?;
+                extend_capped(
+                    &mut out,
+                    text.get(..position.min(text.len())).unwrap_or_default(),
+                )?;
                 at += 2;
             }
             b'\'' => {

@@ -119,8 +119,9 @@ impl ClassSet {
     fn node(mut self, icase: bool, negate_set: bool) -> ir::Node {
         // crisol: a one-character string is that character — the only thing a negated class may
         // hold besides characters (`[^\q{a}]`), which kept it as an alternative and lost the `^`.
-        let (single, longer): (Vec<_>, Vec<_>) =
-            mem::take(&mut self.alternatives.0).into_iter().partition(|string| string.len() == 1);
+        let (single, longer): (Vec<_>, Vec<_>) = mem::take(&mut self.alternatives.0)
+            .into_iter()
+            .partition(|string| string.len() == 1);
         for string in single {
             self.codepoints.add_one(string[0]);
         }
