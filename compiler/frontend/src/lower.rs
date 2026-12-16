@@ -163,6 +163,7 @@ fn lower_unit(name: &str, source: &str, allow_return: bool) -> Result<Lowered, P
     // enclosing function's code.
     lowering.shared = crate::escape::shared_variables(&parsed.program);
     lowering.script_globals = crate::escape::observes_global_object(&parsed.program);
+    lowering.local_eval_direct = crate::escape::eval_value_flows(&parsed.program);
     // `GlobalDeclarationInstantiation` (D-438): a top-level lexical declaration of a name the
     // global object holds non-configurably — only `undefined`, `NaN` and `Infinity` in a fresh
     // realm — is a `SyntaxError` before the script runs.
@@ -623,7 +624,7 @@ fn makes_run_time_direct_eval(statements: &[Statement<'_>]) -> bool {
         }
         fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {}
         fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-            if let Expression::Identifier(callee) = &call.callee
+            if let Expression::Identifier(callee) = call.callee.without_parentheses()
                 && callee.name == "eval"
                 && !call.arguments.is_empty()
                 && call.arguments.iter().any(|argument| {
@@ -665,7 +666,7 @@ fn literal_direct_eval_texts(statements: &[Statement<'_>]) -> Vec<String> {
         }
         fn visit_class(&mut self, _class: &oxc_ast::ast::Class<'a>) {}
         fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-            if let Expression::Identifier(callee) = &call.callee
+            if let Expression::Identifier(callee) = call.callee.without_parentheses()
                 && callee.name == "eval"
                 && let Some(texts) = call
                     .arguments
@@ -1359,7 +1360,7 @@ fn maps_arguments(
         }
         fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
             // A direct `eval` anywhere — in a closure too — can reach a parameter by name.
-            if matches!(&call.callee, Expression::Identifier(callee) if callee.name == "eval") {
+            if matches!(call.callee.without_parentheses(), Expression::Identifier(callee) if callee.name == "eval") {
                 self.refuses = true;
             }
             walk::walk_call_expression(self, call);
@@ -2038,6 +2039,10 @@ struct Lowering {
     /// escape (`wtf8::to_escaped`, D-437): every U+FFFD in a string, template or pattern is then an
     /// escape to decode, never a literal replacement character.
     escaped_source: bool,
+    /// Whether a call through a *local* binding named `eval` may be a direct eval (D-447): only
+    /// when the program can hand `%eval%` to one — it names `eval` other than as a callee, or has a
+    /// `with` — so a program with its own `function eval` never links the run-time compiler.
+    local_eval_direct: bool,
     /// The JS-visible `.name` the next function lowered takes, whatever its source name says — the
     /// `anonymous` a `new Function` is called, which is otherwise this lowering's own word for "no
     /// name" and would come out as `""` (D-381).
@@ -2298,6 +2303,7 @@ impl Lowering {
             publish_vars: false,
             script_globals: false,
             escaped_source: false,
+            local_eval_direct: true,
             next_js_name: None,
             binds_arguments: Vec::new(),
             binds_new_target: Vec::new(),
@@ -7212,7 +7218,8 @@ impl Lowering {
         arguments: &[oxc_ast::ast::Argument<'_>],
         construct: bool,
     ) -> Option<ValueId> {
-        let Expression::Identifier(identifier) = callee else {
+        // `(eval)(s)` is a direct eval too: parentheses keep the reference (D-447).
+        let Expression::Identifier(identifier) = callee.without_parentheses() else {
             return None;
         };
         let name = identifier.name.as_str();
@@ -7740,10 +7747,16 @@ impl Lowering {
         callee: &Expression<'_>,
         arguments: &[oxc_ast::ast::Argument<'_>],
     ) -> Option<ValueId> {
-        let Expression::Identifier(identifier) = callee else {
+        // `(eval)(s)` is a direct eval too: parentheses keep the reference (D-447).
+        let Expression::Identifier(identifier) = callee.without_parentheses() else {
             return None;
         };
-        if identifier.name != "eval" || self.resolves("eval") || arguments.is_empty() {
+        // A local `eval` is a direct eval too when it holds `%eval%` (§13.3.6.1: the reference's
+        // name, not where it resolves) — `function f(eval, s) { return eval(s); }` (D-447).
+        if identifier.name != "eval"
+            || (self.resolves("eval") && !self.local_eval_direct)
+            || arguments.is_empty()
+        {
             return None;
         }
         // `eval(...xs)` is a direct eval too (D-446): the arguments are gathered into an array, as
@@ -8150,7 +8163,25 @@ impl Lowering {
             self.scope_mut().captures.push((name.to_owned(), slot));
             // A home object and an active class are always cells (D-430), whatever the escape
             // analysis — which never sees these hidden names — said.
-            if self.shared.contains(name) || name == HOME || name == ACTIVE_CLASS {
+            // A function's own `arguments` object (`bind_arguments`) is a plain slot even when the
+            // escape analysis shares the *name* — another function's `var arguments` is assigned —
+            // so its capture is a cell only when the binding found is one (D-447).
+            let cell = if name == "arguments" {
+                self.scopes
+                    .iter()
+                    .rev()
+                    .skip(1)
+                    .find_map(|outer| {
+                        outer
+                            .slots
+                            .get(name)
+                            .map(|outer_slot| outer.cells.contains(outer_slot))
+                    })
+                    .unwrap_or(false)
+            } else {
+                self.shared.contains(name)
+            };
+            if cell || name == HOME || name == ACTIVE_CLASS {
                 // The value arriving is the *cell* the enclosing scope made, not a copy of
                 // what was in it — which is what makes a write here visible out there.
                 self.scope_mut().cells.insert(slot);
@@ -11683,7 +11714,12 @@ impl Lowering {
         if let Some(rest) = &params.rest {
             collect_binding_names(&rest.rest.argument, &mut parameters);
         }
-        let parameters: std::collections::HashSet<String> = parameters.into_iter().collect();
+        let mut parameters: std::collections::HashSet<String> = parameters.into_iter().collect();
+        // A function with an `arguments` object has "arguments" among its parameter names for
+        // Annex B (§B.3.2.1 step ii, D-447): a block `function arguments() {}` stays in its block.
+        if wants_arguments {
+            parameters.insert("arguments".to_owned());
+        }
         self.lower_generator_body_with(
             name,
             Some(params),
@@ -13353,7 +13389,15 @@ impl Lowering {
                 }
             }
             let variables = self.enter_eval_variables(&body.statements);
-            self.hoist_annexb(&body.statements, &parameters);
+            // A non-arrow function's `arguments` is among its parameter names for Annex B
+            // (§B.3.2.1 step ii, D-447): a block `function arguments() {}` stays in its block.
+            if binds_this {
+                let mut excluded = parameters.clone();
+                excluded.insert("arguments".to_owned());
+                self.hoist_annexb(&body.statements, &excluded);
+            } else {
+                self.hoist_annexb(&body.statements, &parameters);
+            }
             self.hoist(&body.statements);
             let mut fields_injected = !fields_after_super;
             let mut lower = |this: &mut Self| {
@@ -15206,6 +15250,23 @@ impl Lowering {
             {
                 self.named_value(expression, name)
             }
+            // `[k] = () => {}` / `[k] = class {}`: named from the key computed at definition,
+            // `NamedEvaluation` at run time (D-447), as an object literal's computed property is.
+            (Some(expression), FieldKey::Computed(slot_name))
+                if is_anonymous_definition(expression) =>
+            {
+                let slot = self.slot(slot_name);
+                let key = self.read(slot);
+                self.name_class_from(expression, key);
+                let value = self.value_expression(expression);
+                if anonymous_function_arity(expression).is_some() {
+                    self.emit_effect(Op::NameComputed {
+                        closure: value,
+                        key,
+                    });
+                }
+                value
+            }
             (Some(expression), _) => self.expression(expression),
             (None, _) => self.emit(Type::Undefined, Op::Const(Constant::Undefined)),
         };
@@ -16319,7 +16380,7 @@ impl<'a> oxc_ast_visit::Visit<'a> for UsesSuper {
     }
 
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if matches!(&call.callee, Expression::Identifier(callee) if callee.name == "eval") {
+        if matches!(call.callee.without_parentheses(), Expression::Identifier(callee) if callee.name == "eval") {
             self.0 = true;
         }
         oxc_ast_visit::walk::walk_call_expression(self, call);

@@ -103,6 +103,46 @@ pub fn run_time_code(program: &Program<'_>) -> (bool, bool) {
     (names.compiles, names.scripts)
 }
 
+/// Whether `%eval%` can reach a local binding named `eval` (D-447): the program names `eval` other
+/// than as the callee of a call — passes it, stores it, reads `o.eval` — or has a `with` statement,
+/// through which a call `eval(…)` may find it. Only then is a call through a local `eval` given the
+/// direct-eval path, whose run-time compiler a program with its own `function eval` must not link.
+#[must_use]
+pub fn eval_value_flows(program: &Program<'_>) -> bool {
+    #[derive(Default)]
+    struct Flows {
+        found: bool,
+    }
+    impl<'a> Visit<'a> for Flows {
+        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+            if !matches!(call.callee.without_parentheses(),
+                oxc_ast::ast::Expression::Identifier(callee) if callee.name == "eval")
+            {
+                self.visit_expression(&call.callee);
+            }
+            for argument in &call.arguments {
+                self.visit_argument(argument);
+            }
+        }
+        fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+            if it.name == "eval" {
+                self.found = true;
+            }
+        }
+        fn visit_identifier_name(&mut self, it: &oxc_ast::ast::IdentifierName<'a>) {
+            if it.name == "eval" {
+                self.found = true;
+            }
+        }
+        fn visit_with_statement(&mut self, _it: &oxc_ast::ast::WithStatement<'a>) {
+            self.found = true;
+        }
+    }
+    let mut flows = Flows::default();
+    flows.visit_program(program);
+    flows.found
+}
+
 #[derive(Default)]
 struct GlobalObserver {
     found: bool,
@@ -226,7 +266,7 @@ impl<'a> Visit<'a> for Escape {
     /// **A direct `eval` of a literal is lowered inline** (D-387), so its source is part of the
     /// program as far as captures go: it is parsed here and walked at the depth of the call.
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if let oxc_ast::ast::Expression::Identifier(callee) = &call.callee
+        if let oxc_ast::ast::Expression::Identifier(callee) = call.callee.without_parentheses()
             && callee.name == "eval"
             && let Some(source) = call
                 .arguments
@@ -241,7 +281,7 @@ impl<'a> Visit<'a> for Escape {
             if parsed.diagnostics.is_empty() {
                 Visit::visit_program(self, &parsed.program);
             }
-        } else if let oxc_ast::ast::Expression::Identifier(callee) = &call.callee
+        } else if let oxc_ast::ast::Expression::Identifier(callee) = call.callee.without_parentheses()
             && callee.name == "eval"
             && !call.arguments.is_empty()
         {
