@@ -88,6 +88,12 @@ pub(crate) fn parse_date_duration<T: EncodingType>(
                 .and_then(|v| v.checked_add(u64::from(digit)))
                 .ok_or(ParseError::DurationValueExceededRange)?
         }
+        // crisol: `temporal_rs` reads each value as an `i64` (`days as i64 * sign`), so one past
+        // `i64::MAX` wrapped: `P18446744073709551615D` was `-P1D`. Anything that large is out of a
+        // duration's range regardless (each unit is bounded by 2^53 seconds), so it is refused here.
+        if value > i64::MAX as u64 {
+            return Err(ParseError::DurationValueExceededRange);
+        }
 
         match cursor.next()? {
             Some(ch) if is_year_designator(ch) => {
@@ -165,6 +171,12 @@ pub(crate) fn parse_time_duration<T: EncodingType>(
                 .checked_mul(10)
                 .and_then(|v| v.checked_add(u64::from(digit)))
                 .ok_or(ParseError::DurationValueExceededRange)?
+        }
+        // crisol: `temporal_rs` reads each value as an `i64` (`days as i64 * sign`), so one past
+        // `i64::MAX` wrapped: `P18446744073709551615D` was `-P1D`. Anything that large is out of a
+        // duration's range regardless (each unit is bounded by 2^53 seconds), so it is refused here.
+        if value > i64::MAX as u64 {
+            return Err(ParseError::DurationValueExceededRange);
         }
 
         let fraction = parse_fraction(cursor)?;

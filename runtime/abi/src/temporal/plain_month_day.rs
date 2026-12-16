@@ -23,8 +23,17 @@ pub(super) fn to_month_day(item: u64, options: u64) -> JsResult<PlainMonthDay> {
             return Ok(value);
         }
         let calendar = calendar_of_bag(item)?;
-        let bag = prepare(item, &calendar, Wanted::DATE, false)?;
+        let mut bag = prepare(item, &calendar, Wanted::DATE, false)?;
         let overflow = overflow_option(options_object(options)?)?;
+        // With the ISO calendar the year only decides whether February has a 29th — it is never
+        // range-checked (D-448). Saturated to an `i32`, 1000000000000004 read as a common year;
+        // the year in 2000–2399 with the same place in the 400-year Gregorian cycle is a leap year
+        // exactly when it is.
+        if calendar.is_iso()
+            && let Some(year) = bag.year
+        {
+            bag.year = Some(2000.0 + year.rem_euclid(400.0));
+        }
         if bag.day.is_none() {
             return Err(type_error("day is required"));
         }

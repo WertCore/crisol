@@ -37173,7 +37173,8 @@ fn helper_limit(argument: u64, method: &str) -> Result<f64, u64> {
 
 /// [`helper_limit`] for the sync helpers, where a failure closes the receiver (D-412).
 fn closing_limit(this_value: u64, argument: u64, method: &str) -> Result<f64, u64> {
-    let number = match with_rooted(&[this_value], || coerce_number(argument)) {
+    // `ToNumber`, so a BigInt is a `TypeError` rather than a `NaN` limit's `RangeError` (D-448).
+    let number = match with_rooted(&[this_value], || coerce_number_strict(argument)) {
         Ok(number) => number,
         Err(_) => return Err(close_on_throw(this_value)),
     };
@@ -37945,7 +37946,15 @@ extern "C" fn iterator_from(
         Ok(record) => record,
         Err(thrown) => return thrown,
     };
-    if inherits_iterator_prototype(iterator) {
+    // `OrdinaryHasInstance(%Iterator%, iterator)`: through `[[GetPrototypeOf]]`, which a proxy
+    // traps and which may throw (D-448).
+    let inherits = match with_rooted(&[iterator, next], || {
+        inherits_iterator_prototype_checked(iterator)
+    }) {
+        Ok(inherits) => inherits,
+        Err(thrown) => return thrown,
+    };
+    if inherits {
         return iterator;
     }
     make_iterator_helper(IH_WRAP, iterator, next, Value::UNDEFINED.to_bits(), 0.0)
@@ -38526,6 +38535,28 @@ extern "C" fn make_iterator(
 
 /// Whether `%Iterator.prototype%` is anywhere in `object`'s prototype chain — i.e. `object` is
 /// already a valid Iterator and `Iterator.from` can return it unwrapped (D-306).
+/// [`inherits_iterator_prototype`] through each object's `[[GetPrototypeOf]]` — a proxy's trap runs.
+fn inherits_iterator_prototype_checked(object: u64) -> Result<bool, u64> {
+    if proxy_parts(object).is_none() {
+        return Ok(inherits_iterator_prototype(object));
+    }
+    let Some(target) = ITERATOR_PROTOTYPE.with(std::cell::Cell::get) else {
+        return Ok(false);
+    };
+    let mut current = object;
+    for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+        let parent = get_prototype_checked(current)?;
+        if Value::from_bits(parent).kind() != crisol_value::Kind::Object {
+            return Ok(false);
+        }
+        if handle_of(parent) == Some(target) {
+            return Ok(true);
+        }
+        current = parent;
+    }
+    Ok(false)
+}
+
 fn inherits_iterator_prototype(object: u64) -> bool {
     let Some(target) = ITERATOR_PROTOTYPE.with(std::cell::Cell::get) else {
         return false;
