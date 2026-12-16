@@ -919,7 +919,12 @@ pub extern "C" fn crisol_concat(left: u64, right: u64) -> u64 {
 /// have — a BigInt stays one (D-398 follow-up).
 fn numeric_operand(value: u64) -> Result<u64, u64> {
     match Value::from_bits(value).kind() {
-        crisol_value::Kind::Object => with_rooted(&[value], || coerce_primitive(value, false)),
+        // `ToPrimitive` may answer a symbol (`valueOf` returning one): that is `ToNumeric`'s
+        // `TypeError` too, and it is this operand's — before the right one is converted (D-447).
+        crisol_value::Kind::Object => {
+            let primitive = with_rooted(&[value], || coerce_primitive(value, false))?;
+            numeric_operand(primitive)
+        }
         crisol_value::Kind::Symbol => Err(raise(
             "a Symbol cannot be converted to a number",
             "TypeError",

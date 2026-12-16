@@ -145,6 +145,9 @@ fn lower_unit(name: &str, source: &str, allow_return: bool) -> Result<Lowered, P
     }
     if !allow_return {
         refuse_top_level_return_in(&parsed.program)?;
+        // Nor is an `import` or `export` declaration a Script's (D-447): the CommonJS reading
+        // lets them through to the lowering, which refused them as unsupported.
+        refuse_module_declarations(&parsed.program)?;
     }
     // The static-semantics early errors the parser leaves to a later pass (D-410).
     let early = crate::early::early_errors(&parsed.program, crate::early::Unit::Script);
@@ -459,13 +462,24 @@ pub fn lower_eval_direct(
     } else {
         source.to_owned()
     };
+    // A caller with a `new.target` put it in the environment (D-447): the code may name it.
+    let new_target = scope.environment.iter().any(|name| name == " newtarget");
     let allocator = Allocator::default();
-    let parsed = parse_script(&allocator, &text)?;
-    let early = crate::early::early_errors_in_classes(
-        &parsed.program,
-        crate::early::Unit::Global,
-        Vec::new(),
-    );
+    let (parsed, unit) = if new_target {
+        (
+            parse_eval_with_new_target(&allocator, &text)?,
+            crate::early::Unit::DirectEval {
+                strict: scope.strict,
+                super_call: false,
+                super_property: false,
+                in_field: false,
+                new_target: true,
+            },
+        )
+    } else {
+        (parse_script(&allocator, &text)?, crate::early::Unit::Global)
+    };
+    let early = crate::early::early_errors_in_classes(&parsed.program, unit, Vec::new());
     if !early.is_empty() {
         return Err(ParseFailed { errors: early });
     }
@@ -520,6 +534,19 @@ pub fn lower_eval_direct(
         .iter()
         .map(|parameter| lowering.declare(parameter))
         .collect();
+    // The caller's `new.target`, read once into the slot `new_target_slot` finds (D-447).
+    if new_target {
+        let object = lowering.read(slots[0]);
+        let value = lowering.emit(
+            Type::Unknown,
+            Op::PropertyLoad {
+                object,
+                key: PropertyKey::new(" newtarget"),
+            },
+        );
+        let slot = lowering.declare(" newtarget");
+        lowering.emit_effect(Op::Store { slot, value });
+    }
     lowering.functions[0].parameters = slots;
     // Asked last to first: the environment, the `with` objects innermost first, the caller's
     // eval-variables object, the global lexical environment.
@@ -872,6 +899,26 @@ pub fn lower_dynamic_function_with(
         DynamicFunctionKind::AsyncGenerator => "async function*",
     };
     let source = format!("({prefix} anonymous({parameters}\n) {{\n{body}\n}})");
+    // The parameters must parse as `FormalParameters` and the body as a `FunctionBody` **each on
+    // its own** (CreateDynamicFunction steps 18–19, D-447): parameters `/*` and body `*/) {` make a
+    // well-formed whole, but neither part is one. Each is checked in a function of the same kind
+    // with the other part empty.
+    for alone in [
+        format!("({prefix} anonymous({parameters}\n) {{\n\n}})"),
+        format!("({prefix} anonymous(\n) {{\n{body}\n}})"),
+    ] {
+        let allocator = Allocator::default();
+        let parsed = parse_script(&allocator, &alone)?;
+        let single = matches!(parsed.program.body.as_slice(), [Statement::ExpressionStatement(statement)]
+            if statement.span.start == 0 && statement.span.end as usize == alone.len());
+        if !single {
+            return Err(ParseFailed {
+                errors: vec![
+                    "the parameters or body do not form a single function definition".to_owned(),
+                ],
+            });
+        }
+    }
     let allocator = Allocator::default();
     let parsed = parse_script(&allocator, &source)?;
     let program = &parsed.program;
@@ -3612,6 +3659,7 @@ impl Lowering {
                 self.private_set(object, &member.field, after);
                 answer
             }
+            Target::TSNonNullExpression(call) => self.call_target(call),
             _ => {
                 self.note(
                     "update of something other than a variable or member",
@@ -4354,6 +4402,10 @@ impl Lowering {
                     self.put_reference(target, reference, value);
                 }
             }
+            // `for (f() in o)` (Annex B, D-447): each turn calls `f`, then throws.
+            Target::TSNonNullExpression(call) => {
+                self.call_target(call);
+            }
             Target::ArrayAssignmentTarget(array) => {
                 let elements: Vec<ArrayElement<'_, '_>> = array
                     .elements
@@ -4737,6 +4789,17 @@ impl Lowering {
 
     fn for_in_statement(&mut self, statement: &oxc_ast::ast::ForInStatement<'_>) {
         self.reset_completion();
+        // Annex B's `for (var a = init in o)` (§B.3.5): the initializer is evaluated and assigned
+        // once, before the object (D-447). The early errors leave only a sloppy plain `var` here.
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) = &statement.left
+            && declaration.kind.is_var()
+            && declaration
+                .declarations
+                .iter()
+                .any(|declarator| declarator.init.is_some())
+        {
+            self.variable_declaration_body(declaration);
+        }
         // The object is evaluated with the head's lexical names in their dead zone, as `for-of`'s
         // is: `for (let x in x)` is a `ReferenceError`.
         let subject = self.loop_head_subject(&statement.left, &statement.right);
@@ -7101,11 +7164,17 @@ impl Lowering {
     /// deal `arguments` gets, so a function that never mentions it keeps its old slot numbering
     /// (D-279). `None` at the top level, where there is no function to own it. An arrow finds the
     /// enclosing non-arrow function's slot by walking out, exactly as it does for `this`.
+    ///
+    /// Only a slot at or inside the owner counts (D-447): a function expression lowered after its
+    /// enclosing function read `new.target` must not capture that function's.
     fn new_target_slot(&mut self) -> Option<u32> {
-        if self.resolves(" newtarget") {
-            return Some(self.slot(" newtarget"));
-        }
-        let owner = *self.binds_new_target.last()?;
+        let Some(&owner) = self.binds_new_target.last() else {
+            // No function owns one here; a unit given its caller's (a run-time direct eval,
+            // D-447) declared the slot itself.
+            return self
+                .resolves(" newtarget")
+                .then(|| self.slot(" newtarget"));
+        };
         if owner == NO_NEW_TARGET {
             return None;
         }
@@ -7113,6 +7182,12 @@ impl Lowering {
             .scopes
             .iter()
             .rposition(|scope| scope.function == owner)?;
+        if self.scopes[depth..]
+            .iter()
+            .any(|scope| scope.slots.contains_key(" newtarget"))
+        {
+            return Some(self.slot(" newtarget"));
+        }
         let next = self.scopes[depth].next_slot;
         self.scopes[depth].next_slot += 1;
         self.scopes[depth]
@@ -7710,9 +7785,21 @@ impl Lowering {
                 ", get {name}() {{ return {name}; }}, set {name}({parameter}) {{ {name} = {parameter}; }}"
             );
         }
+        // A caller with a `new.target` hands it over too, as the environment's ` newtarget` data
+        // property — no identifier can name it — read once by the eval's code (D-447). The arrow
+        // making the environment sees the caller's `new.target`.
+        let new_target = self.eval_permits.in_field || !self.binds_new_target.is_empty();
+        if new_target {
+            text.push_str(", \" newtarget\": new.target");
+            names.push(" newtarget".to_owned());
+        }
         text.push_str(" }), this]");
         let allocator = Allocator::default();
-        let parsed = parse_script(&allocator, &text).ok()?;
+        let parsed = if new_target {
+            parse_eval_with_new_target(&allocator, &text).ok()?
+        } else {
+            parse_script(&allocator, &text).ok()?
+        };
         let Some(Statement::ExpressionStatement(statement)) = parsed.program.body.first() else {
             return None;
         };
@@ -9263,6 +9350,12 @@ impl Lowering {
             Expression::BinaryExpression(binary) => self.binary(binary),
             Expression::AssignmentExpression(assignment) => {
                 use oxc_ast::ast::AssignmentOperator as AsgOp;
+                // `f() = v` / `f() += v` (Annex B, D-447): the call, then a `ReferenceError` —
+                // before the right side.
+                if let oxc_ast::ast::AssignmentTarget::TSNonNullExpression(call) = &assignment.left
+                {
+                    return self.call_target(call);
+                }
                 // `&&=`, `||=`, `??=` short-circuit — the right side runs only conditionally.
                 if matches!(
                     assignment.operator,
@@ -10934,6 +11027,11 @@ impl Lowering {
             Expression::StaticMemberExpression(member) => self.chain_static(member, short),
             Expression::ComputedMemberExpression(member) => self.chain_computed(member, short),
             Expression::PrivateFieldExpression(member) => self.chain_private(member, short),
+            // `super()?.a` (D-447): `super(…)` cannot be optional itself; the ordinary call path
+            // has its semantics.
+            Expression::CallExpression(call) if matches!(call.callee, Expression::Super(_)) => {
+                self.expression(expression)
+            }
             Expression::CallExpression(call) => self.chain_call(call, short),
             Expression::ParenthesizedExpression(inner) => self.chain_expr(&inner.expression, short),
             other => self.expression(other),
@@ -14730,6 +14828,30 @@ impl Lowering {
             Type::Unknown,
             Op::Unary {
                 op: UnaryOp::ThrowTypeError,
+                operand: text,
+            },
+        );
+        self.propagate(thrown)
+    }
+
+    /// Annex B's call target (`f() = v`, `f() += v`, `f()++`, `for (f() in o)`; D-447): the
+    /// parser marks it with a `TSNonNullExpression` around the call, which JavaScript otherwise
+    /// never has. The call is evaluated — it may throw first — and then, since its value is not a
+    /// reference, `PutValue` (or `GetValue` of a compound target) is a `ReferenceError`; nothing
+    /// is read from the value, so a `valueOf` never runs. Answers the (unreachable) result.
+    fn call_target(&mut self, target: &oxc_ast::ast::TSNonNullExpression<'_>) -> ValueId {
+        let called = self.value_expression(&target.expression);
+        let _ = self.propagate(called);
+        let text = self.emit(
+            Type::String,
+            Op::Const(Constant::String(
+                "Invalid left-hand side in assignment: a call is not a reference".to_owned(),
+            )),
+        );
+        let thrown = self.emit(
+            Type::Unknown,
+            Op::Unary {
+                op: UnaryOp::ThrowReferenceError,
                 operand: text,
             },
         );

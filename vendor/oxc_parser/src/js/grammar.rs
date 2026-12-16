@@ -86,6 +86,19 @@ impl<'a, C: Config> CoverGrammar<'a, Expression<'a>, C> for SimpleAssignmentTarg
             Expression::TSInstantiationExpression(expr) => {
                 p.fatal_error(diagnostics::invalid_lhs_assignment(expr.span()))
             }
+            // crisol: Annex B's "Runtime Errors for Function Call Assignment Targets" — in sloppy
+            // JavaScript `f() = 1`, `f() += 1`, `f()++` and `for (f() in o)` parse, and throw a
+            // `ReferenceError` once `f()` has been called. JavaScript has no `TSNonNullExpression`,
+            // so one wrapping the call marks such a target; crisol's semantic pass refuses it in
+            // strict code, a destructuring pattern and a logical assignment (D-447).
+            Expression::CallExpression(call) if !p.is_ts => {
+                let span = call.span;
+                SimpleAssignmentTarget::new_ts_non_null_expression(
+                    span,
+                    Expression::CallExpression(call),
+                    p,
+                )
+            }
             expr => p.fatal_error(diagnostics::invalid_assignment(expr.span())),
         }
     }

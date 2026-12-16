@@ -17,6 +17,12 @@ impl<'a, C: Config> ParserImpl<'a, C> {
             return self.parse_variable_statement(start, VariableDeclarationKind::Let, stmt_ctx);
         }
 
+        // crisol: `let: 42` is a labelled statement in sloppy code — `let` is a plain identifier
+        // there, so a `LabelIdentifier` (D-447); strict code refuses it in semantic analysis.
+        if peeked == Kind::Colon {
+            return self.parse_expression_or_labeled_statement();
+        }
+
         // let = foo, let instanceof x, let + 1
         if peeked.is_assignment_operator() || peeked.is_binary_operator() {
             let expr = self.parse_assignment_expression_or_higher();

@@ -170,6 +170,7 @@ pub fn early_errors_in_classes(
     let mut checker = Checker {
         errors: Vec::new(),
         strict,
+        module: unit == Unit::Module,
         scopes: vec![LexScope::new(ScopeKind::Function)],
         context: Context {
             new_target: matches!(
@@ -199,6 +200,7 @@ pub fn early_errors_in_classes(
         },
         private_names,
         pending_method: None,
+        call_target_allowed: false,
     };
     if unit == Unit::Module {
         if let Some(error) = nested_module_declaration(program) {
@@ -328,11 +330,17 @@ struct Method {
 struct Checker {
     errors: Vec<String>,
     strict: bool,
+    /// Module code, where `await` is reserved everywhere — in a nested plain function too
+    /// (§13.1.1, D-447).
+    module: bool,
     scopes: Vec<LexScope>,
     context: Context,
     /// The private names each enclosing class declares, innermost last.
     private_names: Vec<HashSet<String>>,
     pending_method: Option<Method>,
+    /// Set just before the target of `=`, a compound assignment, `++`/`--` or a `for-in`/`for-of`
+    /// head is visited: the one place Annex B lets a call be a target (D-447).
+    call_target_allowed: bool,
 }
 
 impl Checker {
@@ -497,6 +505,7 @@ impl Checker {
     // ---- identifiers --------------------------------------------------------------------------
 
     fn check_binding_name(&mut self, name: &str) {
+        self.check_module_await(name);
         if self.strict {
             if name == "eval" || name == "arguments" {
                 self.error(format!(
@@ -506,6 +515,13 @@ impl Checker {
             if STRICT_RESERVED.contains(&name) {
                 self.error(format!("Unexpected strict mode reserved word: {name}"));
             }
+        }
+    }
+
+    /// `await` as an identifier — binding, reference or label — in a module.
+    fn check_module_await(&mut self, name: &str) {
+        if self.module && name == "await" {
+            self.error("`await` is a reserved word in module code".to_owned());
         }
     }
 
@@ -825,6 +841,14 @@ enum Position {
     Label,
 }
 
+/// A destructuring target — where a call is never a target, not even Annex B's (D-447).
+fn is_pattern_target(target: &AssignmentTarget<'_>) -> bool {
+    matches!(
+        target,
+        AssignmentTarget::ArrayAssignmentTarget(_) | AssignmentTarget::ObjectAssignmentTarget(_)
+    )
+}
+
 /// A property key's name when it is a plain (non-computed) identifier or string.
 fn static_key_name(key: &PropertyKey<'_>, computed: bool) -> Option<String> {
     if computed {
@@ -935,6 +959,23 @@ impl<'a> Visit<'a> for Checker {
             Statement::ForInStatement(statement) => {
                 let scope = match &statement.left {
                     ForStatementLeft::VariableDeclaration(declaration) => {
+                        // An initializer is Annex B's only (§B.3.5): a sloppy `var` of a plain
+                        // name. Strict code, a pattern, or `let`/`const` may not have one (D-447).
+                        let initialized = declaration
+                            .declarations
+                            .iter()
+                            .any(|declarator| declarator.init.is_some());
+                        let annex_b = !self.strict
+                            && declaration.kind.is_var()
+                            && declaration.declarations.iter().all(|declarator| {
+                                matches!(declarator.id, BindingPattern::BindingIdentifier(_))
+                            });
+                        if initialized && !annex_b {
+                            self.error(
+                                "a `for-in` loop's declaration may not have an initializer"
+                                    .to_owned(),
+                            );
+                        }
                         self.declare_loop_head(declaration)
                     }
                     _ => LexScope::new(ScopeKind::Block),
@@ -1110,6 +1151,7 @@ impl<'a> Visit<'a> for Checker {
 
     fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
         let name = identifier.name.as_str();
+        self.check_module_await(name);
         if self.strict && STRICT_RESERVED.contains(&name) {
             self.error(format!("Unexpected strict mode reserved word: {name}"));
         }
@@ -1119,6 +1161,15 @@ impl<'a> Visit<'a> for Checker {
     }
 
     fn visit_simple_assignment_target(&mut self, target: &SimpleAssignmentTarget<'a>) {
+        // The parser marks a call target `f() = 1` with a `TSNonNullExpression` (crisol's
+        // `oxc_parser`, D-447): Annex B's web-compat target, sloppy code only, and never in a
+        // destructuring pattern or a logical assignment.
+        let allowed = std::mem::take(&mut self.call_target_allowed);
+        if matches!(target, SimpleAssignmentTarget::TSNonNullExpression(_))
+            && (self.strict || !allowed)
+        {
+            self.error("Invalid left-hand side in assignment".to_owned());
+        }
         if let SimpleAssignmentTarget::AssignmentTargetIdentifier(identifier) = target {
             self.check_assigned_name(identifier.name.as_str());
         }
@@ -1138,7 +1189,24 @@ impl<'a> Visit<'a> for Checker {
     }
 
     fn visit_update_expression(&mut self, update: &UpdateExpression<'a>) {
+        self.call_target_allowed = true;
         walk::walk_update_expression(self, update);
+    }
+
+    fn visit_assignment_expression(&mut self, assignment: &oxc_ast::ast::AssignmentExpression<'a>) {
+        self.call_target_allowed =
+            !assignment.operator.is_logical() && !is_pattern_target(&assignment.left);
+        self.visit_assignment_target(&assignment.left);
+        self.call_target_allowed = false;
+        self.visit_expression(&assignment.right);
+    }
+
+    fn visit_for_statement_left(&mut self, left: &ForStatementLeft<'a>) {
+        self.call_target_allowed = left
+            .as_assignment_target()
+            .is_some_and(|target| !is_pattern_target(target));
+        walk::walk_for_statement_left(self, left);
+        self.call_target_allowed = false;
     }
 
     fn visit_unary_expression(&mut self, unary: &oxc_ast::ast::UnaryExpression<'a>) {
@@ -1293,6 +1361,12 @@ impl Checker {
 
     fn labeled(&mut self, labeled: &LabeledStatement<'_>) {
         let name = labeled.label.name.to_string();
+        // A label is a `LabelIdentifier`: in strict code not a reserved word — `yield`, `let`,
+        // `implements`, …, escaped or not (§13.1.1, D-447).
+        if self.strict && STRICT_RESERVED.contains(&name.as_str()) {
+            self.error(format!("Unexpected strict mode reserved word: {name}"));
+        }
+        self.check_module_await(&name);
         if self.context.labels.iter().any(|(known, _)| *known == name) {
             self.error(format!("Label '{name}' has already been declared"));
         }

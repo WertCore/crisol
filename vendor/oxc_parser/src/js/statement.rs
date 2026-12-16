@@ -248,7 +248,8 @@ impl<'a, C: Config> ParserImpl<'a, C> {
         }
     }
 
-    fn parse_expression_or_labeled_statement(&mut self) -> Statement<'a> {
+    // crisol: `pub(crate)` so `parse_let` can hand it `let: …` (D-447).
+    pub(crate) fn parse_expression_or_labeled_statement(&mut self) -> Statement<'a> {
         let start = self.cur_start();
         let expr = self.parse_expr();
         if let Expression::Identifier(ident) = &expr {
