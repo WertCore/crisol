@@ -8040,11 +8040,12 @@ fn resizable_array_buffers_resize_their_views() {
         "rab-data-view",
         "let b = new ArrayBuffer(4, { maxByteLength: 8 }); let track = new DataView(b); \
          let fixed = new DataView(b, 0, 4); b.resize(2); let out = [track.byteLength]; \
-         try { fixed.byteLength; } catch (e) { out.push(e.name); } \
+         try { out.push(fixed.byteLength); } catch (e) { out.push(e.name); } \
          try { fixed.getInt8(0); } catch (e) { out.push(e.name); } \
          try { track.getInt16(1); } catch (e) { out.push(e.name); } \
          return out.join();",
-        "2,TypeError,TypeError,RangeError",
+        // An out-of-bounds view's byteLength is 0, not a TypeError (D-448); its accessors still throw.
+        "2,0,TypeError,RangeError",
     );
     check(
         "rab-transfer",
