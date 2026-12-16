@@ -2140,8 +2140,24 @@ fn realm_hooks() -> Option<&'static RealmHooks> {
 fn function_realm(value: u64) -> Result<u32, u64> {
     match realm_hooks() {
         Some(hooks) if multi_realm() => (hooks.function_realm)(value),
-        _ => Ok(0),
+        _ => single_realm_function_realm(value),
     }
+}
+
+/// `GetFunctionRealm` with one realm: always realm 0, but a revoked proxy on the way to a
+/// function is still the `TypeError` its step 3 makes it (D-448).
+fn single_realm_function_realm(value: u64) -> Result<u32, u64> {
+    let mut current = value;
+    for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+        match proxy_parts(current) {
+            Some((_, handler)) if Value::from_bits(handler).is_null() => {
+                return Err(revoked_proxy());
+            }
+            Some((target, _)) => current = target,
+            None => break,
+        }
+    }
+    Ok(0)
 }
 
 /// The realm `callee` was made in — see [`callee_realm_now`].
@@ -2165,7 +2181,7 @@ fn intrinsic_in_realm(realm: u32, cell: &'static IntrinsicCell) -> Option<GcRef>
 fn default_prototype(callee: u64, new_target: u64) -> Result<Option<GcRef>, u64> {
     match realm_hooks() {
         Some(hooks) if multi_realm() => (hooks.default_prototype)(callee, new_target),
-        _ => Ok(None),
+        _ => single_realm_function_realm(new_target).map(|_| None),
     }
 }
 
@@ -21263,7 +21279,8 @@ extern "C" fn reflect_construct(
         }
         // SAFETY: as above.
         let list = unsafe { argument(argc, argv, 1) };
-        if handle_of(list).is_none() {
+        // `CreateListFromArrayLike`: a string or a symbol has a heap cell but is no object (D-448).
+        if Value::from_bits(list).kind() != crisol_value::Kind::Object {
             return raise("an argument list must be an object", "TypeError");
         }
         let length = match indexed_length(list) {
@@ -29151,6 +29168,10 @@ fn allocate_receiver_reading(constructor: u64, callee: u64, run_getter: bool) ->
             // One realm: a built-in's default is its own `prototype` (the object made below
             // already inherits `%Object.prototype%`, a compiled function's default) — a proxy
             // `new.target` gives the body no unlinked receiver to recognise and fill in itself.
+            // `GetFunctionRealm` still throws for a proxy revoked by its own `get` trap (D-448).
+            if let Err(thrown) = single_realm_function_realm(callee) {
+                return thrown;
+            }
             native_own_prototype(constructor)
         };
         return with_rooted(&[callee, prototype], || {

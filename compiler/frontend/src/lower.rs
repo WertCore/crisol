@@ -5576,6 +5576,12 @@ impl Lowering {
                         let target = self.with_reference(name.as_str());
                         self.write_var(name.as_str(), target, value);
                     }
+                    // A `var` is the function's one hoisted binding, written each turn: `bind`
+                    // makes a captured name a fresh cell, which is `let`'s per-iteration binding,
+                    // and left every closure over the `var` reading the hoist's (D-448).
+                    Some(name) if declaration.kind.is_var() => {
+                        self.write_var(name.as_str(), None, value);
+                    }
                     Some(name) => {
                         if declaration.kind.is_using() {
                             self.add_disposable(declaration.kind.is_await(), value);
@@ -5584,9 +5590,14 @@ impl Lowering {
                         self.bind(name.as_str(), slot, value);
                     }
                     // `for (const [a, b] of pairs)` / `for (const {x} in obj)`: the loop variable
-                    // is a destructuring pattern, bound afresh each iteration. `let`-scoped, so
-                    // `declare` (hoisted = false).
-                    None => self.bind_pattern(&first.id, value, false, declaration.span.start),
+                    // is a destructuring pattern, bound afresh each iteration — `declare`d — unless
+                    // it is a `var`'s, which writes the hoisted bindings.
+                    None => self.bind_pattern(
+                        &first.id,
+                        value,
+                        declaration.kind.is_var(),
+                        declaration.span.start,
+                    ),
                 }
                 if declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const
                     || declaration.kind.is_using()

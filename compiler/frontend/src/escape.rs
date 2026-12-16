@@ -31,7 +31,7 @@
 use std::collections::HashSet;
 
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentTarget, IdentifierReference, Program,
+    ArrowFunctionExpression, AssignmentTarget, ForStatementLeft, IdentifierReference, Program,
     SimpleAssignmentTarget, Statement, UpdateExpression,
 };
 use oxc_ast_visit::Visit;
@@ -192,7 +192,46 @@ impl Escape {
             target.as_simple_assignment_target()
         {
             self.assigned.insert(identifier.name.to_string());
+        } else if target.as_simple_assignment_target().is_none() {
+            // **A destructuring target writes every name in it** (D-448): `[a] = [1]` and
+            // `({ b: a } = o)` assign `a` as surely as `a = 1` does. Every identifier the pattern
+            // mentions is counted — a default's or a computed key's too, over-approximating as
+            // this pass does by design.
+            let mut names = TargetNames::default();
+            names.visit_assignment_target(target);
+            self.assigned.extend(names.0);
         }
+    }
+
+    /// The names a `for-in`/`for-of` head writes each turn (D-448): a `var`'s hoisted bindings, or
+    /// an assignment target's. A `let`/`const` head is a fresh binding per turn, never reassigned.
+    fn note_loop_head(&mut self, left: &ForStatementLeft<'_>) {
+        match left {
+            ForStatementLeft::VariableDeclaration(declaration) => {
+                if declaration.kind.is_var() {
+                    for declarator in &declaration.declarations {
+                        let mut names = Vec::new();
+                        crate::lower::collect_binding_names(&declarator.id, &mut names);
+                        self.assigned.extend(names);
+                    }
+                }
+            }
+            other => {
+                if let Some(target) = other.as_assignment_target() {
+                    self.note_assignment(target);
+                }
+            }
+        }
+    }
+}
+
+/// Every identifier a destructuring assignment target mentions.
+#[derive(Default)]
+struct TargetNames(Vec<String>);
+
+impl<'a> Visit<'a> for TargetNames {
+    fn visit_identifier_reference(&mut self, it: &IdentifierReference<'a>) {
+        self.0.push(it.name.to_string());
     }
 }
 
@@ -256,6 +295,16 @@ impl<'a> Visit<'a> for Escape {
         self.scope_starts.pop();
     }
 
+    fn visit_for_in_statement(&mut self, statement: &oxc_ast::ast::ForInStatement<'a>) {
+        self.note_loop_head(&statement.left);
+        oxc_ast_visit::walk::walk_for_in_statement(self, statement);
+    }
+
+    fn visit_for_of_statement(&mut self, statement: &oxc_ast::ast::ForOfStatement<'a>) {
+        self.note_loop_head(&statement.left);
+        oxc_ast_visit::walk::walk_for_of_statement(self, statement);
+    }
+
     /// A `for (let …;;)` head is a scope of its own, entered before its initialiser runs.
     fn visit_for_statement(&mut self, statement: &oxc_ast::ast::ForStatement<'a>) {
         self.scope_starts.push(self.closures);
@@ -316,10 +365,12 @@ impl<'a> Visit<'a> for Escape {
     fn visit_variable_declaration(&mut self, declaration: &oxc_ast::ast::VariableDeclaration<'a>) {
         if declaration.kind.is_var() {
             for declarator in &declaration.declarations {
-                if declarator.init.is_some()
-                    && let Some(name) = declarator.id.get_identifier_name()
-                {
-                    self.assigned.insert(name.to_string());
+                // Every name a pattern binds, too (D-448): `var { revoke } = Proxy.revocable(t,
+                // { get() { revoke(); } })` makes the closure before the pattern writes `revoke`.
+                if declarator.init.is_some() {
+                    let mut names = Vec::new();
+                    crate::lower::collect_binding_names(&declarator.id, &mut names);
+                    self.assigned.extend(names);
                 }
             }
             oxc_ast_visit::walk::walk_variable_declaration(self, declaration);
