@@ -377,42 +377,182 @@ fn starts_agents(lowered: &crisol_frontend::Lowered) -> bool {
 /// `(function* () {}).constructor` and `Object.getPrototypeOf(async function () {}).constructor` are
 /// `%GeneratorFunction%` and its siblings, and a plain function's is `Function`; all compile source
 /// text (D-401). Only that shape counts: a `constructor` read anywhere else links nothing.
+///
+/// **A function is followed through the bindings that hold it** (D-448): `async function f() {}
+/// … Object.getPrototypeOf(f).constructor` reads it back from a slot, a captured slot or a shared
+/// variable's cell, and `o.m = function* () {}; o.m.constructor` from a property. A slot is unified
+/// with every slot it is copied to — a closure's capture with the slot it fills in the callee — and a
+/// cell's contents count as its slot's, so the walk is a small fixpoint over the whole program. A
+/// property counts by name alone, over-approximating, which can only link the compiler into a program
+/// that might need it.
 fn reaches_a_function_kind_constructor(lowered: &crisol_frontend::Lowered) -> bool {
-    use crisol_ir::Op;
-    lowered.functions.iter().any(|function| {
-        let instructions = || function.blocks.iter().flat_map(|block| &block.instructions);
-        let mut kinded = std::collections::HashSet::new();
-        for instruction in instructions() {
+    use crisol_ir::{Op, ValueId};
+    use std::collections::{HashMap, HashSet};
+
+    let functions = &lowered.functions;
+    fn instructions(function: &crisol_ir::Function) -> impl Iterator<Item = &crisol_ir::Instruction> {
+        function.blocks.iter().flat_map(|block| &block.instructions)
+    }
+    // What each value is a plain `Load` of, per function.
+    let loads: Vec<HashMap<ValueId, u32>> = functions
+        .iter()
+        .map(|function| {
+            instructions(function)
+                .filter_map(|instruction| match (&instruction.op, instruction.result) {
+                    (Op::Load { slot }, Some(result)) => Some((result, *slot)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+    let mut slots = SlotClasses::default();
+    for (index, function) in functions.iter().enumerate() {
+        for instruction in instructions(function) {
             match &instruction.op {
-                Op::FunctionKind { closure, .. } => {
-                    kinded.insert(*closure);
+                Op::Store { slot, value } => {
+                    if let Some(source) = loads[index].get(value) {
+                        slots.union((index, *slot), (index, *source));
+                    }
                 }
-                // Any function's `constructor` — its own, or its prototype's — is `Function`
-                // itself: `new (Object.getPrototypeOf(() => {}).constructor)()` compiles source.
-                Op::Closure { .. } => {
-                    if let Some(result) = instruction.result {
-                        kinded.insert(result);
+                Op::Closure {
+                    function: callee,
+                    captures,
+                    ..
+                } => {
+                    let callee = callee.index() as usize;
+                    for (position, value) in captures.iter().enumerate() {
+                        if let (Some(source), Some(slot)) = (
+                            loads[index].get(value),
+                            functions
+                                .get(callee)
+                                .and_then(|function| function.captures.get(position)),
+                        ) {
+                            slots.union((callee, *slot), (index, *source));
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        if kinded.is_empty() {
-            return false;
-        }
-        for instruction in instructions() {
-            if let Op::Call { args, .. } = &instruction.op
-                && args.iter().any(|arg| kinded.contains(arg))
-                && let Some(result) = instruction.result
-            {
-                kinded.insert(result);
+    }
+
+    let mut held_slots: HashSet<(usize, u32)> = HashSet::new();
+    let mut held_keys: HashSet<String> = HashSet::new();
+    let mut held_globals: HashSet<String> = HashSet::new();
+    let mut kinded: Vec<HashSet<ValueId>> = vec![HashSet::new(); functions.len()];
+    loop {
+        let mut changed = false;
+        for (index, function) in functions.iter().enumerate() {
+            for instruction in instructions(function) {
+                let set = &mut kinded[index];
+                let holds_slot = |slots: &mut SlotClasses, held: &HashSet<(usize, u32)>, slot| {
+                    held.contains(&slots.find((index, slot)))
+                };
+                let hit = match &instruction.op {
+                    // Any function's `constructor` — its own, or its prototype's — is `Function`
+                    // itself: `new (Object.getPrototypeOf(() => {}).constructor)()` compiles source.
+                    Op::Closure { .. } => true,
+                    Op::FunctionKind { closure, .. } => {
+                        changed |= set.insert(*closure);
+                        false
+                    }
+                    Op::Call { args, .. } => args.iter().any(|arg| set.contains(arg)),
+                    Op::Load { slot } => holds_slot(&mut slots, &held_slots, *slot),
+                    Op::Store { slot, value } => {
+                        if set.contains(value) {
+                            changed |= held_slots.insert(slots.find((index, *slot)));
+                        }
+                        false
+                    }
+                    // A cell's contents count as its slot's.
+                    Op::PropertyLoad { object, key } => {
+                        held_keys.contains(key.as_str())
+                            || (key.as_str() == CELL_KEY
+                                && loads[index].get(object).is_some_and(|slot| {
+                                    holds_slot(&mut slots, &held_slots, *slot)
+                                }))
+                    }
+                    Op::PropertyStore {
+                        object, key, value, ..
+                    }
+                    | Op::PropertyDefine { object, key, value } => {
+                        if set.contains(value) {
+                            if key.as_str() == CELL_KEY
+                                && let Some(slot) = loads[index].get(object)
+                            {
+                                changed |= held_slots.insert(slots.find((index, *slot)));
+                            } else if key.as_str() != CELL_KEY {
+                                // Not by the cell's own key: a descriptor's `{ value: f }` would
+                                // make every cell read a function.
+                                changed |= held_keys.insert(key.as_str().to_owned());
+                            }
+                        }
+                        false
+                    }
+                    Op::GlobalLoad { name } | Op::GlobalLoadOptional { name } => {
+                        held_globals.contains(name.as_str())
+                    }
+                    Op::GlobalStore { name, value, .. } => {
+                        if set.contains(value) {
+                            changed |= held_globals.insert(name.as_str().to_owned());
+                        }
+                        false
+                    }
+                    Op::BindGlobal {
+                        name,
+                        function: true,
+                        ..
+                    } => {
+                        changed |= held_globals.insert(name.as_str().to_owned());
+                        false
+                    }
+                    _ => false,
+                };
+                if hit && let Some(result) = instruction.result {
+                    changed |= set.insert(result);
+                }
             }
         }
-        instructions().any(|instruction| {
+        if !changed {
+            break;
+        }
+    }
+    functions.iter().enumerate().any(|(index, function)| {
+        instructions(function).any(|instruction| {
             matches!(&instruction.op, Op::PropertyLoad { object, key }
-                if key.as_str() == "constructor" && kinded.contains(object))
+                if key.as_str() == "constructor" && kinded[index].contains(object))
         })
     })
+}
+
+/// The key a shared variable's cell holds its value under — the lowering's `CELL_KEY`.
+const CELL_KEY: &str = "value";
+
+/// Union-find over `(function, slot)`: a slot and every slot a copy of it reaches (D-448).
+#[derive(Default)]
+struct SlotClasses(std::collections::HashMap<(usize, u32), (usize, u32)>);
+
+impl SlotClasses {
+    fn find(&mut self, node: (usize, u32)) -> (usize, u32) {
+        let mut root = node;
+        while let Some(&up) = self.0.get(&root) {
+            if up == root {
+                break;
+            }
+            root = up;
+        }
+        if root != node {
+            self.0.insert(node, root);
+        }
+        root
+    }
+
+    fn union(&mut self, a: (usize, u32), b: (usize, u32)) {
+        let (a, b) = (self.find(a), self.find(b));
+        if a != b {
+            self.0.insert(a, b);
+        }
+    }
 }
 
 /// Whether the program can hand source text to the global `eval`/`Function` (D-382/D-383).
