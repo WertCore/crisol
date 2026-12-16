@@ -19614,3 +19614,102 @@ fn script_early_errors_of_references() {
         "SyntaxError,SyntaxError,ok",
     );
 }
+
+/// D-448's built-ins: a `DataView` out of bounds answers 0; typed arrays — `for-in` sees their
+/// elements, an immutable one refuses every numeric key, a view over a growable
+/// `SharedArrayBuffer` is fixed-length, a failed `seal` leaves the view non-extensible, and
+/// `Float16Array` exists; BigInt `SameValue`; one `prototype` read for `new` of a proxy and a
+/// `TypeError` for a proxy its own trap revoked; `Reflect.construct` refuses a primitive list.
+#[test]
+fn typed_arrays_data_views_and_proxies_follow_d448() {
+    check(
+        "d448-views",
+        "var ab = new ArrayBuffer(4, { maxByteLength: 5 }); var dv = new DataView(ab, 1, 2); \
+         var r = [dv.byteLength, dv.byteOffset]; ab.resize(2); r.push(dv.byteLength, dv.byteOffset); \
+         var keys = ''; for (var k in new Uint8Array([7, 8, 9])) keys += k; r.push(keys); \
+         var imm = new Uint8Array(new Uint8Array([1, 2]).buffer.transferToImmutable()); \
+         r.push(Reflect.set(imm, '5', 1), Reflect.set(imm, '0', 1)); \
+         try { (function () { 'use strict'; imm[9] = 1; })(); r.push('no'); } catch (e) { r.push(e.name); } \
+         var b = new BigInt64Array(new BigInt64Array([0n]).buffer.transferToImmutable()); \
+         r.push(Reflect.defineProperty(b, '0', { value: 0n }), Object.is(5n, 5n)); \
+         var g = new SharedArrayBuffer(4, { maxByteLength: 8 }); \
+         r.push(Reflect.preventExtensions(new Uint8Array(g, 0, 2)), Reflect.preventExtensions(new Uint8Array(g))); \
+         var t = new Int32Array(2); try { Object.seal(t); } catch (e) { r.push(e.name); } r.push(Object.isExtensible(t)); \
+         var h = new Float16Array([1.337, 65520]); r.push(h[0], h[1], Float16Array.BYTES_PER_ELEMENT); \
+         return r.join();",
+        "2,1,0,0,012,false,false,TypeError,true,true,true,false,TypeError,false,1.3369140625,Infinity,2",
+    );
+    check(
+        "d448-proxies",
+        "var gets = 0; var P = new Proxy(function () {}, { get(t, k) { gets++; return t[k]; } }); \
+         new P(); var r = [gets]; \
+         var { proxy, revoke } = Proxy.revocable(function () {}, \
+           { get(t, k) { if (k === 'prototype') { revoke(); return undefined; } return t[k]; } }); \
+         try { Reflect.construct(Object, [], proxy); r.push('no'); } catch (e) { r.push(e.name); } \
+         try { Reflect.construct(Object, 'ab'); r.push('no'); } catch (e) { r.push(e.name); } \
+         return r.join();",
+        "1,TypeError,TypeError",
+    );
+}
+
+/// D-448's language-adjacent fixes: a `for-in`/`for-of` `var` head, a destructuring assignment and a
+/// destructuring `var` write the binding closures share; a computed or numeric field names its
+/// anonymous function; `delete o[key]` converts an object key (to a symbol, too).
+#[test]
+fn loop_heads_and_patterns_write_shared_bindings() {
+    check(
+        "d448-shared-bindings",
+        "var r = []; \
+         (function () { function g() { return w; } for (var w of [1, 2]) r.push(g()); })(); \
+         (function () { function g() { return w; } for (var w in { a: 1 }) r.push(g()); })(); \
+         (function () { function g() { return a; } var a; [a] = [3]; r.push(g()); ({ b: a } = { b: 4 }); r.push(g()); })(); \
+         var { f, n } = { f: function () { return n; }, n: 5 }; r.push(f()); \
+         class C { 128 = class {}; ['k' + 1] = function () {}; } var c = new C(); r.push(c[128].name, c.k1.name); \
+         var s = Symbol('s'); var o = { [s]: 1 }; delete o[{ toString() { return s; } }]; r.push(s in o); \
+         return r.join();",
+        "1,2,a,3,4,5,128,k1,false",
+    );
+}
+
+/// D-448's other built-ins: `Iterator.from` asks a proxy's `getPrototypeOf`; `take` refuses a
+/// BigInt; `\p`/`\P`, strings and set operations fold under `v` with `i`; `Math.atanh` near -1;
+/// `%GeneratorPrototype%` has no own `[Symbol.iterator]`; the function-kind constructors reached
+/// through a binding compile, and parse before they read `new.target.prototype`.
+#[test]
+fn iterators_regexps_and_dynamic_constructors_follow_d448() {
+    check(
+        "d448-builtins",
+        "var log = []; var it = new Proxy({ next() { return { done: true }; } }, \
+           { getPrototypeOf(t) { log.push('gpo'); return Reflect.getPrototypeOf(t); } }); \
+         Iterator.from(it); var r = [log.join()]; \
+         try { [].values().take(0n); r.push('no'); } catch (e) { r.push(e.name); } \
+         r.push(/\\p{ASCII}/iv.test('\\u017f'), /\\P{ASCII}/iv.test('\\u017f'), /[\\p{Any}--\\q{K}]/iv.test('k'), \
+           /^[\\q{sk}--\\q{\\u017fK}]$/iv.test('sk'), /[^\\q{a}]/iv.test('A')); \
+         r.push(Math.atanh(-0.9999983310699463)); \
+         var GP = Object.getPrototypeOf(function* () {}).prototype; \
+         r.push(Object.getOwnPropertySymbols(GP).length); \
+         async function af() {} var AF = Object.getPrototypeOf(af).constructor; \
+         r.push(typeof AF('await 1'), String(AF('a', 'return a')).replace(/\\n/g, '|')); \
+         var touched = false; var nt = Object.defineProperty(function () {}.bind(), 'prototype', \
+           { get() { touched = true; return null; } }); \
+         try { Reflect.construct(AF, ['@'], nt); } catch (e) { r.push(e.name); } r.push(touched); \
+         return r.join();",
+        "gpo,TypeError,true,false,false,false,false,-6.998237084679027,1,function,\
+         async function anonymous(a|) {|return a|},SyntaxError,false",
+    );
+}
+
+/// Temporal (D-448): a duration part above `i64::MAX` is out of range rather than wrapping, and an
+/// ISO `PlainMonthDay`'s year only decides whether February has a 29th.
+#[test]
+fn temporal_duration_range_and_month_day_year_follow_d448() {
+    check(
+        "d448-temporal",
+        "var r = []; \
+         try { Temporal.Duration.from('P18446744073709551615D'); r.push('no'); } catch (e) { r.push(e.name); } \
+         r.push(Temporal.PlainMonthDay.from({ year: 1000000000000004, monthCode: 'M02', day: 29 }).toString(), \
+           Temporal.PlainMonthDay.from({ year: 1000000000000005, monthCode: 'M02', day: 29 }).toString()); \
+         return r.join();",
+        "RangeError,02-29,02-28",
+    );
+}

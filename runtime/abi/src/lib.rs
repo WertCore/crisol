@@ -1725,8 +1725,8 @@ thread_local! {
     /// The eleven per-kind prototypes (`Int8Array.prototype`, …, `BigUint64Array.prototype`), in
     /// [`ELEMENT_KINDS`] order. Each carries its own `BYTES_PER_ELEMENT` and `constructor` and
     /// inherits the shared methods from [`TYPED_ARRAY_PROTOTYPE`].
-    static TYPED_ARRAY_PROTOTYPES: [std::cell::Cell<Option<GcRef>>; 11] =
-        const { [const { std::cell::Cell::new(None) }; 11] };
+    static TYPED_ARRAY_PROTOTYPES: [std::cell::Cell<Option<GcRef>>; 12] =
+        const { [const { std::cell::Cell::new(None) }; 12] };
     /// The prototype every `DataView` inherits from.
     static DATA_VIEW_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
@@ -1897,14 +1897,14 @@ struct RealmRecord {
     /// [`REALM_CELLS`], in order.
     cells: [Option<GcRef>; REALM_CELL_COUNT],
     /// [`TYPED_ARRAY_PROTOTYPES`], in [`ELEMENT_KINDS`] order.
-    typed: [Option<GcRef>; 11],
+    typed: [Option<GcRef>; 12],
 }
 
 impl RealmRecord {
     /// A realm with nothing built yet.
     const EMPTY: Self = Self {
         cells: [None; REALM_CELL_COUNT],
-        typed: [None; 11],
+        typed: [None; 12],
     };
 
     /// What the cells hold now.
@@ -3551,6 +3551,7 @@ const GLOBAL_NATIVES: &[(&str, Native)] = &[
     ("Float64Array", make_float64_array),
     ("BigInt64Array", make_bigint64_array),
     ("BigUint64Array", make_biguint64_array),
+    ("Float16Array", make_float16_array),
     ("DataView", make_data_view),
     ("BigInt", bigint_global),
     ("WeakMap", make_weakmap),
@@ -3569,8 +3570,8 @@ const GLOBAL_NATIVES: &[(&str, Native)] = &[
     ("AsyncDisposableStack", make_async_disposable_stack),
 ];
 
-/// The eleven typed-array constructor names, in [`ELEMENT_KINDS`] order.
-const TYPED_ARRAY_NAMES: [&str; 11] = [
+/// The twelve typed-array constructor names, in [`ELEMENT_KINDS`] order.
+const TYPED_ARRAY_NAMES: [&str; 12] = [
     "Int8Array",
     "Uint8Array",
     "Uint8ClampedArray",
@@ -3582,6 +3583,7 @@ const TYPED_ARRAY_NAMES: [&str; 11] = [
     "Float64Array",
     "BigInt64Array",
     "BigUint64Array",
+    "Float16Array",
 ];
 
 /// The natives behind the `ArrayBuffer` and typed-array prototypes, installed by hand in
@@ -5135,7 +5137,7 @@ fn defers_receiver_prototype(constructor: u64) -> bool {
     }
     let code = closure_code(constructor);
     // `CreateDynamicFunction` parses the text before it reads `new.target.prototype` (D-448).
-    let deferring: [Native; 19] = [
+    let deferring: [Native; 20] = [
         function_constructor,
         generator_function_constructor,
         async_function_constructor,
@@ -5155,6 +5157,7 @@ fn defers_receiver_prototype(constructor: u64) -> bool {
         make_float64_array,
         make_bigint64_array,
         make_biguint64_array,
+        make_float16_array,
     ];
     deferring
         .iter()
@@ -6214,8 +6217,7 @@ const TA_TRACKING_LENGTH: f64 = -1.0;
 /// is what makes a buffer resizable; a fixed-length buffer has none.
 const ARRAY_BUFFER_MAX: Slot = Slot("__abMaxByteLength");
 
-/// The nine element kinds a typed array can have. `BigInt64`/`BigUint64` are absent because
-/// BigInt is not implemented.
+/// The element kinds a typed array can have.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ElementKind {
     I8,
@@ -6232,11 +6234,15 @@ enum ElementKind {
     I64,
     /// `BigUint64Array`.
     U64,
+    /// `Float16Array` (D-448): IEEE 754 binary16, rounded the way `Math.f16round` and
+    /// `DataView.prototype.setFloat16` round.
+    F16,
 }
 
 /// The kinds in tag order — the order every table that lists the typed arrays uses. The two
-/// BigInt kinds come last, so the nine Number kinds keep their tags.
-const ELEMENT_KINDS: [ElementKind; 11] = [
+/// BigInt kinds follow the nine Number kinds, and `Float16` (D-448) comes last, so no earlier kind's
+/// tag moved.
+const ELEMENT_KINDS: [ElementKind; 12] = [
     ElementKind::I8,
     ElementKind::U8,
     ElementKind::U8Clamped,
@@ -6248,6 +6254,7 @@ const ELEMENT_KINDS: [ElementKind; 11] = [
     ElementKind::F64,
     ElementKind::I64,
     ElementKind::U64,
+    ElementKind::F16,
 ];
 
 impl ElementKind {
@@ -6265,7 +6272,7 @@ impl ElementKind {
     fn bytes(self) -> usize {
         match self {
             Self::I8 | Self::U8 | Self::U8Clamped => 1,
-            Self::I16 | Self::U16 => 2,
+            Self::I16 | Self::U16 | Self::F16 => 2,
             Self::I32 | Self::U32 | Self::F32 => 4,
             Self::F64 | Self::I64 | Self::U64 => 8,
         }
@@ -6290,6 +6297,7 @@ impl ElementKind {
             Self::F64 => "Float64Array",
             Self::I64 => "BigInt64Array",
             Self::U64 => "BigUint64Array",
+            Self::F16 => "Float16Array",
         }
     }
 
@@ -6328,6 +6336,7 @@ impl ElementKind {
             Self::U32 => f64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])),
             Self::F32 => f64::from(f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
             Self::F64 => f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            Self::F16 => f16_bits_to_f64(u16::from_le_bytes([b[0], b[1]])),
             // The BigInt kinds are read through `read_bigint`; the typed-array load path branches
             // before reaching here. These arms keep the match total with a defined, if lossy,
             // Number view rather than a panic.
@@ -6357,6 +6366,7 @@ impl ElementKind {
             Self::U8Clamped => out[0] = clamp_to_u8(value),
             Self::F32 => out[..4].copy_from_slice(&narrow_to_f32(value).to_le_bytes()),
             Self::F64 => out = value.to_le_bytes(),
+            Self::F16 => out[..2].copy_from_slice(&f64_to_f16_bits(value).to_le_bytes()),
             // The BigInt kinds encode through `bigint_to_bytes`; the store path branches before
             // reaching here. Kept off the `_` arm because `wrap_to_bits(_, 64)` would shift a
             // `u64` by 64. A saturating cast is the defined, unreached fallback.
@@ -7781,6 +7791,7 @@ typed_array_constructor!(make_int32_array, ElementKind::I32);
 typed_array_constructor!(make_uint32_array, ElementKind::U32);
 typed_array_constructor!(make_float32_array, ElementKind::F32);
 typed_array_constructor!(make_float64_array, ElementKind::F64);
+typed_array_constructor!(make_float16_array, ElementKind::F16);
 typed_array_constructor!(make_bigint64_array, ElementKind::I64);
 typed_array_constructor!(make_biguint64_array, ElementKind::U64);
 
@@ -10261,6 +10272,7 @@ const ARITIES: &[(&str, &str, u32)] = &[
     ("global", "Float64Array", 3),
     ("global", "BigInt64Array", 3),
     ("global", "BigUint64Array", 3),
+    ("global", "Float16Array", 3),
     ("ArrayBuffer", "isView", 1),
     ("SharedArrayBuffer.prototype", "grow", 1),
     ("SharedArrayBuffer.prototype", "slice", 2),
@@ -11167,7 +11179,8 @@ extern "C" fn construct_array(
 fn relink_to_realm_of(made: u64, new_target: u64, cell: &'static IntrinsicCell) -> Result<(), u64> {
     match realm_hooks() {
         Some(hooks) if multi_realm() => (hooks.relink)(made, new_target, cell),
-        _ => Ok(()),
+        // One realm: nothing to relink, but `GetFunctionRealm` still throws for a revoked proxy.
+        _ => single_realm_function_realm(new_target).map(|_| ()),
     }
 }
 

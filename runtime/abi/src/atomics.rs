@@ -298,7 +298,7 @@ fn integer_typed_array(array: u64, waitable: bool) -> Result<(ElementKind, usize
     } else {
         !matches!(
             kind,
-            ElementKind::U8Clamped | ElementKind::F32 | ElementKind::F64
+            ElementKind::U8Clamped | ElementKind::F16 | ElementKind::F32 | ElementKind::F64
         )
     };
     if !allowed {
