@@ -1733,8 +1733,7 @@ thread_local! {
     /// The prototype every `SharedArrayBuffer` inherits from (D-415).
     static SHARED_ARRAY_BUFFER_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
-    /// `%GeneratorPrototype%` — where a generator's `next`/`return`/`throw`/`[Symbol.iterator]`
-    /// live.
+    /// `%GeneratorPrototype%` — where a generator's `next`/`return`/`throw` live.
     static GENERATOR_PROTOTYPE: std::cell::Cell<Option<GcRef>> =
         const { std::cell::Cell::new(None) };
     /// `%GeneratorFunction.prototype%`, `%AsyncFunction.prototype%` and
@@ -3787,8 +3786,7 @@ const DATA_VIEW_KINDS: [(&str, ElementKind); 8] = [
     ("Float64", ElementKind::F64),
 ];
 
-/// The methods on `%GeneratorPrototype%`. `[Symbol.iterator]` is installed separately, since it is
-/// keyed by a symbol.
+/// The methods on `%GeneratorPrototype%`. `[Symbol.iterator]` is `%Iterator.prototype%`'s, inherited.
 const GENERATOR_NATIVES: &[(&str, Native)] = &[
     ("next", generator_next),
     ("return", generator_return),
@@ -5124,10 +5122,11 @@ fn constructed_receiver(this_value: u64, new_target: u64, brand: Slot) -> Option
 
 /// Whether `constructor` is a built-in whose `OrdinaryCreateFromConstructor` comes after some of
 /// its argument processing — `ArrayBuffer`, `SharedArrayBuffer`, `DataView` and the typed-array
-/// constructors (D-422). `new` allocates their receiver unlinked, without reading
-/// `new.target.prototype`, and the constructor calls [`link_receiver_prototype`] at the step the
-/// specification reads it, so a throwing `prototype` getter and a failed argument check are
-/// observed in the specification's order.
+/// constructors (D-422), and `Function` and its three siblings (D-448). `new` allocates their
+/// receiver unlinked, without reading `new.target.prototype`, and the constructor calls
+/// [`link_receiver_prototype`] (or reads it itself) at the step the specification reads it, so a
+/// throwing `prototype` getter and a failed argument check are observed in the specification's
+/// order.
 fn defers_receiver_prototype(constructor: u64) -> bool {
     if Value::from_bits(constructor).kind() != crisol_value::Kind::Object
         || proxy_parts(constructor).is_some()
@@ -5135,7 +5134,12 @@ fn defers_receiver_prototype(constructor: u64) -> bool {
         return false;
     }
     let code = closure_code(constructor);
-    let deferring: [Native; 15] = [
+    // `CreateDynamicFunction` parses the text before it reads `new.target.prototype` (D-448).
+    let deferring: [Native; 19] = [
+        function_constructor,
+        generator_function_constructor,
+        async_function_constructor,
+        async_generator_function_constructor,
         make_regexp,
         make_array_buffer,
         make_shared_array_buffer,
@@ -17157,8 +17161,8 @@ fn splice_matches(text: &str, found: &[crisol_builtins::Captured], replacement: 
                 Ok(piece) => out.push_str(&piece),
                 Err(thrown) => return thrown,
             }
-        } else {
-            expand_replacement(text, capture, &template, &mut out);
+        } else if let Err(thrown) = expand_replacement(text, capture, &template, &mut out) {
+            return thrown;
         }
         cursor = capture.end;
     }
@@ -17227,7 +17231,7 @@ fn expand_replacement(
     capture: &crisol_builtins::Captured,
     template: &str,
     out: &mut String,
-) {
+) -> Result<(), u64> {
     let bytes = template.as_bytes();
     let mut at = 0;
     while at < bytes.len() {
@@ -17244,15 +17248,15 @@ fn expand_replacement(
                 at += 2;
             }
             b'&' => {
-                out.push_str(text.get(capture.start..capture.end).unwrap_or_default());
+                push_capped(out, text.get(capture.start..capture.end).unwrap_or_default())?;
                 at += 2;
             }
             b'`' => {
-                out.push_str(text.get(..capture.start).unwrap_or_default());
+                push_capped(out, text.get(..capture.start).unwrap_or_default())?;
                 at += 2;
             }
             b'\'' => {
-                out.push_str(text.get(capture.end..).unwrap_or_default());
+                push_capped(out, text.get(capture.end..).unwrap_or_default())?;
                 at += 2;
             }
             b'<' => {
@@ -17269,7 +17273,7 @@ fn expand_replacement(
                     if let Some((_, Some((start, end)))) =
                         capture.named.iter().find(|group| group.0 == *name)
                     {
-                        out.push_str(text.get(*start..*end).unwrap_or_default());
+                        push_capped(out, text.get(*start..*end).unwrap_or_default())?;
                     }
                     at += 2 + close + 1;
                 } else {
@@ -17288,10 +17292,10 @@ fn expand_replacement(
                     .filter(|index| *index >= 1 && *index <= capture.groups.len());
                 let one = usize::from(bytes[at + 1] - b'0');
                 if let Some(index) = two {
-                    push_group(text, capture, index, out);
+                    push_group(text, capture, index, out)?;
                     at += 3;
                 } else if one >= 1 && one <= capture.groups.len() {
-                    push_group(text, capture, one, out);
+                    push_group(text, capture, one, out)?;
                     at += 2;
                 } else {
                     // Not a group anybody has, so it stays as it was written.
@@ -17305,13 +17309,45 @@ fn expand_replacement(
             }
         }
     }
+    Ok(())
 }
 
 /// Appends group `index` (1-based), which contributes nothing when it did not participate.
-fn push_group(text: &str, capture: &crisol_builtins::Captured, index: usize, out: &mut String) {
+fn push_group(
+    text: &str,
+    capture: &crisol_builtins::Captured,
+    index: usize,
+    out: &mut String,
+) -> Result<(), u64> {
     if let Some(Some((start, end))) = capture.groups.get(index - 1) {
-        out.push_str(text.get(*start..*end).unwrap_or_default());
+        push_capped(out, text.get(*start..*end).unwrap_or_default())?;
     }
+    Ok(())
+}
+
+/// The `RangeError` of a string past the longest one the runtime makes.
+fn string_too_long() -> u64 {
+    raise("the string would be too long", "RangeError")
+}
+
+/// Appends `piece` unless that would pass the longest string (D-448): a replacement template of
+/// 32768 `$1`s over a megabyte-long match asked for 2^35 characters and was killed on memory,
+/// where it is a catchable `RangeError`. Bytes are counted, as `join` counts them.
+fn push_capped(out: &mut String, piece: &str) -> Result<(), u64> {
+    if out.len() + piece.len() > MAX_STRING_UNITS {
+        return Err(string_too_long());
+    }
+    out.push_str(piece);
+    Ok(())
+}
+
+/// [`push_capped`] for code units.
+fn extend_capped(out: &mut Vec<u16>, piece: &[u16]) -> Result<(), u64> {
+    if out.len() + piece.len() > MAX_STRING_UNITS {
+        return Err(string_too_long());
+    }
+    out.extend_from_slice(piece);
+    Ok(())
 }
 
 /// `String.prototype.replace`.
@@ -17776,16 +17812,16 @@ fn substitution_from_exec(
                 at += 2;
             }
             b'&' => {
-                out.extend_from_slice(matched);
+                extend_capped(&mut out, matched)?;
                 at += 2;
             }
             b'`' => {
-                out.extend_from_slice(text.get(..position.min(text.len())).unwrap_or_default());
+                extend_capped(&mut out, text.get(..position.min(text.len())).unwrap_or_default())?;
                 at += 2;
             }
             b'\'' => {
                 let edge = (position + match_len).min(text.len());
-                out.extend_from_slice(text.get(edge..).unwrap_or_default());
+                extend_capped(&mut out, text.get(edge..).unwrap_or_default())?;
                 at += 2;
             }
             b'0'..=b'9' => {
@@ -17797,12 +17833,12 @@ fn substitution_from_exec(
                     .filter(|index| *index >= 1 && *index <= captures.len());
                 if let Some(index) = two {
                     if let Some(Some(group)) = captures.get(index - 1) {
-                        out.extend_from_slice(group);
+                        extend_capped(&mut out, group)?;
                     }
                     at += 3;
                 } else if one >= 1 && one <= captures.len() {
                     if let Some(Some(group)) = captures.get(one - 1) {
-                        out.extend_from_slice(group);
+                        extend_capped(&mut out, group)?;
                     }
                     at += 2;
                 } else {
@@ -17825,7 +17861,7 @@ fn substitution_from_exec(
                     }
                     if !Value::from_bits(capture).is_undefined() {
                         let group = with_rooted(&[named], || argument_units(capture))?;
-                        out.extend_from_slice(&group);
+                        extend_capped(&mut out, &group)?;
                     }
                     at += 2 + close + 1;
                 } else {
@@ -23932,7 +23968,21 @@ math_unary!(math_cosh, "`Math.cosh`.", f64::cosh);
 math_unary!(math_tanh, "`Math.tanh`.", f64::tanh);
 math_unary!(math_asinh, "`Math.asinh`.", f64::asinh);
 math_unary!(math_acosh, "`Math.acosh`.", f64::acosh);
-math_unary!(math_atanh, "`Math.atanh`.", f64::atanh);
+math_unary!(math_atanh, "`Math.atanh`.", atanh);
+
+/// `atanh` as fdlibm computes it (D-448): on `|x|`, with the sign put back. Rust's `f64::atanh` is
+/// `0.5 * ln_1p(2x / (1 - x))` on `x` itself, and near -1 the quotient sits next to -1, where
+/// `ln_1p` cancels: `Math.atanh(-0.9999983310699463)` was off in its eleventh digit.
+fn atanh(x: f64) -> f64 {
+    let ax = x.abs();
+    let half = if ax < 0.5 {
+        let t = ax + ax;
+        0.5 * (t + t * ax / (1.0 - ax)).ln_1p()
+    } else {
+        0.5 * ((ax + ax) / (1.0 - ax)).ln_1p()
+    };
+    half.copysign(x)
+}
 math_unary!(
     math_fround,
     "`Math.fround` — the nearest `f32`, widened back.",
@@ -25408,14 +25458,8 @@ impl Runtime {
             self.define_keyed(prototype, &key, function.to_value());
         }
 
-        // **A generator is its own iterator**, the same way — so `for-of` and spread over a
-        // generator reach its `next` through the protocol.
-        if let Some(prototype) = GENERATOR_PROTOTYPE.with(std::cell::Cell::get) {
-            let index =
-                NATIVES.len() + GLOBAL_NATIVES.len() + NAMESPACE_NATIVES.len() + ITERATOR_SELF;
-            let function = self.native_function(index);
-            self.define_keyed(prototype, &key, function.to_value());
-        }
+        // A generator is its own iterator through `%Iterator.prototype%[Symbol.iterator]`, which
+        // `%GeneratorPrototype%` inherits (below): it has no `[Symbol.iterator]` of its own (D-448).
 
         // **`%Iterator.prototype%` and the helper machinery (D-305).** One shared object carries
         // the iterator-helper methods; every built-in iterator prototype reparents onto it, so
@@ -27981,8 +28025,8 @@ impl Runtime {
             }
         }
 
-        // `%GeneratorPrototype%`: `next`/`return`/`throw`. Its `[Symbol.iterator]` is added in
-        // `build_symbol_keyed_methods`, once the well-known symbols exist.
+        // `%GeneratorPrototype%`: `next`/`return`/`throw`; `[Symbol.iterator]` is inherited from
+        // `%Iterator.prototype%`, made in `build_symbol_keyed_methods` (D-448).
         {
             let gen_base = typed_natives_base() + TYPED_NATIVES.len();
             let shape = self.shapes.borrow().root();
@@ -34304,6 +34348,17 @@ unsafe fn bind_eval(name: *const u8, length: u64, cell: u64, function: bool) -> 
 pub extern "C" fn crisol_delete(object: u64, key: u64) -> u64 {
     let Some(handle) = handle_of(object) else {
         return nullish_access(object);
+    };
+    // `ToPropertyKey` of an object key, which may answer a symbol (D-448): `key_of` alone read
+    // `{ toString() { return sym; } }` as no key at all, and `delete o[key]` deleted nothing.
+    let key = if Value::from_bits(key).kind() == crisol_value::Kind::Object {
+        let converted = with_rooted(&[object, key], || crisol_to_property_key(key));
+        if Value::from_bits(converted).is_exception() {
+            return converted;
+        }
+        converted
+    } else {
+        key
     };
     if let Some((target, handler)) = proxy_parts(object) {
         let Some(name) = key_of(Value::from_bits(key)) else {

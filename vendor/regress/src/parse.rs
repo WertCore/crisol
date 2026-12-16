@@ -62,17 +62,69 @@ enum ClassAtom {
 struct ClassSet {
     codepoints: CodePointSet,
     alternatives: ClassSetAlternativeStrings,
+    /// crisol: `MaybeSimpleCaseFolding` applies — the `v` and `i` flags together. Every operand is
+    /// then taken closed under simple case folding before an operation sees it, and every string
+    /// folded, so `[\p{Any}--\q{K}]` removes `k` and `K` with the Kelvin sign, `\q{ſK}` subtracts
+    /// `\q{sk}`, and a complement is of a closed set (closed too). A closed set stands for its
+    /// folded image: the two are each other's preimage and image, union, intersection and
+    /// difference commute with taking the preimage, and matching closes the set anyway.
+    fold: bool,
 }
 
 impl ClassSet {
-    fn new() -> Self {
+    fn new(fold: bool) -> Self {
         ClassSet {
             codepoints: CodePointSet::new(),
             alternatives: ClassSetAlternativeStrings::new(),
+            fold,
         }
     }
 
-    fn node(self, icase: bool, negate_set: bool) -> ir::Node {
+    /// crisol: an operand as a folding class set sees it (see [`ClassSet::fold`]): a character, a
+    /// class escape or a one-character string as its closed set, a longer string folded. A nested
+    /// class was closed when it was made.
+    fn folded(&self, operand: ClassSetOperand) -> ClassSetOperand {
+        if !self.fold {
+            return operand;
+        }
+        match operand {
+            ClassSetOperand::ClassSetCharacter(c) => {
+                let mut codepoints = CodePointSet::new();
+                codepoints.add_one(c);
+                ClassSetOperand::CharacterClassEscape(unicode::add_icase_code_points(codepoints))
+            }
+            ClassSetOperand::CharacterClassEscape(cps) => {
+                ClassSetOperand::CharacterClassEscape(unicode::add_icase_code_points(cps))
+            }
+            ClassSetOperand::Class(class) => ClassSetOperand::Class(class),
+            ClassSetOperand::ClassStringDisjunction(strings) => {
+                let mut class = ClassSet::new(true);
+                for string in strings.0 {
+                    if let [c] = *string {
+                        class.codepoints.add_one(c);
+                    } else {
+                        let folded: Box<[CodePoint]> =
+                            string.iter().map(|c| unicode::fold(*c)).collect();
+                        if !class.alternatives.0.contains(&folded) {
+                            class.alternatives.0.push(folded);
+                        }
+                    }
+                }
+                class.codepoints = unicode::add_icase_code_points(class.codepoints);
+                ClassSetOperand::Class(class)
+            }
+        }
+    }
+
+    fn node(mut self, icase: bool, negate_set: bool) -> ir::Node {
+        // crisol: a one-character string is that character — the only thing a negated class may
+        // hold besides characters (`[^\q{a}]`), which kept it as an alternative and lost the `^`.
+        let (single, longer): (Vec<_>, Vec<_>) =
+            mem::take(&mut self.alternatives.0).into_iter().partition(|string| string.len() == 1);
+        for string in single {
+            self.codepoints.add_one(string[0]);
+        }
+        self.alternatives.0 = longer;
         let codepoints = if icase {
             unicode::add_icase_code_points(self.codepoints)
         } else {
@@ -93,7 +145,7 @@ impl ClassSet {
     }
 
     fn union_operand(&mut self, operand: ClassSetOperand) {
-        match operand {
+        match self.folded(operand) {
             ClassSetOperand::ClassSetCharacter(c) => {
                 self.codepoints.add_one(c);
             }
@@ -111,7 +163,7 @@ impl ClassSet {
     }
 
     fn intersect_operand(&mut self, operand: ClassSetOperand) {
-        match operand {
+        match self.folded(operand) {
             ClassSetOperand::ClassSetCharacter(c) => {
                 if self.codepoints.contains(c) {
                     self.codepoints =
@@ -176,7 +228,7 @@ impl ClassSet {
     }
 
     fn subtract_operand(&mut self, operand: ClassSetOperand) {
-        match operand {
+        match self.folded(operand) {
             ClassSetOperand::ClassSetCharacter(c) => {
                 self.codepoints.remove(&[Interval { first: c, last: c }]);
                 self.alternatives.remove(&[Box::from([c])]);
@@ -1068,7 +1120,7 @@ where
     // CharacterClass :: ClassContents :: ClassSetExpression
     // `in_negated_class` forbids string operands. It does not invert the result.
     fn consume_class_set_expression(&mut self, in_negated_class: bool) -> Result<ClassSet, Error> {
-        let mut result = ClassSet::new();
+        let mut result = ClassSet::new(self.flags.unicode_sets && self.flags.icase);
 
         let first = match self.peek() {
             Some(0x5D /* ] */) => {
@@ -1227,6 +1279,10 @@ where
                 self.consume('[');
                 let negate_set = self.try_consume('^');
                 let mut result = self.consume_class_set_expression(negate_set)?;
+                // crisol: closed before it is complemented or used (its ranges went in unclosed).
+                if result.fold {
+                    result.codepoints = unicode::add_icase_code_points(result.codepoints);
+                }
                 if negate_set {
                     result.codepoints = result.codepoints.inverted();
                 }
@@ -1328,9 +1384,12 @@ where
                         self.consume('P');
                         match self.try_consume_unicode_property_escape()? {
                             PropertyEscapeKind::CharacterClass(s) => {
-                                Ok(CharacterClassEscape(CodePointSet::from_sorted_disjoint_intervals(
-                                    s.to_vec(),
-                                ).inverted()))
+                                let mut cps = CodePointSet::from_sorted_disjoint_intervals(s.to_vec());
+                                // crisol: with `i`, `CharacterComplement` of the folded set.
+                                if self.flags.icase {
+                                    cps = unicode::add_icase_code_points(cps);
+                                }
+                                Ok(CharacterClassEscape(cps.inverted()))
                             }
                             PropertyEscapeKind::StringSet(_) => error("Invalid character escape"),
                         }
@@ -1679,7 +1738,12 @@ where
                             // Per ES2024: apply SimpleCaseFolding to the property set first.
                             // For \P (inverted): complement before expansion so that case
                             // variants of the complement are included (existential quantifier).
-                            if negate {
+                            // crisol: in `v` mode the complement is of the folded set
+                            // (`MaybeSimpleCaseFolding` then `CharacterComplement`), so `\P{ASCII}`
+                            // does not match `ſ`, which folds to `s`.
+                            if negate && self.flags.unicode_sets {
+                                cps = unicode::add_icase_code_points(cps).inverted();
+                            } else if negate {
                                 cps = unicode::add_icase_code_points(cps.inverted());
                             } else {
                                 cps = unicode::add_icase_code_points(cps);
