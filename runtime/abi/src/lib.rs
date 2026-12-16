@@ -6549,10 +6549,14 @@ fn validate_typed_array(object: u64) -> Result<(u64, usize, usize, ElementKind),
     }
 }
 
-/// `IsTypedArrayFixedLength`: neither length-tracking nor over a resizable buffer.
+/// `IsTypedArrayFixedLength`: not length-tracking, and over a buffer that cannot shrink — a
+/// fixed-length one, or any `SharedArrayBuffer` (a growable one only grows, D-448).
 fn typed_array_is_fixed_length(object: u64) -> bool {
-    !typed_array_tracks_length(object)
-        && buffer_max_byte_length(slot_of(object, TA_BUFFER)).is_none()
+    if typed_array_tracks_length(object) {
+        return false;
+    }
+    let buffer = slot_of(object, TA_BUFFER);
+    buffer_max_byte_length(buffer).is_none() || is_shared_array_buffer(buffer)
 }
 
 /// Whether a typed array tracks its buffer's length rather than holding a fixed one.
@@ -7934,9 +7938,10 @@ extern "C" fn data_view_byte_length(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match data_view_parts(this_value) {
-        Ok((_, _, length)) => Value::number(index_number(length)).to_bits(),
-        Err(thrown) => thrown,
+    // A detached or out-of-bounds view answers 0 rather than throwing (D-448).
+    match data_view_record(this_value) {
+        Some((_, _, length)) => Value::number(index_number(length.unwrap_or(0))).to_bits(),
+        None => raise("this is not a DataView", "TypeError"),
     }
 }
 
@@ -7948,9 +7953,12 @@ extern "C" fn data_view_byte_offset(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
-    match data_view_parts(this_value) {
-        Ok((_, offset, _)) => Value::number(index_number(offset)).to_bits(),
-        Err(thrown) => thrown,
+    // As `byteLength`: 0 for a detached or out-of-bounds view (D-448).
+    match data_view_record(this_value) {
+        Some((_, offset, length)) => {
+            Value::number(index_number(length.map_or(0, |_| offset))).to_bits()
+        }
+        None => raise("this is not a DataView", "TypeError"),
     }
 }
 
@@ -23432,9 +23440,13 @@ fn enumerable_keys(object: u64) -> Vec<String> {
                 with_runtime(|runtime| runtime.heap.attributes_of(handle, slot).enumerable)
             }
             // **An array's `length` is not enumerable**, and it has no slot to say so — which
-            // is why the derived answer has to be asked for rather than assumed.
-            None => derived_own_property(object, name)
-                .is_some_and(|(_, attributes)| attributes.enumerable),
+            // is why the derived answer has to be asked for rather than assumed. A typed array's
+            // elements are enumerable and have no slot either (D-448: `for-in` saw none).
+            None => {
+                typed_numeric_index(object, name).is_some_and(|index| index.is_some())
+                    || derived_own_property(object, name)
+                        .is_some_and(|(_, attributes)| attributes.enumerable)
+            }
         })
         .collect()
 }
@@ -24649,6 +24661,9 @@ fn set_integrity_level(object: u64, frozen: bool) -> Result<bool, u64> {
             return Ok(false);
         }
         if typed_array_parts(object).is_some_and(|(_, _, length, _)| length > 0) {
+            // `SetIntegrityLevel` prevents extensions first, and the element's redefinition is
+            // what throws — so the view is left non-extensible (D-448).
+            prevent_extensions(object);
             return Err(raise(
                 "cannot make a typed array's elements non-configurable",
                 "TypeError",
@@ -28262,9 +28277,9 @@ unsafe fn property_store<const STRICT: bool>(
         // by kind) and then writes nothing.
         let index = canonical_index(name).unwrap_or(usize::MAX);
         if typed_array_is_immutable(object) {
-            // Nothing is written or coerced; strict code hears of a write to a present element.
-            let present = typed_array_parts(object).is_some_and(|(_, _, length, _)| index < length);
-            if STRICT && present {
+            // Nothing is written or coerced, and `[[Set]]` answers false for every canonical
+            // numeric key, present or not, so strict code hears of it (D-448).
+            if STRICT {
                 return raise(
                     "cannot write an element of an immutable typed array",
                     "TypeError",
@@ -28371,6 +28386,19 @@ unsafe fn property_store<const STRICT: bool>(
     // successful no-op, and one it does is an ordinary store on this object, which no setter
     // further up sees.
     let typed_parent = typed_array_on_chain(object, name);
+    // Over an immutable buffer the parent's `[[Set]]` refuses every numeric key (D-448) — unless
+    // this object holds the key itself, which the chain walk (from the parent up) does not ask.
+    if typed_parent.is_some_and(|(parent, _)| typed_array_is_immutable(parent))
+        && own_property(object, name).is_none()
+    {
+        if STRICT {
+            return raise(
+                "cannot write an element of an immutable typed array",
+                "TypeError",
+            );
+        }
+        return Value::UNDEFINED.to_bits();
+    }
     if typed_parent.is_some_and(|(_, valid)| !valid) {
         return Value::UNDEFINED.to_bits();
     }
@@ -29088,7 +29116,10 @@ fn own_prototype_slot(callee: u64) -> Option<(Option<Value>, bool)> {
 /// ([`default_prototype`], D-400). With one realm the receiver is left unlinked, as it always
 /// was, and the constructor's body supplies its own default.
 fn allocate_receiver_reading(constructor: u64, callee: u64, run_getter: bool) -> u64 {
-    if defers_receiver_prototype(constructor) {
+    // A proxy's `[[Construct]]` makes no receiver of its own — its trap, or its target's
+    // `[[Construct]]` with the same `new.target`, does — so nothing is read here: reading
+    // `prototype` made `new P()` ask for it twice (D-448).
+    if defers_receiver_prototype(constructor) || proxy_parts(constructor).is_some() {
         // Linked by the constructor itself, at its own step (D-422).
         return with_runtime(|runtime| {
             let shape = runtime.shapes.borrow().root();
@@ -30388,6 +30419,11 @@ fn same_value(element: Value, wanted: Value) -> bool {
         (None, None) if element.kind() == crisol_value::Kind::String => {
             wanted.kind() == crisol_value::Kind::String
                 && same_string(element.to_bits(), wanted.to_bits())
+        }
+        // Two BigInts by value (D-448: `Object.is(0n, 0n)` and an immutable typed array's
+        // redefinition with its own BigInt element compared handles).
+        (None, None) if element.is_bigint() && wanted.is_bigint() => {
+            strict_equal_bool(element.to_bits(), wanted.to_bits())
         }
         (None, None) => element == wanted,
         _ => false,
@@ -35021,10 +35057,12 @@ fn set_with_receiver(
                 if !key.is_symbol()
                     && let Some(found) = typed_numeric_index(current, key.as_str())
                 {
+                    // Over an immutable buffer every numeric key is refused, whoever the
+                    // receiver (D-448).
+                    if typed_array_is_immutable(current) {
+                        return Ok(false);
+                    }
                     if current == receiver {
-                        if typed_array_is_immutable(current) {
-                            return Ok(found.is_none());
-                        }
                         let index = canonical_index(key.as_str()).unwrap_or(usize::MAX);
                         return match typed_array_element_store(current, index, value) {
                             Some(thrown) => Err(thrown),
