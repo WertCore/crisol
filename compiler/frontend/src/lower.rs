@@ -779,7 +779,7 @@ fn eval_declared_names(body: &[Statement<'_>]) -> Vec<(String, bool)> {
     let mut names: Vec<String> = Vec::new();
     collect_var_names(body, &mut names);
     for statement in body {
-        if let Statement::FunctionDeclaration(declaration) = statement
+        if let Some(declaration) = declared_function(statement)
             && let Some(id) = &declaration.id
         {
             names.push(id.name.to_string());
@@ -1406,6 +1406,16 @@ fn maps_arguments(
 /// (not generators or async), not a name in `excluded`, and not lexically declared (`let`, `const`,
 /// `class`, a catch parameter) by any enclosing block, whose `var` would be an early error. Each
 /// with its declaration's source offset.
+/// The function a statement declares: a `FunctionDeclaration`, or one under labels — a
+/// labelled function is hoisted as the function it labels (§14.13 `LabelledItem`, B.3.1; D-447).
+fn declared_function<'s, 'a>(statement: &'s Statement<'a>) -> Option<&'s oxc_ast::ast::Function<'a>> {
+    match statement {
+        Statement::FunctionDeclaration(function) => Some(function),
+        Statement::LabeledStatement(labeled) => declared_function(&labeled.body),
+        _ => None,
+    }
+}
+
 fn annexb_functions(
     statements: &[Statement<'_>],
     excluded: &std::collections::HashSet<String>,
@@ -1437,8 +1447,17 @@ fn annexb_functions(
     ) {
         let mut here = above.clone();
         lexical_of(statements, &mut here);
+        // A block's function declarations are lexical in it, so a nested block's function of the
+        // same name would meet them as a `var` — not Annex B applicable (D-447).
+        let mut nested = here.clone();
+        nested.extend(
+            statements
+                .iter()
+                .filter_map(declared_function)
+                .filter_map(|function| function.id.as_ref().map(|id| id.name.to_string())),
+        );
         for statement in statements {
-            if let Statement::FunctionDeclaration(function) = statement
+            if let Some(function) = declared_function(statement)
                 && let Some(id) = &function.id
                 && !function.generator
                 && !function.r#async
@@ -1447,7 +1466,7 @@ fn annexb_functions(
             {
                 out.push((id.name.to_string(), function.span.start));
             }
-            one(statement, &here, excluded, out);
+            one(statement, &nested, excluded, out);
         }
     }
     fn one(
@@ -1507,8 +1526,14 @@ fn annexb_functions(
                 for case in &switch.cases {
                     lexical_of(&case.consequent, &mut here);
                 }
+                let mut nested = here.clone();
+                nested.extend(
+                    all.iter()
+                        .filter_map(|statement| declared_function(statement))
+                        .filter_map(|function| function.id.as_ref().map(|id| id.name.to_string())),
+                );
                 for statement in all {
-                    if let Statement::FunctionDeclaration(function) = statement
+                    if let Some(function) = declared_function(statement)
                         && let Some(id) = &function.id
                         && !function.generator
                         && !function.r#async
@@ -1517,7 +1542,7 @@ fn annexb_functions(
                     {
                         out.push((id.name.to_string(), function.span.start));
                     }
-                    one(statement, &here, excluded, out);
+                    one(statement, &nested, excluded, out);
                 }
             }
             Statement::TryStatement(statement) => {
@@ -3123,7 +3148,7 @@ impl Lowering {
         if self.script_globals || eval_globals {
             collect_var_names(&program.body, &mut global_vars);
             for statement in &program.body {
-                if let Statement::FunctionDeclaration(declaration) = statement
+                if let Some(declaration) = declared_function(statement)
                     && let Some(id) = &declaration.id
                 {
                     global_functions.push(id.name.to_string());
@@ -3206,8 +3231,8 @@ impl Lowering {
         let declared: Vec<String> = program
             .body
             .iter()
-            .filter_map(|statement| match statement {
-                Statement::FunctionDeclaration(declaration) => {
+            .filter_map(|statement| match declared_function(statement) {
+                Some(declaration) => {
                     declaration.id.as_ref().map(|id| id.name.to_string())
                 }
                 _ => None,
@@ -6549,14 +6574,14 @@ impl Lowering {
         let named: Vec<(String, &oxc_ast::ast::Function<'_>)> = statements
             .iter()
             .filter_map(|statement| {
-                let Statement::FunctionDeclaration(declaration) = statement else {
+                let Some(declaration) = declared_function(statement) else {
                     return None;
                 };
                 let name = declaration
                     .id
                     .as_ref()
                     .map_or_else(|| "anonymous".to_owned(), |id| id.name.to_string());
-                Some((name, declaration.as_ref()))
+                Some((name, declaration))
             })
             .collect();
 
@@ -6792,7 +6817,7 @@ impl Lowering {
         let mut own = Vec::new();
         collect_var_names(statements, &mut own);
         for statement in statements {
-            if let Statement::FunctionDeclaration(declaration) = statement
+            if let Some(declaration) = declared_function(statement)
                 && let Some(id) = &declaration.id
             {
                 own.push(id.name.to_string());
@@ -7478,7 +7503,7 @@ impl Lowering {
         let mut vars = Vec::new();
         collect_var_names(body, &mut vars);
         for statement in body {
-            if let Statement::FunctionDeclaration(declaration) = statement
+            if let Some(declaration) = declared_function(statement)
                 && let Some(id) = &declaration.id
             {
                 vars.push(id.name.to_string());
@@ -7526,8 +7551,8 @@ impl Lowering {
         if at_top && !strict {
             let functions: Vec<String> = body
                 .iter()
-                .filter_map(|statement| match statement {
-                    Statement::FunctionDeclaration(declaration) => {
+                .filter_map(|statement| match declared_function(statement) {
+                    Some(declaration) => {
                         declaration.id.as_ref().map(|id| id.name.to_string())
                     }
                     _ => None,
@@ -16437,7 +16462,7 @@ fn using_declarations(statements: &[Statement<'_>]) -> Option<bool> {
 fn block_lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
     let mut names = lexical_names(statements);
     for statement in statements {
-        if let Statement::FunctionDeclaration(function) = statement
+        if let Some(function) = declared_function(statement)
             && let Some(id) = &function.id
         {
             names.push(id.name.to_string());
@@ -16458,7 +16483,7 @@ fn eval_var_names(source: &str) -> Vec<String> {
     let mut vars = Vec::new();
     collect_var_names(&program.body, &mut vars);
     for statement in &program.body {
-        if let Statement::FunctionDeclaration(declaration) = statement
+        if let Some(declaration) = declared_function(statement)
             && let Some(id) = &declaration.id
         {
             vars.push(id.name.to_string());
