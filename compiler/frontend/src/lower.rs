@@ -1360,7 +1360,8 @@ fn maps_arguments(
         }
         fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
             // A direct `eval` anywhere — in a closure too — can reach a parameter by name.
-            if matches!(call.callee.without_parentheses(), Expression::Identifier(callee) if callee.name == "eval") {
+            if matches!(call.callee.without_parentheses(), Expression::Identifier(callee) if callee.name == "eval")
+            {
                 self.refuses = true;
             }
             walk::walk_call_expression(self, call);
@@ -1408,7 +1409,9 @@ fn maps_arguments(
 /// with its declaration's source offset.
 /// The function a statement declares: a `FunctionDeclaration`, or one under labels — a
 /// labelled function is hoisted as the function it labels (§14.13 `LabelledItem`, B.3.1; D-447).
-fn declared_function<'s, 'a>(statement: &'s Statement<'a>) -> Option<&'s oxc_ast::ast::Function<'a>> {
+fn declared_function<'s, 'a>(
+    statement: &'s Statement<'a>,
+) -> Option<&'s oxc_ast::ast::Function<'a>> {
     match statement {
         Statement::FunctionDeclaration(function) => Some(function),
         Statement::LabeledStatement(labeled) => declared_function(&labeled.body),
@@ -3232,9 +3235,7 @@ impl Lowering {
             .body
             .iter()
             .filter_map(|statement| match declared_function(statement) {
-                Some(declaration) => {
-                    declaration.id.as_ref().map(|id| id.name.to_string())
-                }
+                Some(declaration) => declaration.id.as_ref().map(|id| id.name.to_string()),
                 _ => None,
             })
             .collect();
@@ -6620,9 +6621,7 @@ impl Lowering {
         let named: Vec<(String, &oxc_ast::ast::Function<'_>)> = statements
             .iter()
             .filter_map(|statement| {
-                let Some(declaration) = declared_function(statement) else {
-                    return None;
-                };
+                let declaration = declared_function(statement)?;
                 let name = declaration
                     .id
                     .as_ref()
@@ -7248,9 +7247,7 @@ impl Lowering {
         let Some(&owner) = self.binds_new_target.last() else {
             // No function owns one here; a unit given its caller's (a run-time direct eval,
             // D-447) declared the slot itself.
-            return self
-                .resolves(" newtarget")
-                .then(|| self.slot(" newtarget"));
+            return self.resolves(" newtarget").then(|| self.slot(" newtarget"));
         };
         if owner == NO_NEW_TARGET {
             return None;
@@ -7598,9 +7595,7 @@ impl Lowering {
             let functions: Vec<String> = body
                 .iter()
                 .filter_map(|statement| match declared_function(statement) {
-                    Some(declaration) => {
-                        declaration.id.as_ref().map(|id| id.name.to_string())
-                    }
+                    Some(declaration) => declaration.id.as_ref().map(|id| id.name.to_string()),
                     _ => None,
                 })
                 .collect();
@@ -16466,7 +16461,8 @@ impl<'a> oxc_ast_visit::Visit<'a> for UsesSuper {
     }
 
     fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
-        if matches!(call.callee.without_parentheses(), Expression::Identifier(callee) if callee.name == "eval") {
+        if matches!(call.callee.without_parentheses(), Expression::Identifier(callee) if callee.name == "eval")
+        {
             self.0 = true;
         }
         oxc_ast_visit::walk::walk_call_expression(self, call);

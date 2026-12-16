@@ -281,7 +281,8 @@ impl<'a> Visit<'a> for Escape {
             if parsed.diagnostics.is_empty() {
                 Visit::visit_program(self, &parsed.program);
             }
-        } else if let oxc_ast::ast::Expression::Identifier(callee) = call.callee.without_parentheses()
+        } else if let oxc_ast::ast::Expression::Identifier(callee) =
+            call.callee.without_parentheses()
             && callee.name == "eval"
             && !call.arguments.is_empty()
         {

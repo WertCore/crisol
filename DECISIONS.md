@@ -12673,14 +12673,16 @@ direct-eval path only if the program can hand `%eval%` to one — it names `eval
 callee, or has a `with` (`escape::eval_value_flows`) — so a program with its own `function eval` does
 not link the run-time compiler.
 
-*`arguments` (4: `staging/sm/argumentsLengthOpt`, `Function/arguments-parameter-shadowing`,
-`annexB/…/block-decl-func-skip-arguments`, `staging/sm/Function/strict-arguments`' other half).* A
+*`arguments` (3: `staging/sm/argumentsLengthOpt`, `Function/arguments-parameter-shadowing`,
+`annexB/…/block-decl-func-skip-arguments`).* A
 function's own `arguments` object (`bind_arguments`) is a plain slot, but its capture by an arrow was
 made a cell whenever the escape analysis shared the *name* — which another function's `var arguments`
 does — so `(() => arguments.length)()` read a property of the object as if it were a cell. The capture
 of `arguments` is now a cell only when the binding it finds is one. And a block `function arguments()
 {}` in a function with an `arguments` object stays in its block (§B.3.2.1: "arguments" is among the
-parameter names), instead of replacing the object function-wide.
+parameter names), instead of replacing the object function-wide. And `typeof arguments` in a function
+that names `arguments` nowhere else read the global (`"undefined"`); it now binds the object as any
+other mention does.
 
 *Function names and hoisting (4: `staging/sm/Function/function-name-computed-02`, `staging/sm/
 lexical-environment/block-scoped-functions-annex-b-label`, `-deprecated-redecl`, `annexB/…/
@@ -12701,3 +12703,49 @@ A later case can be entered without running an earlier case's `let`, but the low
 lowered in one case as proof it had run in the next, so a closure there read `x` without a dead-zone
 check. Each case body after the first now starts with the case block's names back in their dead zone as
 far as the lowering knows.
+
+*Measured (test262).* Every case named above, by the runner from the local checkout: all pass (at
+740737d all failed or were refused). Two more CI failures pass as a side effect:
+`staging/sm/Function/function-name-for` and `staging/sm/fields/numeric-fields`. Regression slices,
+after, against CI's whole-corpus run at 740737d (a path counts as a regression if it fails here and not
+there): `annexB/language/{function-code,statements,global-code,expressions}`,
+`expressions/assignmenttargettype`, `eval-code/direct`, `statements/{labeled,for-in}`, `global-code`,
+the eleven `order-of-evaluation` cases and `staging/sm/{lexical-environment,syntax,misc,generators,
+global,Function,fields,strict,module}`: 1,687/1,700; `arguments-object`, `block-scope`, `function-code`,
+`statements/switch`, `expressions/{new.target,optional-chaining,typeof}`, `eval-code/indirect`,
+`staging/sm/{expressions,destructuring,eval,class}` and both `class/elements/syntax` directories:
+1,877/1,885. **No case that passed in CI fails**; every failure left was failing there. New acceptance
+test `evaluation_order_early_errors_and_annex_b_targets`; the `eval`, `arguments`, `annex`, `label`,
+`switch`, `target`, `with_`, `class`, `field`, `direct`, `dynamic`, `destructur`, `order`, `hoist`,
+`script` and `import` acceptance slices pass; `cargo test -p crisol-frontend` (the IR corpus is
+unchanged); `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --all-features -D
+warnings`.
+
+*Size.* Release hello world, macOS arm64, both linked from one archive path
+(`$TMPDIR/target-rel/release`) under the release lock: 740737d 2,784,816 → 2,784,816 bytes. The parser
+and early-error changes run at build time; the `ToNumeric` check is in the arithmetic helpers, linked on
+use; a local `eval` takes the run-time compiler only when `%eval%` can reach it.
+
+*Not done.*
+- `assign-to-global-undefined` (strict `x = (this.x = 5)` with `x` undeclared): the reference must be
+  found unresolvable *before* the right side runs, which needs a global `HasBinding` operation (a new
+  runtime symbol) at every strict assignment to an undeclared name; left for one case.
+- Mapped `arguments` in generators and async functions (`yield/formal-parameters-after-reassignment-
+  non-strict`, `async-function/evaluation-mapped-arguments`): their parameters live on the suspended
+  frame, not in slots `ParamSet` can alias — D-399's mapping would have to be carried there.
+- A literal eval in a loop reuses one template object per site (`tagged-template/cache-eval-inner-
+  function`): each evaluation of eval code is a new parse, so its sites must be new each time, which the
+  inline lowering (D-387) cannot give without a per-call registry key.
+- Run-time eval environment cases: `staging/sm/eval/exhaustive-*`, `strict/eval-variable-environment`,
+  `lexical-environment/{block-scoped-functions-annex-b-eval,var-in-catch-body-annex-b-eval}`,
+  `eval/redeclared-arguments-in-param-expression-eval` and `eval-code/direct/arrow-fn-…-arrow-arguments`
+  (an eval's `var arguments` in a parameter scope; a catch parameter an eval's `var` initializer writes;
+  `delete` of eval bindings; Annex B functions in eval code under `with`). Each needs the eval's
+  variable environment modelled separately from the parameter scope and block scopes around it — a
+  redesign of D-438's eval-variables object, not a fix.
+- `staging/sm/lexical-environment/block-scoped-functions-annex-b-arguments` expects a block
+  `function arguments` to replace the `arguments` object; test262's own
+  `annexB/language/function-code/block-decl-func-skip-arguments` (§B.3.2.1, "arguments" in
+  parameterNames) expects the opposite. Both cannot pass; the specification's reading is kept.
+- `extensions/arguments-property-access-in-function` (`f.arguments` of an active call) needs call-stack
+  tracking of arguments objects, which crisol does not keep.
