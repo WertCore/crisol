@@ -3842,6 +3842,24 @@ impl Lowering {
                             let key = self.expression(key);
                             self.property_key_of(key)
                         });
+                    // `SingleNameBinding`: a `var`'s name is resolved before the property is read
+                    // (§14.3.3.3 step 2) — inside `with`, which object answers it (D-447).
+                    let single = match &property.value {
+                        oxc_ast::ast::BindingPattern::BindingIdentifier(identifier) => {
+                            Some((identifier.name.as_str(), None))
+                        }
+                        oxc_ast::ast::BindingPattern::AssignmentPattern(assignment) => {
+                            match &assignment.left {
+                                oxc_ast::ast::BindingPattern::BindingIdentifier(identifier) => {
+                                    Some((identifier.name.as_str(), Some(&assignment.right)))
+                                }
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    }
+                    .filter(|_| hoisted && !self.with_scopes.is_empty());
+                    let early_target = single.map(|(name, _)| self.with_reference(name));
                     let object_value = source(self);
                     let read = match computed {
                         Some(key) => {
@@ -3864,6 +3882,16 @@ impl Lowering {
                             self.read_binding_key(object_value, &property.key, false, span)
                         }
                     };
+                    if let (Some((name, default)), Some(target)) = (single, early_target) {
+                        let value = match default {
+                            Some(right) => {
+                                self.default_if_undefined_suspending(read, right, Some(name), true)
+                            }
+                            None => read,
+                        };
+                        self.write_var(name, target, value);
+                        continue;
+                    }
                     self.bind_pattern(&property.value, read, hoisted, span);
                 }
                 let value = source(self);
@@ -7830,6 +7858,15 @@ impl Lowering {
         if new_target {
             text.push_str(", \" newtarget\": new.target");
             names.push(" newtarget".to_owned());
+        }
+        // So is the caller's `arguments` (D-447) — a data property, since an accessor's own
+        // `arguments` would shadow it; the arrow sees the caller's. The object is the binding's
+        // value, so the eval's `arguments[0] = v` reaches it.
+        if !self.eval_permits.in_field
+            && (!self.binds_arguments.is_empty() || self.resolves("arguments"))
+        {
+            text.push_str(", arguments: arguments");
+            names.push("arguments".to_owned());
         }
         text.push_str(" }), this]");
         let allocator = Allocator::default();

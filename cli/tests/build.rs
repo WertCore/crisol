@@ -1473,6 +1473,81 @@ fn super_targets_eval_permits_and_escaped_modifiers() {
     );
 }
 
+/// D-447: `ToNumeric(lhs)` completes before the right operand converts; strict-mode reserved words
+/// are no labels, `let` is one in sloppy code; a `for-in` initializer is a sloppy plain `var`'s
+/// only, and it runs; Annex B's call targets throw a `ReferenceError` after the call; `super()?.x`;
+/// a run-time direct eval sees its caller's `new.target`, through parentheses and a local `eval`;
+/// labelled functions hoist; block functions block nested Annex B hoisting; `arguments` stays the
+/// arguments object beside a block `function arguments`; a computed field names its function.
+#[test]
+fn evaluation_order_early_errors_and_annex_b_targets() {
+    check(
+        "numeric-order-and-early-errors",
+        "var trace = ''; \
+         var l = { valueOf() { trace += 'l'; return Symbol(); } }; \
+         var r = { valueOf() { trace += 'r'; return 1; } }; \
+         var out = []; \
+         for (var op of [(a, b) => a - b, (a, b) => a * b, (a, b) => a ** b, (a, b) => a << b, \
+           (a, b) => a & b]) { trace = ''; try { op(l, r); } catch (e) { out.push(e.name + trace); } } \
+         function t(f) { try { f(); return 'ok'; } catch (e) { return e.name; } } \
+         out.push(t(() => Function('let: 1')), t(() => Function('l\\\\u0065t: 1')), \
+           t(() => Function(\"'use strict'; yield: 1\")), t(() => Function(\"'use strict'; implements: 1\")), \
+           t(() => eval(\"'use strict'; for (var a = 0 in {});\")), t(() => eval('for (var [a] = 0 in {});')), \
+           t(() => eval('for (let a = 0 in {});'))); \
+         var stored; (function () { var n = 0; for (var a = ++n in stored = a, {x: 1}); out.push(n, stored, a); })(); \
+         return out.join();",
+        "TypeErrorl,TypeErrorl,TypeErrorl,TypeErrorl,TypeErrorl,ok,ok,SyntaxError,SyntaxError,\
+         SyntaxError,SyntaxError,SyntaxError,1,1,x",
+    );
+    check(
+        "annex-b-call-targets",
+        "var log = []; function f() { log.push('f'); return { valueOf() { log.push('v'); return 1; } }; } \
+         function g() { log.push('g'); return 1; } \
+         function t(name, fn) { try { fn(); log.push('none'); } catch (e) { log.push(e.name); } return name; } \
+         t('=', () => { f() = g(); }); t('+=', () => { f() += g(); }); t('++', () => { f()++; }); \
+         t('--', () => { --f(); }); t('in', () => { for (f() in [1]); }); t('of', () => { for (f() of [1]); }); \
+         t('strict', () => eval(\"'use strict'; f() = 1;\")); t('&&=', () => eval('f() &&= 1;')); \
+         t('pattern', () => eval('[f()] = [];')); \
+         class A {} class B extends A { constructor() { super(); log.push(String(super.constructor === A)); } } \
+         class C extends A { constructor() { log.push(String(super()?.x)); } } new B(); new C(); \
+         return log.join();",
+        "f,ReferenceError,f,ReferenceError,f,ReferenceError,f,ReferenceError,f,ReferenceError,\
+         f,ReferenceError,SyntaxError,SyntaxError,SyntaxError,true,undefined",
+    );
+    check(
+        "eval-new-target-and-references",
+        "var a = 9; var r = []; \
+         function nt() { var code = 'new.target === nt'; var arrow = 'var f = () => new.target; f()'; \
+           return [eval(code), eval(arrow) === nt]; } \
+         r.push(new nt().join('+'), nt().join('+')); \
+         function inner() { var t = new.target; var g = function () { return new.target; }; \
+           r.push(String(g())); } \
+         new inner(); \
+         function group() { var a = 1; return (eval)('a'); } \
+         function viaArg(eval, s) { var a = 2; return eval(s); } \
+         r.push(group(), (1, eval)('a'), viaArg(eval, 'a + 1')); \
+         function args(x) { return (() => arguments.length)(); } \
+         function shadow(h = () => arguments) { var arguments; return h() === arguments; } \
+         r.push(args(1, 2, 3), shadow()); \
+         (function () { var s = [typeof arguments]; { s.push(typeof arguments); function arguments() {} } \
+           s.push(typeof arguments); r.push(s.join('+')); })(); \
+         return r.join();",
+        "true+true,false+false,undefined,1,9,3,3,true,object+function+object",
+    );
+    check(
+        "labelled-functions-and-computed-field-names",
+        "var r = []; l: function f0() { return 'f0'; } r.push(f0()); \
+         { r.push(f1()); l: function f1() { return 1; } } r.push(f1()); \
+         { r.push(f2()); function f2() { return 3; } m: function f2() { return 4; } } r.push(f2()); \
+         function g() { { function h() { return 1; } { function h() { return 2; } } } return h(); } \
+         r.push(g()); \
+         class K { [1 + 1] = () => {}; ['k'] = class {}; [Symbol.iterator] = function () {}; } \
+         var k = new K(); r.push(k[2].name, k.k.name, k[Symbol.iterator].name); \
+         return r.join();",
+        "f0,1,1,4,4,1,2,k,[Symbol.iterator]",
+    );
+}
+
 /// `accessor x = v` (D-430): a getter and setter on the prototype over a private storage field.
 #[test]
 fn an_auto_accessor_is_a_getter_and_setter_over_private_storage() {
