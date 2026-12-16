@@ -1543,8 +1543,10 @@ fn evaluation_order_early_errors_and_annex_b_targets() {
          r.push(g()); \
          class K { [1 + 1] = () => {}; ['k'] = class {}; [Symbol.iterator] = function () {}; } \
          var k = new K(); r.push(k[2].name, k.k.name, k[Symbol.iterator].name); \
+         try { switch (1) { case 0: let x; case 1: (function () { x; })(); } r.push('none'); } \
+         catch (e) { r.push(e.name); } \
          return r.join();",
-        "f0,1,1,4,4,1,2,k,[Symbol.iterator]",
+        "f0,1,1,4,4,1,2,k,[Symbol.iterator],ReferenceError",
     );
 }
 

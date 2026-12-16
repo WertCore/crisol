@@ -12586,3 +12586,118 @@ eval whose `var` shadows a name is now dynamic in its function, and every free n
 asks the eval-variables object first — the cost D-438 accepted for a run-time eval, now paid by these
 functions too. A mapped function still may not hold a closure that names a parameter (D-399's
 deferred aliasing).
+
+## D-447
+
+**Parse and early errors, evaluation order, and eval leftovers: `ToNumeric(lhs)` finishes before the
+right operand converts; reserved words are no labels and `let` is one; Annex B's call targets and
+`for (var x = init in o)`; `import`/`export` are no Script's; a run-time direct eval sees its caller's
+`new.target` and `arguments`, also through `(eval)` and a local `eval`; labelled functions hoist.**
+
+Status: Accepted
+
+The whole-corpus CI run at 740737d left 149 failures; this takes the *language*/parse share of them
+that the built-ins work (D-448) does not. By root cause:
+
+*`ToNumeric` order (11: `expressions/{subtraction,multiplication,division,modulus,exponentiation,
+left-shift,right-shift,unsigned-right-shift,bitwise-and,bitwise-or,bitwise-xor}/order-of-evaluation`).*
+`numeric_operands` already converted the left operand completely before the right one, but its
+`ToPrimitive` could answer a **symbol** (`valueOf` returning one), which went on to the right
+operand's conversion and only failed in `ToNumber` after it. `numeric_operand` now checks what
+`ToPrimitive` answered as it checks a primitive operand, so the left one's `TypeError` comes before
+the right one's `valueOf` runs. Runtime only; `+` was already right.
+
+*Labels (4: `labeled/value-yield-strict`, `-escaped`; `staging/sm/misc/future-reserved-words`,
+`staging/sm/syntax/let-as-label`).* A `LabelIdentifier` is checked like any identifier: in strict code
+none of `implements`, `interface`, `let`, `package`, `private`, `protected`, `public`, `static`,
+`yield` (escaped or not — the parser hands over the decoded name), and in a module not `await`. The
+other way round, `let: 42` is a labelled statement in sloppy code; `oxc_parser` 0.150 took `let`
+followed by `:` for a declaration and reported "Unexpected token". `vendor/oxc_parser`'s `parse_let`
+now hands `let :` to the labelled-statement path (`crisol:`-marked, with the one `pub(crate)` it
+needs).
+
+*`await` in a module (2: `staging/sm/module/await-restricted-nested`, `staging/sm/fields/
+await-identifier-module-2`).* `await` is reserved throughout module code, a plain function nested in it
+included; the parser accepted it as an identifier there. The early-error pass now refuses it as a
+binding, a reference or a label in a module (`Checker::module`).
+
+*`for (var a = init in o)` (4: `annexB/…/for-in/strict-initializer`, `var-{array,object}
+bindingpattern-initializer`, `nonstrict-initializer`).* The initializer is Annex B's (§B.3.5) for a
+sloppy `var` of a plain name only: strict code, a pattern or `let`/`const` with one is an early error.
+Where it is allowed it was ignored; it is now evaluated and assigned once, before the object.
+
+*Annex B call targets (7 REFUSED: `annexB/…/assignmenttargettype/callexpression*`,
+`cover-callexpression-and-asyncarrowhead`).* In sloppy code `f() = 1`, `f() += 1`, `f()++`, `--f()` and
+`for (f() in/of …)` parse, call `f`, and then throw a `ReferenceError` (the call's value is no
+reference) — before the right side, and without reading the value. oxc refuses them; the patched
+cover grammar (`SimpleAssignmentTarget::cover`) now accepts a `CallExpression` in JavaScript and marks
+it with a `TSNonNullExpression` around the call — a node JavaScript can never otherwise produce. The
+early-error pass refuses the mark in strict code, in a destructuring pattern and under a logical
+assignment (only `=`, a compound operator, `++`/`--` and a `for-in`/`for-of` head allow it); the
+lowering evaluates the call and throws (`call_target`, the existing `ThrowReferenceError` operation).
+
+*Scripts (2 REFUSED: `global-code/export`, `import`).* A test262 case is lowered as a Script (D-446);
+`lower_program` now refuses an `import`/`export` declaration as `refuse_module_declarations` does for
+eval code, instead of leaving it to the lowering to refuse as unsupported.
+
+*`super()?.a` (1 REFUSED: `optional-chaining/call-expression`).* A chain's object that is a `super(…)`
+call lowers through the ordinary call path, which has its semantics.
+
+*`Function` parameters (1: `staging/sm/Function/invalid-parameter-list`).* CreateDynamicFunction parses
+the parameters as `FormalParameters` and the body as a `FunctionBody` **separately**; crisol parsed only
+the assembled text, so parameters `/*` and body `*/) {` made a well-formed whole. Each part is now also
+parsed alone (in a function of the same kind, the other part empty) before the whole is. Two extra
+parses per compiled `Function` text, at build time or in the run-time compiler.
+
+*A run-time direct eval's `new.target` (1: `staging/sm/expressions/destructuring-array-default-class`)
+and `arguments` (1: `staging/sm/Function/strict-arguments`).* A direct eval of computed text (D-437) was
+compiled as global code, so `new.target` in it (an arrow's, at its top level) was a `SyntaxError` and
+`arguments` a global. The environment object a caller hands over now also carries, when the caller has
+them, `" newtarget"` (a name no identifier can spell) and `arguments` as **data properties** — an
+accessor's own `arguments` would shadow the caller's, and the arrow that builds the object sees both.
+`lower_eval_direct` sees ` newtarget` among the environment's names, parses with `new.target` allowed,
+checks the text as a direct eval with a `new.target`, and reads it once into the unit's ` newtarget`
+slot. No runtime change: the names list already travels to the run-time compiler.
+
+That turned up a lowering bug: `new_target_slot` took any ` newtarget` slot in scope before asking
+which function owns `new.target` here, so a function expression lowered after its enclosing function
+read `new.target` captured that function's (`function F() { new.target; return function () { return
+new.target; }(); }` answered `F` under `new`). Only a slot at or inside the owner counts now.
+
+*Direct eval through parentheses and a local `eval` (2: `staging/sm/global/parenthesized-eval-is-
+direct`, `eval-02`).* `(eval)(s)` is a direct eval — parentheses keep the reference — and so is a call
+through a *local* binding named `eval` that holds `%eval%` (§13.3.6.1 asks for the name, not where it
+resolves). The direct-eval paths and the analyses that look for a direct eval (escape sharing, mapped
+`arguments`, `eval`-variables objects) now see through parentheses. A local `eval` takes the run-time
+direct-eval path only if the program can hand `%eval%` to one — it names `eval` other than as a
+callee, or has a `with` (`escape::eval_value_flows`) — so a program with its own `function eval` does
+not link the run-time compiler.
+
+*`arguments` (4: `staging/sm/argumentsLengthOpt`, `Function/arguments-parameter-shadowing`,
+`annexB/…/block-decl-func-skip-arguments`, `staging/sm/Function/strict-arguments`' other half).* A
+function's own `arguments` object (`bind_arguments`) is a plain slot, but its capture by an arrow was
+made a cell whenever the escape analysis shared the *name* — which another function's `var arguments`
+does — so `(() => arguments.length)()` read a property of the object as if it were a cell. The capture
+of `arguments` is now a cell only when the binding it finds is one. And a block `function arguments()
+{}` in a function with an `arguments` object stays in its block (§B.3.2.1: "arguments" is among the
+parameter names), instead of replacing the object function-wide.
+
+*Function names and hoisting (4: `staging/sm/Function/function-name-computed-02`, `staging/sm/
+lexical-environment/block-scoped-functions-annex-b-label`, `-deprecated-redecl`, `annexB/…/
+block-decl-nested-blocks-with-fun-decl`).* A class field with a computed key names an anonymous function
+or class from the key at run time (`NameComputed`, as an object literal's computed property already
+did). A labelled function declaration is hoisted as the function it labels (`declared_function` sees
+through labels, everywhere a statement list's functions are collected) — the early-error pass already
+allows it only where Annex B does. A block's functions are lexical in it, so a nested block's function
+of the same name is not Annex B-applicable (replacing it by `var` would be an early error).
+
+*Evaluation order with `with` (1: `destructuring/binding/keyed-destructuring-property-reference-target-
+evaluation-order-with-bindings`).* `SingleNameBinding` resolves a `var`'s name before the property is
+read (§14.3.3.3); inside `with` that decides which object is written, so the reference is now taken
+before the read, as D-446 did for assignment targets.
+
+*A `switch` case's dead zone (1: `staging/sm/lexical-environment/block-scoped-functions-hoisted-tdz`).*
+A later case can be entered without running an earlier case's `let`, but the lowering took a declaration
+lowered in one case as proof it had run in the next, so a closure there read `x` without a dead-zone
+check. Each case body after the first now starts with the case block's names back in their dead zone as
+far as the lowering knows.

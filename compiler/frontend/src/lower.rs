@@ -6534,8 +6534,26 @@ impl Lowering {
         for label in pending {
             self.scope_mut().labels.push((label, end, None));
         }
+        // A later case can be entered without running an earlier one's `let`, so a declaration
+        // lowered in one case proves nothing in the next: each body starts with the case block's
+        // names back in their dead zone as far as the lowering knows (D-447).
+        let lexical: Vec<String> = statement
+            .cases
+            .iter()
+            .flat_map(|case| block_lexical_names(&case.consequent))
+            .collect();
         for (index, case) in statement.cases.iter().enumerate() {
             self.switch_to(bodies[index]);
+            if index > 0 {
+                let function = self.scope().function;
+                for name in &lexical {
+                    if let Some(slot) = self.scope().slots.get(name).copied()
+                        && let Some(initialised) = self.tdz.get_mut(&(function, slot))
+                    {
+                        *initialised = false;
+                    }
+                }
+            }
             for inner in &case.consequent {
                 self.statement(inner);
             }
@@ -10491,7 +10509,10 @@ impl Lowering {
                             me.propagate(value)
                         },
                         |me| {
-                            if me.resolves(name) || me.imported(name) {
+                            if me.resolves(name)
+                                || me.imported(name)
+                                || (name == "arguments" && !me.binds_arguments.is_empty())
+                            {
                                 me.identifier_value(name)
                             } else {
                                 me.emit(
@@ -10511,9 +10532,12 @@ impl Lowering {
                         },
                     );
                 }
+                // `typeof arguments` in a function names its (lazily bound) `arguments` object
+                // even when nothing else mentions it (D-447).
                 if let Expression::Identifier(identifier) = bare
                     && !self.resolves(identifier.name.as_str())
                     && !self.imported(identifier.name.as_str())
+                    && !(identifier.name == "arguments" && !self.binds_arguments.is_empty())
                 {
                     let name = PropertyKey::new(identifier.name.as_str());
                     let value = self.emit(Type::Unknown, Op::GlobalLoadOptional { name });
