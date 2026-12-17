@@ -29,8 +29,9 @@ on:
         default: ''
       whole_corpus_only_shard:
         description: >-
-          With whole_corpus_shards, run only this shard index (0-based) instead of all of them —
-          for chasing one shard that fails, at the price of one job.
+          With whole_corpus_shards, run only these shard indexes (0-based, comma-separated) instead
+          of all of them — for chasing one shard that fails: shard i of n is shards i, i+n, i+2n, …
+          of a k·n split, so a finer split bisects it.
         required: false
         default: ''
 
@@ -477,7 +478,9 @@ jobs:
           [[ "$SHARDS" =~ ^[0-9]+$ ]] && [ "$SHARDS" -ge 1 ] && [ "$SHARDS" -le 256 ]
           count="$SHARDS"
           if [ -n "$ONLY" ]; then
-            [[ "$ONLY" =~ ^[0-9]+$ ]] && [ "$ONLY" -lt "$count" ]
+            # A comma-separated list of shard indexes, each below the shard count.
+            [[ "$ONLY" =~ ^[0-9]+(,[0-9]+)*$ ]]
+            for index in ${ONLY//,/ }; do [ "$index" -lt "$count" ]; done
             echo "shards=[$ONLY]" >> "$GITHUB_OUTPUT"
           else
             echo "shards=$(seq 0 $((count - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
