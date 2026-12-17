@@ -32813,7 +32813,7 @@ pub extern "C" fn crisol_array_initialize(array: u64, index: u64, value: u64) ->
 /// array, `s<bytes>;`/`e<bytes>;` a plain or escaped string, `n` and 16 hex digits a number's bits,
 /// `t`/`f`/`z`/`h` `true`/`false`/`null`/a hole).
 ///
-/// **The text is read once per table**, into a [`TableTemplate`] cached by its address: the table
+/// **The text is read once per table**, into a `TableTemplate` cached by its address: the table
 /// is in the program's data (or the JIT's, which is never freed), so the address names it for the
 /// life of the thread. Each call then copies the template's elements in one go and makes only what
 /// must be fresh — the strings and the nested arrays — so a literal evaluated in a loop costs no
