@@ -19714,3 +19714,103 @@ fn temporal_duration_range_and_month_day_year_follow_d448() {
         "RangeError,02-29,02-28",
     );
 }
+
+/// The D-449 program: a constant table of `entries` nested entries (numbers, a negated one,
+/// strings, booleans, `null`, a hole, a nested array), a flat table with the awkward constants, a
+/// long literal that is not all constants, and a function whose table literal must be fresh each
+/// call. Returns the source and what it prints.
+fn large_literal_program(entries: usize) -> (String, String) {
+    use std::fmt::Write as _;
+    let mut source = String::from("var table = [\n");
+    for i in 0..entries {
+        let _ = writeln!(
+            source,
+            "  [{i}, \"k{i}\", -{i}.5, {}, null, , [\"\\u{:04x}\"]],",
+            if i % 2 == 0 { "true" } else { "false" },
+            0x4e00 + i % 0x1000
+        );
+    }
+    source.push_str(
+        "];\n\
+         var flat = [-0, 1e300, NaN, 0.1, \"\\ud800\", \"a\\udc00b\", \"\", true, false, null, , 7, \
+           1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24];\n\
+         var x = 3;\n\
+         var computed = [",
+    );
+    for i in 0..2_000 {
+        let _ = write!(source, "[x + {i}, \"c\" + {i}], ");
+    }
+    source.push_str(
+        "];\n\
+         var r = [table.length];\n\
+         var sum = 0, neg = 0, ok = true;\n\
+         for (var i = 0; i < table.length; i++) {\n\
+           var e = table[i];\n\
+           sum += e[0]; neg += e[2];\n\
+           if (e.length !== 7 || e[1] !== 'k' + i || e[3] !== (i % 2 === 0) || e[4] !== null \
+               || (5 in e) || e[6][0] !== String.fromCharCode(0x4e00 + i % 0x1000)) ok = false;\n\
+         }\n\
+         r.push(sum, neg, ok);\n\
+         r.push(flat.length, Object.is(flat[0], -0), flat[1], flat[2], flat[3], flat[4].length, \
+           flat[4].charCodeAt(0), flat[5].charCodeAt(1), flat[6] === '', flat[7], flat[8], flat[9], \
+           10 in flat, flat[10], flat[35]);\n\
+         var csum = 0, cok = true;\n\
+         for (var j = 0; j < computed.length; j++) {\n\
+           csum += computed[j][0]; if (computed[j][1] !== 'c' + j) cok = false;\n\
+         }\n\
+         r.push(computed.length, csum, cok);\n\
+         function make() { return [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, \
+           17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, [32]]; }\n\
+         var a = make(), b = make(); a[0] = 'changed'; a[31][0] = 'inner';\n\
+         r.push(a !== b, a[31] !== b[31], b[0], b[31][0], Array.isArray(b[31]));\n\
+         return r.join();",
+    );
+    let n = entries as f64;
+    let expected = format!(
+        "{entries},{},{},true,36,true,1e+300,NaN,0.1,1,55296,56320,true,true,false,,false,,24,\
+         2000,{},true,true,true,1,32,true",
+        n * (n - 1.0) / 2.0,
+        -(n * (n - 1.0) / 2.0 + n * 0.5),
+        3 * 2000 + 2000 * 1999 / 2,
+    );
+    (source, expected)
+}
+
+/// A generated data table compiles in time and memory linear in its length, with small constants
+/// (D-449): an array literal of constants is one runtime call over a table in the data section, and
+/// any other long literal is appended past its first elements, so no compile keeps every element
+/// live across every later allocation — which took a 65,536-entry table past 11 GB of compiler.
+#[test]
+fn large_array_literals_compile_linearly_and_read_back_d449() {
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let (source, expected) = large_literal_program(20_000);
+    let directory = std::env::temp_dir().join("crisol-acceptance-d449-large-literals");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a working directory");
+    let file = directory.join("main.js");
+    std::fs::write(&file, &source).expect("write the source");
+    let binary = directory.join("main");
+    let started = std::time::Instant::now();
+    crisol::build::build(&file, &binary, &runtime)
+        .unwrap_or_else(|error| panic!("the large literals should build: {error}"));
+    let took = started.elapsed();
+    // Before, 1,000 entries took 800 MB and growing as the square; the compile itself is now a
+    // fraction of a second. Generous, because the link and a loaded machine are in it too.
+    assert!(
+        took < std::time::Duration::from_secs(60),
+        "20,000 entries took {took:?} to build"
+    );
+    assert_eq!(execute("d449-large-literals", &binary, false), expected);
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// [`large_array_literals_compile_linearly_and_read_back_d449`] at a size the GC-stress run can
+/// take: `crisol_create_constant_array` allocates while it fills, so every array it is filling must
+/// stay rooted (D-449).
+#[test]
+fn constant_array_tables_survive_a_collection_at_every_allocation_d449() {
+    let (source, expected) = large_literal_program(1_500);
+    check("d449-table-stress", &source, &expected);
+}

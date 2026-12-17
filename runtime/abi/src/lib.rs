@@ -203,6 +203,8 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_loose_not_equal",
     "crisol_in",
     "crisol_array_extend",
+    // A constant array literal from its table (D-449).
+    "crisol_create_constant_array",
     "crisol_apply",
     "crisol_object_spread",
     "crisol_object_rest",
@@ -32804,6 +32806,90 @@ pub extern "C" fn crisol_array_initialize(array: u64, index: u64, value: u64) ->
         });
     }
     Value::UNDEFINED.to_bits()
+}
+
+/// An array literal of constants only, built from its table (D-449): the text
+/// `crisol_ir::TableElement::encode_table` wrote, one tag letter per element (`a<count>;` an
+/// array, `s<bytes>;`/`e<bytes>;` a plain or escaped string, `n` and 16 hex digits a number's bits,
+/// `t`/`f`/`z`/`h` `true`/`false`/`null`/a hole).
+///
+/// A fresh array — and fresh nested arrays and strings — every call, as evaluating the literal
+/// makes. Each array being filled stays rooted while its elements are made, and an element is
+/// stored before the next allocation, so a collection mid-way loses nothing.
+///
+/// # Safety
+///
+/// `text` must point to `length` readable bytes of such a table.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_create_constant_array(text: *const u8, length: u64) -> u64 {
+    if text.is_null() {
+        return Value::UNDEFINED.to_bits();
+    }
+    let Ok(count) = usize::try_from(length) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    // SAFETY: the caller promises `count` readable bytes at `text`.
+    let bytes = unsafe { std::slice::from_raw_parts(text, count) };
+    let Ok(table) = std::str::from_utf8(bytes) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let mut at = 0;
+    table_element(table, &mut at).unwrap_or(Value::UNDEFINED.to_bits())
+}
+
+/// The element of a constant-array table (see [`crisol_create_constant_array`]) at `*at`, which is
+/// moved past it. `None` for a malformed table, which only a bug in the backend could write.
+fn table_element(table: &str, at: &mut usize) -> Option<u64> {
+    // The decimal before the `;` that ends a count or a length.
+    fn number(table: &str, at: &mut usize) -> Option<usize> {
+        let end = *at + table.get(*at..)?.find(';')?;
+        let value = table.get(*at..end)?.parse().ok()?;
+        *at = end + 1;
+        Some(value)
+    }
+    let tag = *table.as_bytes().get(*at)?;
+    *at += 1;
+    Some(match tag {
+        b'a' => {
+            let count = number(table, at)?;
+            let array = crisol_create_array(count as u64);
+            let handle = handle_of(array)?;
+            let filled = with_rooted(&[array], || {
+                for index in 0..count {
+                    let value = table_element(table, at)?;
+                    with_runtime(|runtime| {
+                        runtime
+                            .heap
+                            .set_element(handle, index, Value::from_bits(value));
+                    });
+                }
+                Some(())
+            });
+            filled?;
+            array
+        }
+        b's' | b'e' => {
+            let bytes = number(table, at)?;
+            let text = table.get(*at..*at + bytes)?;
+            *at += bytes;
+            if tag == b'e' {
+                new_string_wtf8(wtf8::from_escaped(text))
+            } else {
+                new_string(text)
+            }
+        }
+        b'n' => {
+            let bits = u64::from_str_radix(table.get(*at..*at + 16)?, 16).ok()?;
+            *at += 16;
+            Value::number(f64::from_bits(bits)).to_bits()
+        }
+        b't' => Value::TRUE.to_bits(),
+        b'f' => Value::FALSE.to_bits(),
+        b'z' => Value::NULL.to_bits(),
+        b'h' => Value::EMPTY.to_bits(),
+        _ => return None,
+    })
 }
 
 /// `object[key]`.

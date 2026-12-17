@@ -766,6 +766,10 @@ const GLOBAL_LEXICAL: &str = " lexical";
 /// `new.target` — a direct `eval` there may name it — that is always `undefined`.
 const NO_NEW_TARGET: usize = usize::MAX;
 
+/// How many elements of an array literal one `CreateArray` takes before the rest are appended one
+/// at a time (D-449): the most SSA values a literal keeps live across allocations.
+const LITERAL_RUN: usize = 32;
+
 /// The `SyntaxError` of a declaration that conflicts with a lexical one.
 fn redeclared(name: &str) -> ParseFailed {
     ParseFailed {
@@ -5758,6 +5762,61 @@ impl Lowering {
         self.escaped_source && text.contains('\u{FFFD}')
     }
 
+    /// An array literal of constants only — numbers (a negated one too), strings, booleans, `null`,
+    /// holes and nested such literals — as the table [`Op::CreateConstantArray`] builds it from
+    /// (D-449), with how many elements it holds at every depth; `None` for anything else. Evaluating
+    /// such a literal has no effect but making its arrays and strings, so building it in one runtime
+    /// call is the same program.
+    fn constant_table(
+        &self,
+        array: &oxc_ast::ast::ArrayExpression<'_>,
+        count: &mut usize,
+    ) -> Option<Vec<crisol_ir::TableElement>> {
+        use crisol_ir::TableElement;
+        fn leaf(
+            lowering: &Lowering,
+            expression: &Expression<'_>,
+            count: &mut usize,
+        ) -> Option<TableElement> {
+            Some(match expression.without_parentheses() {
+                Expression::NumericLiteral(literal) => {
+                    TableElement::Constant(Constant::Number(literal.value))
+                }
+                Expression::UnaryExpression(unary)
+                    if unary.operator == UnaryOperator::UnaryNegation =>
+                {
+                    let Expression::NumericLiteral(literal) = unary.argument.without_parentheses()
+                    else {
+                        return None;
+                    };
+                    TableElement::Constant(Constant::Number(-literal.value))
+                }
+                Expression::StringLiteral(literal) => TableElement::Constant(string_constant(
+                    &literal.value,
+                    literal.lone_surrogates || lowering.escaped(&literal.value),
+                )),
+                Expression::BooleanLiteral(literal) => {
+                    TableElement::Constant(Constant::Bool(literal.value))
+                }
+                Expression::NullLiteral(_) => TableElement::Constant(Constant::Null),
+                Expression::ArrayExpression(inner) => {
+                    TableElement::Array(lowering.constant_table(inner, count)?)
+                }
+                _ => return None,
+            })
+        }
+        let mut elements = Vec::with_capacity(array.elements.len());
+        for element in &array.elements {
+            *count += 1;
+            elements.push(match element {
+                ArrayExpressionElement::Elision(_) => TableElement::Constant(Constant::Empty),
+                ArrayExpressionElement::SpreadElement(_) => return None,
+                other => leaf(self, other.as_expression()?, count)?,
+            });
+        }
+        Some(elements)
+    }
+
     /// Gives each shared slot of `slots` a fresh cell carrying its current value
     /// (`CreatePerIterationEnvironment`); a slot no closure shares has no cell and costs nothing.
     fn renew_cells(&mut self, slots: &[u32]) {
@@ -10114,6 +10173,15 @@ impl Lowering {
             Expression::LogicalExpression(logical) => self.logical(logical),
             Expression::ConditionalExpression(conditional) => self.conditional(conditional),
             Expression::ArrayExpression(array) => {
+                // **A long literal of constants is one runtime call over a table** (D-449): no IR,
+                // no machine code and no safepoint per element, so a generated data table costs a
+                // few bytes of data per element to compile. A short one keeps the inline build.
+                let mut count = 0;
+                if let Some(elements) = self.constant_table(array, &mut count)
+                    && count >= LITERAL_RUN
+                {
+                    return self.emit(Type::Object(None), Op::CreateConstantArray { elements });
+                }
                 // A `yield` among the elements needs the array being built, and every element
                 // already in it, to survive the suspension — so the array is kept in a
                 // generator-local slot and extended one element at a time, reloaded around each
@@ -10187,6 +10255,20 @@ impl Lowering {
                 // into existence, which is the one bit of state the elements after it need.
                 let mut result = None;
                 for element in &array.elements {
+                    // **A long literal is appended past its first `LITERAL_RUN` elements** (D-449).
+                    // Every element held for one `CreateArray` is an SSA value live across each
+                    // later element's allocations, and each is a stack-map entry at every one of
+                    // those safepoints — quadratic in the literal's length, which a 65,536-element
+                    // table took past 11 GB of compiler. Appended, an element is used as soon as it
+                    // is made, so at most `LITERAL_RUN` values are ever held.
+                    if result.is_none() && elements.len() >= LITERAL_RUN {
+                        result = Some(self.emit(
+                            Type::Object(None),
+                            Op::CreateArray {
+                                elements: std::mem::take(&mut elements),
+                            },
+                        ));
+                    }
                     match element {
                         ArrayExpressionElement::SpreadElement(spread) => {
                             let array = *result.get_or_insert_with(|| {

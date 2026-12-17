@@ -308,6 +308,14 @@ fn names_any(lowered: &crisol_frontend::Lowered, names: &[&str]) -> bool {
                     }
                     Op::PropertyLoad { key, .. } => names.contains(&key.as_str()),
                     Op::Const(crisol_ir::Constant::String(text)) => names.contains(&text.as_str()),
+                    // A string in a constant array's table is held as a string too (D-449).
+                    Op::CreateConstantArray { elements } => {
+                        let mut found = false;
+                        crisol_ir::TableElement::strings(elements, &mut |text| {
+                            found |= names.contains(&text);
+                        });
+                        found
+                    }
                     _ => false,
                 })
         })

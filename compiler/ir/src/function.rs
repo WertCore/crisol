@@ -140,6 +140,76 @@ impl Constant {
     }
 }
 
+/// One element of a constant array literal built from a table ([`Op::CreateConstantArray`],
+/// D-449): a constant, or a nested array literal of constants.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TableElement {
+    /// A hole, `null`, a boolean, a number or a string (plain or escaped). Never `undefined` or a
+    /// BigInt: the lowering builds a table only from literals that need no run-time lookup.
+    Constant(Constant),
+    /// `[…]`, itself all constants.
+    Array(Vec<TableElement>),
+}
+
+impl TableElement {
+    /// The text the runtime's `crisol_create_constant_array` reads back into the array `elements`
+    /// make: every element as a tag letter and its payload, with no separators.
+    ///
+    /// - `a<count>;` — an array of the `count` elements that follow;
+    /// - `s<bytes>;<text>` — a string of `bytes` bytes of UTF-8;
+    /// - `e<bytes>;<text>` — the same for an escaped string (D-395), decoded to WTF-8;
+    /// - `n<16 hex digits>` — a number, by its IEEE-754 bits (exact, and quick to read back);
+    /// - `t`, `f`, `z`, `h` — `true`, `false`, `null` and a hole.
+    ///
+    /// UTF-8 text rather than bytes so it is interned like any other string constant, one copy in the
+    /// data section however often it is named. `None` for a constant no table holds.
+    #[must_use]
+    pub fn encode_table(elements: &[Self]) -> Option<String> {
+        use std::fmt::Write as _;
+        fn array(out: &mut String, elements: &[TableElement]) -> Option<()> {
+            let _ = write!(out, "a{};", elements.len());
+            for element in elements {
+                match element {
+                    TableElement::Array(inner) => array(out, inner)?,
+                    TableElement::Constant(constant) => match constant {
+                        Constant::String(text) => {
+                            let _ = write!(out, "s{};{text}", text.len());
+                        }
+                        Constant::EscapedString(text) => {
+                            let _ = write!(out, "e{};{text}", text.len());
+                        }
+                        Constant::Number(number) => {
+                            let _ = write!(out, "n{:016x}", number.to_bits());
+                        }
+                        Constant::Bool(true) => out.push('t'),
+                        Constant::Bool(false) => out.push('f'),
+                        Constant::Null => out.push('z'),
+                        Constant::Empty => out.push('h'),
+                        Constant::Undefined | Constant::BigInt(_) => return None,
+                    },
+                }
+            }
+            Some(())
+        }
+        let mut out = String::new();
+        array(&mut out, elements)?;
+        Some(out)
+    }
+
+    /// Every string the table holds, nested ones included.
+    pub fn strings<'a>(elements: &'a [Self], found: &mut impl FnMut(&'a str)) {
+        for element in elements {
+            match element {
+                Self::Array(inner) => Self::strings(inner, found),
+                Self::Constant(Constant::String(text) | Constant::EscapedString(text)) => {
+                    found(text);
+                }
+                Self::Constant(_) => {}
+            }
+        }
+    }
+}
+
 /// Arithmetic and bitwise operators.
 ///
 /// **`Add` is the odd one out and the reason this is not simply "arithmetic".** Every other
@@ -934,6 +1004,13 @@ pub enum Op {
         /// Its initial elements.
         elements: Vec<ValueId>,
     },
+    /// Allocates an array literal made only of constants — nested array literals of them included —
+    /// in one runtime call that reads `elements` from a table in the data section (D-449). A fresh
+    /// array, and fresh nested arrays, every time it runs, exactly as the literal is.
+    CreateConstantArray {
+        /// Its elements.
+        elements: Vec<TableElement>,
+    },
     /// `Function(…)`, `new Function(…)` or `eval(…)` whose source text was compiled **at build time**
     /// (D-383): `entry` is the precompiled unit's program function (it returns the new function, or
     /// the eval's completion value). The runtime checks that the global `Function`/`eval` is still
@@ -1098,6 +1175,7 @@ impl Op {
                 | Self::Construct { .. }
                 | Self::CreateObject { .. }
                 | Self::CreateArray { .. }
+                | Self::CreateConstantArray { .. }
                 | Self::Closure { .. }
                 | Self::Await { .. }
                 | Self::MakeGenerator { .. }
@@ -1113,6 +1191,7 @@ impl Op {
             Self::Const(_)
             | Self::Load { .. }
             | Self::CreateObject { .. }
+            | Self::CreateConstantArray { .. }
             | Self::CreateRegExp { .. }
             | Self::CaughtValue
             | Self::GlobalLoad { .. }
@@ -1244,6 +1323,7 @@ impl Op {
             Self::Const(_)
             | Self::Load { .. }
             | Self::CreateObject { .. }
+            | Self::CreateConstantArray { .. }
             | Self::CreateRegExp { .. }
             | Self::CaughtValue
             | Self::GlobalLoad { .. }

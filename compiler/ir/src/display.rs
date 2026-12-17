@@ -296,6 +296,10 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             let elements: Vec<String> = elements.iter().map(ToString::to_string).collect();
             write!(f, "array [{}]", elements.join(", "))
         }
+        Op::CreateConstantArray { elements } => {
+            write!(f, "array.table ")?;
+            table(f, elements)
+        }
         Op::Closure {
             function,
             captures,
@@ -345,6 +349,21 @@ fn write_args(f: &mut fmt::Formatter<'_>, args: &[crate::ValueId]) -> fmt::Resul
     }
     let args: Vec<String> = args.iter().map(ToString::to_string).collect();
     write!(f, "({})", args.join(", "))
+}
+
+/// A constant array literal's elements (D-449), nested arrays in brackets.
+fn table(f: &mut fmt::Formatter<'_>, elements: &[crate::TableElement]) -> fmt::Result {
+    f.write_str("[")?;
+    for (index, element) in elements.iter().enumerate() {
+        if index > 0 {
+            f.write_str(", ")?;
+        }
+        match element {
+            crate::TableElement::Constant(constant) => write!(f, "{}", Literal(constant))?,
+            crate::TableElement::Array(inner) => table(f, inner)?,
+        }
+    }
+    f.write_str("]")
 }
 
 /// A constant, printed so it can be read back unambiguously.

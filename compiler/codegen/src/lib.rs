@@ -230,6 +230,8 @@ const HIDE_MEMBERS_SYMBOL: &str = "crisol_hide_members";
 const PROPERTY_DEFINE_SYMBOL: &str = "crisol_property_define";
 const PRECOMPILED_DYNAMIC_SYMBOL: &str = "crisol_precompiled_dynamic";
 const ARRAY_INITIALIZE_SYMBOL: &str = "crisol_array_initialize";
+// A constant array literal, built from a table (D-449).
+const CREATE_CONSTANT_ARRAY_SYMBOL: &str = "crisol_create_constant_array";
 const COMPUTED_DEFINE_SYMBOL: &str = "crisol_computed_define";
 const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
 // A mapped-`arguments` function's parameter reads and writes (D-399).
@@ -427,6 +429,9 @@ struct ObjectHelpers<T> {
     precompiled_dynamic: T,
     /// `crisol_array_initialize(array, index, value)` — an array literal's element, defined (D-388).
     array_initialize: T,
+    /// `crisol_create_constant_array(table, length) -> array` — a constant array literal built from
+    /// its table (D-449)
+    create_constant_array: T,
     /// `crisol_computed_define(object, key, value)` — an object literal's `{ [k]: v }`
     computed_define: T,
     /// `crisol_private_set(object, name, value)` — `PrivateSet` of a private field (D-417)
@@ -800,6 +805,8 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         // (kind, entry, arguments) -> value: the computed-store shape.
         precompiled_dynamic: declare(PRECOMPILED_DYNAMIC_SYMBOL, &computed_store)?,
         array_initialize: declare(ARRAY_INITIALIZE_SYMBOL, &computed_store)?,
+        // (text, length) -> value: the string constant's shape.
+        create_constant_array: declare(CREATE_CONSTANT_ARRAY_SYMBOL, &create_string)?,
         computed_define: declare(COMPUTED_DEFINE_SYMBOL, &computed_store)?,
         private_set: declare(PRIVATE_SET_SYMBOL, &computed_store)?,
         private_add: declare(PRIVATE_ADD_SYMBOL, &computed_store)?,
@@ -882,6 +889,11 @@ fn symbol_name(function: &Function) -> String {
 /// the module, which the lowering deliberately does not hold.
 fn keys_of(function: &Function) -> Vec<String> {
     let mut keys = Vec::new();
+    // Seen texts by hash (D-449): a scan of `keys` per text was quadratic in the distinct texts a
+    // function names, which a generated table of 65,536 strings made billions of comparisons.
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Constant-array tables (D-449), which are made here rather than borrowed from `function`.
+    let mut tables: std::collections::HashSet<String> = std::collections::HashSet::new();
     for block in &function.blocks {
         for instruction in &block.instructions {
             let key = match &instruction.op {
@@ -902,15 +914,25 @@ fn keys_of(function: &Function) -> Vec<String> {
                 // one copy of each however often the literal appears.
                 Op::CreateRegExp { source, flags, .. } => {
                     for text in [source, flags] {
-                        if !keys.iter().any(|seen: &String| seen == text) {
+                        if seen.insert(text.as_str()) {
                             keys.push(text.clone());
                         }
                     }
                     continue;
                 }
+                // A constant array literal's table (D-449) is interned as one text.
+                Op::CreateConstantArray { elements } => {
+                    if let Some(table) = crisol_ir::TableElement::encode_table(elements)
+                        && !seen.contains(table.as_str())
+                        && tables.insert(table.clone())
+                    {
+                        keys.push(table);
+                    }
+                    continue;
+                }
                 _ => continue,
             };
-            if !keys.iter().any(|seen: &String| seen == key) {
+            if seen.insert(key) {
                 keys.push(key.to_owned());
             }
         }
@@ -1144,6 +1166,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         COMPUTED_DEFINE_SYMBOL,
         PRECOMPILED_DYNAMIC_SYMBOL,
         ARRAY_INITIALIZE_SYMBOL,
+        CREATE_CONSTANT_ARRAY_SYMBOL,
         REST_FROM_SYMBOL,
         CREATE_ARGUMENTS_SYMBOL,
         PARAM_GET_SYMBOL,
@@ -1625,6 +1648,9 @@ impl Backend for Cranelift {
             array_initialize: self
                 .module
                 .declare_func_in_func(self.objects.array_initialize, &mut context.func),
+            create_constant_array: self
+                .module
+                .declare_func_in_func(self.objects.create_constant_array, &mut context.func),
             computed_define: self
                 .module
                 .declare_func_in_func(self.objects.computed_define, &mut context.func),
@@ -2593,6 +2619,21 @@ impl Lowering<'_> {
                         .call(self.objects.array_initialize, &[array, index, value]);
                 }
                 Some(array)
+            }
+            Op::CreateConstantArray { elements } => {
+                // One call over the literal's table (D-449), interned with the other texts.
+                let Some(table) = crisol_ir::TableElement::encode_table(elements) else {
+                    return Err(CodegenError::Unsupported {
+                        operation: "a constant array table holding undefined or a BigInt"
+                            .to_owned(),
+                    });
+                };
+                let (pointer, length) = self.text_operands(&table)?;
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.create_constant_array, &[pointer, length]);
+                Some(self.builder.inst_results(call)[0])
             }
             Op::CreateRegExp {
                 source,
@@ -3613,6 +3654,9 @@ impl Jit {
             array_initialize: self
                 .module
                 .declare_func_in_func(self.objects.array_initialize, &mut context.func),
+            create_constant_array: self
+                .module
+                .declare_func_in_func(self.objects.create_constant_array, &mut context.func),
             computed_define: self
                 .module
                 .declare_func_in_func(self.objects.computed_define, &mut context.func),
