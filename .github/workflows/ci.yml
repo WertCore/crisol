@@ -475,7 +475,8 @@ jobs:
           ONLY: ${{ inputs.whole_corpus_only_shard }}
         run: |
           set -euo pipefail
-          [[ "$SHARDS" =~ ^[0-9]+$ ]] && [ "$SHARDS" -ge 1 ] && [ "$SHARDS" -le 256 ]
+          # A run holds at most 256 jobs, so a finer split is only for running a few of its shards.
+          [[ "$SHARDS" =~ ^[0-9]+$ ]] && [ "$SHARDS" -ge 1 ] && { [ "$SHARDS" -le 256 ] || [ -n "$ONLY" ]; }
           count="$SHARDS"
           if [ -n "$ONLY" ]; then
             # A comma-separated list of shard indexes, each below the shard count.
