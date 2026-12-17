@@ -1741,6 +1741,7 @@ impl Backend for Cranelift {
             values: HashMap::new(),
             closure: None,
             types: HashMap::new(),
+            holes: std::collections::HashSet::new(),
             blocks: HashMap::new(),
             helpers,
             objects,
@@ -1824,6 +1825,9 @@ struct Lowering<'a> {
     /// clearest case: on two numbers it is `f64` equality, and on boxed values of unknown type
     /// it is not. Without this the backend would have to refuse both.
     types: HashMap<u32, crisol_ir::Type>,
+    /// The IR values that are the array-hole constant: `CreateArray` leaves those elements as the
+    /// holes a fresh array already has instead of writing them (D-449).
+    holes: std::collections::HashSet<u32>,
     /// IR block to Cranelift block.
     blocks: HashMap<u32, cranelift_codegen::ir::Block>,
     /// The function's own closure, as it arrived — what a generator's outer stub hands
@@ -2193,11 +2197,16 @@ impl Lowering<'_> {
             ),
             // The array-hole marker (D-282). Only ever written into an array element, where the
             // reads and the hole-aware methods tell it from a stored `undefined`.
-            Op::Const(Constant::Empty) => Some(
-                self.builder
-                    .ins()
-                    .iconst(types::I64, crisol_value::Value::EMPTY.to_bits() as i64),
-            ),
+            Op::Const(Constant::Empty) => {
+                if let Some(result) = instruction.result {
+                    self.holes.insert(result.index());
+                }
+                Some(
+                    self.builder
+                        .ins()
+                        .iconst(types::I64, crisol_value::Value::EMPTY.to_bits() as i64),
+                )
+            }
             Op::Const(Constant::Null) => Some(
                 self.builder
                     .ins()
@@ -2606,6 +2615,10 @@ impl Lowering<'_> {
                 let array = self.builder.inst_results(call)[0];
 
                 for (position, element) in elements.iter().enumerate() {
+                    // A fresh array is all holes, so a hole element needs no write (D-449).
+                    if self.holes.contains(&element.index()) {
+                        continue;
+                    }
                     let value = self.value(*element);
                     let position = i64::try_from(position).unwrap_or(i64::MAX);
                     let index = self.builder.ins().iconst(types::I64, position);
@@ -2655,6 +2668,20 @@ impl Lowering<'_> {
                     &[source_pointer, source_length, flags_pointer, flags_length],
                 );
                 Some(self.builder.inst_results(call)[0])
+            }
+            Op::ArrayInitialize {
+                array,
+                index,
+                value,
+            } => {
+                // The element write `CreateArray` makes for its own elements (D-388, D-449).
+                let array = self.value(*array);
+                let value = self.value(*value);
+                let index = self.builder.ins().iconst(types::I64, i64::from(*index));
+                self.builder
+                    .ins()
+                    .call(self.objects.array_initialize, &[array, index, value]);
+                None
             }
             Op::ArrayExtend {
                 array,
@@ -3747,6 +3774,7 @@ impl Jit {
             values: HashMap::new(),
             closure: None,
             types: HashMap::new(),
+            holes: std::collections::HashSet::new(),
             blocks: HashMap::new(),
             helpers,
             objects,

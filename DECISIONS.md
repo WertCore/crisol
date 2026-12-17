@@ -12895,3 +12895,103 @@ functions, derived-constructor errors raised in the callee's realm, `AggregateEr
 pass of its own. `sm/Date/{non-iso,two-digit-years}` pin SpiderMonkey's fallback date heuristics
 (`1997-3-8 1:1:1`, two-digit years, written months in any order), which the spec leaves to the
 implementation; not taken on. `types/reference/get-value-prop-base-primitive-realm` is D-447's area.
+
+## D-449
+
+**A long array literal compiles in linear time and memory: one of constants is a single runtime call
+over a table in the data section, any other keeps at most 32 elements live, and the backend's text
+interning stops scanning a list.**
+
+Status: Accepted
+
+`staging/sm/String/string-upper-lower-mapping.js` is a generated 3.2 MB `var mapping = [["\u0000",
+"\u0000"], …]` of 65,536 pairs. Compiling it grew the test262 harness process — `build_script`, in
+process — past 11.5 GB and killed the 16 GB runner before the program existed. Generated data literals
+are ordinary in bundles, so this is a compiler bug, not a test262 curiosity.
+
+*Measured, not guessed.* Truncated copies (the header, the first N entries, the original loop over N)
+built with the debug CLI under `/usr/bin/time -l`; the full file was never compiled locally. Before, at
+6202a33, peak RSS (the linker child included, ~248 MB of it fixed): 125 entries 257 MB, 250 285 MB,
+500 388 MB, 1,000 799 MB — the increment quadruples per doubling — and the 1,000-entry binary was
+80 MB. Extrapolated to 65,536 that is terabytes; the curve was stopped at 1,000.
+
+*Root cause: stack maps quadratic in the literal's length.* `[e0, e1, …]` lowered to one `CreateArray`
+over every element's SSA value, so every element made so far was live across each later element's
+allocations — three per pair here, the two `crisol_create_string` calls and the inner array. Codegen
+declares every such value to Cranelift as needing a stack map (D-99), so each was a user-stack-map
+entry, a 24-byte `crisol_stack_maps` row and a relocation at every one of those safepoints: about
+1.5·n² of each, in the compiler, in the object, in the linker and in the binary. A second, smaller
+quadratic: `keys_of` deduplicated the texts a function interns by scanning a `Vec`, billions of
+string comparisons for 65,536 distinct strings.
+
+*The fix, three parts.*
+- **Constant tables.** An array literal made only of constants — numbers (a negated literal too),
+  strings plain or escaped (D-395), booleans, `null`, holes, and nested such literals — with at least
+  `LITERAL_RUN` (32) elements counted at every depth lowers to `Op::CreateConstantArray { elements:
+  Vec<TableElement> }`. The backend encodes it (`TableElement::encode_table`) as UTF-8 text — `a<n>;`
+  an array of the n elements after it, `s<len>;`/`e<len>;` a string, `n` and 16 hex digits a number's
+  bits, `t`/`f`/`z`/`h` — interned like any string constant, and emits one call,
+  `crisol_create_constant_array(text, length)` (new runtime symbol, in `runtime_symbols()`, `SYMBOLS`
+  and the JIT table). The runtime reads a table **once**, into a template cached by its address
+  (the data is the program's, or the JIT's, which is never freed): the elements with every immediate
+  in place, and the indices of what must be fresh. Each evaluation copies the elements in one go
+  (`replace_elements`) and makes only the strings and nested arrays, with the array being filled
+  rooted, each made value stored before the next allocation. The literal still makes a fresh array,
+  fresh nested arrays and fresh strings every time, as the language says. `undefined` is not in a table
+  (it is a binding), nor a BigInt. `names_any` (D-433's link-on-use test) reads strings inside tables,
+  so `["JSON", …]` still links what it names.
+- **Long non-constant literals hold at most 32 values.** Past its first `LITERAL_RUN` elements a
+  literal is made — at its final length when it has no spread, the rest holes — and each later element
+  is stored as soon as it is made with the new `Op::ArrayInitialize { array, index, value }` (the
+  `crisol_array_initialize` call `CreateArray` already makes per element; no safepoint, it allocates
+  nothing collected), or appended with `ArrayExtend` once a spread has made the index a run-time
+  matter. The backend skips writing a hole into a fresh array, which is all holes already, so the
+  padded `CreateArray` costs what the old one did. A first version held a run of 32 values before
+  storing them: no faster, and half again as heavy to compile (487 against 334 MB at 8,000
+  non-constant entries), each held value being a stack-map entry at every safepoint until its store.
+- `keys_of` deduplicates with a `HashSet`.
+
+*After.* Compiler alone (the link skipped with `CC=/usr/bin/true`): a one-line program 15.0 MB; the
+mapping copy at 1,000 / 4,000 / 8,000 entries 17.4 / 19.2 / 21.8 MB, in 0.2 s — about 0.9 KB an entry,
+most of it the source text and the AST. With the link, ~248 MB flat: the linker reading the runtime
+archive. Projected for the full file: about 75 MB of compiler, so CI's run is the full-size check. The
+binary grows ~70 bytes an entry, mostly the program's own `[[SourceText]]` (D-431); the table itself
+is ~15 bytes a pair. A non-constant copy (`[c, "…", "…"]` per entry) is linear too — 62 / 176 / 334 MB
+at 1,000 / 4,000 / 8,000 — but its constant is regalloc2 working through one enormous function, about
+40 KB of compiler an element (see *Not done*).
+
+*Run time.* Release, macOS arm64, a literal rebuilt in a loop, medians of ten interleaved runs,
+6202a33 → this: 1,000 numbers × 20,000 evaluations 96 → 13 ms; 500 two-string pairs × 4,000 328 →
+272 ms; 300 object literals × 5,000 283 → 283 ms; 1,000 computed elements (`x + i`) × 20,000 222 →
+250 ms. The last is the one loss, about 1.4 ns an element of a long literal that is not all constants,
+rebuilt in a hot loop: the instructions per element are the same (the add, its exception check, one
+`crisol_array_initialize` call), only interleaved rather than in two runs; presizing the array and
+skipping its hole writes took it from +37% (appending with `ArrayExtend`) to this. Accepted as the price
+of a compile that is no longer quadratic.
+
+*Size.* Release hello world, macOS arm64, both linked from one archive path
+(`/tmp/d449-tmp/target-rel/release`) under the release lock: 6202a33 2,785,128 → 2,785,128 bytes.
+`crisol_create_constant_array` is reached only from a program with a table literal.
+
+*Verified.* New acceptance tests `large_array_literals_compile_linearly_and_read_back_d449` (20,000
+nested entries — numbers, negatives, strings, booleans, `null`, holes, a nested array — plus a flat
+table of the awkward constants (`-0`, `NaN`, lone surrogates, a hole), 2,000 computed elements, holes
+and a spread past the first run, and a function whose table literal must be fresh each call; the build
+must take under a minute) and `constant_array_tables_survive_a_collection_at_every_allocation_d449`
+(the same at 1,500 entries, also under `CRISOL_GC_STRESS`). The `array`, `literal`, `spread`,
+`destructur`, `table`, `json` and `hole` acceptance slices (102/102) against a fresh `crisol-abi`
+with `CRISOL_REQUIRE_BUILD=1`; `cargo test -p crisol-frontend` (the IR corpus is unchanged — no corpus
+literal reaches 32 elements), `-p crisol-ir`, `-p crisol-codegen`; `cargo fmt --all --check`; `cargo
+clippy --workspace --all-targets --all-features -D warnings`.
+
+*Not done.*
+- **Every slot is still spilled at every safepoint** (`Lowering::variable`'s
+  `declare_var_needs_stack_map`): a huge function with many live locals makes slots × safepoints
+  stack-map rows — the same quadratic shape, through slots instead of SSA values. Narrowing it needs
+  the IR to say which slots can hold references (M20).
+- **One enormous function is expensive in Cranelift whatever it holds**: a 65,536-element literal of
+  object literals or computed values is linear now, but at ~40 KB of compiler an element (regalloc2's
+  live ranges) it would still want gigabytes. Splitting a very long literal into helper functions, or
+  tabling object literals of constants as this tables arrays, would bound it.
+- No compile-time guard against a pathological input: with the quadratic gone there was no clean
+  threshold that would not also cap a legitimate program.

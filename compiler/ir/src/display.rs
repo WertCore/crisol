@@ -193,6 +193,11 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         Op::IterateClose { record, suppress } => {
             write!(f, "iterate_close {record}, suppress={suppress}")
         }
+        Op::ArrayInitialize {
+            array,
+            index,
+            value,
+        } => write!(f, "initialize {array}[{index}], {value}"),
         Op::ArrayExtend {
             array,
             value,

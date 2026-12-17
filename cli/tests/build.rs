@@ -19740,8 +19740,13 @@ fn large_literal_program(entries: usize) -> (String, String) {
     for i in 0..2_000 {
         let _ = write!(source, "[x + {i}, \"c\" + {i}], ");
     }
+    // Past the first run: holes stored at their index, then appended once a spread intervenes.
+    source.push_str("];\nvar mixed = [");
+    for _ in 0..40 {
+        source.push_str("x, ");
+    }
     source.push_str(
-        "];\n\
+        ", ...[7, 8], x, , ];\n\
          var r = [table.length];\n\
          var sum = 0, neg = 0, ok = true;\n\
          for (var i = 0; i < table.length; i++) {\n\
@@ -19759,6 +19764,7 @@ fn large_literal_program(entries: usize) -> (String, String) {
            csum += computed[j][0]; if (computed[j][1] !== 'c' + j) cok = false;\n\
          }\n\
          r.push(computed.length, csum, cok);\n\
+         r.push(mixed.length, 40 in mixed, 39 in mixed, mixed[42], mixed[43], 44 in mixed);\n\
          function make() { return [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, \
            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, [32]]; }\n\
          var a = make(), b = make(); a[0] = 'changed'; a[31][0] = 'inner';\n\
@@ -19768,7 +19774,7 @@ fn large_literal_program(entries: usize) -> (String, String) {
     let n = entries as f64;
     let expected = format!(
         "{entries},{},{},true,36,true,1e+300,NaN,0.1,1,55296,56320,true,true,false,,false,,24,\
-         2000,{},true,true,true,1,32,true",
+         2000,{},true,45,false,true,8,3,false,true,true,1,32,true",
         n * (n - 1.0) / 2.0,
         -(n * (n - 1.0) / 2.0 + n * 0.5),
         3 * 2000 + 2000 * 1999 / 2,

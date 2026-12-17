@@ -7088,6 +7088,38 @@ impl Lowering {
         }
     }
 
+    /// Adds `value` to an array literal being built: into its leading run before the array exists;
+    /// after, stored at once — at index `*next` while every element before it is known (D-449), and
+    /// appended after a spread has made the count a run-time matter.
+    ///
+    /// **At once, not a run at a time**: a value held for a later store is a stack-map entry at
+    /// every safepoint until then, and holding even 32 made a long non-constant literal several
+    /// times heavier to compile for no gain at run time.
+    fn literal_element(
+        &mut self,
+        array: Option<ValueId>,
+        next: &mut Option<u32>,
+        elements: &mut Vec<ValueId>,
+        value: ValueId,
+    ) {
+        match (array, *next) {
+            (None, _) => elements.push(value),
+            (Some(array), Some(index)) => {
+                self.emit_effect(Op::ArrayInitialize {
+                    array,
+                    index,
+                    value,
+                });
+                *next = index.checked_add(1);
+            }
+            (Some(array), None) => self.emit_effect(Op::ArrayExtend {
+                array,
+                value,
+                spread: false,
+            }),
+        }
+    }
+
     /// Reads a variable, going through its cell when it has one.
     ///
     /// Every read of a local goes through here, so a shared variable cannot be read directly by
@@ -10254,23 +10286,36 @@ impl Lowering {
                 // `result` is `Some` exactly once a spread (or a later hole) has forced the array
                 // into existence, which is the one bit of state the elements after it need.
                 let mut result = None;
+                // The index the next element is defined at, while no spread has made it unknown.
+                let mut next: Option<u32> = None;
+                let spreads = array
+                    .elements
+                    .iter()
+                    .any(|element| matches!(element, ArrayExpressionElement::SpreadElement(_)));
                 for element in &array.elements {
-                    // **A long literal is appended past its first `LITERAL_RUN` elements** (D-449).
-                    // Every element held for one `CreateArray` is an SSA value live across each
-                    // later element's allocations, and each is a stack-map entry at every one of
-                    // those safepoints — quadratic in the literal's length, which a 65,536-element
-                    // table took past 11 GB of compiler. Appended, an element is used as soon as it
-                    // is made, so at most `LITERAL_RUN` values are ever held.
+                    // **A long literal is stored element by element past its first `LITERAL_RUN`**
+                    // (D-449). Every element held for one `CreateArray` is an SSA value live across
+                    // each later element's allocations, and each is a stack-map entry at every one
+                    // of those safepoints — quadratic in the literal's length, which a 65,536-element
+                    // table took past 11 GB of compiler. Stored at its index as soon as it is made,
+                    // an element is held by nothing, so at most `LITERAL_RUN` values ever are.
                     if result.is_none() && elements.len() >= LITERAL_RUN {
-                        result = Some(self.emit(
-                            Type::Object(None),
-                            Op::CreateArray {
-                                elements: std::mem::take(&mut elements),
-                            },
-                        ));
+                        next = u32::try_from(elements.len()).ok();
+                        let mut run = std::mem::take(&mut elements);
+                        // With no spread the final length is known, so the array is made at it,
+                        // the rest holes — which a fresh array already is, and the backend does not
+                        // write — and the elements after are stored in place rather than each
+                        // growing the store: the cost `CreateArray`'s own elements have.
+                        if !spreads {
+                            let empty = self.emit(Type::Undefined, Op::Const(Constant::Empty));
+                            run.resize(array.elements.len(), empty);
+                        }
+                        result =
+                            Some(self.emit(Type::Object(None), Op::CreateArray { elements: run }));
                     }
                     match element {
                         ArrayExpressionElement::SpreadElement(spread) => {
+                            next = None;
                             let array = *result.get_or_insert_with(|| {
                                 self.emit(
                                     Type::Object(None),
@@ -10292,33 +10337,21 @@ impl Lowering {
                         }
                         // A hole in `[1, , 3]` — the hole marker, so the array stays sparse: it reads
                         // back as `undefined` but `in` and the hole-skipping methods tell it apart
-                        // from a stored `undefined` (D-282, which the runtime now represents).
-                        ArrayExpressionElement::Elision(_) => {
-                            let empty = self.emit(Type::Undefined, Op::Const(Constant::Empty));
-                            if let Some(array) = result {
-                                self.emit_effect(Op::ArrayExtend {
-                                    array,
-                                    value: empty,
-                                    spread: false,
-                                });
-                            } else {
-                                elements.push(empty);
+                        // from a stored `undefined` (D-282, which the runtime now represents). An
+                        // array made at its final length already has it.
+                        ArrayExpressionElement::Elision(_) => match (result, next) {
+                            (Some(_), Some(index)) if !spreads => next = index.checked_add(1),
+                            _ => {
+                                let empty = self.emit(Type::Undefined, Op::Const(Constant::Empty));
+                                self.literal_element(result, &mut next, &mut elements, empty);
                             }
-                        }
+                        },
                         other => {
                             let Some(expression) = other.as_expression() else {
                                 continue;
                             };
                             let value = self.expression(expression);
-                            if let Some(array) = result {
-                                self.emit_effect(Op::ArrayExtend {
-                                    array,
-                                    value,
-                                    spread: false,
-                                });
-                            } else {
-                                elements.push(value);
-                            }
+                            self.literal_element(result, &mut next, &mut elements, value);
                         }
                     }
                 }

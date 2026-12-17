@@ -702,6 +702,18 @@ pub enum Op {
         /// Whether `value` is spread.
         spread: bool,
     },
+    /// Defines element `index` of an array a literal is building (D-449) — `CreateDataProperty`,
+    /// as [`Op::CreateArray`]'s own elements are; the hole marker writes a hole. A long literal's
+    /// elements past its first run, so each is stored as soon as it is made rather than held live
+    /// for one `CreateArray`. Never allocates on the collected heap, so it is no safepoint.
+    ArrayInitialize {
+        /// The array under construction.
+        array: ValueId,
+        /// The element's index.
+        index: u32,
+        /// Its value.
+        value: ValueId,
+    },
     /// Copies `source`'s own enumerable properties onto `object` — the `...src` of an object
     /// literal (D-250). The counterpart of [`Op::ArrayExtend`] for `{ ...src }`.
     ObjectExtend {
@@ -1280,7 +1292,9 @@ impl Op {
             Self::ComputedLoad { object, key } | Self::Delete { object, key, .. } => {
                 vec![*object, *key]
             }
-            Self::ArrayExtend { array, value, .. } => vec![*array, *value],
+            Self::ArrayExtend { array, value, .. } | Self::ArrayInitialize { array, value, .. } => {
+                vec![*array, *value]
+            }
             Self::ObjectExtend { object, source } => vec![*object, *source],
             Self::ObjectRest {
                 object,
@@ -1412,7 +1426,9 @@ impl Op {
             Self::ComputedLoad { object, key } | Self::Delete { object, key, .. } => {
                 vec![object, key]
             }
-            Self::ArrayExtend { array, value, .. } => vec![array, value],
+            Self::ArrayExtend { array, value, .. } | Self::ArrayInitialize { array, value, .. } => {
+                vec![array, value]
+            }
             Self::ObjectExtend { object, source } => vec![object, source],
             Self::ObjectRest {
                 object,
