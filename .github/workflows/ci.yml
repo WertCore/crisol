@@ -528,20 +528,27 @@ jobs:
           CRISOL_TEST262_RESULTS: ${{ runner.temp }}/results-${{ matrix.shard }}.tsv
         run: |
           set -uo pipefail
-          # A once-a-minute line in the job log: cases done, the last one, memory, disk and the
-          # largest process. A reclaimed runner loses the shard's own log but keeps these, which
-          # name the case that was running (the next one in shard order) and what it was using.
+          # A shard monitor. A reclaimed runner loses the job log, but annotations are kept apart from
+          # it: a notice every ten minutes and a warning when memory runs high, each naming the last
+          # case that finished (the suspect is the next one in shard order) and what was using memory.
           (
             # The step shell runs with -e and pipefail; a probe that fails (no results file yet)
             # must not end the monitor.
             set +e +o pipefail
-            while sleep 60; do
+            ticks=0 warnings=0 warned_case=""
+            while sleep 10; do
+              ticks=$((ticks + 1))
               done_count=$(wc -l < "$CRISOL_TEST262_RESULTS" 2>/dev/null || echo 0)
               last=$(tail -n 1 "$CRISOL_TEST262_RESULTS" 2>/dev/null | cut -f2)
-              mem=$(free -m | awk '/^Mem/ {print $3 "/" $2 "M"}')
-              disk=$(df -h "$RUNNER_TEMP" | awk 'NR==2 {print $4 " free"}')
+              read -r used total <<< "$(free -m | awk '/^Mem/ {print $3, $2}')"
+              disk=$(df -h "$RUNNER_TEMP" | awk 'NR==2 {print $4}')
               top=$(ps -eo rss=,comm= --sort=-rss | head -n 1 | awk '{print $2 " " int($1/1024) "M"}')
-              echo "[shard] $done_count done, last $last; mem $mem; disk $disk; top $top"
+              line="$done_count done, last $last; mem ${used}/${total}M; disk $disk free; top $top"
+              if [ $((ticks % 60)) -eq 0 ]; then echo "::notice title=shard monitor::$line"; fi
+              if [ "$used" -gt $((total * 7 / 10)) ] && [ "$warnings" -lt 9 ] && [ "$last" != "$warned_case" ]; then
+                echo "::warning title=shard memory::$line"
+                warnings=$((warnings + 1)) warned_case="$last"
+              fi
             done
           ) &
           monitor=$!
