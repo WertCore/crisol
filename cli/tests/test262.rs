@@ -627,6 +627,9 @@ fn the_suite_is_attempted_and_the_result_reported() {
             };
             let reason = reason.replace(['\t', '\n'], " ");
             let _ = writeln!(results, "{kind}\t{}\t{reason}", relative(case));
+            // Flushed per case, so a shard whose runner is reclaimed mid-run still shows on disk
+            // the last case that finished, and the next one in shard order is the suspect.
+            let _ = results.flush();
         }
         attempted += 1;
         match outcome {

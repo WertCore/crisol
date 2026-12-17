@@ -27,6 +27,12 @@ on:
           Empty skips it; when set, only these jobs run.
         required: false
         default: ''
+      whole_corpus_only_shard:
+        description: >-
+          With whole_corpus_shards, run only this shard index (0-based) instead of all of them —
+          for chasing one shard that fails, at the price of one job.
+        required: false
+        default: ''
 
 # One run per ref. A push to a branch with an open pull request fires **two** workflows — the
 # `push` (or `pull_request`) event and any manual dispatch — and each spawns the whole matrix.
@@ -465,11 +471,17 @@ jobs:
         shell: bash
         env:
           SHARDS: ${{ inputs.whole_corpus_shards }}
+          ONLY: ${{ inputs.whole_corpus_only_shard }}
         run: |
           set -euo pipefail
           [[ "$SHARDS" =~ ^[0-9]+$ ]] && [ "$SHARDS" -ge 1 ] && [ "$SHARDS" -le 256 ]
           count="$SHARDS"
-          echo "shards=$(seq 0 $((count - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+          if [ -n "$ONLY" ]; then
+            [[ "$ONLY" =~ ^[0-9]+$ ]] && [ "$ONLY" -lt "$count" ]
+            echo "shards=[$ONLY]" >> "$GITHUB_OUTPUT"
+          else
+            echo "shards=$(seq 0 $((count - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
+          fi
 
   whole-shard:
     needs: whole-plan
@@ -516,8 +528,23 @@ jobs:
           CRISOL_TEST262_RESULTS: ${{ runner.temp }}/results-${{ matrix.shard }}.tsv
         run: |
           set -uo pipefail
+          # A once-a-minute line in the job log: cases done, the last one, memory, disk and the
+          # largest process. A reclaimed runner loses the shard's own log but keeps these, which
+          # name the case that was running (the next one in shard order) and what it was using.
+          (
+            while sleep 60; do
+              done_count=$(wc -l < "$CRISOL_TEST262_RESULTS" 2>/dev/null || echo 0)
+              last=$(tail -n 1 "$CRISOL_TEST262_RESULTS" 2>/dev/null | cut -f2)
+              mem=$(free -m | awk '/^Mem/ {print $3 "/" $2 "M"}')
+              disk=$(df -h "$RUNNER_TEMP" | awk 'NR==2 {print $4 " free"}')
+              top=$(ps -eo rss=,comm= --sort=-rss | head -n 1 | awk '{print $2 " " int($1/1024) "M"}')
+              echo "[shard] $done_count done, last $last; mem $mem; disk $disk; top $top"
+            done
+          ) &
+          monitor=$!
           cargo test -p crisol --test test262 -- --nocapture > "$RUNNER_TEMP/shard.log" 2>&1
           status=$?
+          kill "$monitor" 2>/dev/null
           sed -n '/^test262:/,/^what the compiler refused/p' "$RUNNER_TEMP/shard.log"
           # A shard whose run died before writing a line is a broken shard, not an empty one.
           test -s "$CRISOL_TEST262_RESULTS" || { tail -50 "$RUNNER_TEMP/shard.log"; exit 1; }
