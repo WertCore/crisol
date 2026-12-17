@@ -532,6 +532,9 @@ jobs:
           # largest process. A reclaimed runner loses the shard's own log but keeps these, which
           # name the case that was running (the next one in shard order) and what it was using.
           (
+            # The step shell runs with -e and pipefail; a probe that fails (no results file yet)
+            # must not end the monitor.
+            set +e +o pipefail
             while sleep 60; do
               done_count=$(wc -l < "$CRISOL_TEST262_RESULTS" 2>/dev/null || echo 0)
               last=$(tail -n 1 "$CRISOL_TEST262_RESULTS" 2>/dev/null | cut -f2)
