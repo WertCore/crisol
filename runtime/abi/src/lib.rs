@@ -32813,34 +32813,80 @@ pub extern "C" fn crisol_array_initialize(array: u64, index: u64, value: u64) ->
 /// array, `s<bytes>;`/`e<bytes>;` a plain or escaped string, `n` and 16 hex digits a number's bits,
 /// `t`/`f`/`z`/`h` `true`/`false`/`null`/a hole).
 ///
+/// **The text is read once per table**, into a [`TableTemplate`] cached by its address: the table
+/// is in the program's data (or the JIT's, which is never freed), so the address names it for the
+/// life of the thread. Each call then copies the template's elements in one go and makes only what
+/// must be fresh — the strings and the nested arrays — so a literal evaluated in a loop costs no
+/// more than the inline build it replaces, and a numeric one much less.
+///
 /// A fresh array — and fresh nested arrays and strings — every call, as evaluating the literal
 /// makes. Each array being filled stays rooted while its elements are made, and an element is
 /// stored before the next allocation, so a collection mid-way loses nothing.
 ///
 /// # Safety
 ///
-/// `text` must point to `length` readable bytes of such a table.
+/// `text` must point to `length` readable bytes of such a table, which stay there for the life of
+/// the thread.
 #[unsafe(no_mangle)]
 #[must_use]
 pub unsafe extern "C" fn crisol_create_constant_array(text: *const u8, length: u64) -> u64 {
+    thread_local! {
+        static TABLES: RefCell<std::collections::HashMap<usize, std::rc::Rc<TableTemplate>>> =
+            RefCell::new(std::collections::HashMap::new());
+    }
     if text.is_null() {
         return Value::UNDEFINED.to_bits();
     }
-    let Ok(count) = usize::try_from(length) else {
-        return Value::UNDEFINED.to_bits();
+    let key = text as usize;
+    let cached = TABLES.with(|tables| tables.borrow().get(&key).cloned());
+    let template = match cached {
+        Some(template) => template,
+        None => {
+            let Ok(count) = usize::try_from(length) else {
+                return Value::UNDEFINED.to_bits();
+            };
+            // SAFETY: the caller promises `count` readable bytes at `text`.
+            let bytes = unsafe { std::slice::from_raw_parts(text, count) };
+            let Some(template) = std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|table| table_template(table, &mut 0))
+            else {
+                return Value::UNDEFINED.to_bits();
+            };
+            let template = std::rc::Rc::new(template);
+            TABLES.with(|tables| {
+                tables
+                    .borrow_mut()
+                    .insert(key, std::rc::Rc::clone(&template))
+            });
+            template
+        }
     };
-    // SAFETY: the caller promises `count` readable bytes at `text`.
-    let bytes = unsafe { std::slice::from_raw_parts(text, count) };
-    let Ok(table) = std::str::from_utf8(bytes) else {
-        return Value::UNDEFINED.to_bits();
-    };
-    let mut at = 0;
-    table_element(table, &mut at).unwrap_or(Value::UNDEFINED.to_bits())
+    instantiate_table(&template)
 }
 
-/// The element of a constant-array table (see [`crisol_create_constant_array`]) at `*at`, which is
-/// moved past it. `None` for a malformed table, which only a bug in the backend could write.
-fn table_element(table: &str, at: &mut usize) -> Option<u64> {
+/// A constant array literal's table, read (D-449): its elements with every immediate — number,
+/// boolean, `null`, hole — in place, and what each call must allocate afresh by index.
+struct TableTemplate {
+    /// The elements, with a hole standing in for each one in `fresh` until it is made.
+    elements: Vec<Value>,
+    /// The elements made on every evaluation.
+    fresh: Vec<(usize, TableCell)>,
+}
+
+/// An element of a constant array that is a heap cell, so made anew each time.
+enum TableCell {
+    /// A string literal's text.
+    Text(Box<str>),
+    /// An escaped literal's (D-395), already decoded to WTF-8.
+    Wtf8(Box<[u8]>),
+    /// A nested array literal.
+    Array(TableTemplate),
+}
+
+/// The array at `*at` of a table (`a<count>;` and its elements), moving `*at` past it. `None` for
+/// a malformed table, which only a bug in the backend could write.
+fn table_template(table: &str, at: &mut usize) -> Option<TableTemplate> {
     // The decimal before the `;` that ends a count or a length.
     fn number(table: &str, at: &mut usize) -> Option<usize> {
         let end = *at + table.get(*at..)?.find(';')?;
@@ -32848,48 +32894,85 @@ fn table_element(table: &str, at: &mut usize) -> Option<u64> {
         *at = end + 1;
         Some(value)
     }
-    let tag = *table.as_bytes().get(*at)?;
+    if table.as_bytes().get(*at) != Some(&b'a') {
+        return None;
+    }
     *at += 1;
-    Some(match tag {
-        b'a' => {
-            let count = number(table, at)?;
-            let array = crisol_create_array(count as u64);
-            let handle = handle_of(array)?;
-            let filled = with_rooted(&[array], || {
-                for index in 0..count {
-                    let value = table_element(table, at)?;
-                    with_runtime(|runtime| {
-                        runtime
-                            .heap
-                            .set_element(handle, index, Value::from_bits(value));
-                    });
-                }
-                Some(())
-            });
-            filled?;
-            array
-        }
-        b's' | b'e' => {
-            let bytes = number(table, at)?;
-            let text = table.get(*at..*at + bytes)?;
-            *at += bytes;
-            if tag == b'e' {
-                new_string_wtf8(wtf8::from_escaped(text))
-            } else {
-                new_string(text)
+    let count = number(table, at)?;
+    let mut template = TableTemplate {
+        elements: Vec::with_capacity(count),
+        fresh: Vec::new(),
+    };
+    for index in 0..count {
+        let tag = *table.as_bytes().get(*at)?;
+        let immediate = match tag {
+            b'a' => {
+                let inner = table_template(table, at)?;
+                template.fresh.push((index, TableCell::Array(inner)));
+                Value::EMPTY
             }
+            b's' | b'e' => {
+                *at += 1;
+                let bytes = number(table, at)?;
+                let text = table.get(*at..*at + bytes)?;
+                *at += bytes;
+                let cell = if tag == b'e' {
+                    TableCell::Wtf8(wtf8::from_escaped(text).into_boxed_slice())
+                } else {
+                    TableCell::Text(text.into())
+                };
+                template.fresh.push((index, cell));
+                Value::EMPTY
+            }
+            b'n' => {
+                let bits = u64::from_str_radix(table.get(*at + 1..*at + 17)?, 16).ok()?;
+                *at += 17;
+                Value::number(f64::from_bits(bits))
+            }
+            b't' | b'f' | b'z' | b'h' => {
+                *at += 1;
+                match tag {
+                    b't' => Value::TRUE,
+                    b'f' => Value::FALSE,
+                    b'z' => Value::NULL,
+                    _ => Value::EMPTY,
+                }
+            }
+            _ => return None,
+        };
+        template.elements.push(immediate);
+    }
+    Some(template)
+}
+
+/// A fresh array from `template` (see [`crisol_create_constant_array`]).
+fn instantiate_table(template: &TableTemplate) -> u64 {
+    let array = crisol_create_array(0);
+    let Some(handle) = handle_of(array) else {
+        return array;
+    };
+    with_runtime(|runtime| {
+        runtime
+            .heap
+            .replace_elements(handle, template.elements.clone());
+        if template.fresh.is_empty() {
+            return;
         }
-        b'n' => {
-            let bits = u64::from_str_radix(table.get(*at..*at + 16)?, 16).ok()?;
-            *at += 16;
-            Value::number(f64::from_bits(bits)).to_bits()
+        // Rooted while its strings and nested arrays are made; each is stored before the next is.
+        let scope = runtime.heap.scope();
+        let _array = scope.root(handle);
+        for (index, cell) in &template.fresh {
+            let value = match cell {
+                TableCell::Text(text) => new_string(text),
+                TableCell::Wtf8(bytes) => new_string_wtf8(bytes.to_vec()),
+                TableCell::Array(inner) => instantiate_table(inner),
+            };
+            runtime
+                .heap
+                .set_element(handle, *index, Value::from_bits(value));
         }
-        b't' => Value::TRUE.to_bits(),
-        b'f' => Value::FALSE.to_bits(),
-        b'z' => Value::NULL.to_bits(),
-        b'h' => Value::EMPTY.to_bits(),
-        _ => return None,
-    })
+    });
+    array
 }
 
 /// `object[key]`.
