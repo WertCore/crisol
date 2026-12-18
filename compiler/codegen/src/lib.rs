@@ -1973,13 +1973,18 @@ impl Lowering<'_> {
         let incoming: Vec<ClifValue> = self.builder.block_params(prologue).to_vec();
         let closure = incoming[0];
         // A generator's outer stub reads its own closure again at `MakeGenerator`, after
-        // allocations, so the collector has to see it there.
-        if function.blocks.iter().any(|block| {
-            block
-                .instructions
-                .iter()
-                .any(|instruction| matches!(instruction.op, Op::MakeGenerator { .. }))
-        }) {
+        // allocations, so the collector has to see it there. So does a function with a **rest
+        // parameter** (D-453): its prologue allocates the rest array before reading its captures
+        // out of the closure, and the caller need not keep a closure alive past the call it makes
+        // — `mk(5)(1)` holds it nowhere else — so under GC stress every capture read `undefined`.
+        if function.rest.is_some()
+            || function.blocks.iter().any(|block| {
+                block
+                    .instructions
+                    .iter()
+                    .any(|instruction| matches!(instruction.op, Op::MakeGenerator { .. }))
+            })
+        {
             self.builder.declare_value_needs_stack_map(closure);
         }
         self.closure = Some(closure);
