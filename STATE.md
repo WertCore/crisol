@@ -8,8 +8,10 @@ differential testing — has started beside it.
 unique paths at `23e7ee0` with the pin at tc39/test262 `1ad4043dde` (CI run 50293822063,
 2026-12-18). The previous complete run, at `26ca571`, was 53,957/54,005 (99.911%); D-450 to D-452
 fixed the 48 that were left, with no regression. The whole-corpus job is a `workflow_dispatch` of
-`ci.yml` with `whole_corpus_shards=48`; it is pinned (`TEST262_REF`) so two runs compare, and the pin
-is moved deliberately and re-measured. The per-push jobs run a sample against upstream HEAD.
+`ci.yml` with `whole_corpus_shards=48`. It measures upstream's latest test262 by default (or the
+`test262_ref` input), resolved to one SHA before the shards start and recorded in the run's summary
+and artifact (`test262-ref.txt`), so runs at different commits are compared per unique path. The
+per-push jobs run a sample against upstream HEAD.
 
 **Every target is green** on the PR checks: macOS arm64, Linux x86_64 and arm64, Windows x86_64,
 MSRV, and the iOS/Android type-check targets. Every acceptance program runs twice, the second time
@@ -1968,8 +1970,8 @@ accepted as `u`, because accepting it turns a correct `SyntaxError` into wrong m
    in its decision, and let them pick the first call optimisation.
 3. **M14** — the differential harness (AOT vs dev-mode interpreter vs Node) and its random program
    generator; acceptance is 1,000 programs with no divergence.
-4. **Keep test262 at 100%:** move the whole-corpus pin forward now and then, dispatch the 48-shard
-   run, and compare per unique path against the last complete run.
+4. **Keep test262 at 100%:** dispatch the 48-shard run now and then (it takes upstream's latest),
+   and compare per unique path against the last complete run, noting both test262 SHAs.
 5. **After every push to a PR branch, read that push's own checks** (`gh pr checks`), not only the
    whole-corpus run — the dispatch skips the per-platform jobs, and a Linux-only failure once sat
    red for four pushes unseen.
