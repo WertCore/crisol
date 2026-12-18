@@ -19820,3 +19820,143 @@ fn constant_array_tables_survive_a_collection_at_every_allocation_d449() {
     let (source, expected) = large_literal_program(1_500);
     check("d449-table-stress", &source, &expected);
 }
+
+/// D-450: `f.caller` and `f.arguments` of an active call. Only a program that reads `caller` or
+/// `arguments` off something tracks calls; the caller is reported only when it is a sloppy function
+/// that called directly (a strict function, a generator, a built-in or the program in between is
+/// `null`); `f.arguments` is a fresh object over the arguments of the latest activation, rooted while
+/// the call runs. Built and run normally and under GC stress.
+#[test]
+fn function_caller_and_arguments_of_an_active_call_d450() {
+    let tracks = |source: &str, dynamic: bool| {
+        let lowered = crisol_frontend::lower("t", source).expect("parses");
+        crisol::build::needs_call_tracking(&lowered, dynamic)
+    };
+    assert!(!tracks("print('Hello, world!');", false));
+    assert!(!tracks("function f(a) { return arguments[0] + a; } return f(1);", false));
+    assert!(tracks("function f() { return f.caller; } return f();", false));
+    assert!(tracks("function f() { return f.arguments; } return f();", false));
+    assert!(tracks("return Reflect.get(f, 'caller');", false));
+    assert!(!tracks("return eval(s + 'f.caller');", false));
+    assert!(tracks("return eval(s + 'f.caller');", true));
+    check(
+        "d450-caller",
+        "var out = []; \
+         function nonstrict() { return nonstrict.caller; } \
+         function strict() { 'use strict'; return nonstrict(); } \
+         function outer() { return nonstrict(); } \
+         out.push(strict() === null, outer() === outer, nonstrict() === null); \
+         function viaMap() { return [0].map(nonstrict)[0]; } \
+         out.push(viaMap() === null, Reflect.apply(nonstrict, undefined, []) === null); \
+         function args(a, b) { var x = args.arguments; return x.length + ':' + x[0] + ':' + x[1]; } \
+         out.push(args(5, 'y'), args.arguments === null, nonstrict.caller === null); \
+         function gen() { return (function* () { yield nonstrict(); })().next().value; } \
+         out.push(gen() === null); \
+         function rec(n) { if (n) return rec(n - 1); return rec.caller === rec; } \
+         out.push(rec(3)); \
+         function thrower() { throw 1; } \
+         function catcher() { try { thrower(); } catch (e) {} return nonstrict(); } \
+         out.push(catcher() === catcher); \
+         function viaCallee() { return arguments.callee.caller; } \
+         var o = { m() { return 1; }, f: function () { return viaCallee(); } }; \
+         out.push(o.f() === o.f); \
+         out.push(typeof Object.getOwnPropertyDescriptor(Function.prototype, 'caller').get); \
+         try { (function () { 'use strict'; }).caller; out.push('no'); } catch (e) { out.push(e.name); } \
+         function keep(o) { var a = []; for (var i = 0; i < 50; i++) a.push({ i: i }); \
+           return keep.arguments[0].v + a.length; } \
+         out.push(keep({ v: 'kept' })); \
+         return out.join();",
+        "true,true,true,true,true,2:5:y,true,true,true,true,true,true,function,TypeError,kept50",
+    );
+    // Code compiled at run time tracks its functions too, when the program does.
+    check(
+        "d450-caller-dynamic",
+        "var c = 'caller'; \
+         var make = Function('return function ff() { return ff.' + c + '; }'); var ff = make(); \
+         function f() { return ff(); } \
+         var g = new Function('function inner() { return inner.' + c + '; } \
+           function mid() { return inner(); } return mid() === mid;'); \
+         return [f() === f, g()].join();",
+        "true,true",
+    );
+}
+
+/// D-450: a sloppy generator or async function with simple parameters maps its `arguments` (D-399's
+/// object, carried on the suspended frame): a write to either side is seen through the other, across
+/// a `yield`, and an index past the arguments passed stays unmapped. A strict one is unmapped.
+#[test]
+fn mapped_arguments_in_generators_and_async_functions_d450() {
+    check(
+        "d450-mapped-generators",
+        "var out = []; \
+         function* g(a, b, c) { arguments[0] = 10; yield a; b = 20; yield arguments[1]; \
+           arguments[2] = 30; yield c; yield arguments.length; } \
+         var it = g(1, 2); \
+         for (var i = 0; i < 4; i++) out.push(it.next().value); \
+         function* s(a) { 'use strict'; arguments[0] = 9; yield a; } \
+         out.push(s(1).next().value); \
+         var seen; \
+         async function f(a) { arguments[0] = 2; seen = a; a = 3; seen += ':' + arguments[0]; \
+           await null; a = 4; seen += ':' + arguments[0]; } \
+         f(1); out.push(seen); \
+         function* rest(a, ...r) { arguments[0] = 5; yield a; } \
+         out.push(rest(1).next().value); \
+         return out.join();",
+        "10,20,,2,1,2:3,1",
+    );
+}
+
+/// D-450: Annex B consults the parameter names only: a block `function arguments() {}` replaces the
+/// `arguments` object when its declaration is evaluated (beside a direct eval too), and leaves a
+/// parameter named `arguments` alone.
+#[test]
+fn annex_b_function_arguments_replaces_the_arguments_object_d450() {
+    check(
+        "d450-annex-b-arguments",
+        "function f() { var t = typeof arguments; { function arguments() {} } return t + typeof arguments; } \
+         function p(arguments) { { function arguments() {} } return typeof arguments; } \
+         function e(s) { eval(s); { function arguments() { return 1; } } return typeof arguments; } \
+         function* g() { var t = typeof arguments; { function arguments() {} } yield t + typeof arguments; } \
+         return [f(), p(1), e('1'), g().next().value].join();",
+        "objectfunction,number,function,objectfunction",
+    );
+}
+
+/// D-450: eval's variable environment. A direct eval's `var` in a parameter list belongs to the
+/// parameters' environment, not the body's `var`; an eval `var` of a catch parameter's name is a new
+/// binding of the function (its initializer writes the parameter, B.3.5); an Annex B function in eval
+/// code declares a deletable `var`; a run-time eval cannot delete its caller's bindings, sees a `var`
+/// an earlier eval added before an outer binding of the name, and an eval nested in it declares in
+/// the caller's function, never globally — unless strict.
+#[test]
+fn eval_variable_environment_is_modelled_apart_from_parameters_and_blocks_d450() {
+    check(
+        "d450-eval-environment",
+        "var r = []; \
+         var a2 = (p = eval(\"var arguments = 'param'\"), q = () => arguments) => { \
+           var arguments = 'local'; return arguments + q(); }; \
+         r.push(a2()); \
+         function f2(p = eval('var arguments')) {} \
+         try { f2(); r.push('no'); } catch (e) { r.push(e.name); } \
+         function g() { var log = ''; try { throw 8; } catch (x) { eval('var x = 42;'); log += x; } \
+           x = 'g'; log += x; return log; } \
+         r.push(g()); \
+         function h() { var log = ''; \
+           eval(\"log += delete q; { function q() { return 'q'; } log += delete q; }\"); \
+           return log + q(); } \
+         r.push(h()); \
+         function fx(code) { var x = 2; var f = eval(code); var before = f('get'); \
+           var del = f('delete'); return before + ':' + del + ':' + x; } \
+         r.push(fx(\"var x = 4; (function (w) { return w === 'get' ? x : eval('delete x'); })\")); \
+         var y = 'outer'; \
+         function fy(code) { var f = eval(code); var a = f('get'); var del = f('delete'); \
+           return a + ':' + del + ':' + y; } \
+         r.push(fy(\"var y = 5; (function (w) { return w === 'get' ? y : eval('delete y'); })\")); \
+         function nested(code) { var out = String(eval(code)); return out + ':' + typeof zz; } \
+         r.push(nested(\"eval('var zz = 1;'); typeof zz\"), \
+           nested(\"'use strict'; eval('var zz = 1;'); typeof zz\"), typeof zz); \
+         return r.join();",
+        "localparam,SyntaxError,42g,truefalseq,4:false:4,5:true:outer,number:number,\
+         undefined:undefined,undefined",
+    );
+}
