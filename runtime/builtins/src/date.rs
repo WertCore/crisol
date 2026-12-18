@@ -387,7 +387,7 @@ pub fn parse(text: &str) -> f64 {
         .map_or(f64::NAN, time_clip)
 }
 
-/// [`parse`] with the browser heuristics of [`parse_heuristic`] (D-451): the Date Time String
+/// [`parse`] with the browser heuristics of `parse_heuristic` (D-451): the Date Time String
 /// Format first, then the heuristics — which read this engine's printed forms too, and read
 /// `may 1 0` as the year 2000 as `5/1/0` is, where the printed forms' reader takes `0` literally
 /// — then the printed forms for anything the heuristics refuse. Separate from [`parse`], so a

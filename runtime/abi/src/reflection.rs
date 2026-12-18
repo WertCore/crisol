@@ -119,7 +119,7 @@ fn with_activations<R>(body: impl FnOnce(&mut Activations) -> R) -> R {
 /// too. Idempotent.
 ///
 /// It is an extension slot (D-433) whose two "natives" are never installed as functions: the
-/// answer the property load asks for ([`ANSWER`]) and the roots the collector adds ([`ROOTS`]).
+/// answer the property load asks for (`ANSWER`) and the roots the collector adds (`ROOTS`).
 /// Riding on the existing table keeps every other program free of even a static of its own.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_enable_call_reflection() {
