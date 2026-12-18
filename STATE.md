@@ -1,89 +1,29 @@
 # Crisol — State
 
-**Current milestone:** M13 — codegen. Lowering is complete; the backend compiles a numeric
-subset to object code for all four targets, and `crisol-abi` defines the symbols it calls.
+**Current milestone:** M13 — codegen. Its acceptance is met; what is left of it is the benchmark
+against QuickJS (and Node) that §7's kill criterion needs, which runs in CI (`bench.yml`). M14 —
+differential testing — has started beside it.
 
-The stack map path is now connected end to end: the backend emits a table, the C entry point
-registers it before running anything, and the collector reads it through a root provider
-(D-91), reading each offset from the frame's **stack pointer**, which is what Cranelift
-measures them from (D-93). Object literals and property access compile.
+**test262: 100%.** The whole corpus — every case, not a sample — passes on CI: **54,022 of 54,022**
+unique paths at `23e7ee0` with the pin at tc39/test262 `1ad4043dde` (CI run 50293822063,
+2026-12-18). The previous complete run, at `26ca571`, was 53,957/54,005 (99.911%); D-450 to D-452
+fixed the 48 that were left, with no regression. The whole-corpus job is a `workflow_dispatch` of
+`ci.yml` with `whole_corpus_shards=48`; it is pinned (`TEST262_REF`) so two runs compare, and the pin
+is moved deliberately and re-measured. The per-push jobs run a sample against upstream HEAD.
 
-Every compiled function now takes `(closure, this, new.target, argc, argv)` (D-94), so a
-call site does not need to know which function it is reaching — the prerequisite for closures,
-classes and array methods. `this` is bound to the slot the function names, and a function
-knows its own `FunctionId` so a closure can be resolved without relying on compile order.
+**Every target is green** on the PR checks: macOS arm64, Linux x86_64 and arm64, Windows x86_64,
+MSRV, and the iOS/Android type-check targets. Every acceptance program runs twice, the second time
+collecting on every allocation (`CRISOL_GC_STRESS=1`), and every test program runs under a memory
+limit (D-439).
 
-**Closures and calls work.** A function can be called, a closure reads what it captured, a
-missing argument is `undefined` and an extra one is ignored, and a callback passed as a value
-is reached indirectly — `twice(inc, 5)` compiles to a native binary and prints `7`. Calling a
-non-function returns `undefined` rather than crashing (D-95). All of it holds under
-`CRISOL_GC_STRESS=1`.
+**Link-on-use is the rule for size.** A program links only what it can reach: the run-time compiler
+(oxc + Cranelift) only when it visibly uses `eval`/`Function` (or `--dynamic-code`), `Intl` and
+`Temporal` data only when named, and rarer machinery — `f.caller`/`f.arguments` (D-450), the
+SpiderMonkey `Date` fallback grammar (D-451) — through the extension table
+(`runtime/abi/src/extensions.rs`), each a slot that is empty unless the program names it.
 
-**Classes work** — fields, methods found through the prototype chain, `this` as the receiver,
-and a constructor returning an object replacing the instance. Heap objects carry a prototype
-the collector traces, and engine state lives beside the property slots rather than in them
-(D-96), which is what made every class constructor silently uncallable.
-
-**test262 is now attempted rather than counted.** `cli/tests/test262.rs` compiles and runs
-cases and reports three numbers — refused, crashed, ran — and does not collapse them: crisol
-has no throw path, so a case that runs to completion may have reached an assertion it could not
-signal. `ran` is an upper bound on the pass rate, not the pass rate.
-
-**test262 has a real pass rate: 16 passed, 205 failed, 0 crashed, 158 refused** of 379
-sampled. An uncaught throw exits non-zero (D-106), which is what makes the number mean
-anything — a case reports failure by throwing, and before that every failing case exited
-successfully and scored as a pass. Reporting "ran to completion" would have claimed 58%.
-
-**CI is green, and the corpus number is real.** 1361 cases attempted of a 1500 sample:
-**252 passed, 1066 failed, 0 crashed, 43 refused.** Measured on Linux x86-64, which is the
-platform whose collector was broken until D-143 — every earlier figure in this file was
-macOS-only.
-
-**Crashes are zero and the job asserts they stay that way.** All twelve were `new String(…)`
-recursing into its own `toString` (D-146).
-
-The failures are legible for the first time (D-145): `is not a function` (211),
-`cannot read a property of undefined` (125), `Expected SameValue(«undefined», …)` (88),
-`Symbol` (79), `Proxy` (40), `Promise` (29), `Set` (25), `Map` (18).
-
-**Linux arm64 remains red and non-blocking** (D-144): 64 failures, all under GC stress, a second
-fault distinct from the frame-pointer one that fixed x86-64.
-
-What is still refused: `delete` (59), regular expression literals (26), computed property keys
-(21), template literals (20), `for-in` (14), array holes (11).
-
-**M13's acceptance is met.** `main.ts` containing arithmetic, closures, classes and array
-methods compiles to a standalone binary that runs and produces correct output, with GC stress
-enabled — every acceptance program is run twice, the second time collecting on every
-allocation. Four targets are built in CI; only the host is executed.
-
-`[1,2,3,4].filter(…).map(…).reduce(…)` compiles and prints `90`. Built-ins are closures with a
-negative function index (D-101), so a call site cannot tell a native from a compiled callee.
-
-**Arrays work** — literals, indexing, writing, growing past the end, `length`, and computed
-keys that are not indices falling back to ordinary properties. Elements live beside the
-property slots rather than in them, so a thousand-element array does not make a thousand
-shapes.
-
-**Every acceptance program now runs twice, the second time under GC stress** (D-99). That is
-not extra caution: it is the only thing that tests rooting, and it has caught two bugs that
-every ordinary run passed.
-
-**Captured variables are shared, not copied** (D-97). A variable that is both captured and
-assigned lives in a heap cell that the closure and the enclosing scope hold jointly, so a
-counter mutated inside a closure accumulates. Decided by a pre-pass, because the lowering only
-discovers a capture after it has emitted the enclosing code.
-
-`CRISOL_GC_STRESS=1` collects on every allocation and is the only thing that tests any of
-this: with the offsets read from the wrong end of the frame, every acceptance test still
-printed the right answer, because none of them allocated enough to collect at all. That is what unblocks allocation in compiled code — until the
-collector could see compiled frames, anything `Op::CreateObject` allocated could be freed
-while still in use.
-
-**Last finished:** M11 — IR, acceptance met. **M12's surface is complete but its acceptance
-is not**: it asks for a test262 pass rate, and nothing can execute JavaScript yet (D-78).
-
-**Totals:** 1235 tests passing (measured, not carried forward — see D-121); the `node_modules` and test262 cases skip without their suites.
+**Totals:** 1,684 tests passing on the local gate at `a849d44` (acceptance 663, rest of the
+workspace 1,007, CLI 14); the test262 corpus and `node_modules` cases skip without their suites.
 
 > The live total lives **here**, beside the milestone, not at the end of the newest section.
 > Four separate merges duplicated or misplaced it there — twice putting a current figure
@@ -91,24 +31,25 @@ is not**: it asks for a test262 pass rate, and nothing can execute JavaScript ye
 > `**Totals:**` lines below are frozen historical records and must not be edited.
 
 Read this before `ROADMAP.md`. The roadmap is the destination; this is where the work
-actually is.
+actually is. The newest reasoning is at the end of `DECISIONS.md` (D-439 onward is the
+whole-corpus work).
 
 ---
 
 ## Accept criteria for the current milestone
 
-> **M8 — Platform polish.** Momentum scrolling, scrollbars, multi-window, native menus, drag
-> and drop, bidi text, cursor shapes, window chrome, packaging (.app, .msi, AppImage).
+> **M13 — Codegen.** IR → Cranelift IR → machine code. Stack map emission at safepoints.
+> Calling convention. Exception handling. Object file output and linking. Targets: macOS arm64,
+> Linux x86_64/arm64, Windows x86_64.
 >
-> **Accept:** a real API-client-shaped application built entirely in Rust, measured at
-> < 60MB RSS idle with a 5MB JSON response loaded.
->
-> **Notes:** Record the memory number. It is the product claim and needs to be defensible.
+> **Accept:** `main.ts` containing arithmetic, closures, classes, and array methods compiles
+> to a standalone binary that runs and produces correct output on all four targets, with
+> GC stress mode enabled.
 
-**§7's first kill criterion lands here**, and it is the acceptance rather than a footnote to
-it: *if idle RSS is not meaningfully below a WebView2/WKWebView baseline for an equivalent
-app, the core product claim is unsupported. Re-evaluate.* The number has to be measured and
-written down, including if it is bad.
+Met. **§7's kill criterion fires right after this milestone**, so the benchmark is part of it
+rather than a later nicety: crisol against QuickJS and Node on time, peak memory and binary size,
+measured on CI machines, and the result written down in `DECISIONS.md` — including if it is bad.
+That number decides which of the three call optimisations in `ROADMAP.md` §M13 comes first.
 
 ---
 
@@ -1690,6 +1631,86 @@ rests on. It deserves its own diff.
 
 ## M13 — codegen
 
+### Where M13 stood mid-way (historical, the old head of this file)
+
+The stack map path is now connected end to end: the backend emits a table, the C entry point
+registers it before running anything, and the collector reads it through a root provider
+(D-91), reading each offset from the frame's **stack pointer**, which is what Cranelift
+measures them from (D-93). Object literals and property access compile.
+
+Every compiled function now takes `(closure, this, new.target, argc, argv)` (D-94), so a
+call site does not need to know which function it is reaching — the prerequisite for closures,
+classes and array methods. `this` is bound to the slot the function names, and a function
+knows its own `FunctionId` so a closure can be resolved without relying on compile order.
+
+**Closures and calls work.** A function can be called, a closure reads what it captured, a
+missing argument is `undefined` and an extra one is ignored, and a callback passed as a value
+is reached indirectly — `twice(inc, 5)` compiles to a native binary and prints `7`. Calling a
+non-function returns `undefined` rather than crashing (D-95). All of it holds under
+`CRISOL_GC_STRESS=1`.
+
+**Classes work** — fields, methods found through the prototype chain, `this` as the receiver,
+and a constructor returning an object replacing the instance. Heap objects carry a prototype
+the collector traces, and engine state lives beside the property slots rather than in them
+(D-96), which is what made every class constructor silently uncallable.
+
+**test262 is now attempted rather than counted.** `cli/tests/test262.rs` compiles and runs
+cases and reports three numbers — refused, crashed, ran — and does not collapse them: crisol
+has no throw path, so a case that runs to completion may have reached an assertion it could not
+signal. `ran` is an upper bound on the pass rate, not the pass rate.
+
+**test262 has a real pass rate: 16 passed, 205 failed, 0 crashed, 158 refused** of 379
+sampled. An uncaught throw exits non-zero (D-106), which is what makes the number mean
+anything — a case reports failure by throwing, and before that every failing case exited
+successfully and scored as a pass. Reporting "ran to completion" would have claimed 58%.
+
+**CI is green, and the corpus number is real.** 1361 cases attempted of a 1500 sample:
+**252 passed, 1066 failed, 0 crashed, 43 refused.** Measured on Linux x86-64, which is the
+platform whose collector was broken until D-143 — every earlier figure in this file was
+macOS-only.
+
+**Crashes are zero and the job asserts they stay that way.** All twelve were `new String(…)`
+recursing into its own `toString` (D-146).
+
+The failures are legible for the first time (D-145): `is not a function` (211),
+`cannot read a property of undefined` (125), `Expected SameValue(«undefined», …)` (88),
+`Symbol` (79), `Proxy` (40), `Promise` (29), `Set` (25), `Map` (18).
+
+**Linux arm64 remains red and non-blocking** (D-144): 64 failures, all under GC stress, a second
+fault distinct from the frame-pointer one that fixed x86-64.
+
+What is still refused: `delete` (59), regular expression literals (26), computed property keys
+(21), template literals (20), `for-in` (14), array holes (11).
+
+**M13's acceptance is met.** `main.ts` containing arithmetic, closures, classes and array
+methods compiles to a standalone binary that runs and produces correct output, with GC stress
+enabled — every acceptance program is run twice, the second time collecting on every
+allocation. Four targets are built in CI; only the host is executed.
+
+`[1,2,3,4].filter(…).map(…).reduce(…)` compiles and prints `90`. Built-ins are closures with a
+negative function index (D-101), so a call site cannot tell a native from a compiled callee.
+
+**Arrays work** — literals, indexing, writing, growing past the end, `length`, and computed
+keys that are not indices falling back to ordinary properties. Elements live beside the
+property slots rather than in them, so a thousand-element array does not make a thousand
+shapes.
+
+**Every acceptance program now runs twice, the second time under GC stress** (D-99). That is
+not extra caution: it is the only thing that tests rooting, and it has caught two bugs that
+every ordinary run passed.
+
+**Captured variables are shared, not copied** (D-97). A variable that is both captured and
+assigned lives in a heap cell that the closure and the enclosing scope hold jointly, so a
+counter mutated inside a closure accumulates. Decided by a pre-pass, because the lowering only
+discovers a capture after it has emitted the enclosing code.
+
+`CRISOL_GC_STRESS=1` collects on every allocation and is the only thing that tests any of
+this: with the offsets read from the wrong end of the frame, every acceptance test still
+printed the right answer, because none of them allocated enough to collect at all. That is what unblocks allocation in compiled code — until the
+collector could see compiled frames, anything `Op::CreateObject` allocated could be freed
+while still in use.
+
+
 ### The IR had no arithmetic, and M13's acceptance needs it
 
 §M11's deliverable lists the IR's ops and **arithmetic is not among them** (D-79). §M13's
@@ -1890,7 +1911,9 @@ Both mutation-tested.
 
 ---
 
-## Where the corpus stands
+## Where the corpus stood (September 2026 — historical)
+
+> Superseded: the whole corpus passes (see the top of this file). Kept for the reasoning.
 
 The number that matters is `cargo test -p crisol --test test262` on CI, at the default sample
 of 1500. **490 → 767 → 809 → 847**, the last three measured at `e8fea2d`, `0c0076a` and
@@ -1940,42 +1963,26 @@ accepted as `u`, because accepting it turns a correct `SyntaxError` into wrong m
 
 ## Next session
 
-1. Read `DECISIONS.md` and this file.
-2. **Track A (M0–M8), M9, M10 and M11 are complete**, acceptances included. **M12 is under
-   way: the object model is done, the builtins are not.** The next piece is the join between
-   `Shapes` (fast path) and the descriptor table (general path) — see the M12 section. M12 also
-   owns `mem2reg` (D-59) and shape-precise object types. Read D-55's last section first: the collector's safety rests on objects sitting behind
-   checked handles, and M13 is where that assumption comes due. D-54's per-site monomorphic
-   cache is M11's job and is what makes shape lookup fast. The rooting API is the part to get right
-   rather than the collector — see §3.1 and the M9 section above.
-   - **Track A's remaining gaps**, which are filed rather than buried:
-     [#20](https://github.com/WertCore/crisol/issues/20) a paint-only style change still costs
-     a relayout (the unfinished half of D-45, and the one with a written test for when it is
-     fixed), [#16](https://github.com/WertCore/crisol/issues/16) nested rounded clips, and
-     [#15](https://github.com/WertCore/crisol/issues/15) opening a window by hand on Windows
-     and Linux. [#13](https://github.com/WertCore/crisol/issues/13) and
-     [#14](https://github.com/WertCore/crisol/issues/14) need a human at a keyboard and a
-     screen reader, so they cannot be closed from here at all.
-3. **Add a cross-target clippy pass to the local gate.** `cargo clippy --target
-   x86_64-pc-windows-msvc` and `--target x86_64-unknown-linux-gnu` type-check `cfg`-gated code
-   without a linker, and both targets are already installed. Raising the MSRV surfaced a
-   `collapsible_if` inside a `#[cfg(target_os = "windows")]` block that a macOS run cannot see:
-   the fix went green locally and failed Windows anyway. Three CI failures earlier in this
-   project were attributed to "what local runs structurally cannot catch" — for this class that
-   was not true, only unattempted.
-
-4. Whichever comes first, run **the whole gate** before pushing — `fmt`, `clippy --workspace
-   --all-targets --all-features -- -D warnings`, `cargo test --workspace --all-features`, both
-   headless examples, and **`RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`**. Two
-   of five is how PR #25 failed on formatting alone.
-
-   **The `RUSTDOCFLAGS` part is not decoration.** CI sets it and a bare `cargo doc` does not,
-   so a broken intra-doc link is a warning locally and a failure there — a whole session's
-   worth of doc runs were weaker than CI's before anyone noticed. The same applies to the test
-   step: CI sets `CRISOL_REQUIRE_GPU`, `CRISOL_REQUIRE_FONTS` and `CRISOL_REQUIRE_NODE_MODULES`,
-   and without them the tests that need those things *skip*.
-4. For anything platform-shaped, add `cargo clippy --workspace --all-targets --all-features
-   --target x86_64-unknown-linux-gnu` and `--target x86_64-pc-windows-msvc`. Neither needs a
-   linker, both are ~400 MB, and together they caught two Windows/Linux-only failures before
-   CI did. They are **not** a substitute for CI: clippy type-checks, so anything that only
-   appears when a test *runs* is invisible to it.
+1. Read the top of this file, then the newest `DECISIONS.md` entries.
+2. **M13's benchmark** (`bench/`, `.github/workflows/bench.yml`): dispatch it, record the numbers
+   in its decision, and let them pick the first call optimisation.
+3. **M14** — the differential harness (AOT vs dev-mode interpreter vs Node) and its random program
+   generator; acceptance is 1,000 programs with no divergence.
+4. **Keep test262 at 100%:** move the whole-corpus pin forward now and then, dispatch the 48-shard
+   run, and compare per unique path against the last complete run.
+5. **After every push to a PR branch, read that push's own checks** (`gh pr checks`), not only the
+   whole-corpus run — the dispatch skips the per-platform jobs, and a Linux-only failure once sat
+   red for four pushes unseen.
+6. Run **the whole gate** before pushing — `fmt`, `clippy --workspace --all-targets --all-features
+   -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features`, the
+   build, the `todo` headless example, and the three test groups. CI sets `RUSTDOCFLAGS` and the
+   `CRISOL_REQUIRE_*` variables; a local run without them is weaker than CI's.
+7. For anything platform-shaped, add `cargo clippy --workspace --all-targets --all-features
+   --target x86_64-unknown-linux-gnu` and `--target x86_64-pc-windows-msvc`. They type-check
+   `cfg`-gated code without a linker; they are not a substitute for CI.
+8. **Track A's remaining gaps** stay filed:
+   [#20](https://github.com/WertCore/crisol/issues/20) paint-only relayout,
+   [#16](https://github.com/WertCore/crisol/issues/16) nested rounded clips,
+   [#15](https://github.com/WertCore/crisol/issues/15) opening a window by hand on Windows and
+   Linux; [#13](https://github.com/WertCore/crisol/issues/13) and
+   [#14](https://github.com/WertCore/crisol/issues/14) need a human with a screen reader.
