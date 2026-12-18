@@ -34324,12 +34324,42 @@ pub unsafe extern "C" fn crisol_global_store_strict(
         return Value::UNDEFINED.to_bits();
     };
     let global = crisol_global_object();
-    if Value::from_bits(global).is_undefined() || own_property(global, text).is_none() {
+    if Value::from_bits(global).is_undefined() || !global_has_binding(global, text) {
         return raise(&format!("{text} is not defined"), "ReferenceError");
     }
     with_rooted(&[global, value], || {
         // SAFETY: as above.
         unsafe { property_store::<true>(global, name, length, value) }
+    })
+}
+
+/// The object environment's `HasBinding` for the global object: `HasProperty`, so a name the global
+/// object only inherits — `toString`, from `Object.prototype` — resolves, and a strict
+/// `toString = 1` writes the global object instead of throwing. Walks the prototype chain by
+/// shape, as the ordinary `[[HasProperty]]` does; the chain of a global object is ordinary objects.
+fn global_has_binding(global: u64, text: &str) -> bool {
+    handle_of(global).is_some_and(|handle| chain_has(handle, text))
+}
+
+/// Whether `text` names a live property of `handle` or of anything up its prototype chain.
+fn chain_has(handle: GcRef, text: &str) -> bool {
+    let key = PropertyKey::new(text);
+    with_runtime(|runtime| {
+        let mut current = Some(handle);
+        for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+            let Some(object) = current else {
+                return false;
+            };
+            let slot = runtime
+                .heap
+                .shape_of(object)
+                .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key));
+            if slot.is_some_and(|slot| !runtime.heap.is_deleted(object, slot.index())) {
+                return true;
+            }
+            current = runtime.heap.prototype_of(object);
+        }
+        false
     })
 }
 
@@ -34419,9 +34449,20 @@ pub unsafe extern "C" fn crisol_global_store_resolved(
     });
     match found {
         Found::Stored => Value::UNDEFINED.to_bits(),
-        Found::Changed(false) => raise(&format!("{text} is not defined"), "ReferenceError"),
+        // A name the global object did not own then may still have resolved through its prototype
+        // chain (`toString`), which no global property added since can change.
+        Found::Changed(false)
+            if !with_runtime(|runtime| {
+                GLOBALS
+                    .with(std::cell::Cell::get)
+                    .and_then(|globals| runtime.heap.prototype_of(globals))
+            })
+            .is_some_and(|prototype| chain_has(prototype, text)) =>
+        {
+            raise(&format!("{text} is not defined"), "ReferenceError")
+        }
         // SAFETY: the caller's promise, passed on.
-        Found::Unchanged | Found::Changed(true) => unsafe {
+        Found::Unchanged | Found::Changed(_) => unsafe {
             crisol_global_store_strict(name, length, value)
         },
     }

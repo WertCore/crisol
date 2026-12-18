@@ -19975,6 +19975,24 @@ fn eval_variable_environment_is_modelled_apart_from_parameters_and_blocks_d450()
     );
 }
 
+/// **A strict assignment to a name the global object only inherits resolves** (D-451 follow-up):
+/// the global environment's `HasBinding` is `HasProperty`, so `toString = 1` in strict code writes
+/// the global object, as `hasOwnProperty`-less names on its prototype chain do, and a name nothing
+/// binds is still the `ReferenceError`, with or without a right side that adds a global.
+#[test]
+fn strict_assignment_to_an_inherited_global_resolves() {
+    check(
+        "strict-inherited-global",
+        "'use strict'; var out = []; \
+         toString = 1; out.push(globalThis.hasOwnProperty('toString'), globalThis.toString); \
+         valueOf = (globalThis.added = 2); out.push(globalThis.valueOf); \
+         try { notDeclared = 3; out.push('no'); } catch (e) { out.push(e.name); } \
+         try { alsoNot = (globalThis.other = 4); out.push('no'); } catch (e) { out.push(e.name); } \
+         return out.join();",
+        "true,1,2,ReferenceError,ReferenceError",
+    );
+}
+
 /// D-451's realms: `GetPrototypeFromConstructor` takes a run-time function constructor's default
 /// from `new.target`'s realm; a derived constructor's construction failure is the constructing
 /// realm's error; a property read on a string from another realm reaches the current realm's
