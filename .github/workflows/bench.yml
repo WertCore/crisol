@@ -1,0 +1,135 @@
+name: Bench
+
+# ROADMAP §M13's unconditional item: crisol measured against QuickJS (and Node.js for scale), so
+# §7's kill criterion — "at least 2x QuickJS" — is read off a number rather than guessed. Its own
+# workflow, on request only: a release build with thin LTO plus three engines times ten programs
+# times several runs is the wrong cost for every push, and a benchmark nobody asked for is a number
+# nobody reads. See DECISIONS D-453 for the method.
+on:
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Timed runs per engine per program (the median and the minimum are reported).
+        required: false
+        default: '5'
+      only:
+        description: Comma-separated program names from bench/js (without .js). Empty runs all of them.
+        required: false
+        default: ''
+      scale:
+        description: >-
+          Override every program's SCALE (a smoke run whose numbers are not comparable). Empty keeps
+          the committed sizes.
+        required: false
+        default: ''
+
+# Queue rather than cancel: a second dispatch should not throw away a release build half done.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned so successive runs compare crisol against the same two engines. Move a pin on purpose,
+  # in its own commit, and say so next to the numbers.
+  NODE_VERSION: '22.15.0'
+  QUICKJS_VERSION: '2026-06-04'
+  QUICKJS_SHA256: b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a
+
+jobs:
+  bench:
+    name: bench (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    # Either platform may fail, or sit queued (macOS runners are sometimes starved), without
+    # cancelling or failing the other: each one's table stands on its own.
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Versions pinned rather than `-latest`, so an image roll cannot move the numbers between
+          # two runs that are meant to be compared.
+          - name: Linux (x86_64)
+            os: ubuntu-24.04
+            slug: linux-x86_64
+          - name: macOS (arm64)
+            os: macos-15
+            slug: macos-arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      # The CLI links `crisol-render-wgpu` (for `crisol package`), which pulls in the windowing
+      # crates; they need these headers to build on Linux. The GPU and font packages ci.yml also
+      # installs are for tests, not for building.
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev \
+            libxcursor-dev libgl1-mesa-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # A key of its own: `target/release` shares nothing with ci.yml's debug `target`.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-release
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      # Bellard's QuickJS, built from the release tarball and checked against a pinned hash — not a
+      # distribution package, whose version would float with the runner image.
+      - name: Build QuickJS ${{ env.QUICKJS_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/quickjs"
+          mkdir -p "$dir"
+          cd "$dir"
+          tarball="quickjs-$QUICKJS_VERSION.tar.xz"
+          curl -sSfL -o "$tarball" "https://bellard.org/quickjs/$tarball"
+          echo "$QUICKJS_SHA256  $tarball" | shasum -a 256 -c -
+          tar xf "$tarball"
+          make -C "quickjs-$QUICKJS_VERSION" -j"$(getconf _NPROCESSORS_ONLN)" qjs
+          qjs="$dir/quickjs-$QUICKJS_VERSION/qjs"
+          "$qjs" -e 'print("qjs ok")'
+          echo "QJS=$qjs" >> "$GITHUB_ENV"
+
+      # The compiler and the runtime archive it links every program against, both release. The CLI
+      # finds `libcrisol_abi.a` next to its own executable, which is where this puts it. A cached
+      # archive is deleted first for the reason ci.yml gives: a stale one links results that have
+      # nothing to do with the commit under test.
+      - name: Build crisol (release)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f target/release/libcrisol_abi.a target/release/crisol
+          cargo build --release -p crisol-abi -p crisol
+          ls -l target/release/crisol target/release/libcrisol_abi.a
+
+      - name: Run the benchmark
+        shell: bash
+        env:
+          RUNS: ${{ inputs.runs }}
+          ONLY: ${{ inputs.only }}
+          SCALE: ${{ inputs.scale }}
+          LABEL: ${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          args=(--crisol target/release/crisol --qjs "$QJS" --node "$(command -v node)"
+                --runs "${RUNS:-5}" --label "$LABEL" --out "$RUNNER_TEMP/bench-results")
+          if [ -n "$ONLY" ]; then args+=(--only "$ONLY"); fi
+          if [ -n "$SCALE" ]; then args+=(--scale "$SCALE"); fi
+          python3 bench/run.py "${args[@]}"
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-${{ matrix.slug }}
+          path: ${{ runner.temp }}/bench-results
+          if-no-files-found: warn
