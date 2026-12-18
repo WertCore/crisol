@@ -509,7 +509,7 @@ jobs:
           # Pinned so every shard of a run, and successive runs, measure the same corpus: with
           # `main`, upstream additions surfaced as regressions and shards started minutes apart
           # could disagree. Move the pin on purpose, in its own commit.
-          TEST262_REF: 85c7677fb4647b05c43ae06a1badf64278899033
+          TEST262_REF: 1ad4043dde692c50c4fe9da7501784ff1526f403
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/test262"
