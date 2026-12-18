@@ -509,6 +509,14 @@ pub fn lower_eval_direct(
         return Err(redeclared(name));
     }
     let joins = scope.variables && !scope.global && !strict;
+    // The unit's top level is a function's eval code, not global code (D-450): a direct eval nested
+    // in it declares in the same variable environment — the caller's — never on the global object.
+    if !scope.global {
+        lowering.function_eval = Some(FunctionEval {
+            own: scope.own.clone(),
+            joins,
+        });
+    }
     if joins
         && let Some((name, _)) = declared
             .iter()
@@ -2120,6 +2128,8 @@ struct Lowering {
     /// their parameters are read and written through it ([`Op::ParamGet`]/[`Op::ParamSet`]) rather
     /// than through their slots. Absent for every other function, which is almost all of them.
     mapped: HashMap<usize, MappedParameters>,
+    /// Set when this unit is a run-time direct eval called from a function (D-450).
+    function_eval: Option<FunctionEval>,
     /// The `var`s a direct eval in a function's parameter list declared, by (function, name): bindings
     /// of the parameters' environment, which the body's own `var` of the name does not share (D-450).
     parameter_eval_vars: std::collections::HashSet<(usize, String)>,
@@ -2205,6 +2215,20 @@ struct EvalVariables {
     function: usize,
     /// The object's hidden slot name.
     slot_name: String,
+    /// The names of the function's variable environment when its body starts — its parameters,
+    /// `var`s, functions and `arguments` (D-450). A slot of the same name inside a block (a catch
+    /// parameter, a `let`) is not one of these: an eval's `var` of it is a new binding of the
+    /// variable environment.
+    own: std::collections::HashSet<String>,
+}
+
+/// A run-time direct eval called from a function (D-450): its top level is that function's eval code.
+#[derive(Clone, Debug)]
+struct FunctionEval {
+    /// The caller's variable-environment names ([`DirectEval::own`]).
+    own: Vec<String>,
+    /// Its sloppy `var`s join the caller's variable environment (it has an eval-variables object).
+    joins: bool,
 }
 
 /// Where a [`Lowering::dynamic_vars`] name lives (D-438).
@@ -2369,6 +2393,7 @@ impl Lowering {
             module_index: None,
             module_imports: HashMap::new(),
             mapped: HashMap::new(),
+            function_eval: None,
             parameter_eval_vars: std::collections::HashSet::new(),
             with_scopes: Vec::new(),
             early_errors: Vec::new(),
@@ -6903,12 +6928,33 @@ impl Lowering {
         });
         let slot_name = format!(" evalvars{}", self.with_counter);
         self.with_counter += 1;
+        let function = self.scope().function;
+        let mut own: std::collections::HashSet<String> = self
+            .scope()
+            .slots
+            .keys()
+            .filter(|name| is_plain_binding_name(name) && self.own_binding(name))
+            .cloned()
+            .collect();
+        let mut vars = Vec::new();
+        collect_var_names(statements, &mut vars);
+        own.extend(vars);
+        for statement in statements {
+            if let Some(declaration) = declared_function(statement)
+                && let Some(id) = &declaration.id
+            {
+                own.insert(id.name.to_string());
+            }
+        }
+        if self.binds_arguments.last() == Some(&function) {
+            own.insert("arguments".to_owned());
+        }
         let slot = self.declare(&slot_name);
         self.write(slot, object);
-        let function = self.scope().function;
         self.eval_variables.push(EvalVariables {
             function,
             slot_name: slot_name.clone(),
+            own,
         });
         self.with_scopes.push(WithScope {
             slot_name,
@@ -6944,12 +6990,21 @@ impl Lowering {
         }
         let function = self.scope().function;
         texts.iter().any(|text| {
-            eval_var_names(text).iter().any(|name| {
+            eval_var_and_annexb_names(text).iter().any(|name| {
                 !own.contains(name)
                     && !self.own_binding(name)
                     && !(name == "arguments" && self.binds_arguments.last() == Some(&function))
             })
         })
+    }
+
+    /// Whether `name` is bound by a block of the current function around here — a `let`, a class,
+    /// a catch parameter (D-450).
+    fn lexically_bound(&self, name: &str) -> bool {
+        let function = self.scope().function;
+        self.lexical_stack
+            .iter()
+            .any(|(owner, names, _)| *owner == function && names.iter().any(|known| known == name))
     }
 
     /// Whether the current function binds `name` itself — a slot of its own, not a capture.
@@ -7684,7 +7739,33 @@ impl Lowering {
         let saved = self.enter_lexical(names);
         let was_dynamic = self.dynamic_vars.clone();
         let was_depth_dynamic = self.dynamic_depth;
-        let at_top = self.scopes.len() == 1;
+        let at_top = self.scopes.len() == 1 && self.function_eval.is_none();
+        // **A sloppy eval nested at the top level of a function's eval code** joins the caller's
+        // variable environment as the outer eval's own `var`s did (D-450): the caller's own name
+        // through the environment object, a new one as a property of its eval-variables object.
+        if !strict
+            && self.scopes.len() == 1
+            && let Some(FunctionEval { own, joins: true }) = self.function_eval.clone()
+        {
+            let annex: Vec<String> = annexb_functions(body, &std::collections::HashSet::new())
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| !vars.contains(name) && !self.lexically_bound(name))
+                .collect();
+            for name in vars.iter().chain(&annex) {
+                if self.dynamic_vars.contains_key(name) || self.scope().slots.contains_key(name) {
+                    continue;
+                }
+                if own.contains(name) {
+                    self.dynamic_vars
+                        .insert(name.clone(), DynamicVar::Object(" env".to_owned()));
+                } else {
+                    self.dynamic_vars
+                        .insert(name.clone(), DynamicVar::Object(" evalvars".to_owned()));
+                    self.define_if_absent(" evalvars", name);
+                }
+            }
+        }
         // **In a function with an eval-variables object, a name the function does not bind itself
         // is a new binding of its variable environment** (D-446): defined on the object before the
         // code runs (`CreateMutableBinding`), and reached through it — by this code and, through
@@ -7692,16 +7773,19 @@ impl Lowering {
         let function = self.scope().function;
         if !strict
             && !at_top
-            && let Some(slot_name) = self
+            && let Some((slot_name, own)) = self
                 .eval_variables
                 .last()
                 .filter(|entry| entry.function == function)
-                .map(|entry| entry.slot_name.clone())
+                .map(|entry| (entry.slot_name.clone(), entry.own.clone()))
         {
             self.dynamic_vars.clear();
             self.dynamic_depth = self.scopes.len();
             for name in &vars {
-                if self.own_binding(name)
+                // The function's own binding, or one this eval already defined. A block's binding
+                // of the name (a catch parameter, B.3.5) is neither: the `var` is new, and its
+                // initializer writes the block's binding, the nearest (D-450).
+                if (self.own_binding(name) && (own.contains(name) || !self.lexically_bound(name)))
                     || (name == "arguments" && self.binds_arguments.last() == Some(&function))
                     || self.dynamic_vars.contains_key(name)
                 {
@@ -7710,6 +7794,23 @@ impl Lowering {
                 self.dynamic_vars
                     .insert(name.clone(), DynamicVar::Object(slot_name.clone()));
                 self.define_if_absent(&slot_name, name);
+            }
+            // **An Annex B block function's `var` is a binding of the variable environment too**
+            // (B.3.3.3, D-450): defined before the code runs, configurable — `delete` removes it —
+            // unless a binding of the name lies between (the function's own, or a block's `let`,
+            // `const` or class, which would make the `var` an early error).
+            for (name, _) in annexb_functions(body, &std::collections::HashSet::new()) {
+                if vars.contains(&name)
+                    || own.contains(&name)
+                    || self.lexically_bound(&name)
+                    || self.dynamic_vars.contains_key(&name)
+                    || (name == "arguments" && self.binds_arguments.last() == Some(&function))
+                {
+                    continue;
+                }
+                self.dynamic_vars
+                    .insert(name.clone(), DynamicVar::Object(slot_name.clone()));
+                self.define_if_absent(&slot_name, &name);
             }
         }
         // **At a sloppy script's top level, a name the script does not already bind becomes a
@@ -7779,7 +7880,7 @@ impl Lowering {
         if !self.scope().terminated {
             // At a sloppy script's top level the eval's `var`s and functions are global bindings,
             // as an indirect eval's are (D-381).
-            if !strict && self.scopes.len() == 1 && !vars.is_empty() {
+            if !strict && at_top && !vars.is_empty() {
                 let global = self.emit(
                     Type::Unknown,
                     Op::GlobalLoad {
@@ -16730,6 +16831,21 @@ fn block_lexical_names(statements: &[Statement<'_>]) -> Vec<String> {
 
 /// The names sloppy eval code `source` declares in its variable environment — its `var`s and
 /// top-level functions (D-431). Strict code, or text that does not parse, declares none there.
+/// [`eval_var_names`] and the `var`s its Annex B block functions declare (B.3.3.3) — every name the
+/// eval may add to its caller's variable environment (D-450).
+fn eval_var_and_annexb_names(source: &str) -> Vec<String> {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
+    let program = &parsed.program;
+    if !parsed.diagnostics.is_empty() || has_use_strict(&program.directives) {
+        return Vec::new();
+    }
+    eval_declared_names(&program.body)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect()
+}
+
 fn eval_var_names(source: &str) -> Vec<String> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
