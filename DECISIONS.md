@@ -12995,3 +12995,194 @@ clippy --workspace --all-targets --all-features -D warnings`.
   tabling object literals of constants as this tables arrays, would bound it.
 - No compile-time guard against a pathological input: with the quadratic gone there was no clean
   threshold that would not also cap a legitimate program.
+
+## D-450
+
+**`f.caller` and `f.arguments` of an active call, tracked only by a program that reads them; mapped
+`arguments` in generators and async functions; a block `function arguments` replaces the object
+(the current Annex B reading); and eval's variable environment modelled apart from the parameter
+scope, catch and block bindings, the global object and the bindings a caller captures.**
+
+Status: Accepted
+
+At 26ca571 CI failed 48 of 54,005 cases. These were the 24 that D-447 and D-448 left as "needs a
+redesign": eval's variable environment, mapped `arguments` on a suspended frame, `f.caller`/
+`f.arguments`, and the Annex B `arguments` contradiction. D-451, running alongside, takes realms,
+modules, `Date`, `AggregateError`, async-generator ticks, dynamic import from eval, template caching
+and the optional-chain/generator/reference cases. Every target case, the harness and `harness/sm`
+were fetched at CI's pin (tc39/test262@85c7677) into a private root (`/tmp/d450-t262`); the target
+files are byte-identical to the local checkout. Grouped by design:
+
+*`f.caller` / `f.arguments` (12: `sm/extensions/{arguments-property-access-in-function,
+censor-strict-caller,function-caller-skips-eval-frames,function-properties}`,
+`sm/Function/function-caller-restrictions`, `sm/regress/regress-{577648-1,577648-2,584355,
+586482-1,586482-2,586482-3,586482-4}`).* `regress-602621` is not one of these: it is Annex B, below.
+`584355` is `'' + ff.caller` inside `new Function` text, so it also reads `[[SourceText]]`, which
+D-431 already keeps.
+- **Decided at build time.** `needs_call_tracking` holds when the lowered program reads a property
+  named `caller` or `arguments`, or holds either name as a string (`Reflect.get(f, "caller")`, a
+  computed key). A program that can compile code at run time also counts when one of its strings
+  merely contains `caller` or `.arguments`, since the text it hands the compiler is usually such a
+  string. Only then does the backend's `set_call_tracking` compile each sloppy ordinary function
+  with two calls:
+  - `crisol_call_enter(closure, argc, argv, fp)` after the stack guard;
+  - `crisol_call_leave(fp)` before every `return`. A thrown exception is a returned signal, so that
+    is every way out.
+  The frontend marks those functions with `Function::legacy_reflection`, set exactly where `close_over`
+  makes a `sloppy` closure (D-431's kind 2), the only receivers whose `caller`/`arguments` do not throw.
+  Generators, async functions, arrows, methods, classes and strict functions record nothing.
+- **The caller is read off the frame chain.** The records are a per-thread stack of `(closure, argc,
+  argv, frame pointer)`. `f.caller` takes `f`'s latest record. The record below it is the caller
+  only if its frame pointer is the one saved at `[fp]` in `f`'s own frame. A strict function, a
+  generator, an arrow, global code, run-time eval code or a built-in (`Reflect.apply`,
+  `Array.prototype.map`) in between records nothing, so the frames do not match and the answer is
+  `null`, as the `es-legacy-function-reflection` proposal asks. No marker frames are needed, and
+  natives pay nothing. A literal eval is lowered inline (D-387), so it is not a frame at all, which
+  is why `function-caller-skips-eval-frames` sees through it.
+- `f.arguments` is a fresh unmapped arguments object made from the latest activation's `argv`, or
+  `null` when `f` is not running.
+- **A missed `leave` cannot corrupt the stack.** Stacks grow down, so `enter`, `leave` and the
+  lookup first drop every record whose frame is at or below their own: calls that have returned.
+- While a call runs, its closure and arguments are GC roots: a parameter nothing reads after the
+  prologue is in no stack map, and `f.arguments` would otherwise hand out a freed object.
+- **Linked on use.** `crisol_enable_call_reflection`, called by the entry point of a tracking
+  program only, fills one `OnceLock` of two function pointers: the answer and the roots.
+  - The property load asks the hook only when it is about to call an accessor's getter. It answers
+    only for `%ThrowTypeError%` reached as `caller`/`arguments` of a sloppy function.
+  - So `Function.prototype`'s accessors keep their identity: the `ThrowTypeError` and
+    `restricted-property` cases are untouched.
+  - `Reflect.get`'s path and a getter called by hand keep D-431's `undefined`.
+  - The run-time compiler tracks the functions it compiles when the hook is set (`Jit::set_call_tracking`).
+  - New runtime symbols `crisol_call_enter`, `crisol_call_leave` (in `runtime_symbols()`, `SYMBOLS`
+    and the JIT table) and the C-entry-only `crisol_enable_call_reflection`.
+- Not modelled:
+  - A run-time eval's own frames are not skipped: `eval(s)` with computed text that calls `f`
+    reports `null`, not the function that called `eval`.
+  - A call made through `new`, a spread call or `call`/`apply` goes through the runtime, so its
+    caller is `null`. SpiderMonkey reports the JavaScript frame, and no target case needs it.
+
+*Mapped `arguments` on a suspended frame (2: `expressions/yield/formal-parameters-after-reassignment-
+non-strict`, `async-function/evaluation-mapped-arguments`).* A sloppy generator or async function
+whose simple parameters and body pass D-399's `maps_arguments` gets the mapped object.
+- The outer stub's prologue builds it (`mapped_parameters`, mode `2 + n`) and hands it to the body
+  as `$g_arguments`, as D-414 did with the unmapped one.
+- The body copies it into a private frame local (` mapped arguments`) in its start block and enters
+  it in `Lowering::mapped`. Every read and write of a parameter becomes `ParamGet`/`ParamSet`
+  against it. `mapped_arguments` reads the copy fresh from the frame after each resumption (an
+  ordinary function still loads the slot, so its IR is unchanged).
+- Rest, default or pattern parameters, strict code, async arrows and bodies holding a closure that
+  names a parameter stay unmapped, as before.
+
+*Annex B `function arguments` (2: `sm/lexical-environment/block-scoped-functions-annex-b-arguments`,
+`sm/regress/regress-602621`).* D-447 judged this contradictory with test262's
+`annexB/language/function-code/block-decl-func-skip-arguments`, and kept the latter.
+- **Re-read against the current text** (ecma262 `spec.html`, FunctionDeclarationInstantiation):
+  - The Annex B eligibility test consults `paramNames`, the formals' bound names.
+  - `"arguments"` is added only to `paramBindings` (the list-concatenation in step 22).
+  - The guard `funcName is not "arguments"` only skips creating a *new* `var`; the binding already
+    holds the arguments object.
+  - The `SetMutableBinding` when the declaration is evaluated still runs.
+  - So the object **is** replaced, which is the SpiderMonkey case's reading.
+- **The test262 case was written in 2017** against an edition that appended `"arguments"` to
+  `parameterNames`. **test262 corrected it upstream in 1ad4043dde** (#5112, 2026-12-15: three
+  assertions after the block become `typeof arguments === "function"`, and a case where a parameter
+  really named `arguments` is left alone). That commit is six after CI's pin, so at the pin the old
+  file fails here and nothing can make both pass. The corrected file passes. **CI's pin moves to
+  1ad4043dde in a separate commit.**
+- The lowering no longer adds `"arguments"` to Annex B's exclusions (ordinary functions and generator
+  bodies alike). When a function with an arguments object hoists the Annex B `var arguments`, it
+  binds the object's slot rather than declaring an `undefined` one. A parameter named `arguments`
+  is a parameter name and keeps its value.
+- D-447's acceptance check `eval-new-target-and-references` now expects `object+function+function`.
+
+*Eval's variable environment (7: `sm/eval/exhaustive-{fun,global}-normalcaller-direct-normalcode`,
+`sm/eval/redeclared-arguments-in-param-expression-eval`, `sm/strict/eval-variable-environment`,
+`sm/lexical-environment/{block-scoped-functions-annex-b-eval,var-in-catch-body-annex-b-eval}`,
+`eval-code/direct/arrow-fn-…-arrow-arguments`).* D-438's eval-variables object was right; what was
+wrong was which names it, the parameters and the caller's environment object each answered for.
+Five separate things are modelled:
+- **The parameters' environment.** A sloppy inline eval in a parameter list records its `var`s
+  (`parameter_eval_vars`). The body's `var` of such a name is a new binding of the body's own
+  environment (`undefined`), not the parameters' one that a closure in the list keeps (as D-430 did
+  for a captured name). So `q = () => arguments` keeps reading `'param'` beside the body's
+  `var arguments = 'local'`.
+- **The function's own names, fixed when the body starts.** `EvalVariables::own` lists the
+  parameters, `var`s, functions and `arguments`. An inline eval's `var` of a name that is only a
+  block's binding (a catch parameter, B.3.5) is not the function's: it is defined on the
+  eval-variables object (`CreateMutableBinding`), while its initializer still writes the nearest
+  binding, the catch parameter. `x = "g"` after the `catch` then reaches the new `var`, not the
+  global.
+- **Annex B functions in eval code** declare their `var` on the eval-variables object too:
+  configurable, so `delete q` before the block is `true`. This applies unless the function already
+  binds the name or a block's `let`/`const`/class lies between.
+  `introduces_eval_vars` now counts those names (`eval_var_and_annexb_names`).
+- **Eval nested in a function's eval code.** A run-time direct eval called from a function
+  (`DirectEval::global` false) lowers its unit with `function_eval` set.
+  - Its top level is that function's eval code, not global code, so a literal eval nested there no
+    longer publishes its `var`s on the global object.
+  - When the outer eval joins the caller's variable environment, the nested one does too: the
+    caller's own name through the environment object, a new one on its eval-variables object.
+  - A strict outer eval's nested eval is strict, so its `var`s stay its own.
+- **The caller's environment object.**
+  - It is **sealed** (`jit::eval_direct`): its accessors stand for the caller's declarative bindings
+    (a parameter, a `var`, a script's top-level `var`). So `delete x` there is `false`, instead of
+    removing the accessor and letting `x` resolve past it to a global.
+  - Its names travel in **two groups** split by the marker ` outer`: the caller function's own
+    bindings first, then the ones it captures from outside. The unit asks the object twice with
+    those disjoint name sets, around the caller's eval-variables object. So a `var y` an eval added
+    to the function shadows the script's `y` (it was found behind it), and `delete y` deletes the
+    eval's binding.
+  - No runtime protocol change: the marker is one more name in the list.
+
+*Measured (test262).*
+- **The 24 cases above, at the pin:** 23 pass (all failed at 26ca571). The 24th is the old
+  `block-decl-func-skip-arguments` (above), which passes at 1ad4043dde.
+- **Regression slices**, local checkout against CI's run at 26ca571 (a regression is a path that
+  fails here and passed there):
+  - `language/{eval-code,arguments-object,function-code}`, `annexB`, `expressions/yield`,
+    `statements/{async-function,generators}`, `staging/sm/{eval,lexical-environment,Function,
+    extensions,regress,strict}`, `built-ins/{ThrowTypeError,Function}`: 3,162/3,167. Every target
+    case in them passes. The five failures are four realm cases that already failed in CI and the
+    pinned `block-decl-func-skip-arguments`.
+  - `statements/with`, `global-code`, `expressions/{arrow-function,async-function,
+    async-arrow-function,async-generator}`, `statements/async-generator`, `staging/sm/generators`:
+    1,822/1,823. The one failure, `async-generator/yield-star-return-then-getter-ticks`, fails in
+    CI too and is D-451's.
+- **No other case that passed in CI fails.**
+
+*Verified.*
+- New acceptance tests, each also under `CRISOL_GC_STRESS`:
+  - `function_caller_and_arguments_of_an_active_call_d450`, which also pins `needs_call_tracking`:
+    hello world and an `arguments[0]` reader do not track;
+  - `mapped_arguments_in_generators_and_async_functions_d450`;
+  - `annex_b_function_arguments_replaces_the_arguments_object_d450`;
+  - `eval_variable_environment_is_modelled_apart_from_parameters_and_blocks_d450`.
+- The acceptance slices `arguments`, `annex`, `generator`, `async`, `dynamic`, `with_`, `direct`,
+  `captur`, `closure`, `caller`, `function`, `hoist`, `link`: 115/115, with a fresh `crisol-abi` and
+  `CRISOL_REQUIRE_BUILD=1`.
+- `cargo test -p crisol-frontend` (the IR corpus is unchanged).
+- `cargo fmt --all --check`; `cargo clippy --workspace --all-targets --all-features -D warnings`.
+
+*Size and speed.* Release builds under the release lock, macOS arm64, every build linked from one
+archive path (`/tmp/d450-tmp/target-rel/release`):
+- **Hello world: 26ca571 2,785,016 → 2,785,016 bytes.**
+- A first cut added 320 bytes. `__text` grew 184 bytes, which stayed within the segment's page
+  slack. The file grew through `__LINKEDIT`:
+  - a named static for the hooks;
+  - `is_sloppy_function` moved out of line;
+  - the symbol name of `RawVec<Activation>::grow_one`. Identical-code folding keeps the name of
+    every folded copy, and the dead `crisol_call_enter` had instantiated it.
+- The final version puts the hooks in an extension slot (`CALL_REFLECTION`), so it needs no static
+  of its own. It keeps `is_sloppy_function` inline, and keeps the records in a hand-grown buffer
+  that needs no `Vec` instantiation and no thread-local destructor.
+- **`fib(30)`, runs 2–5:** 26ca571 0.178/0.198/0.200/0.210 s → 0.178/0.176/0.180/0.175 s. A program
+  that does not track calls compiles exactly as before.
+- **The same program reading `fib.caller`** (so every call records and drops its activation):
+  0.193/0.193/0.222/0.201 s before (untracked) and 0.193/0.193/0.211/0.194 s now (tracked). The two
+  calls per sloppy call do not show at this scale.
+
+*Not done.* The two limitations noted under `f.caller` above:
+- a run-time eval's frames are not skipped;
+- `new`, spread calls and `call`/`apply` report `null` as the caller.
+
+No target case needs either.
