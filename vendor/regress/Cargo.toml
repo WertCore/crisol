@@ -1,0 +1,29 @@
+# Vendored from regress 0.12.0 (https://github.com/ridiculousfish/regress, MIT OR Apache-2.0) and
+# patched for crisol's RegExp semantics — see DECISIONS.md D-440 (each change is
+# marked `crisol:` in the source).
+[package]
+name = "regress"
+version = "0.12.0"
+authors = ["ridiculousfish <corydoras@ridiculousfish.com>"]
+description = "A regular expression engine targeting EcmaScript syntax (crisol's patched copy)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ridiculousfish/regress"
+edition = "2024"
+publish = false
+
+[features]
+default = ["backend-pikevm", "std"]
+std = ["memchr/std"]
+alloc = ["dep:hashbrown", "memchr/alloc"]
+backend-pikevm = []
+index-positions = []
+prohibit-unsafe = []
+utf16 = []
+pattern = []
+
+[dependencies]
+hashbrown = { version = ">=0.16, <0.18", optional = true }
+memchr = { version = "2.4.0", default-features = false }
+
+# Its own workspace, so cargo never takes it for a member of an enclosing one.
+[workspace]

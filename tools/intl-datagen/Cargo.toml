@@ -1,0 +1,20 @@
+[package]
+name = "crisol-intl-datagen"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Generates the CLDR/ICU data crisol's Intl adds to ICU4X's compiled data (D-441)"
+
+# Not a member of the crisol workspace: it runs by hand, offline from the build, and its output is
+# checked in under runtime/abi/src/intl/data/.
+[workspace]
+
+[dependencies]
+icu_collections = { version = "2.4", features = ["serde"] }
+icu_plurals = { version = "2.4", features = ["datagen", "compiled_data"] }
+icu_provider = { version = "2.4" }
+icu_locale_core = { version = "2.4" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+zerovec = "0.11"

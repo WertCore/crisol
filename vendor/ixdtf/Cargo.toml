@@ -1,0 +1,25 @@
+# Vendored from ixdtf 0.6.7 (https://github.com/unicode-org/icu4x, Unicode-3.0) and patched so
+# `temporal_rs` parses Temporal's ISO 8601 grammar as the specification writes it — see
+# DECISIONS.md D-442 (each change is marked `crisol:` in the source). The workspace points at
+# it through `[patch.crates-io]`.
+[package]
+name = "ixdtf"
+version = "0.6.7"
+authors = ["The ICU4X Project Developers"]
+description = "Parser for Internet eXtended DateTime Format (crisol's patched copy)"
+license = "Unicode-3.0"
+repository = "https://github.com/unicode-org/icu4x"
+edition = "2021"
+rust-version = "1.82"
+publish = false
+
+[features]
+default = ["duration"]
+duration = []
+
+[lib]
+name = "ixdtf"
+path = "src/lib.rs"
+
+# Its own workspace, so cargo never takes it for a member of an enclosing one.
+[workspace]

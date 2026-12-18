@@ -45,6 +45,10 @@ enum Command {
         /// Project directory.
         #[arg(default_value = ".")]
         path: std::path::PathBuf,
+        /// Link the run-time compiler even if the program does not visibly use `eval` or
+        /// `Function` — for code that reaches them indirectly (`(function () {}).constructor`).
+        #[arg(long)]
+        dynamic_code: bool,
     },
     /// Run a project with the interpreter and hot reload.
     Dev {
@@ -81,7 +85,7 @@ fn main() -> ExitCode {
             doctor::report();
             ExitCode::SUCCESS
         }
-        Command::Build { path } => build_command(&path),
+        Command::Build { path, dynamic_code } => build_command(&path, dynamic_code),
         Command::Dev { .. } => unimplemented("dev", "M17", "React on the dev-mode interpreter"),
         Command::Run { .. } => unimplemented("run", "M16", "the DOM host API"),
         Command::Check { .. } => unimplemented("check", "M10", "the frontend and module graph"),
@@ -94,7 +98,7 @@ fn main() -> ExitCode {
 /// The runtime archive is located next to the running executable, which is where a `cargo
 /// build` of this workspace puts it. An installed toolchain would ship it alongside the binary
 /// for the same reason, so the lookup is the same in both cases.
-fn build_command(source: &std::path::Path) -> ExitCode {
+fn build_command(source: &std::path::Path, dynamic_code: bool) -> ExitCode {
     let output = source.with_extension("");
     let runtime = match runtime_archive() {
         Some(path) => path,
@@ -107,7 +111,7 @@ fn build_command(source: &std::path::Path) -> ExitCode {
         }
     };
 
-    match crisol::build::build(source, &output, &runtime) {
+    match crisol::build::build_with(source, &output, &runtime, dynamic_code) {
         Ok(()) => {
             println!("built {}", output.display());
             ExitCode::SUCCESS

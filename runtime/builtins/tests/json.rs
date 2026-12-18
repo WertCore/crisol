@@ -222,3 +222,24 @@ fn an_error_says_where() {
     );
     assert!(!error.message.is_empty());
 }
+
+// ---- depth (D-439) -----------------------------------------------------------------------
+
+#[test]
+fn a_document_nested_a_million_deep_parses_and_drops_without_recursion() {
+    const DEPTH: usize = 1_000_000;
+    let text = format!("{}{}", "[".repeat(DEPTH), "]".repeat(DEPTH));
+    let parsed = parse(&text).expect("parses");
+    let mut depth = 0;
+    let mut at = &parsed;
+    while let Some(inner) = at.at(0) {
+        at = inner;
+        depth += 1;
+    }
+    assert_eq!(depth, DEPTH - 1);
+    drop(parsed);
+    let objects = format!("{}1{}", "{\"a\":".repeat(DEPTH), "}".repeat(DEPTH));
+    assert!(parse(&objects).is_ok());
+    assert!(crisol_builtins::sources(&objects).is_ok());
+    assert!(parse(&"[".repeat(DEPTH)).is_err(), "unterminated");
+}

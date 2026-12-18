@@ -55,6 +55,7 @@ fn a_function_dumps_the_way_it_is_expected_to() {
                     object,
                     key: PropertyKey::new("x"),
                     value: one,
+                    strict: false,
                 },
                 safepoint: Some(Safepoint { live: vec![object] }),
             },
@@ -77,7 +78,7 @@ fn a_function_dumps_the_way_it_is_expected_to() {
                 left: one,
                 right: two,
             },
-            safepoint: None,
+            safepoint: Some(Safepoint::default()),
         },
     ];
     entry.terminator = Terminator::Branch {
@@ -93,7 +94,7 @@ function example {
 bb0:  ; entry
     v0: number = const 1.0
     v1: number = const 2.0
-    v2: bool = lt v0, v1
+    v2: bool = lt v0, v1  ; safepoint []
     branch v2 -> bb2, bb1(v1)
 bb1(v4: number):
     return v4
@@ -164,6 +165,8 @@ fn every_operation_prints() {
         Op::Closure {
             function: crisol_ir::FunctionId(7),
             captures: vec![value],
+            constructor: true,
+            sloppy: false,
         },
         Op::Await { value },
         Op::Compare {

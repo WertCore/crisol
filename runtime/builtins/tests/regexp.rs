@@ -208,3 +208,112 @@ fn the_advance_is_by_character_so_it_cannot_split_a_code_point() {
         );
     }
 }
+
+/// Duplicate named groups: `\k<x>` refers to whichever group named `x` participated, and the
+/// `named` entry for `x` is that group's range.
+#[test]
+fn duplicate_named_groups_backreference_the_participating_group() {
+    let flags = Flags::parse("").expect("no flags");
+    let mut re = JsRegExp::new(r"(?:(?<x>a)|(?<x>b))\k<x>", flags).expect("compiles");
+    let found = re.exec("bb").expect("matches bb");
+    assert_eq!((found.start, found.end), (0, 2));
+    assert_eq!(found.groups, vec![None, Some((0, 1))]);
+    assert_eq!(found.named, vec![("x".to_owned(), Some((0, 1)))]);
+    assert!(re.exec("ab").is_none());
+    let mut twice = JsRegExp::new(r"(?:(?:(?<x>a)|(?<x>b))\k<x>){2}", flags).expect("compiles");
+    assert!(twice.exec("aabb").is_some());
+    assert!(twice.exec("abab").is_none());
+}
+
+// ---- the engine's pattern semantics (D-440) ----------------------------------------------------
+
+#[test]
+fn ignore_case_outside_unicode_mode_never_canonicalizes_into_ascii() {
+    // `Canonicalize` is the simple uppercase, except a character at or above U+0080 never maps
+    // into ASCII: `ſ` uppercases to `S` but stays itself, so `/ſ/i` does not match `s`.
+    assert!(!re("\u{17F}", "i").test("s"));
+    assert!(!re("s", "i").test("\u{17F}"));
+    assert!(!re("[\u{212A}]", "i").test("k"));
+    assert!(
+        re("\u{39C}", "i").test("\u{B5}"),
+        "Μ and µ share an uppercase"
+    );
+    assert!(re("\u{FF}", "i").test("\u{178}"));
+    // In Unicode mode it is simple case folding, which does pair them.
+    assert!(re("\u{17F}", "iu").test("s"));
+    assert!(re("[\u{212A}]", "iu").test("k"));
+}
+
+#[test]
+fn word_classes_under_unicode_ignore_case_include_what_folds_into_them() {
+    assert!(re(r"\w", "iu").test("\u{17F}"));
+    assert!(re(r"[^\W]", "iu").test("\u{17F}"));
+    assert!(!re(r"\W", "iu").test("S"));
+    assert!(!re(r"[^\w]", "iu").test("\u{212A}"));
+    assert!(!re(r"\w", "i").test("\u{17F}"), "not outside Unicode mode");
+}
+
+#[test]
+fn a_non_unicode_pattern_is_code_units() {
+    // A quantifier after a pair, or after a supplementary character, binds the trail alone.
+    let mut quantified = re(r"🐸?", "");
+    let found = quantified.exec_units(&[0xD83D]).expect("the lead alone");
+    assert_eq!((found.start, found.end), (0, 1));
+    let mut class = re("[\u{1F438}]", "");
+    let found = class.exec_units(&[0xD83D, 0xDC38]).expect("one unit");
+    assert_eq!((found.start, found.end), (0, 1));
+    // `\u{…}` outside Unicode mode is `u` repeated.
+    assert!(re(r"\u{2}", "").test("uu"));
+}
+
+#[test]
+fn a_unicode_back_reference_does_not_split_a_pair() {
+    let mut back = re(r"foo(.+)bar\1", "u");
+    let subject = [
+        u16::from(b'f'),
+        u16::from(b'o'),
+        u16::from(b'o'),
+        0xD834,
+        u16::from(b'b'),
+        u16::from(b'a'),
+        u16::from(b'r'),
+        0xD834,
+        0xDC00,
+    ];
+    assert!(back.exec_units(&subject).is_none());
+    let mut lone = subject;
+    lone[8] = u16::from(b'A');
+    assert!(back.exec_units(&lone).is_some());
+}
+
+#[test]
+fn a_lead_escape_then_a_braced_escape_do_not_pair() {
+    // `\uD83D\u{DC38}` is two code points in Unicode mode, so it cannot match the pair.
+    let mut apart = re(r"\uD83D\u{DC38}", "u");
+    assert!(apart.exec_units(&[0xD83D, 0xDC38]).is_none());
+    let mut pair = re(r"🐸", "u");
+    assert!(pair.exec_units(&[0xD83D, 0xDC38]).is_some());
+}
+
+#[test]
+fn an_ascii_exec_agrees_with_exec_and_keeps_the_cursor() {
+    // `exec_ascii` is `exec` without the offset conversions (D-444): over ASCII the two must find
+    // the same matches and move `lastIndex` the same way, misses and the sticky flag included.
+    let text = "ab12cd345 x9";
+    for (pattern, flags) in [
+        (r"\d+", "g"),
+        (r"(\d)(\d)?", "g"),
+        (r"\d", "y"),
+        (r"[a-z]+", ""),
+    ] {
+        let (mut slow, mut fast) = (re(pattern, flags), re(pattern, flags));
+        for _ in 0..6 {
+            assert_eq!(slow.exec(text), fast.exec_ascii(text), "/{pattern}/{flags}");
+            assert_eq!(slow.last_index(), fast.last_index(), "/{pattern}/{flags}");
+        }
+    }
+    let mut past = re("a", "g");
+    past.set_last_index(4);
+    assert!(past.exec_ascii("aaa").is_none());
+    assert_eq!(past.last_index(), 0, "past the end resets the cursor");
+}

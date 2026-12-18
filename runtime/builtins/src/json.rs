@@ -43,6 +43,33 @@ pub enum Json {
     Object(Vec<(String, Json)>),
 }
 
+/// **Dropped without recursion** (D-439): the derived drop recurses once per level, so a document
+/// nested a million deep — two megabytes of `[` — overflowed the stack being freed. A container
+/// whose members include a non-empty container hands them to a worklist, and each comes off it with
+/// its own members already moved out, so no drop nests more than one level.
+impl Drop for Json {
+    fn drop(&mut self) {
+        fn nested(json: &Json) -> bool {
+            matches!(json, Json::Array(items) if !items.is_empty())
+                || matches!(json, Json::Object(entries) if !entries.is_empty())
+        }
+        fn detach(json: &mut Json, pending: &mut Vec<Json>) {
+            match json {
+                Json::Array(items) if items.iter().any(nested) => pending.append(items),
+                Json::Object(entries) if entries.iter().any(|(_, item)| nested(item)) => {
+                    pending.extend(entries.drain(..).map(|(_, item)| item));
+                }
+                _ => {}
+            }
+        }
+        let mut pending = Vec::new();
+        detach(self, &mut pending);
+        while let Some(mut json) = pending.pop() {
+            detach(&mut json, &mut pending);
+        }
+    }
+}
+
 impl Json {
     /// Looks a key up, for callers that do not want to scan.
     #[must_use]
@@ -83,24 +110,194 @@ impl std::fmt::Display for ParseError {
 
 impl std::error::Error for ParseError {}
 
+/// Where each primitive of a JSON document came from: its source text, shaped like the value
+/// (`JSON.parse` source text access — the `{ source }` a reviver is handed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// A string, number, boolean or `null`, and its exact text (`"1.0"` stays `1.0`).
+    Primitive(String),
+    /// An array's elements, in order.
+    Array(Vec<Source>),
+    /// An object's entries; a repeated key keeps the last value at the first position, as [`parse`]
+    /// does.
+    Object(Vec<(String, Source)>),
+}
+
+/// Dropped without recursion, as [`Json`] is.
+impl Drop for Source {
+    fn drop(&mut self) {
+        fn nested(source: &Source) -> bool {
+            matches!(source, Source::Array(items) if !items.is_empty())
+                || matches!(source, Source::Object(entries) if !entries.is_empty())
+        }
+        fn detach(source: &mut Source, pending: &mut Vec<Source>) {
+            match source {
+                Source::Array(items) if items.iter().any(nested) => pending.append(items),
+                Source::Object(entries) if entries.iter().any(|(_, item)| nested(item)) => {
+                    pending.extend(entries.drain(..).map(|(_, item)| item));
+                }
+                _ => {}
+            }
+        }
+        let mut pending = Vec::new();
+        detach(self, &mut pending);
+        while let Some(mut source) = pending.pop() {
+            detach(&mut source, &mut pending);
+        }
+    }
+}
+
 /// `JSON.parse`.
+///
+/// **Iterative**: the nesting is an explicit stack, so a document nested a million deep parses in
+/// heap memory rather than a million native frames (D-439).
 ///
 /// # Errors
 ///
 /// [`ParseError`] naming what was wrong and where.
 pub fn parse(text: &str) -> Result<Json, ParseError> {
+    parse_tree(text)
+}
+
+/// The [`Source`] tree of `text`, which a reviving `JSON.parse` builds beside the value — and only
+/// then, so a plain parse pays nothing for it.
+///
+/// # Errors
+///
+/// [`ParseError`] exactly where [`parse`] would report it.
+pub fn sources(text: &str) -> Result<Source, ParseError> {
+    parse_tree(text)
+}
+
+/// What [`parse_tree`] builds: a primitive from the parser, a container from its children.
+trait Tree: Sized {
+    /// The primitive at the parser's position, consumed.
+    fn primitive(parser: &mut Parser<'_>) -> Result<Self, ParseError>;
+    /// An array of `items`.
+    fn array(items: Vec<Self>) -> Self;
+    /// An object of `entries`, each key once.
+    fn object(entries: Vec<(String, Self)>) -> Self;
+}
+
+impl Tree for Json {
+    fn primitive(parser: &mut Parser<'_>) -> Result<Self, ParseError> {
+        parser.primitive()
+    }
+    fn array(items: Vec<Self>) -> Self {
+        Self::Array(items)
+    }
+    fn object(entries: Vec<(String, Self)>) -> Self {
+        Self::Object(entries)
+    }
+}
+
+impl Tree for Source {
+    /// The primitive's consumed text is its source.
+    fn primitive(parser: &mut Parser<'_>) -> Result<Self, ParseError> {
+        let start = parser.at;
+        parser.primitive()?;
+        Ok(Self::Primitive(parser.text[start..parser.at].to_owned()))
+    }
+    fn array(items: Vec<Self>) -> Self {
+        Self::Array(items)
+    }
+    fn object(entries: Vec<(String, Self)>) -> Self {
+        Self::Object(entries)
+    }
+}
+
+/// An open container while [`parse_tree`] reads its members.
+enum Open<T> {
+    Array(Vec<T>),
+    /// The entries so far, and the key the value being read belongs to.
+    Object(Vec<(String, T)>, String),
+}
+
+/// The grammar, once, for both trees: a value starts a container (pushed) or is a primitive; a
+/// finished value joins the innermost open container, which then ends (popped, and itself a
+/// finished value) or expects its next member.
+fn parse_tree<T: Tree>(text: &str) -> Result<T, ParseError> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         text,
         at: 0,
     };
-    parser.skip_whitespace();
-    let value = parser.value()?;
-    parser.skip_whitespace();
-    if parser.at < parser.bytes.len() {
-        return Err(parser.error("unexpected trailing characters"));
+    let mut open: Vec<Open<T>> = Vec::new();
+    'value: loop {
+        parser.skip_whitespace();
+        let mut value = match parser.peek() {
+            Some(b'[') => {
+                parser.at += 1;
+                parser.skip_whitespace();
+                if parser.peek() != Some(b']') {
+                    open.push(Open::Array(Vec::new()));
+                    continue 'value;
+                }
+                parser.at += 1;
+                T::array(Vec::new())
+            }
+            Some(b'{') => {
+                parser.at += 1;
+                parser.skip_whitespace();
+                if parser.peek() != Some(b'}') {
+                    let key = parser.key()?;
+                    open.push(Open::Object(Vec::new(), key));
+                    continue 'value;
+                }
+                parser.at += 1;
+                T::object(Vec::new())
+            }
+            _ => T::primitive(&mut parser)?,
+        };
+        loop {
+            parser.skip_whitespace();
+            let next = parser.peek();
+            match open.last_mut() {
+                None => {
+                    if next.is_some() {
+                        return Err(parser.error("unexpected trailing characters"));
+                    }
+                    return Ok(value);
+                }
+                Some(Open::Array(items)) => {
+                    items.push(value);
+                    match next {
+                        Some(b',') => {
+                            parser.at += 1;
+                            continue 'value;
+                        }
+                        Some(b']') => parser.at += 1,
+                        // A trailing comma lands here as `]` after `,` — rejected, because JSON
+                        // says so even though every JavaScript literal allows it.
+                        _ => return Err(parser.error("expected ',' or ']'")),
+                    }
+                }
+                Some(Open::Object(entries, key)) => {
+                    // A repeated key keeps the *last* value, as assignment would, and keeps the
+                    // first position.
+                    let name = std::mem::take(key);
+                    match entries.iter_mut().find(|(entry, _)| *entry == name) {
+                        Some(slot) => slot.1 = value,
+                        None => entries.push((name, value)),
+                    }
+                    match next {
+                        Some(b',') => {
+                            parser.at += 1;
+                            *key = parser.key()?;
+                            continue 'value;
+                        }
+                        Some(b'}') => parser.at += 1,
+                        _ => return Err(parser.error("expected ',' or '}'")),
+                    }
+                }
+            }
+            value = match open.pop() {
+                Some(Open::Array(items)) => T::array(items),
+                Some(Open::Object(entries, _)) => T::object(entries),
+                None => return Err(parser.error("unbalanced document")),
+            };
+        }
     }
-    Ok(value)
 }
 
 struct Parser<'a> {
@@ -145,7 +342,8 @@ impl Parser<'_> {
         Err(self.error(&format!("expected {word}")))
     }
 
-    fn value(&mut self) -> Result<Json, ParseError> {
+    /// A primitive — `null`, a boolean, a string or a number; containers are [`parse_tree`]'s.
+    fn primitive(&mut self) -> Result<Json, ParseError> {
         match self.peek() {
             Some(b'n') => {
                 self.literal("null")?;
@@ -160,73 +358,22 @@ impl Parser<'_> {
                 Ok(Json::Bool(false))
             }
             Some(b'"') => self.string().map(Json::String),
-            Some(b'[') => self.array(),
-            Some(b'{') => self.object(),
             Some(b'-' | b'0'..=b'9') => self.number(),
             Some(_) => Err(self.error("unexpected character")),
             None => Err(self.error("unexpected end of input")),
         }
     }
 
-    fn array(&mut self) -> Result<Json, ParseError> {
-        self.expect(b'[')?;
-        let mut items = Vec::new();
+    /// An object member's key, through its colon.
+    fn key(&mut self) -> Result<String, ParseError> {
         self.skip_whitespace();
-        if self.peek() == Some(b']') {
-            self.at += 1;
-            return Ok(Json::Array(items));
+        if self.peek() != Some(b'"') {
+            return Err(self.error("object keys must be quoted"));
         }
-        loop {
-            self.skip_whitespace();
-            items.push(self.value()?);
-            self.skip_whitespace();
-            match self.peek() {
-                Some(b',') => self.at += 1,
-                Some(b']') => {
-                    self.at += 1;
-                    return Ok(Json::Array(items));
-                }
-                // A trailing comma lands here as `]` after `,` — rejected, because JSON says
-                // so even though every JavaScript literal allows it.
-                _ => return Err(self.error("expected ',' or ']'")),
-            }
-        }
-    }
-
-    fn object(&mut self) -> Result<Json, ParseError> {
-        self.expect(b'{')?;
-        let mut entries: Vec<(String, Json)> = Vec::new();
+        let key = self.string()?;
         self.skip_whitespace();
-        if self.peek() == Some(b'}') {
-            self.at += 1;
-            return Ok(Json::Object(entries));
-        }
-        loop {
-            self.skip_whitespace();
-            if self.peek() != Some(b'"') {
-                return Err(self.error("object keys must be quoted"));
-            }
-            let key = self.string()?;
-            self.skip_whitespace();
-            self.expect(b':')?;
-            self.skip_whitespace();
-            let value = self.value()?;
-            // A repeated key keeps the *last* value, as assignment would, and keeps the
-            // first position.
-            match entries.iter_mut().find(|(name, _)| *name == key) {
-                Some(slot) => slot.1 = value,
-                None => entries.push((key, value)),
-            }
-            self.skip_whitespace();
-            match self.peek() {
-                Some(b',') => self.at += 1,
-                Some(b'}') => {
-                    self.at += 1;
-                    return Ok(Json::Object(entries));
-                }
-                _ => return Err(self.error("expected ',' or '}'")),
-            }
-        }
+        self.expect(b':')?;
+        Ok(key)
     }
 
     fn number(&mut self) -> Result<Json, ParseError> {
@@ -435,6 +582,42 @@ fn format_number(number: f64) -> String {
     }
     let mut out = String::new();
     let _ = write!(out, "{number}");
+    out
+}
+
+/// `QuoteJSONString` — `text` as a JSON string literal, quotes included.
+#[must_use]
+pub fn quote_json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    write_string(&mut out, text);
+    out
+}
+
+/// `QuoteJSONString` over WTF-8 (D-395): as [`quote_json_string`], and a lone surrogate — which
+/// well-formed JSON cannot carry raw — written as its `\uXXXX` escape in lowercase hex, which is
+/// what `JSON.stringify("\uD834")` must produce. The output is ASCII-safe there, so plain text.
+#[must_use]
+pub fn quote_json_wtf8(bytes: &[u8]) -> String {
+    if let Some(text) = crate::wtf8::as_utf8(bytes) {
+        return quote_json_string(text);
+    }
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('"');
+    let mut run = String::new();
+    for point in crate::wtf8::code_points(bytes) {
+        match char::from_u32(point) {
+            Some(character) => run.push(character),
+            None => {
+                let quoted = quote_json_string(&run);
+                out.push_str(&quoted[1..quoted.len() - 1]);
+                run.clear();
+                let _ = write!(out, "\\u{point:04x}");
+            }
+        }
+    }
+    let quoted = quote_json_string(&run);
+    out.push_str(&quoted[1..quoted.len() - 1]);
+    out.push('"');
     out
 }
 
