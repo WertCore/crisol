@@ -13458,3 +13458,49 @@ archive path (`/tmp/d452-tmp/target-rel/release`):
   runs: 25f0143 1.30/1.33/1.26/1.26/1.26 s → 1.26/1.25/1.26/1.25/1.24 s.
 
 *Not done.* Nothing that a case needs.
+
+## D-454
+
+**A nightly test262 regression run: the whole corpus at upstream's latest, compared case by case with
+the last green run, and a report that says at which step each failing case stopped.**
+
+Status: Accepted
+
+With the whole corpus at 100% (54,022/54,022 at `23e7ee0`), what is left to guard is drift — a crisol
+change that breaks a case, or a test262 change crisol does not meet yet. Both need a run that happens
+without anyone starting it, and a report that can be acted on without re-running anything.
+
+- **Scheduled.** `ci.yml` has `schedule: cron '0 21 * * *'` (02:30 IST). It runs only the whole-corpus
+  jobs (48 shards) — the platform matrix, MSRV, mobile and the sampled test262 job skip on `schedule` —
+  in a concurrency group of its own, so a merge to `main` and the nightly cannot cancel each other.
+- **Upstream's latest, resolved once.** `whole-plan` turns `test262_ref` (empty = `main`) into one SHA;
+  every shard checks it out, and it is in the artifact as `test262-ref.txt` (the hand-moved pin is gone).
+- **Against a baseline.** `whole-plan` picks the newest *successful, complete* whole-corpus run
+  (nightly or dispatched) whose artifact has not expired. A run of only some shards uploads its result
+  as `test262-partial`, so it can never be the baseline. The nightly **skips itself** when crisol's
+  commit and test262's commit are both what the baseline measured.
+- **The report** (`tools/test262_report.py`, in `whole-total`) classifies every case that does not
+  pass by why it is new — `regression` (passed before, the test262 file unchanged: a crisol change),
+  `upstream-changed` (test262 modified or renamed it), `new-upstream` (test262 added it),
+  `still-failing`, and `missing` (in the baseline, absent now, not deleted upstream: a lost shard) —
+  using `git diff --name-status -M` between the two test262 SHAs, and lists the crisol commits in
+  between. Each row has the case (linked at the exact test262 SHA), outcome, **step**, milliseconds,
+  **shard** and the whole detail, then how to reproduce it locally and as a one-shard CI run. It goes
+  to the step summary (150 rows per class) and, complete, to the `test262-report` artifact
+  (`report.md`, `failures.tsv`). Any non-pass or missing shard fails the run, which is what makes the
+  nightly's red mean something.
+- **The step, recorded at the source.** `cli/tests/test262.rs` writes three more columns per case:
+  the step the case reached (`harness`, `parse`, `compile`, `link`, `run`, `throw`, `async`,
+  `timeout`, `oom`, `signal`, `exit`, `spawn`), its milliseconds, and the whole detail — the full
+  uncaught message rather than the eight-word shape the ranking groups by, the compiler's whole
+  error, the linker's last line, and for a crash the signal name or exit code with stderr's last
+  lines. A `CRASH` used to carry no reason at all. The first three columns are unchanged, so every
+  existing reader of `all.tsv` still works; `whole-total` adds the shard as a seventh.
+
+*Verified.* The report on the two complete runs on record: `23e7ee0` against `26ca571` is green
+(48 fixed); the reverse, with shard 37 marked missing, is red with 48 regressions, the 17 upstream
+additions as missing and the shard named. The runner's new columns on a synthetic corpus: an
+assertion (`throw`, whole message), a negative parse case that parsed (`parse`), a wrong runtime error
+(`throw`, expected vs thrown), an async failure and an async case that never finished (`async`), an
+infinite loop (`timeout`, killed after 3 s) and a syntax error (`parse`, the parser's message).
+`actionlint` on `ci.yml`: nothing new.

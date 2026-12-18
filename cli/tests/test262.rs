@@ -71,6 +71,112 @@ enum Outcome {
     Ran,
 }
 
+/// Where a case ended and why, in full — the results file's last three columns.
+///
+/// An [`Outcome`]'s reason is a *shape*, cut short so failures group into a ranking. A nightly
+/// regression report needs the opposite: one case's whole story, enough to know which step broke
+/// without re-running it — whether the build stopped at parse, compile or link; whether the program
+/// threw (and the whole message), timed out, ran out of memory or died on a signal (and its last
+/// words on stderr).
+#[derive(Default)]
+struct Trace {
+    /// The last step the case reached: `harness`, `parse`, `compile`, `link`, `run`, `throw`,
+    /// `async`, `timeout`, `oom`, `signal`, `exit` or `spawn`.
+    step: &'static str,
+    /// The whole message for that step, on one line.
+    detail: String,
+}
+
+impl Trace {
+    fn at(&mut self, step: &'static str, detail: impl Into<String>) {
+        self.step = step;
+        self.detail = detail.into();
+    }
+}
+
+/// How long a detail may be in the results file — whole messages, but not whole stack dumps.
+const DETAIL_LIMIT: usize = 600;
+
+/// The last few non-empty lines of a stream, joined — a crash's last words.
+fn tail_of(stream: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stream);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(4)..].join(" | ")
+}
+
+/// Classifies a finished (or killed) run into a [`Trace`] step and detail.
+fn trace_exit(result: &std::io::Result<std::process::Output>, trace: &mut Trace) {
+    let output = match result {
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            return trace.at(
+                "timeout",
+                format!("killed after {}s", case_timeout().as_secs()),
+            );
+        }
+        Err(error) => return trace.at("spawn", error.to_string()),
+        Ok(output) => output,
+    };
+    match output.status.code() {
+        Some(0) => trace.at("run", ""),
+        Some(1) => trace.at(
+            "throw",
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .find_map(|line| line.strip_prefix("uncaught: "))
+                .map_or_else(|| tail_of(&output.stderr), str::to_owned),
+        ),
+        Some(75) => trace.at(
+            "oom",
+            format!("out of memory (exit 75): {}", tail_of(&output.stderr)),
+        ),
+        Some(code) => trace.at("exit", format!("exit {code}: {}", tail_of(&output.stderr))),
+        None => trace.at("signal", signal_text(&output.status, &output.stderr)),
+    }
+}
+
+#[cfg(unix)]
+fn signal_text(status: &std::process::ExitStatus, stderr: &[u8]) -> String {
+    use std::os::unix::process::ExitStatusExt as _;
+    let signal = status.signal().unwrap_or_default();
+    let name = match signal {
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 | 10 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        11 => "SIGSEGV",
+        _ => "signal",
+    };
+    format!("signal {signal} ({name}): {}", tail_of(stderr))
+}
+
+#[cfg(not(unix))]
+fn signal_text(_: &std::process::ExitStatus, stderr: &[u8]) -> String {
+    format!("no exit code: {}", tail_of(stderr))
+}
+
+/// The build step a [`crisol::build::BuildError`] stopped at.
+fn build_step(error: &crisol::build::BuildError) -> &'static str {
+    match error {
+        crisol::build::BuildError::Parse { .. } => "parse",
+        crisol::build::BuildError::Link { .. } => "link",
+        crisol::build::BuildError::Unreadable { .. } => "harness",
+        _ => "compile",
+    }
+}
+
+/// The per-case time limit, honouring `CRISOL_TEST262_TIMEOUT` (seconds).
+fn case_timeout() -> Duration {
+    std::env::var("CRISOL_TEST262_TIMEOUT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .map_or(CASE_TIMEOUT, Duration::from_secs)
+}
+
 fn runtime_archive() -> Option<PathBuf> {
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
     for profile in ["debug", "release"] {
@@ -154,11 +260,7 @@ fn run_with_timeout(binary: &Path, can_block: bool) -> std::io::Result<std::proc
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()?;
-    let deadline = Instant::now()
-        + std::env::var("CRISOL_TEST262_TIMEOUT")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .map_or(CASE_TIMEOUT, Duration::from_secs);
+    let deadline = Instant::now() + case_timeout();
     loop {
         if child.try_wait()?.is_some() {
             return child.wait_with_output();
@@ -175,7 +277,17 @@ fn run_with_timeout(binary: &Path, can_block: bool) -> std::io::Result<std::proc
     }
 }
 
-fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcome> {
+fn attempt(
+    root: &Path,
+    case: &Path,
+    work: &Path,
+    index: usize,
+    trace: &mut Trace,
+) -> Option<Outcome> {
+    trace.at(
+        "harness",
+        "unreadable, or its metadata or includes could not be assembled",
+    );
     let metadata = parse(&std::fs::read_to_string(case).ok()?)?;
     // Both **async** and **module** cases run now (D-288, D-295). An async case's `doneprintHandle.js`
     // include defines `$DONE`, which calls the `print` global, and the entry point drains the microtask
@@ -203,9 +315,9 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
             case,
             &source,
             is_async,
-            work,
-            index,
+            (work, index),
             (load_negative, runtime_negative, can_block),
+            trace,
         ));
     }
 
@@ -224,6 +336,7 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
     let file = directory.join(case.file_name().unwrap_or(std::ffi::OsStr::new("main.js")));
     std::fs::write(&file, &source).ok()?;
     let binary = directory.join("main");
+    trace.at("compile", "");
 
     // A `negative: { phase: parse }` (or `early`) case is **supposed** not to compile, so the
     // compiler refusing it is the pass — not a gap to count as refused. The error at parse is a
@@ -239,12 +352,19 @@ fn attempt(root: &Path, case: &Path, work: &Path, index: usize) -> Option<Outcom
         // **Only a parse error is the pass.** A construct the compiler does not handle yet is a gap,
         // not the `SyntaxError` the case asks for — crediting it counted every refusal of an
         // unimplemented feature as a conformance pass.
-        Err(crisol::build::BuildError::Parse { .. }) if parse_negative => Outcome::Ran,
-        Err(error) => Outcome::Refused(stage_of(&error)),
+        Err(crisol::build::BuildError::Parse { .. }) if parse_negative => {
+            trace.at("parse", "refused at parse, as the negative case asks");
+            Outcome::Ran
+        }
+        Err(error) => {
+            trace.at(build_step(&error), error.to_string());
+            Outcome::Refused(stage_of(&error))
+        }
         Ok(()) if parse_negative => {
+            trace.at("parse", "built, but the case expects a parse/early error");
             Outcome::Failed("compiled, but the case is a negative parse test".to_owned())
         }
-        Ok(()) => judge(&binary, is_async, runtime_negative, can_block),
+        Ok(()) => judge(&binary, is_async, runtime_negative, can_block, trace),
     };
     let _ = std::fs::remove_dir_all(&directory);
     Some(outcome)
@@ -260,9 +380,17 @@ fn judge(
     is_async: bool,
     runtime_negative: Option<&str>,
     can_block: bool,
+    trace: &mut Trace,
 ) -> Outcome {
+    let result = run_with_timeout(binary, can_block);
+    trace_exit(&result, trace);
     if let Some(kind) = runtime_negative {
-        return match run_with_timeout(binary, can_block) {
+        if trace.step == "throw" {
+            trace.detail = format!("expected {kind}, threw: {}", trace.detail);
+        } else if trace.step == "run" {
+            trace.at("run", format!("expected {kind}, but nothing was thrown"));
+        }
+        return match result {
             Ok(output) if output.status.code() == Some(1) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let thrown = stderr
@@ -284,12 +412,31 @@ fn judge(
             _ => Outcome::Crashed,
         };
     }
-    match run_with_timeout(binary, can_block) {
+    match result {
         Ok(output) if is_async => {
             let out = String::from_utf8_lossy(&output.stdout);
             if out.contains("Test262:AsyncTestComplete") {
                 Outcome::Ran
             } else {
+                trace.at(
+                    "async",
+                    out.lines()
+                        .find(|line| line.contains("Test262:AsyncTestFailure"))
+                        .map_or_else(
+                            || {
+                                format!(
+                                    "no AsyncTestComplete; {}; stdout: {}",
+                                    if trace.detail.is_empty() {
+                                        trace.step.to_owned()
+                                    } else {
+                                        format!("{}: {}", trace.step, trace.detail)
+                                    },
+                                    tail_of(&output.stdout)
+                                )
+                            },
+                            str::to_owned,
+                        ),
+                );
                 Outcome::Failed(async_reason(&out))
             }
         }
@@ -311,13 +458,15 @@ fn attempt_module(
     case: &Path,
     source: &str,
     is_async: bool,
-    work: &Path,
-    index: usize,
+    (work, index): (&Path, usize),
     (load_negative, runtime_negative, can_block): (bool, Option<&str>, bool),
+    trace: &mut Trace,
 ) -> Outcome {
     let (Some(directory), Some(own)) = (case.parent(), case.file_name()) else {
+        trace.at("harness", "the case path has no parent or file name");
         return Outcome::Crashed;
     };
+    trace.at("harness", "its module fixtures could not be copied");
     let build_dir = work.join(format!("module{index}"));
     let _ = std::fs::remove_dir_all(&build_dir);
     let outcome = (|| {
@@ -328,17 +477,33 @@ fn attempt_module(
         std::fs::write(&entry, source).ok()?;
         let binary = build_dir.join("main");
         let runtime = runtime_archive()?;
+        trace.at("compile", "");
         Some(
             match crisol::build::build_modules(&entry, &binary, &runtime) {
                 Err(
-                    crisol::build::BuildError::Parse { .. }
-                    | crisol::build::BuildError::Module { .. },
-                ) if load_negative => Outcome::Ran,
-                Err(error) => Outcome::Refused(stage_of(&error)),
-                Ok(()) if load_negative => Outcome::Failed(
-                    "compiled, but the case is a negative parse or resolution test".to_owned(),
-                ),
-                Ok(()) => judge(&binary, is_async, runtime_negative, can_block),
+                    error @ (crisol::build::BuildError::Parse { .. }
+                    | crisol::build::BuildError::Module { .. }),
+                ) if load_negative => {
+                    trace.at(
+                        build_step(&error),
+                        "refused to load, as the negative case asks",
+                    );
+                    Outcome::Ran
+                }
+                Err(error) => {
+                    trace.at(build_step(&error), error.to_string());
+                    Outcome::Refused(stage_of(&error))
+                }
+                Ok(()) if load_negative => {
+                    trace.at(
+                        "parse",
+                        "built, but the case expects a parse/resolution error",
+                    );
+                    Outcome::Failed(
+                        "compiled, but the case is a negative parse or resolution test".to_owned(),
+                    )
+                }
+                Ok(()) => judge(&binary, is_async, runtime_negative, can_block, trace),
             },
         )
     })()
@@ -598,8 +763,9 @@ fn the_suite_is_attempted_and_the_result_reported() {
     let mut examples: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     let mut by_case: Vec<(PathBuf, String)> = Vec::new();
 
-    // `CRISOL_TEST262_RESULTS=<file>`: one tab-separated line per case — outcome, path, reason — so
-    // sharded runs can be added up and every case's fate read, not just the capped report.
+    // `CRISOL_TEST262_RESULTS=<file>`: one tab-separated line per case — outcome, path, reason, then
+    // the [`Trace`]: step, milliseconds and the whole detail — so sharded runs can be added up and
+    // every case's fate read, and a failing case says which step broke without being re-run.
     let mut results = std::env::var("CRISOL_TEST262_RESULTS")
         .ok()
         .filter(|path| !path.is_empty())
@@ -611,10 +777,26 @@ fn the_suite_is_attempted_and_the_result_reported() {
             .display()
             .to_string()
     };
+    let one_line = |text: &str, limit: usize| -> String {
+        text.replace(['\t', '\n', '\r'], " ")
+            .chars()
+            .take(limit)
+            .collect()
+    };
     for (index, case) in cases.iter().step_by(step).enumerate() {
-        let Some(outcome) = attempt(&root, case, &work, index) else {
+        let mut trace = Trace::default();
+        let started = Instant::now();
+        let attempted_case = attempt(&root, case, &work, index, &mut trace);
+        let millis = started.elapsed().as_millis();
+        let Some(outcome) = attempted_case else {
             if let Some(results) = results.as_mut() {
-                let _ = writeln!(results, "UNREADABLE\t{}\t", relative(case));
+                let _ = writeln!(
+                    results,
+                    "UNREADABLE\t{}\t\t{}\t{millis}\t{}",
+                    relative(case),
+                    trace.step,
+                    one_line(&trace.detail, DETAIL_LIMIT)
+                );
             }
             continue;
         };
@@ -622,11 +804,22 @@ fn the_suite_is_attempted_and_the_result_reported() {
             let (kind, reason) = match &outcome {
                 Outcome::Ran => ("PASS", String::new()),
                 Outcome::Failed(reason) => ("FAIL", reason.clone()),
-                Outcome::Crashed => ("CRASH", String::new()),
+                Outcome::Crashed => ("CRASH", trace.step.to_owned()),
                 Outcome::Refused(reason) => ("REFUSED", reason.clone()),
             };
-            let reason = reason.replace(['\t', '\n'], " ");
-            let _ = writeln!(results, "{kind}\t{}\t{reason}", relative(case));
+            // A pass's detail is dropped: the file stays small and every detail left means trouble.
+            let detail = if outcome == Outcome::Ran {
+                String::new()
+            } else {
+                one_line(&trace.detail, DETAIL_LIMIT)
+            };
+            let _ = writeln!(
+                results,
+                "{kind}\t{}\t{}\t{}\t{millis}\t{detail}",
+                relative(case),
+                one_line(&reason, usize::MAX),
+                trace.step
+            );
             // Flushed per case, so a shard whose runner is reclaimed mid-run still shows on disk
             // the last case that finished, and the next one in shard order is the suspect.
             let _ = results.flush();
