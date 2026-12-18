@@ -8917,6 +8917,14 @@ impl Lowering {
                 }
                 continue;
             }
+            // `arguments` in a function with an `arguments` object is that binding: no new `var`
+            // (step 32.a.i.2.b), so it starts as the object, not `undefined` (D-450).
+            if name == "arguments"
+                && !self.scope().slots.contains_key(&name)
+                && self.binds_arguments.last() == Some(&function)
+            {
+                let _ = self.slot("arguments");
+            }
             if !self.scope().slots.contains_key(&name) {
                 let slot = self.declare(&name);
                 let initial = if from_global {
@@ -11944,12 +11952,9 @@ impl Lowering {
         if let Some(rest) = &params.rest {
             collect_binding_names(&rest.rest.argument, &mut parameters);
         }
-        let mut parameters: std::collections::HashSet<String> = parameters.into_iter().collect();
-        // A function with an `arguments` object has "arguments" among its parameter names for
-        // Annex B (§B.3.2.1 step ii, D-447): a block `function arguments() {}` stays in its block.
-        if wants_arguments {
-            parameters.insert("arguments".to_owned());
-        }
+        // Annex B consults the parameter names only, not the implicit `arguments` (D-450): a block
+        // `function arguments() {}` replaces the `arguments` object when it is evaluated.
+        let parameters: std::collections::HashSet<String> = parameters.into_iter().collect();
         self.lower_generator_body_with(
             name,
             Some(params),
@@ -13647,15 +13652,12 @@ impl Lowering {
                 }
             }
             let variables = self.enter_eval_variables(&body.statements);
-            // A non-arrow function's `arguments` is among its parameter names for Annex B
-            // (§B.3.2.1 step ii, D-447): a block `function arguments() {}` stays in its block.
-            if binds_this {
-                let mut excluded = parameters.clone();
-                excluded.insert("arguments".to_owned());
-                self.hoist_annexb(&body.statements, &excluded);
-            } else {
-                self.hoist_annexb(&body.statements, &parameters);
-            }
+            // **Annex B asks for the parameter names only** (FunctionDeclarationInstantiation step
+            // 32.a.i.2 consults `paramNames`, not `paramBindings`; D-450): a block `function
+            // arguments() {}` gets no new `var` — the binding is the `arguments` object's — and
+            // replaces the object when its declaration is evaluated. A parameter named
+            // `arguments` is a parameter name, and keeps its value.
+            self.hoist_annexb(&body.statements, &parameters);
             self.hoist(&body.statements);
             let mut fields_injected = !fields_after_super;
             let mut lower = |this: &mut Self| {
