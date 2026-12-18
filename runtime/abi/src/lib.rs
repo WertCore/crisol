@@ -156,7 +156,8 @@ pub const SYMBOLS: &[&str] = &[
     // `eval(x)` is direct only when the name resolves to `%eval%` (D-437).
     "crisol_is_intrinsic_eval",
     // A strict assignment to an undeclared name resolves before its right side (D-451).
-    "crisol_global_has",
+    "crisol_global_shape",
+    "crisol_global_store_resolved",
     "crisol_subtract",
     "crisol_multiply",
     "crisol_divide",
@@ -2032,6 +2033,7 @@ pub extern "C" fn crisol_enable_shadow_realm() {
         natives: shadow_realm::NATIVES,
         constructors: &[0],
         install: shadow_realm::install,
+        date_parse: None,
     });
 }
 
@@ -2092,6 +2094,12 @@ struct RealmHooks {
     intrinsic_in_realm: fn(u32, &'static IntrinsicCell) -> Option<GcRef>,
     /// [`relink_now`].
     relink: fn(u64, u64, &'static IntrinsicCell) -> Result<(), u64>,
+    /// [`remember_construct_failure`] (D-451).
+    remember_failure: fn(&str, &'static str),
+    /// [`forget_construct_failure`] (D-451).
+    forget_failure: fn(),
+    /// [`primitive_load_in_realm`] (D-433, D-451).
+    primitive_load: fn(u64, &str, &PropertyKey) -> Option<u64>,
 }
 
 static REALM_HOOKS: std::sync::OnceLock<RealmHooks> = std::sync::OnceLock::new();
@@ -2109,6 +2117,9 @@ pub extern "C" fn crisol_enable_realms() {
         default_prototype: default_prototype_now,
         intrinsic_in_realm: intrinsic_in_realm_now,
         relink: relink_now,
+        remember_failure: remember_construct_failure,
+        forget_failure: forget_construct_failure,
+        primitive_load: primitive_load_in_realm,
     });
 }
 
@@ -2366,12 +2377,15 @@ extern "C" fn cross_realm_call(
     let result = function(closure, this_value, new_target, argc, argv);
     enter_realm(previous);
     // A derived constructor's construction failure is the constructing realm's error (D-451): the
-    // one this callee raised as it returned is raised again here, in the caller's realm.
+    // one a constructor called from another realm raised as it returned is raised again here, in
+    // the caller's realm. Only a construction's: a failure a function's body let through is its
+    // own realm's error. Every call into another realm takes the memory, so it never outlives one.
     let failure = CONSTRUCT_FAILURE.with(|failure| failure.borrow_mut().take());
     if let Some((error, kind, message)) = failure
         && Value::from_bits(result).is_exception()
         && PENDING.with(std::cell::Cell::get) == error
         && realm != previous
+        && Value::from_bits(new_target).kind() == crisol_value::Kind::Object
     {
         return raise(&message, kind);
     }
@@ -15578,6 +15592,34 @@ fn date_from_fields(argc: u64, argv: *const u64) -> Result<f64, u64> {
     )))
 }
 
+/// Installs `Date.parse`'s implementation-defined fallback (D-451), an extension
+/// (`extensions::DATE_HEURISTICS`): only a program that names `Date` can build a date from a
+/// string, so only it links the heuristics; any other answers `NaN` for what the Date Time String
+/// Format and the printed forms do not read, which the specification allows as well. Kept in the
+/// extension table rather than a static of its own, so a program without it carries nothing new.
+/// Called by the entry point of a program that names `Date`; idempotent.
+#[unsafe(no_mangle)]
+pub extern "C" fn crisol_enable_date_heuristics() {
+    let _ = extensions::EXTENSIONS[extensions::DATE_HEURISTICS].set(extensions::ExtensionHooks {
+        natives: &[],
+        constructors: &[],
+        install: |_| {},
+        date_parse: Some(crisol_builtins::parse_date_fallback),
+    });
+}
+
+/// A string's time value for `Date.parse` and `new Date(text)`: the Date Time String Format or a
+/// printed form — or, once installed, the parse with the heuristics.
+fn parse_date_text(text: &str) -> f64 {
+    match extensions::EXTENSIONS[extensions::DATE_HEURISTICS]
+        .get()
+        .and_then(|hooks| hooks.date_parse)
+    {
+        Some(fallback) => fallback(text),
+        None => crisol_builtins::parse_date(text),
+    }
+}
+
 /// `Date.parse(text)` — `ToString` of the argument (which may run user code and throw), then
 /// the Date Time String Format or one of the forms `toString`/`toUTCString` print; anything
 /// else is `NaN`, which the specification leaves to the implementation.
@@ -15597,7 +15639,7 @@ extern "C" fn date_parse(
         Ok(primitive) => to_text(primitive).unwrap_or_default(),
         Err(thrown) => return thrown,
     };
-    from_number(crisol_builtins::parse_date(&text))
+    from_number(parse_date_text(&text))
 }
 
 /// `Number.isInteger`.
@@ -15856,8 +15898,7 @@ extern "C" fn make_date_object(
                 let converted = with_rooted(&[given, this_value], || {
                     let primitive = date_to_primitive(given, "default")?;
                     if Value::from_bits(primitive).kind() == crisol_value::Kind::String {
-                        Ok(to_text(primitive)
-                            .map_or(f64::NAN, |text| crisol_builtins::parse_date(&text)))
+                        Ok(to_text(primitive).map_or(f64::NAN, |text| parse_date_text(&text)))
                     } else {
                         coerce_number(primitive)
                     }
@@ -28986,25 +29027,12 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
     };
     let key = PropertyKey::new(name);
 
-    // **A symbol has no realm** (D-433): its cell links the `Symbol.prototype` of the realm that
-    // made it, but a property read on the primitive goes through `ToObject` in the *current* realm.
-    // Only once a second realm exists does the difference show.
+    // **A symbol or a string has no realm** (D-433, D-451) — see [`primitive_load_in_realm`].
     if multi_realm()
-        && Value::from_bits(object).kind() == crisol_value::Kind::Symbol
-        && let Some(prototype) = SYMBOL_PROTOTYPE.with(std::cell::Cell::get)
+        && let Some(hooks) = realm_hooks()
+        && let Some(value) = (hooks.primitive_load)(object, name, &key)
     {
-        return get_with_receiver(prototype.to_value().to_bits(), &key, object);
-    }
-    // **Nor has a string** (D-451): its cell links the `String.prototype` of the realm that made
-    // it, but `ToObject` makes a `String` of the current realm. Its own `length` and indices are
-    // its own whatever the realm; anything else is looked up from the current realm's prototype.
-    if multi_realm()
-        && Value::from_bits(object).kind() == crisol_value::Kind::String
-        && name != "length"
-        && canonical_index(name).is_none()
-        && let Some(prototype) = STRING_PROTOTYPE.with(std::cell::Cell::get)
-    {
-        return get_with_receiver(prototype.to_value().to_bits(), &key, object);
+        return value;
     }
 
     // **A typed array's integer index reads its buffer, not a slot.** Only a digit-leading key
@@ -29389,7 +29417,6 @@ pub extern "C" fn crisol_construct_result(this_value: u64, returned: u64) -> u64
     // perfectly good empty object, and the `try` around it never saw anything. The literal
     // form `/(/ ` raised correctly, which is what made the two disagree.
     if Value::from_bits(returned).is_exception() {
-        construct_failure_seen();
         return returned;
     }
     if Value::from_bits(returned).kind() == crisol_value::Kind::Object {
@@ -34306,19 +34333,98 @@ pub unsafe extern "C" fn crisol_global_store_strict(
     })
 }
 
-/// The global environment's `HasBinding(name)` (`UnaryOp::GlobalHas`, D-451), for a strict
-/// assignment to a name no declaration binds: asked *before* the right side runs, so a property
-/// the right side creates does not make an unresolvable reference resolvable. `HasProperty`, as
-/// the object record asks it — a proxy on the global object's prototype chain sees the query.
-/// `name` is a string value; the answer is a boolean value or the exception signal.
+/// The global object's shape, as a number (`UnaryOp::GlobalShape`, D-451) — taken before a strict
+/// assignment to a name no declaration binds runs its right side, and handed to
+/// [`crisol_global_store_resolved`] after it. `NaN` when there is no global object yet.
 #[unsafe(no_mangle)]
 #[must_use]
-pub extern "C" fn crisol_global_has(name: u64) -> u64 {
-    let global = crisol_global_object();
-    if Value::from_bits(global).is_undefined() {
-        return Value::FALSE.to_bits();
+pub extern "C" fn crisol_global_shape(_name: u64) -> u64 {
+    let shape = with_runtime(|runtime| {
+        GLOBALS
+            .with(std::cell::Cell::get)
+            .and_then(|globals| runtime.heap.shape_of(globals))
+            .map_or(f64::NAN, |shape| f64::from(shape.index()))
+    });
+    Value::number(shape).to_bits()
+}
+
+/// A strict assignment to a name no declaration binds, whose reference was resolved before its
+/// right side ran (D-451): `shape` is the global object's shape then ([`crisol_global_shape`]). A
+/// shape never changes once made and every property added makes a new one, so an unchanged shape
+/// means the right side added nothing and the name resolves now exactly when it did then — and a
+/// writable own data property is written in place, with the one lookup. A changed shape is asked
+/// whether it had the name; one that did not is the `ReferenceError` an unresolvable reference is,
+/// even though the right side made the property (`x = (this.x = 5)`). Anything else is
+/// [`crisol_global_store_strict`]'s.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes of UTF-8.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_global_store_resolved(
+    name: *const u8,
+    length: u64,
+    value: u64,
+    shape: u64,
+) -> u64 {
+    // SAFETY: the caller promises `length` readable UTF-8 bytes at `name`.
+    let Some(text) = (unsafe { key_text(name, length) }) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let before = Value::from_bits(shape)
+        .as_number()
+        .filter(|index| *index >= 0.0 && index.fract() == 0.0 && *index <= f64::from(u32::MAX));
+    /// What the one look at the global object found.
+    enum Found {
+        /// Written in place.
+        Stored,
+        /// The shape is the one from before; the general strict store decides.
+        Unchanged,
+        /// The shape has changed since; whether the one from before had the name.
+        Changed(bool),
     }
-    with_rooted(&[global, name], || crisol_in(name, global))
+    let found = with_runtime(|runtime| {
+        let Some(globals) = GLOBALS.with(std::cell::Cell::get) else {
+            return Found::Unchanged;
+        };
+        let Some(current) = runtime.heap.shape_of(globals) else {
+            return Found::Unchanged;
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked a non-negative integer within u32"
+        )]
+        let before = before.map(|index| index as u32);
+        if before != Some(current.index()) {
+            let shapes = runtime.shapes.borrow();
+            let key = PropertyKey::new(text);
+            let had = before
+                .and_then(|index| shapes.id(index))
+                .is_some_and(|shape| shapes.lookup(shape, &key).is_some());
+            return Found::Changed(had);
+        }
+        match own_data(runtime, globals, text.as_bytes()) {
+            Some(Own::Slot(slot)) => {
+                let attributes = runtime.heap.attributes_of(globals, slot);
+                if attributes.accessor || !attributes.writable {
+                    return Found::Unchanged;
+                }
+                runtime.heap.set(globals, slot, Value::from_bits(value));
+                Found::Stored
+            }
+            _ => Found::Unchanged,
+        }
+    });
+    match found {
+        Found::Stored => Value::UNDEFINED.to_bits(),
+        Found::Changed(false) => raise(&format!("{text} is not defined"), "ReferenceError"),
+        // SAFETY: the caller's promise, passed on.
+        Found::Unchanged | Found::Changed(true) => unsafe {
+            crisol_global_store_strict(name, length, value)
+        },
+    }
 }
 
 /// A **sloppy** assignment to a name that resolves to no binding (D-403): `PutValue` on an
@@ -42784,22 +42890,56 @@ thread_local! {
 /// remembered, so that the realm switch around a call from another realm can raise it again there.
 fn raise_construct_failure(message: &str, kind: &'static str) -> u64 {
     let thrown = raise(message, kind);
-    if multi_realm() {
-        let error = PENDING.with(std::cell::Cell::get);
-        CONSTRUCT_FAILURE.with(|failure| {
-            *failure.borrow_mut() = Some((error, kind, message.to_owned()));
-        });
+    if multi_realm()
+        && let Some(hooks) = realm_hooks()
+    {
+        (hooks.remember_failure)(message, kind);
     }
     thrown
+}
+
+/// [`raise_construct_failure`]'s memory, reached only through [`RealmHooks`] so a program with one
+/// realm links none of it: the error just raised, as pending.
+fn remember_construct_failure(message: &str, kind: &'static str) {
+    let error = PENDING.with(std::cell::Cell::get);
+    CONSTRUCT_FAILURE.with(|failure| {
+        *failure.borrow_mut() = Some((error, kind, message.to_owned()));
+    });
+}
+
+/// A named read on a symbol or a string once a second realm exists (through [`RealmHooks`]): the
+/// primitive's cell links the prototype of the realm that made it, but a read goes through
+/// `ToObject` in the *current* realm (D-433 for symbols). A string's own `length` and indices are
+/// its own whatever the realm (D-451). `None` for anything else, which takes the ordinary path.
+fn primitive_load_in_realm(object: u64, name: &str, key: &PropertyKey) -> Option<u64> {
+    let prototype = match Value::from_bits(object).kind() {
+        crisol_value::Kind::Symbol => SYMBOL_PROTOTYPE.with(std::cell::Cell::get)?,
+        crisol_value::Kind::String if name != "length" && canonical_index(name).is_none() => {
+            STRING_PROTOTYPE.with(std::cell::Cell::get)?
+        }
+        _ => return None,
+    };
+    Some(get_with_receiver(
+        prototype.to_value().to_bits(),
+        key,
+        object,
+    ))
 }
 
 /// Forgets a remembered construction failure once a construction in one realm has seen it: an
 /// error the body of an outer constructor then lets through is its body's, not a failure of its
 /// own (D-451).
 fn construct_failure_seen() {
-    if multi_realm() {
-        CONSTRUCT_FAILURE.with(|failure| failure.borrow_mut().take());
+    if multi_realm()
+        && let Some(hooks) = realm_hooks()
+    {
+        (hooks.forget_failure)();
     }
+}
+
+/// [`construct_failure_seen`]'s body, through [`RealmHooks`].
+fn forget_construct_failure() {
+    CONSTRUCT_FAILURE.with(|failure| failure.borrow_mut().take());
 }
 
 /// A strict-mode reference to a `with` object's binding that no longer exists when it is read or

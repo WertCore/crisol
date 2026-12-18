@@ -7199,6 +7199,7 @@ impl Lowering {
                     name: PropertyKey::new(name),
                     value,
                     strict: false,
+                    resolved: None,
                 },
             ),
             DynamicVar::Object(slot_name) => {
@@ -8628,6 +8629,7 @@ impl Lowering {
                 name: PropertyKey::new(name),
                 value,
                 strict: self.strict,
+                resolved: None,
             },
         );
         self.propagate(stored);
@@ -9982,62 +9984,41 @@ impl Lowering {
                     && !self.is_dynamic_var(identifier.name.as_str())
                     && !self.inert_value(&assignment.right)
                 {
+                    // Asked cheaply: the global object's shape before (one field read), handed to the
+                    // store after — an unchanged shape means the right side added no property, and
+                    // a writable own one is written in place; only a changed shape is asked whether
+                    // it had the name.
                     let name = identifier.name.as_str();
-                    let key = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
-                    let existed = self.emit(
-                        Type::Bool,
+                    let nothing = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
+                    let before = self.emit(
+                        Type::Number,
                         Op::Unary {
-                            op: UnaryOp::GlobalHas,
-                            operand: key,
+                            op: UnaryOp::GlobalShape,
+                            operand: nothing,
                         },
                     );
-                    let existed = self.propagate(existed);
                     let parked = (self.scope().generator.is_some()
                         && self.expression_may_yield(&assignment.right))
-                    .then(|| self.spill(existed));
+                    .then(|| self.spill(before));
                     let value = if identifier.span.start == assignment.span.start {
                         self.named_value(&assignment.right, name)
                     } else {
                         self.value_expression(&assignment.right)
                     };
-                    let existed = match parked {
+                    let before = match parked {
                         Some(slot) => self.reload(slot),
-                        None => existed,
+                        None => before,
                     };
-                    let present = self.new_block();
-                    let missing = self.new_block();
-                    let join = self.new_block();
-                    self.terminate(Terminator::Branch {
-                        condition: existed,
-                        then_block: present,
-                        then_args: Vec::new(),
-                        else_block: missing,
-                        else_args: Vec::new(),
-                    });
-                    self.switch_to(missing);
-                    let text = self.emit(
-                        Type::String,
-                        Op::Const(Constant::String(format!("{name} is not defined"))),
-                    );
-                    let thrown = self.emit(
+                    let stored = self.emit(
                         Type::Unknown,
-                        Op::Unary {
-                            op: UnaryOp::ThrowReferenceError,
-                            operand: text,
+                        Op::GlobalStore {
+                            name: PropertyKey::new(name),
+                            value,
+                            strict: true,
+                            resolved: Some(before),
                         },
                     );
-                    self.propagate(thrown);
-                    self.terminate(Terminator::Jump {
-                        target: join,
-                        args: Vec::new(),
-                    });
-                    self.switch_to(present);
-                    self.global_store(name, value);
-                    self.terminate(Terminator::Jump {
-                        target: join,
-                        args: Vec::new(),
-                    });
-                    self.switch_to(join);
+                    self.propagate(stored);
                     return value;
                 }
                 // Plain `=`. The right side is evaluated first, so a `yield` there is safe: the

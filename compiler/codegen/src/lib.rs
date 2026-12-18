@@ -249,6 +249,8 @@ const PROPERTY_STORE_STRICT_SYMBOL: &str = "crisol_property_store_strict";
 const COMPUTED_STORE_STRICT_SYMBOL: &str = "crisol_computed_store_strict";
 const DELETE_STRICT_SYMBOL: &str = "crisol_delete_strict";
 const GLOBAL_STORE_STRICT_SYMBOL: &str = "crisol_global_store_strict";
+/// A strict assignment resolved before its right side ran (D-451).
+const GLOBAL_STORE_RESOLVED_SYMBOL: &str = "crisol_global_store_resolved";
 const GLOBAL_STORE_SYMBOL: &str = "crisol_global_store";
 // A script's top-level `var` and function bindings, published on the global object (D-406).
 const BIND_GLOBAL_VAR_SYMBOL: &str = "crisol_bind_global_var";
@@ -323,7 +325,7 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
         crisol_ir::UnaryOp::ThrowTypeError,
         "crisol_throw_type_error",
     ),
-    (crisol_ir::UnaryOp::GlobalHas, "crisol_global_has"),
+    (crisol_ir::UnaryOp::GlobalShape, "crisol_global_shape"),
 ];
 
 /// The symbol holding the addresses of the program's compiled functions.
@@ -474,6 +476,9 @@ struct ObjectHelpers<T> {
     delete_strict: T,
     /// `crisol_global_store_strict(name, length, value)` — a strict assignment to an unresolved name
     global_store_strict: T,
+    /// `crisol_global_store_resolved(name, length, value, shape)` — a strict assignment to an
+    /// unresolved name, resolved before its right side ran (D-451)
+    global_store_resolved: T,
     /// `crisol_global_store(name, length, value)` — a sloppy assignment to an unresolved name: the
     /// implicit global (D-403)
     global_store: T,
@@ -666,6 +671,15 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     global_store.params.push(AbiParam::new(types::I64));
     global_store.returns.push(AbiParam::new(types::I64));
 
+    let mut global_store_resolved = module.make_signature();
+    global_store_resolved.params.push(AbiParam::new(pointer));
+    global_store_resolved.params.push(AbiParam::new(types::I64));
+    global_store_resolved.params.push(AbiParam::new(types::I64));
+    global_store_resolved.params.push(AbiParam::new(types::I64));
+    global_store_resolved
+        .returns
+        .push(AbiParam::new(types::I64));
+
     let mut global_load_optional = module.make_signature();
     global_load_optional.params.push(AbiParam::new(pointer));
     global_load_optional.params.push(AbiParam::new(types::I64));
@@ -843,6 +857,7 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         computed_store_strict: declare(COMPUTED_STORE_STRICT_SYMBOL, &computed_store)?,
         delete_strict: declare(DELETE_STRICT_SYMBOL, &delete)?,
         global_store_strict: declare(GLOBAL_STORE_STRICT_SYMBOL, &global_store)?,
+        global_store_resolved: declare(GLOBAL_STORE_RESOLVED_SYMBOL, &global_store_resolved)?,
         global_store: declare(GLOBAL_STORE_SYMBOL, &global_store)?,
         bind_global_var: declare(BIND_GLOBAL_VAR_SYMBOL, &global_store)?,
         bind_global_function: declare(BIND_GLOBAL_FUNCTION_SYMBOL, &global_store)?,
@@ -1198,6 +1213,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         COMPUTED_STORE_STRICT_SYMBOL,
         DELETE_STRICT_SYMBOL,
         GLOBAL_STORE_STRICT_SYMBOL,
+        GLOBAL_STORE_RESOLVED_SYMBOL,
         GLOBAL_STORE_SYMBOL,
         BIND_GLOBAL_VAR_SYMBOL,
         BIND_GLOBAL_FUNCTION_SYMBOL,
@@ -1738,6 +1754,9 @@ impl Backend for Cranelift {
             global_store_strict: self
                 .module
                 .declare_func_in_func(self.objects.global_store_strict, &mut context.func),
+            global_store_resolved: self
+                .module
+                .declare_func_in_func(self.objects.global_store_resolved, &mut context.func),
             global_store: self
                 .module
                 .declare_func_in_func(self.objects.global_store, &mut context.func),
@@ -3004,15 +3023,25 @@ impl Lowering<'_> {
                 name,
                 value,
                 strict,
+                resolved,
             } => {
                 let value = self.value(*value);
                 let (pointer, length) = self.key_operands(name)?;
-                let helper = if *strict {
-                    self.objects.global_store_strict
+                // Resolved before the right side ran (D-451): the shape then goes along.
+                let call = if let Some(shape) = resolved {
+                    let shape = self.value(*shape);
+                    self.builder.ins().call(
+                        self.objects.global_store_resolved,
+                        &[pointer, length, value, shape],
+                    )
                 } else {
-                    self.objects.global_store
+                    let helper = if *strict {
+                        self.objects.global_store_strict
+                    } else {
+                        self.objects.global_store
+                    };
+                    self.builder.ins().call(helper, &[pointer, length, value])
                 };
-                let call = self.builder.ins().call(helper, &[pointer, length, value]);
                 Some(self.builder.inst_results(call)[0])
             }
             Op::BindGlobal {
@@ -3806,6 +3835,9 @@ impl Jit {
             global_store_strict: self
                 .module
                 .declare_func_in_func(self.objects.global_store_strict, &mut context.func),
+            global_store_resolved: self
+                .module
+                .declare_func_in_func(self.objects.global_store_resolved, &mut context.func),
             global_store: self
                 .module
                 .declare_func_in_func(self.objects.global_store, &mut context.func),

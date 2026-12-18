@@ -269,6 +269,8 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
     ),
     (FUNCTION_BIND, &["bind"]),
     (HAS_INSTANCE, &["hasInstance"]),
+    // `Date.parse`'s browser heuristics (D-451): a date is built from a string through `Date`.
+    ("crisol_enable_date_heuristics", &["Date"]),
 ];
 
 /// The enable function of `JSON`'s methods (D-439).

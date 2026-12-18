@@ -127,6 +127,7 @@ pub extern "C" fn crisol_enable_call_reflection() {
         natives: &[answer, roots],
         constructors: &[],
         install: |_| {},
+        date_parse: None,
     });
 }
 

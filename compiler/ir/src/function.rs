@@ -481,10 +481,11 @@ pub enum UnaryOp {
     /// Whether the operand is the realm's own `%eval%` (D-437): `eval(x)` with computed text is a
     /// direct eval only then, and otherwise an ordinary call. A comparison; never fails.
     IsIntrinsicEval,
-    /// The global object's `HasBinding` for the name the operand spells (D-451): whether a strict
-    /// assignment to an undeclared name resolves, asked before its right side runs. `HasProperty`,
-    /// so a proxy on the global object's prototype chain sees it and may throw.
-    GlobalHas,
+    /// The global object's shape now, as a number (D-451; the operand is `undefined`,
+    /// unused): taken before a strict assignment to an undeclared name runs its right side, so
+    /// [`Op::GlobalStore`]'s `resolved` can answer whether the name resolved then. A field read;
+    /// never fails, never collects.
+    GlobalShape,
 }
 
 impl UnaryOp {
@@ -521,7 +522,7 @@ impl UnaryOp {
             Self::SuperConstructor => "super-constructor",
             Self::AsyncFromSyncIterator => "async-from-sync-iterator",
             Self::IsIntrinsicEval => "is-intrinsic-eval",
-            Self::GlobalHas => "global-has",
+            Self::GlobalShape => "global-shape",
         }
     }
 }
@@ -765,6 +766,10 @@ pub enum Op {
         value: ValueId,
         /// Whether the assignment is strict code.
         strict: bool,
+        /// For a strict assignment whose reference was resolved before its right side ran
+        /// (D-451): the global object's shape then, from [`UnaryOp::GlobalShape`]. A name the
+        /// global object did not have then is the `ReferenceError` even if the right side made it.
+        resolved: Option<ValueId>,
     },
     /// Publishes a script's top-level `var` or function binding on the global object (D-406): an
     /// accessor over the binding's `cell`, so the script's own reads and writes stay cell accesses
@@ -1147,8 +1152,7 @@ impl Op {
                         | UnaryOp::ToKey
                         | UnaryOp::ThrowReferenceError
                         | UnaryOp::SuperConstructor
-                        | UnaryOp::AsyncFromSyncIterator
-                        | UnaryOp::GlobalHas,
+                        | UnaryOp::AsyncFromSyncIterator,
                     ..
                 }
                 // Adding an element can grow the object; a refusal allocates its `TypeError`.
@@ -1216,10 +1220,19 @@ impl Op {
             | Self::GlobalLoadOptional { .. } => Vec::new(),
             Self::Store { value, .. }
             | Self::Await { value }
-            | Self::GlobalStore { value, .. }
+            | Self::GlobalStore {
+                value,
+                resolved: None,
+                ..
+            }
             | Self::BindGlobal { cell: value, .. } => {
                 vec![*value]
             }
+            Self::GlobalStore {
+                value,
+                resolved: Some(shape),
+                ..
+            } => vec![*value, *shape],
             Self::Call {
                 callee,
                 this_value,
@@ -1350,10 +1363,19 @@ impl Op {
             | Self::GlobalLoadOptional { .. } => Vec::new(),
             Self::Store { value, .. }
             | Self::Await { value }
-            | Self::GlobalStore { value, .. }
+            | Self::GlobalStore {
+                value,
+                resolved: None,
+                ..
+            }
             | Self::BindGlobal { cell: value, .. } => {
                 vec![value]
             }
+            Self::GlobalStore {
+                value,
+                resolved: Some(shape),
+                ..
+            } => vec![value, shape],
             Self::Call {
                 callee,
                 this_value,

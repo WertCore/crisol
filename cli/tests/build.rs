@@ -19389,7 +19389,12 @@ fn link_on_use_built_ins_follow_the_names_a_program_uses() {
             "crisol_enable_regexp_rewrite"
         ]
     );
-    assert_eq!(needed("return 1;", true).len(), 10);
+    assert_eq!(needed("return 1;", true).len(), 11);
+    // `Date.parse`'s heuristics only where `Date` is named (D-451).
+    assert_eq!(
+        needed("return new Date(s);", false),
+        ["crisol_enable_date_heuristics"]
+    );
     // A regular-expression literal links the pattern rewrite (D-437).
     assert_eq!(
         needed("return /a/.test('a');", false),
@@ -20017,9 +20022,10 @@ fn global_resolution_optional_delete_and_eval_templates_d451() {
          globalThis.d451d = 0; \
          run(function () { 'use strict'; var f = function* () { d451d = yield 1; }; var it = f(); it.next(); it.next(4); }); \
          run(function () { d451e = 2; }); \
-         r.push(globalThis.d451a, d451d, d451e); \
+         globalThis.d451f = 0; run(function () { 'use strict'; d451f = (globalThis.d451g = 1, 3); }); \
+         r.push(globalThis.d451a, d451d, d451e, d451f); \
          return r.join();",
-        "ReferenceError,ReferenceError,ok,ReferenceError,ok,ok,5,4,2",
+        "ReferenceError,ReferenceError,ok,ReferenceError,ok,ok,ok,5,4,2,3",
     );
     check(
         "d451-delete-chain",
@@ -20064,11 +20070,12 @@ fn date_parse_falls_back_to_browser_heuristics_d451() {
            p('5/1/0') === Date.UTC(2000, 4, 1), p('may 1 150') === Date.UTC(150, 4, 1), \
            p('1 may 1999') === p('1999 may 1'), p('1 2020 may') === Date.UTC(2020, 4, 1), \
            p('Mar 8 1997 1:30 PM GMT') === Date.UTC(1997, 2, 8, 13, 30), \
-           p('Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)') === 0]; \
+           p('Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)') === 0, \
+           p(new Date(Date.UTC(-1, 5, 2)).toString()) === Date.UTC(-1, 5, 2), (function () { var d = new Date(0); d.setUTCFullYear(1); return p(d.toUTCString()) === d.getTime(); })()]; \
          r.push(p('1997-03-08 11'), p('1997-3-8T11:19:20'), p('99/1/99'), p('13/13/13'), p('may 0 0'), \
            p('may 1999 1999'), p('foo_1'), p('1997-03-08T')); \
          return r.join();",
-        "true,true,true,true,true,true,true,true,true,true,true,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN",
+        "true,true,true,true,true,true,true,true,true,true,true,true,true,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN",
     );
 }
 

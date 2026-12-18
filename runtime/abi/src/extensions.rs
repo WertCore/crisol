@@ -21,6 +21,8 @@ pub(super) struct ExtensionHooks {
     pub(super) constructors: &'static [usize],
     /// Builds the extension into the realm being built.
     pub(super) install: fn(&Runtime),
+    /// `Date.parse`'s implementation-defined fallback, for the one extension that is one (D-451).
+    pub(super) date_parse: Option<fn(&str) -> f64>,
 }
 
 /// The extension slots.
@@ -36,10 +38,12 @@ pub(super) const FUNCTION_BIND: usize = 8;
 pub(super) const HAS_INSTANCE: usize = 9;
 /// `f.caller`/`f.arguments` (D-450): its two entries are hooks, never installed as functions.
 pub(super) const CALL_REFLECTION: usize = 10;
+/// `Date.parse`'s implementation-defined fallback (D-451).
+pub(super) const DATE_HEURISTICS: usize = 11;
 
 /// Every extension, by slot; empty until its enable function runs.
-pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 11] =
-    [const { std::sync::OnceLock::new() }; 11];
+pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 12] =
+    [const { std::sync::OnceLock::new() }; 12];
 
 /// Where the extensions' natives begin: past `Temporal`'s range.
 pub(super) const EXTENSIONS_BASE: usize = 1 << 22;
@@ -112,6 +116,7 @@ pub extern "C" fn crisol_enable_legacy_regexp() {
         natives: legacy_regexp::NATIVES,
         constructors: &[],
         install: legacy_regexp::install_into,
+        date_parse: None,
     });
 }
 
@@ -124,6 +129,7 @@ pub extern "C" fn crisol_enable_sum_precise() {
         natives: &[math_sum_precise],
         constructors: &[],
         install: install_sum_precise,
+        date_parse: None,
     });
 }
 
@@ -200,6 +206,7 @@ pub extern "C" fn crisol_enable_weak_collections() {
         natives: WEAK_NATIVES,
         constructors: &[],
         install: install_weak_methods,
+        date_parse: None,
     });
 }
 
@@ -225,6 +232,7 @@ pub extern "C" fn crisol_enable_abstract_module_source() {
         natives: &[abstract_module_source, abstract_module_source_tag],
         constructors: &[0],
         install: install_abstract_module_source,
+        date_parse: None,
     });
 }
 
@@ -314,6 +322,7 @@ pub extern "C" fn crisol_enable_host_gc() {
         natives: &[host_gc],
         constructors: &[],
         install: install_host_gc,
+        date_parse: None,
     });
 }
 
@@ -342,6 +351,7 @@ pub extern "C" fn crisol_enable_json() {
         natives: &[json_parse, json_stringify, json_raw_json, json_is_raw_json],
         constructors: &[],
         install: install_json,
+        date_parse: None,
     });
 }
 
@@ -369,6 +379,7 @@ pub extern "C" fn crisol_enable_function_bind() {
         natives: &[function_bind],
         constructors: &[],
         install: install_function_bind,
+        date_parse: None,
     });
 }
 
@@ -392,6 +403,7 @@ pub extern "C" fn crisol_enable_has_instance() {
         natives: &[function_has_instance],
         constructors: &[],
         install: install_has_instance,
+        date_parse: None,
     });
 }
 

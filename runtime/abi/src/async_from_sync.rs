@@ -29,6 +29,7 @@ pub extern "C" fn crisol_async_from_sync_iterator(iterator: u64) -> u64 {
         natives: NATIVES,
         constructors: &[],
         install: |_| {},
+        date_parse: None,
     });
     if !is_object(iterator) {
         return raise("an iterator must be an object", "TypeError");

@@ -13222,15 +13222,18 @@ around every call into another realm), and the four failures had four causes.
   epilogue, under its realm. The frontend now marks those two messages (`derived_return` sets
   `construct_epilogue`; the message gets a leading U+0001), and the runtime's
   `crisol_throw_type_error`/`crisol_throw_uninitialized` strip the mark and — only once a second
-  realm exists — remember the error. `cross_realm_call`, the switch around a call into another
-  realm, raises a remembered failure again in the caller's realm when it is what the callee
-  returned; a construction in one realm (`crisol_construct_result`, `crisol_super_result`) forgets
-  it, so a failure an outer constructor's body lets through stays its body's error. A `this` read
-  before `super()` in the body is still the callee's realm's, as it must be.
+  realm exists, through two new `RealmHooks` entries — remember the error. `cross_realm_call`, the
+  switch around a call into another realm, takes the memory on every return and raises a remembered
+  failure again in the caller's realm when the call was a construction (`new.target` an object) and
+  the failure is what it returned. A `super()` call (`crisol_super_result`) forgets it, so a
+  parent's failure a derived body lets through stays the body's error. A `this` read before
+  `super()` in the body is still the callee's realm's, as it must be.
 - **A string carries the realm that made it.** A string cell links its realm's `%String.prototype%`,
   so `value.test262` on a string made in the other realm missed the current one's. As D-433 did for
   symbols, a named read on a string (`crisol_property_load`, which computed reads reach too) starts
   at the current realm's prototype once a second realm exists — `length` and indices stay its own.
+  D-433's symbol check and this one are now one function behind `RealmHooks`
+  (`primitive_load_in_realm`), so a one-realm program carries a branch, not either body.
 - `AggregateError`'s `errors` was defined non-configurable (`define_hidden`);
   `CreateNonEnumerableDataPropertyOrThrow` makes it configurable (`define_linking`). The array was
   already made in the constructor's realm.
@@ -13278,15 +13281,22 @@ second time before `GetMethod(iterator, "return")` — one extra `then` lookup a
 `x = (this.x = 5)` in strict code with `x` declared nowhere is a `ReferenceError`: the reference is
 resolved — unresolvable — before the right side makes the property, and `PutValue` throws after
 it. The strict global store checked for the property only when storing. Now, for a strict `x = v`
-whose name no declaration binds, whose right side is not inert, the lowering asks the global
-object first (`UnaryOp::GlobalHas` → `crisol_global_has`, a new runtime symbol, in
-`runtime_symbols()` through `UNARY_SYMBOLS`, `SYMBOLS` and the JIT table: `HasProperty`, as the
-object record asks it), runs the right side, and throws if the name was not there — otherwise the
-strict store, which still throws if the right side deleted it. "Inert" is a right side that runs no
+whose name no declaration binds and whose right side is not inert, the lowering reads the global
+object's **shape** first (`UnaryOp::GlobalShape` → `crisol_global_shape`, one field read), runs
+the right side, and stores with that shape in hand (`Op::GlobalStore`'s new `resolved` operand →
+`crisol_global_store_resolved`). A shape never changes once made and every property added makes a
+new one, so an unchanged shape means nothing was added and the name resolves now exactly when it
+did then: a writable own data property is written in place with one lookup (the old strict store
+made two), and anything else goes to the old strict store, which still throws for a name the right
+side deleted. A changed shape is asked whether it had the name (`Shapes::id` + `lookup` on the old
+shape); one that did not is the `ReferenceError`. A first version asked `HasProperty` before the
+right side (`crisol_in`) and then branched: correct, and 1.85× slower on a strict loop assigning an
+undeclared global; reading the shape twice was still 1.37×. "Inert" is a right side that runs no
 code of the program's: a literal, a template without substitutions, a function or arrow, a binding
-that resolves to a slot, `undefined`/`NaN`/`Infinity`, and arrays and plain objects of those. So
-sloppy code, a declared name, and `x = 1` pay nothing; only a strict assignment to a global the
-program never declared, with a right side that can run code, pays one lookup.
+that resolves to a slot, `undefined`/`NaN`/`Infinity`, and arrays and plain objects of those. Sloppy
+code, a declared name and `x = 1` lower exactly as before. Two new runtime symbols,
+`crisol_global_shape` (through `UNARY_SYMBOLS`) and `crisol_global_store_resolved`, each in
+`runtime_symbols()`, `SYMBOLS` and the JIT table.
 
 *`delete a?.b` (1: `sm/expressions/optional-chain`).* `delete` of an optional chain evaluated the
 chain and answered `true` without deleting. It now evaluates the chain's object with the chain's
@@ -13295,17 +13305,75 @@ short-circuits.
 
 *SpiderMonkey's `Date.parse` fallback (2: `sm/Date/{non-iso,two-digit-years}`).* §21.4.3.2 lets a
 string outside the Date Time String Format be read "with any implementation-specific heuristics";
-crisol read only its own printed forms. `parse` now falls back, after the format and the printed
-forms, to a scan with SpiderMonkey's rules (`parse_heuristic`, written for crisol from
-SpiderMonkey's documented behaviour): a dashed date with one-digit fields or an unpadded year and a
+crisol read only its own printed forms. A scan with SpiderMonkey's rules (`parse_heuristic`,
+reimplemented here, over bytes, from the rules of SpiderMonkey's `ParseDate` in `jsdate.cpp`) now
+reads: a dashed date with one-digit fields or an unpadded year and a
 space before the time (`1997-3-8 1:1:1.5`, `+001997-3-8 11:19:20`), and never a `T` after one;
 `m/d/y` and `y/m/d` with a two-digit year (under 50 is 20yy, else 19yy) and 13 to 31 first refused
 as ambiguous; a written month before, between or after the numbers (`may 1 99`, `1 99 may`,
 `1999 may 1`); `AM`/`PM`; `GMT±h[:mm]`, `±hhmm`, `Z`, `UT`/`UTC`/`GMT` and the four US zones; a
-weekday, commas and parenthesised comments ignored. The printed forms keep precedence but now need
-a year of four digits or more, as they print it, so `may 1 0` is the year 2000 as `5/1/0` is. Local
-time is UTC here (`date.rs`), so no fallback string is read as local.
+weekday, commas and parenthesised comments ignored. With it, `parse_fallback` is the format, then the
+heuristics — which read this engine's printed forms too, and read `may 1 0` as the year 2000 as
+`5/1/0` is, where the printed-form reader takes `0` literally — then the printed forms. A year
+written with four digits or more is taken as written (`-0001`, as `toString` prints it); a shorter
+one is fixed up. Local time is UTC here (`date.rs`), so no fallback string is read as local.
+
+It is **link-on-use**: `crisol_enable_date_heuristics`, an `EXTENSIONS` entry linked when the program
+names `Date` (only `Date` builds a date from a string), installs it in a new extension slot
+(`DATE_HEURISTICS`, through a `date_parse` field of `ExtensionHooks` rather than a static of its own,
+which cost hello world a symbol-table entry); without it `Date.parse` is exactly what it was —
+`NaN` for anything else, which the specification allows too. `parse` itself is unchanged
+(`parse_iso`/`parse_printed` are `#[inline(always)]` so the second caller does not outline them into
+every binary).
 
 *Not taken: `sm/generators/iteration`.* With its one mapped-`arguments` case (`g14`, `arguments[0] =
 …` in a sloppy generator then `yield a`) removed, the file passes; that case is D-450's mapped
 `arguments` in generators, left to it.
+
+*Size.* Release hello world (`print("Hello, world!")`), macOS arm64, both linked from one archive
+path (`/tmp/d451-tmp/target-rel/release`) under the release lock: 26ca571 2,785,272 → 2,785,272
+bytes. Base's `__TEXT` had 140 bytes of slack before its next 16 KB page, so this was measured per
+symbol, not only per file. The first version grew the file by 17,568 bytes: the `Date` heuristics in
+every binary, the construction-failure memory in `crisol_construct_result`, and a `Vec<char>`
+collection the heuristics shared with the regexp parser, which outlined it. Now the heuristics are
+an extension (above) over bytes; the realm-only work sits behind `RealmHooks`; `crisol_construct_result`
+is untouched; `__text` is +68 bytes, inside the slack, and no symbol is added to hello world.
+
+*Run time.* Release, macOS arm64, 20,000,000 iterations, seven interleaved runs, 26ca571 → this:
+sloppy `g = g + i` with `var g` 447–531 → 433–527 ms (unchanged); strict `g = i` on a
+`globalThis.g` (inert, the old store) 3,562–4,179 → 3,559–4,223 ms (unchanged); strict `g = g + i`
+on a `globalThis.g` (the new resolved store) 4,729–5,245 → 3,825–4,553 ms, about 20% faster: the
+store's one lookup more than pays for the shape read.
+
+*Verified.* Every target case, from a root fetched at the pin 85c7677 and again at CI's new pin
+1ad4043 (the 34 files and the whole `harness/` are byte-identical between the two): 24/25 pass at
+both (were 0; the one left is `sm/generators/iteration`, D-450's). Regression runs against the local
+checkout on the final build, compared with CI's run at 26ca571: `built-ins/{Function,
+GeneratorFunction,AsyncFunction,AsyncGeneratorFunction,Date}` and `staging/sm/Date` 1,225/1,225;
+`language/{import,expressions/dynamic-import,expressions/tagged-template,statements/async-generator,
+identifier-resolution}` 1,476/1,476; every case naming `createRealm` (282) with
+`expressions/{delete,optional-chaining}`, `NativeErrors/AggregateError`,
+`staging/sm/{PrivateName,expressions,Error,generators}`, `statements/class/subclass` and
+`private-class-field-on-nonextensible*` 588/589 (`iteration`); `expressions/assignment` and
+`annexB/built-ins/Date` 511/511. **No case that passed in CI fails.** New acceptance tests
+`realms_default_prototypes_and_construction_failures_d451`,
+`global_resolution_optional_delete_and_eval_templates_d451`,
+`date_parse_falls_back_to_browser_heuristics_d451` and
+`bytes_modules_deferred_namespaces_and_eval_imports_d451`;
+`link_on_use_built_ins_follow_the_names_a_program_uses` counts the new extension; the acceptance
+tests matching realm, date, template, global, class, import, module, async, private, delete,
+optional and strict (108); `cargo test -p crisol-frontend` (the IR corpus is unchanged);
+`cargo fmt --all --check`; `cargo clippy --workspace --all-targets --all-features -D warnings`.
+
+*Not done.*
+- `sm/generators/iteration`: its `g14` writes `arguments[0]` in a sloppy generator and yields `a` —
+  mapped `arguments` in generators, D-450's.
+- A construction failure is re-raised in the constructing realm only at the boundary of a
+  cross-realm *construction*. A derived constructor that fails inside the body of a constructor
+  called from another realm, uncaught there, is re-raised in the outer caller's realm rather than
+  left as the body's error. Forgetting it at every construction in one realm
+  (`crisol_construct_result`) would be exact, but cost every binary 48 bytes; it waits for a
+  cheaper place.
+- `crisol_global_store_strict` still asks for an *own* property where `SetMutableBinding` asks
+  `HasProperty`, so `'use strict'; toString = 1` is a `ReferenceError` instead of a new own
+  property. The new `crisol_global_store_resolved` defers to it there.

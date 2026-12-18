@@ -206,6 +206,12 @@ impl Shapes {
         self.exotic_root
     }
 
+    /// The shape `index` names — what [`ShapeId::index`] answered — if there is one (D-451).
+    #[must_use]
+    pub fn id(&self, index: u32) -> Option<ShapeId> {
+        ((index as usize) < self.shapes.len()).then_some(ShapeId(index))
+    }
+
     /// Whether access on this shape must take the slow path.
     ///
     /// One field read and one branch, which is the whole of §3.2's resolution: programs that

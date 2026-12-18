@@ -279,9 +279,14 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             name,
             value,
             strict,
+            resolved,
         } => {
             let mode = if *strict { ".strict" } else { "" };
-            write!(f, "set-global{mode} {name:?} = {value}")
+            write!(f, "set-global{mode} {name:?} = {value}")?;
+            match resolved {
+                Some(shape) => write!(f, " resolved-at {shape}"),
+                None => Ok(()),
+            }
         }
         Op::BindGlobal {
             name,

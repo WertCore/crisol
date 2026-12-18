@@ -384,7 +384,19 @@ pub fn to_utc_string(time: f64) -> Option<String> {
 pub fn parse(text: &str) -> f64 {
     parse_iso(text)
         .or_else(|| parse_printed(text.trim()))
+        .map_or(f64::NAN, time_clip)
+}
+
+/// [`parse`] with the browser heuristics of [`parse_heuristic`] (D-451): the Date Time String
+/// Format first, then the heuristics — which read this engine's printed forms too, and read
+/// `may 1 0` as the year 2000 as `5/1/0` is, where the printed forms' reader takes `0` literally
+/// — then the printed forms for anything the heuristics refuse. Separate from [`parse`], so a
+/// runtime links it only into a program that can construct a `Date` from a string.
+#[must_use]
+pub fn parse_fallback(text: &str) -> f64 {
+    parse_iso(text)
         .or_else(|| parse_heuristic(text))
+        .or_else(|| parse_printed(text.trim_ascii()))
         .map_or(f64::NAN, time_clip)
 }
 
@@ -398,33 +410,32 @@ fn fixup_year(year: i64) -> i64 {
 }
 
 /// The 1-based month whose English name `word` begins with (three letters at least).
-fn month_prefixed(word: &[char]) -> Option<i64> {
+fn month_prefixed(word: &[u8]) -> Option<i64> {
     if word.len() < 3 {
         return None;
     }
-    let prefix: String = word[..3].iter().map(char::to_ascii_lowercase).collect();
     MONTH_NAMES
         .iter()
-        .position(|name| name.eq_ignore_ascii_case(&prefix))
+        .position(|name| name.as_bytes().eq_ignore_ascii_case(&word[..3]))
         .and_then(|index| i64::try_from(index + 1).ok())
 }
 
 /// Up to `limit` digits at `*at`, advancing past them; `None` (and `*at` untouched) for none.
-fn up_to_digits(chars: &[char], at: &mut usize, limit: usize) -> Option<(i64, usize)> {
+fn up_to_digits(chars: &[u8], at: &mut usize, limit: usize) -> Option<(i64, usize)> {
     let start = *at;
     let mut value = 0i64;
     while *at < chars.len() && *at - start < limit && chars[*at].is_ascii_digit() {
-        value = value * 10 + i64::from(chars[*at] as u8 - b'0');
+        value = value * 10 + i64::from(chars[*at] - b'0');
         *at += 1;
     }
     (*at > start).then_some((value, *at - start))
 }
 
 /// `dd-MMM-yyyy`, `MMM-dd-yy` (a month name already read) and the like: `(year, month, day)`.
-fn dashed_named_prefix(chars: &[char], at: &mut usize, month: i64) -> Option<(i64, i64, i64)> {
+fn dashed_named_prefix(chars: &[u8], at: &mut usize, month: i64) -> Option<(i64, i64, i64)> {
     let mut i = *at;
     let (mut day, mut day_digits) = up_to_digits(chars, &mut i, 6)?;
-    if chars.get(i) != Some(&'-') {
+    if chars.get(i) != Some(&b'-') {
         return None;
     }
     i += 1;
@@ -435,13 +446,13 @@ fn dashed_named_prefix(chars: &[char], at: &mut usize, month: i64) -> Option<(i6
             i += 1;
         }
         named = month_prefixed(&chars[start..i])?;
-        if chars.get(i) != Some(&'-') {
+        if chars.get(i) != Some(&b'-') {
             return None;
         }
         i += 1;
     }
     let (mut year, mut year_digits) = up_to_digits(chars, &mut i, 6)?;
-    if chars.get(i).is_some_and(char::is_ascii_digit) {
+    if chars.get(i).is_some_and(u8::is_ascii_digit) {
         return None;
     }
     if day > 31 && year <= 31 && year_digits < 4 {
@@ -456,15 +467,15 @@ fn dashed_named_prefix(chars: &[char], at: &mut usize, month: i64) -> Option<(i6
 }
 
 /// `yyyy-m-d`, `m-d-yyyy` with one- or two-digit fields — a date ahead of a space-separated time.
-fn dashed_numeric_prefix(chars: &[char], at: &mut usize) -> Option<(i64, i64, i64)> {
+fn dashed_numeric_prefix(chars: &[u8], at: &mut usize) -> Option<(i64, i64, i64)> {
     let mut i = *at;
     let (first, _) = up_to_digits(chars, &mut i, 6)?;
-    if chars.get(i) != Some(&'-') {
+    if chars.get(i) != Some(&b'-') {
         return None;
     }
     i += 1;
     let (second, _) = up_to_digits(chars, &mut i, 2)?;
-    if chars.get(i) != Some(&'-') {
+    if chars.get(i) != Some(&b'-') {
         return None;
     }
     i += 1;
@@ -494,12 +505,16 @@ fn dashed_numeric_prefix(chars: &[char], at: &mut usize) -> Option<(i64, i64, i6
     reason = "one left-to-right scan whose state is the fields read so far"
 )]
 fn parse_heuristic(text: &str) -> Option<f64> {
-    let chars: Vec<char> = text.chars().collect();
+    // Read as bytes: every character the scan places is ASCII, so any other byte is the "any other
+    // character" that fails it — outside a parenthesised comment, which skips anything. U+202F
+    // (NARROW NO-BREAK SPACE, which `toLocaleString` puts before AM/PM) reads as a space.
+    let normalized = text.replace('\u{202F}', " ");
+    let chars = normalized.as_bytes();
     let length = chars.len();
     if length == 0 {
         return None;
     }
-    let is_delimiter = |c: char| matches!(c, ' ' | ',' | '.' | '-' | '/');
+    let is_delimiter = |c: u8| matches!(c, b' ' | b',' | b'.' | b'-' | b'/');
     let mut at = 0;
     let mut month = -1i64;
     let mut seen_month_name = false;
@@ -534,26 +549,26 @@ fn parse_heuristic(text: &str) -> Option<f64> {
     let (mut year, mut day) = (-1i64, -1i64);
     let (mut hour, mut minute, mut second, mut millisecond) = (-1i64, -1i64, -1i64, 0i64);
     let mut offset = -1i64;
-    let mut previous = '\0';
+    let mut previous = 0;
     let mut seen_plus_minus = false;
     let mut seen_full_year = false;
     let mut negative_year = false;
     let mut seen_gmt = false;
-    let dashed = dashed_named_prefix(&chars, &mut at, month)
-        .or_else(|| dashed_numeric_prefix(&chars, &mut at));
+    let dashed = dashed_named_prefix(chars, &mut at, month)
+        .or_else(|| dashed_numeric_prefix(chars, &mut at));
     if let Some((y, m, d)) = dashed {
-        if chars.get(at).is_some_and(|c| matches!(c, 'T' | ':' | '+')) {
+        if chars
+            .get(at)
+            .is_some_and(|c| matches!(*c, b'T' | b':' | b'+'))
+        {
             return None;
         }
         (year, month, day) = (y, m, d);
     }
     while at < length {
-        let mut c = chars[at];
+        let c = chars[at];
         at += 1;
-        if c == '\u{202F}' {
-            c = ' ';
-        }
-        if matches!(c, '+' | '-')
+        if matches!(c, b'+' | b'-')
             && ((seen_plus_minus && year != -1)
                 || (year != -1
                     && hour == -1
@@ -562,27 +577,27 @@ fn parse_heuristic(text: &str) -> Option<f64> {
         {
             return None;
         }
-        if c <= ' ' || c == '.' || c == ',' {
+        if c <= b' ' || c == b'.' || c == b',' {
             continue;
         }
-        if matches!(c, '/' | ':' | '+') {
+        if matches!(c, b'/' | b':' | b'+') {
             previous = c;
             continue;
         }
-        if c == '-' {
-            if chars.get(at).is_some_and(char::is_ascii_digit) {
+        if c == b'-' {
+            if chars.get(at).is_some_and(u8::is_ascii_digit) {
                 previous = c;
             }
             continue;
         }
-        if c == '(' {
+        if c == b'(' {
             let mut depth = 1;
             while at < length {
                 let inner = chars[at];
                 at += 1;
-                if inner == '(' {
+                if inner == b'(' {
                     depth += 1;
-                } else if inner == ')' {
+                } else if inner == b')' {
                     depth -= 1;
                     if depth <= 0 {
                         break;
@@ -593,24 +608,21 @@ fn parse_heuristic(text: &str) -> Option<f64> {
         }
         if c.is_ascii_digit() {
             let start = at - 1;
-            let mut n = i64::from(c as u8 - b'0');
+            let mut n = i64::from(c - b'0');
             // Capped well past any field, so the arithmetic below cannot overflow.
             while at < length && chars[at].is_ascii_digit() {
-                n = (n * 10 + i64::from(chars[at] as u8 - b'0')).min(10_000_000_000);
+                n = (n * 10 + i64::from(chars[at] - b'0')).min(10_000_000_000);
                 at += 1;
             }
             let digits = at - start;
-            let mut next = chars.get(at).copied().unwrap_or('\0');
-            if next == '\u{202F}' {
-                next = ' ';
-            }
+            let next = chars.get(at).copied().unwrap_or(0);
             let at_end = at >= length;
-            if previous == '-' && (offset != 0 || seen_plus_minus) && digits >= 4 && year < 0 {
+            if previous == b'-' && (offset != 0 || seen_plus_minus) && digits >= 4 && year < 0 {
                 // A negative, possibly zero-padded year (`-0001`), not an offset like `-08`.
                 year = n;
                 seen_full_year = true;
                 negative_year = true;
-            } else if matches!(previous, '+' | '-') && (seen_gmt || hour != -1) {
+            } else if matches!(previous, b'+' | b'-') && (seen_gmt || hour != -1) {
                 // An offset: `GMT-3`, `-0430`; the `:30` of `GMT+4:30` comes below.
                 seen_plus_minus = true;
                 let mut minutes = if n < 24 && digits <= 2 {
@@ -618,20 +630,21 @@ fn parse_heuristic(text: &str) -> Option<f64> {
                 } else {
                     n % 100 + n / 100 * 60
                 };
-                if previous == '+' {
+                if previous == b'+' {
                     minutes = -minutes;
                 }
                 if offset != 0 && offset != -1 {
                     return None;
                 }
                 offset = minutes;
-            } else if previous == '/' && month >= 0 && day >= 0 && year < 0 {
-                if next <= ' ' || next == ',' || next == '/' || at_end {
+            } else if previous == b'/' && month >= 0 && day >= 0 && year < 0 {
+                if next <= b' ' || next == b',' || next == b'/' || at_end {
                     year = n;
+                    seen_full_year = digits >= 4;
                 } else {
                     return None;
                 }
-            } else if next == ':' {
+            } else if next == b':' {
                 if hour < 0 {
                     hour = n;
                 } else if minute < 0 {
@@ -639,7 +652,7 @@ fn parse_heuristic(text: &str) -> Option<f64> {
                 } else {
                     return None;
                 }
-            } else if next == '/' {
+            } else if next == b'/' {
                 // Kept 1-based until it is known to be the month.
                 if month < 0 {
                     month = n;
@@ -649,33 +662,33 @@ fn parse_heuristic(text: &str) -> Option<f64> {
                     return None;
                 }
             } else if !at_end
-                && next != ','
-                && next > ' '
-                && next != '-'
-                && next != '('
-                && (next != '.' || second != -1)
-                && !(hour != -1 && matches!(next, 'Z' | 'z' | '+'))
+                && next != b','
+                && next > b' '
+                && next != b'-'
+                && next != b'('
+                && (next != b'.' || second != -1)
+                && !(hour != -1 && matches!(next, b'Z' | b'z' | b'+'))
                 && (!next.is_ascii_alphabetic()
                     || (month != -1
-                        && !(matches!(next, 'A' | 'a' | 'P' | 'p')
+                        && !(matches!(next, b'A' | b'a' | b'P' | b'p')
                             && at + 1 < length
-                            && matches!(chars[at + 1], 'M' | 'm'))))
+                            && matches!(chars[at + 1], b'M' | b'm'))))
             {
                 return None;
             } else if seen_plus_minus && n < 60 {
                 offset = if offset < 0 { offset - n } else { offset + n };
             } else if hour >= 0 && minute < 0 {
                 minute = n;
-            } else if previous == ':' && minute >= 0 && second < 0 {
+            } else if previous == b':' && minute >= 0 && second < 0 {
                 second = n;
-                if next == '.' {
+                if next == b'.' {
                     at += 1;
                     let start = at;
                     let mut factor = 100;
                     millisecond = 0;
                     while at < length && chars[at].is_ascii_digit() {
                         if at - start < 3 {
-                            millisecond += i64::from(chars[at] as u8 - b'0') * factor;
+                            millisecond += i64::from(chars[at] - b'0') * factor;
                             factor /= 10;
                         }
                         at += 1;
@@ -694,7 +707,7 @@ fn parse_heuristic(text: &str) -> Option<f64> {
             } else {
                 return None;
             }
-            previous = '\0';
+            previous = 0;
             continue;
         }
         if c.is_ascii_alphabetic() {
@@ -723,10 +736,10 @@ fn parse_heuristic(text: &str) -> Option<f64> {
                 }
                 seen_month_name = true;
                 month = named;
-                previous = '\0';
+                previous = 0;
                 continue;
             }
-            let lower: String = word.iter().map(char::to_ascii_lowercase).collect();
+            let lower = String::from_utf8_lossy(word).to_ascii_lowercase();
             match lower.as_str() {
                 "am" | "pm" => {
                     if !(0..=12).contains(&hour) {
@@ -749,7 +762,7 @@ fn parse_heuristic(text: &str) -> Option<f64> {
                 "pdt" => offset = 7 * 60,
                 _ => return None,
             }
-            previous = '\0';
+            previous = 0;
             continue;
         }
         return None;
@@ -791,7 +804,10 @@ fn parse_heuristic(text: &str) -> Option<f64> {
         } else {
             return None;
         }
-        year = fixup_year(year);
+        // A year written with four digits or more is that year (`-0001`, as `toString` prints it).
+        if !seen_full_year {
+            year = fixup_year(year);
+        }
         if negative_year {
             year = -year;
         }
@@ -856,6 +872,8 @@ fn civil_time(year: i64, month: i64, day: i64, clock: [i64; 4]) -> Option<f64> {
 }
 
 /// `YYYY[-MM[-DD]][THH:mm[:ss[.sss]][Z|±HH:mm]]`, with `±YYYYYY` for an expanded year.
+// Inlined into each parse, as it was into the one before there were two (D-451).
+#[inline(always)]
 fn parse_iso(text: &str) -> Option<f64> {
     let bytes = text.as_bytes();
     let mut at = 0;
@@ -955,6 +973,8 @@ fn number(word: &str) -> Option<i64> {
 
 /// The forms this engine prints: `Thu Jan 01 1970 00:00:00 GMT+0000 (…)`,
 /// `Thu, 01 Jan 1970 00:00:00 GMT`, and `Thu Jan 01 1970`.
+// Inlined into each parse, as it was into the one before there were two (D-451).
+#[inline(always)]
 fn parse_printed(text: &str) -> Option<f64> {
     // A trailing parenthesised zone name is commentary.
     let text = text.split_once('(').map_or(text, |(head, _)| head);
@@ -975,11 +995,6 @@ fn parse_printed(text: &str) -> Option<f64> {
         None => (month_named(second)?, number(first)?),
     };
     let year_word = words.next()?;
-    // The printed forms always spell four digits at least; a shorter year is a two-digit one
-    // for the heuristic fallback to read (D-451).
-    if year_word.trim_start_matches('-').len() < 4 {
-        return None;
-    }
     let year = match year_word.strip_prefix('-') {
         Some(digits) => -number(digits)?,
         None => number(year_word)?,
