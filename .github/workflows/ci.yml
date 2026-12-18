@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  # **The nightly test262 regression run** — the whole corpus, at upstream's latest test262, against
+  # the last green whole-corpus run (see whole-plan / whole-total). 21:00 UTC is 02:30 IST. It skips
+  # itself when neither crisol's main nor test262 moved since that run.
+  schedule:
+    - cron: '0 21 * * *'
   workflow_dispatch:
     inputs:
       test262_sample:
@@ -46,8 +51,11 @@ on:
 # `push` (or `pull_request`) event and any manual dispatch — and each spawns the whole matrix.
 # Sixteen concurrent jobs was enough for the runners to be reclaimed mid-run, which surfaces as
 # `exit code 143` and a shutdown signal rather than anything about the code.
+#
+# The nightly has a group of its own: it runs on `main`, and sharing `main`'s group would let a
+# merge cancel a three-hour corpus run (or the corpus run cancel the merge's checks).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name == 'schedule' && '-nightly' || '' }}
   cancel-in-progress: true
 
 env:
@@ -55,7 +63,7 @@ env:
 
 jobs:
   test:
-    if: github.event_name != 'workflow_dispatch' || inputs.whole_corpus_shards == ''
+    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.whole_corpus_shards == '')
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -295,7 +303,7 @@ jobs:
   # Checking the arm64 mobile targets on every commit is what keeps that honest: a
   # desktop-only assumption fails here the day it is introduced, not at M22.
   mobile-targets:
-    if: github.event_name != 'workflow_dispatch' || inputs.whole_corpus_shards == ''
+    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.whole_corpus_shards == '')
     name: Mobile target check (${{ matrix.target }})
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -355,7 +363,7 @@ jobs:
   # the suite there would also exercise dev-dependencies, which are not part of the promise an
   # embedder cares about and would raise the floor for a reason nobody asked for.
   msrv:
-    if: github.event_name != 'workflow_dispatch' || inputs.whole_corpus_shards == ''
+    if: github.event_name != 'schedule' && (github.event_name != 'workflow_dispatch' || inputs.whole_corpus_shards == '')
     name: MSRV
     runs-on: ubuntu-latest
     steps:
@@ -387,7 +395,7 @@ jobs:
     # already carries a sample of 40 as a smoke check. Running the full thing on each commit
     # was most of the load that got the runners reclaimed — it belongs on `main` and on
     # request, where somebody is actually going to read the number.
-    if: (github.event_name == 'workflow_dispatch' && inputs.whole_corpus_shards == '') || github.ref == 'refs/heads/main'
+    if: (github.event_name == 'workflow_dispatch' && inputs.whole_corpus_shards == '') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -469,21 +477,35 @@ jobs:
   # **The whole of test262, split across shards** (dispatch with `whole_corpus_shards`). The job above
   # covers fifteen built-ins directories; this walks every case under `test/`, so the number it
   # reports is the conformance number. Each shard takes every n-th case; the last job adds them up.
+  #
+  # The same jobs are the nightly (`schedule`): 48 shards at upstream's latest test262. Every run —
+  # nightly or dispatched — is compared case by case with a **baseline**, the newest successful
+  # complete whole-corpus run that still has its artifact; whole-total's report says what is new and
+  # at which step each failing case stopped, and fails the run if anything does not pass.
   whole-plan:
-    if: github.event_name == 'workflow_dispatch' && inputs.whole_corpus_shards != ''
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.whole_corpus_shards != '')
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
+      count: ${{ steps.plan.outputs.count }}
       test262: ${{ steps.plan.outputs.test262 }}
+      skip: ${{ steps.baseline.outputs.skip }}
+      baseline_run: ${{ steps.baseline.outputs.run }}
+      baseline_sha: ${{ steps.baseline.outputs.sha }}
+      baseline_test262: ${{ steps.baseline.outputs.test262 }}
     steps:
       - id: plan
         shell: bash
         env:
-          SHARDS: ${{ inputs.whole_corpus_shards }}
+          SHARDS: ${{ inputs.whole_corpus_shards || '48' }}
           ONLY: ${{ inputs.whole_corpus_only_shard }}
           TEST262_REF: ${{ inputs.test262_ref }}
         run: |
           set -euo pipefail
+          echo "count=$SHARDS" >> "$GITHUB_OUTPUT"
           # test262 is resolved to one commit here, once: every shard checks out that SHA, so shards
           # started minutes apart cannot measure different corpora. Latest main by default (the run
           # tracks upstream without a pin to move); a given ref reproduces an earlier run.
@@ -508,8 +530,49 @@ jobs:
             echo "shards=$(seq 0 $((count - 1)) | jq -cs .)" >> "$GITHUB_OUTPUT"
           fi
 
+      # The newest successful, complete whole-corpus run (nightly or dispatched, any branch) whose
+      # artifact has not expired. A partial run (`whole_corpus_only_shard`) names its artifact
+      # differently, so it is never the baseline.
+      - id: baseline
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TEST262: ${{ steps.plan.outputs.test262 }}
+        run: |
+          set -euo pipefail
+          run="" sha="" t262=""
+          for candidate in $(gh api "repos/$REPO/actions/workflows/ci.yml/runs?status=success&per_page=100" \
+              --jq '.workflow_runs[] | select(.event == "schedule" or .event == "workflow_dispatch") | "\(.id),\(.head_sha)"'); do
+            id=${candidate%,*}
+            [ "$id" = "$GITHUB_RUN_ID" ] && continue
+            if gh api "repos/$REPO/actions/runs/$id/artifacts" \
+                --jq '.artifacts[] | select(.name == "test262-whole-corpus" and (.expired | not)) | .id' | grep -q .; then
+              run=$id sha=${candidate#*,}
+              break
+            fi
+          done
+          if [ -n "$run" ]; then
+            gh run download "$run" -R "$REPO" -n test262-whole-corpus -D base >/dev/null
+            t262=$(cat base/test262-ref.txt 2>/dev/null || true)
+            echo "::notice title=baseline::run $run, crisol ${sha:0:10}, test262 ${t262:0:10}"
+          else
+            echo "::warning title=baseline::no earlier complete whole-corpus run found; nothing to compare with"
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "test262=$t262" >> "$GITHUB_OUTPUT"
+          # The nightly does nothing when nothing moved: same crisol commit, same test262 commit.
+          skip=false
+          if [ "$GITHUB_EVENT_NAME" = schedule ] && [ -n "$run" ] && [ "$sha" = "$GITHUB_SHA" ] && [ "$t262" = "$TEST262" ]; then
+            skip=true
+            echo "::notice title=nightly::skipped — crisol ${GITHUB_SHA:0:10} and test262 ${TEST262:0:10} are what run $run measured"
+          fi
+          echo "skip=$skip" >> "$GITHUB_OUTPUT"
+
   whole-shard:
     needs: whole-plan
+    if: needs.whole-plan.outputs.skip != 'true'
     name: shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 300
@@ -548,7 +611,7 @@ jobs:
         env:
           CRISOL_TEST262_SCOPE: all
           CRISOL_TEST262_ALL: "1"
-          CRISOL_TEST262_SHARD: ${{ matrix.shard }}/${{ inputs.whole_corpus_shards }}
+          CRISOL_TEST262_SHARD: ${{ matrix.shard }}/${{ needs.whole-plan.outputs.count }}
           CRISOL_TEST262_RESULTS: ${{ runner.temp }}/results-${{ matrix.shard }}.tsv
         run: |
           set -uo pipefail
@@ -593,9 +656,17 @@ jobs:
 
   whole-total:
     needs: [whole-plan, whole-shard]
-    if: always() && github.event_name == 'workflow_dispatch' && inputs.whole_corpus_shards != ''
+    if: always() && needs.whole-plan.result == 'success' && needs.whole-plan.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
+      # Full history, so the report can list the crisol commits since the baseline.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           pattern: results-*
@@ -608,7 +679,12 @@ jobs:
           TEST262_SHA: ${{ needs.whole-plan.outputs.test262 }}
         run: |
           set -euo pipefail
-          cat results/*.tsv | sort -t$'\t' -k2 > all.tsv
+          # Each line gets its shard as a seventh column, so a failing case names the shard to re-run.
+          for file in results/results-*.tsv; do
+            [ -e "$file" ] || continue
+            shard=${file##*-}; shard=${shard%.tsv}
+            awk -v shard="$shard" 'BEGIN {FS = OFS = "\t"} {while (NF < 6) $(NF + 1) = ""; print $1, $2, $3, $4, $5, $6, shard}' "$file"
+          done | sort -t$'\t' -k2 > all.tsv
           echo "$TEST262_SHA" > test262-ref.txt
           {
             echo "## test262, whole corpus"
@@ -637,9 +713,63 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           cut -f1 all.tsv | sort | uniq -c
 
+      # The regression report: this run against the baseline, case by case (tools/test262_report.py).
+      - name: Compare with the baseline
+        id: report
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHARDS_JSON: ${{ needs.whole-plan.outputs.shards }}
+          COUNT: ${{ needs.whole-plan.outputs.count }}
+          TEST262_SHA: ${{ needs.whole-plan.outputs.test262 }}
+          BASE_RUN: ${{ needs.whole-plan.outputs.baseline_run }}
+          BASE_SHA: ${{ needs.whole-plan.outputs.baseline_sha }}
+          BASE_TEST262: ${{ needs.whole-plan.outputs.baseline_test262 }}
+          SHARD_RESULT: ${{ needs.whole-shard.result }}
+          ONLY: ${{ inputs.whole_corpus_only_shard }}
+        run: |
+          set -uo pipefail
+          missing=""
+          for shard in $(echo "$SHARDS_JSON" | jq -r '.[]'); do
+            [ -s "results/results-$shard.tsv" ] || missing="${missing:+$missing,}$shard"
+          done
+          args=()
+          [ -z "$ONLY" ] || args+=(--partial)
+          if [ -n "$BASE_RUN" ] && gh run download "$BASE_RUN" -R "$REPO" -n test262-whole-corpus -D base >/dev/null 2>&1; then
+            args+=(--baseline base/all.tsv --baseline-run "$GITHUB_SERVER_URL/$REPO/actions/runs/$BASE_RUN"
+                   --baseline-crisol-sha "$BASE_SHA" --baseline-test262-sha "$BASE_TEST262")
+            if git cat-file -e "$BASE_SHA^{commit}" 2>/dev/null; then
+              git log --oneline --no-decorate "$BASE_SHA..$GITHUB_SHA" > commits.txt
+              args+=(--commits commits.txt)
+            fi
+            if [ -n "$BASE_TEST262" ]; then
+              git clone --quiet --filter=blob:none --no-checkout https://github.com/tc39/test262.git t262
+              git -C t262 diff --name-status -M "$BASE_TEST262" "$TEST262_SHA" -- test/ > upstream.txt \
+                && args+=(--upstream-diff upstream.txt)
+            fi
+          fi
+          python3 tools/test262_report.py --current all.tsv "${args[@]}" \
+            --test262-sha "$TEST262_SHA" --crisol-sha "$GITHUB_SHA" --ref "$GITHUB_REF_NAME" \
+            --run "$GITHUB_SERVER_URL/$REPO/actions/runs/$GITHUB_RUN_ID" --repo "$REPO" \
+            --shards "$COUNT" --missing-shards "$missing" \
+            --out report --summary "$GITHUB_STEP_SUMMARY"
+          status=$?
+          [ "$SHARD_RESULT" = success ] || { echo "::error title=test262 shards::a shard job ended $SHARD_RESULT"; status=1; }
+          exit $status
+
+      # A run of only some shards is not a whole-corpus result, so it never becomes a baseline.
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: test262-whole-corpus
+          name: ${{ inputs.whole_corpus_only_shard == '' && 'test262-whole-corpus' || 'test262-partial' }}
           path: |
             all.tsv
             test262-ref.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: test262-report
+          path: report/
+          if-no-files-found: ignore

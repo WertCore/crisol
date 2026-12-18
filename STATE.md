@@ -1970,8 +1970,11 @@ accepted as `u`, because accepting it turns a correct `SyntaxError` into wrong m
    in its decision, and let them pick the first call optimisation.
 3. **M14** — the differential harness (AOT vs dev-mode interpreter vs Node) and its random program
    generator; acceptance is 1,000 programs with no divergence.
-4. **Keep test262 at 100%:** dispatch the 48-shard run now and then (it takes upstream's latest),
-   and compare per unique path against the last complete run, noting both test262 SHAs.
+4. **Keep test262 at 100%:** the nightly (`ci.yml`'s `schedule`, 21:00 UTC) runs the 48-shard
+   whole corpus at upstream's latest and compares it case by case with the last green run (D-454).
+   A red nightly's summary — and its `test262-report` artifact — names each failing case, why it is
+   new (crisol regression, upstream change, new upstream case, lost shard), the step it stopped at,
+   the shard, and how to reproduce it.
 5. **After every push to a PR branch, read that push's own checks** (`gh pr checks`), not only the
    whole-corpus run — the dispatch skips the per-platform jobs, and a Linux-only failure once sat
    red for four pushes unseen.
