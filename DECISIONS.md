@@ -13374,6 +13374,7 @@ optional and strict (108); `cargo test -p crisol-frontend` (the IR corpus is unc
   left as the body's error. Forgetting it at every construction in one realm
   (`crisol_construct_result`) would be exact, but cost every binary 48 bytes; it waits for a
   cheaper place.
-- `crisol_global_store_strict` still asks for an *own* property where `SetMutableBinding` asks
-  `HasProperty`, so `'use strict'; toString = 1` is a `ReferenceError` instead of a new own
-  property. The new `crisol_global_store_resolved` defers to it there.
+- ~~`crisol_global_store_strict` still asks for an *own* property where `SetMutableBinding` asks
+  `HasProperty`~~ — fixed after the merge: both strict stores walk the global object's prototype
+  chain (`chain_has`), so `'use strict'; toString = 1` writes the global object
+  (`strict_assignment_to_an_inherited_global_resolves`).
