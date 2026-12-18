@@ -410,6 +410,13 @@ pub fn eval_direct(source: &str, call: &super::DirectCall) -> Result<u64, Refusa
     if Value::from_bits(environment).is_exception() {
         return Ok(environment);
     }
+    // **Sealed: the caller's bindings are not the eval's to delete** (D-450). Each accessor stands
+    // for a declarative binding of the caller — a parameter, a `var`, a script's top-level `var` —
+    // and `delete x` of one is `false`, not the removal of the accessor (after which `x` would
+    // resolve past it, to a global). Sealing keeps every accessor working and `arguments` writable.
+    let _ = super::with_rooted(&[environment], || {
+        super::set_integrity_level(environment, false)
+    });
     let mut argv = vec![environment];
     argv.extend(call.variables);
     argv.extend(call.withs.iter().copied());

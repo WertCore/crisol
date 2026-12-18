@@ -570,15 +570,24 @@ pub fn lower_eval_direct(
             Some(lexical.iter().cloned().collect()),
         ));
     }
+    // The caller's own bindings are asked before its eval-variables object, the ones it captures
+    // from outside after it (D-450): the call site lists them in that order, split by a marker.
+    let (inner_names, outer_names) = match scope
+        .environment
+        .iter()
+        .position(|name| name == OUTER_NAMES)
+    {
+        Some(at) => (&scope.environment[..at], &scope.environment[at + 1..]),
+        None => (scope.environment.as_slice(), &[][..]),
+    };
+    if !outer_names.is_empty() {
+        pushed.push((environment.clone(), true, Some(outer_names.iter().cloned().collect())));
+    }
     if scope.variables {
         pushed.push((variables.clone(), true, None));
     }
     pushed.extend(withs.iter().rev().map(|with| (with.clone(), false, None)));
-    pushed.push((
-        environment.clone(),
-        true,
-        Some(scope.environment.iter().cloned().collect()),
-    ));
+    pushed.push((environment.clone(), true, Some(inner_names.iter().cloned().collect())));
     for (slot_name, declarative, names) in pushed {
         lowering.with_scopes.push(WithScope {
             slot_name,
@@ -769,6 +778,10 @@ fn top_level_lexical_names(body: &[Statement<'_>]) -> Vec<String> {
 /// The hidden binding a run-time unit (or a program that runs scripts) keeps the global lexical
 /// environment's object in (D-438).
 const GLOBAL_LEXICAL: &str = " lexical";
+
+/// The marker in a run-time direct eval's environment names between the caller's own bindings and
+/// the ones it captures from outside (D-450).
+const OUTER_NAMES: &str = " outer";
 
 /// [`Lowering::binds_new_target`]'s entry for a generator or async function (D-445): it has a
 /// `new.target` — a direct `eval` there may name it — that is always `undefined`.
@@ -8256,7 +8269,18 @@ impl Lowering {
                     .collect();
                 blocked.sort();
                 blocked.dedup();
-                for list in [own, blocked, names.clone()] {
+                // **The environment's names in two groups** (D-450): the caller function's own
+                // bindings (its parameters, `var`s, blocks, `arguments`, `new.target`), then — after
+                // the unspellable marker ` outer` — the bindings it captures from outside. The
+                // eval's code asks its caller's eval-variables object between the two: a `var` an
+                // earlier eval added to this function shadows a global or outer binding of the name.
+                let (mut inner, outer): (Vec<String>, Vec<String>) =
+                    names.iter().cloned().partition(|name| {
+                        name.starts_with(' ') || name == "arguments" || self.own_binding(name)
+                    });
+                inner.push(OUTER_NAMES.to_owned());
+                inner.extend(outer);
+                for list in [own, blocked, inner] {
                     let joined =
                         self.emit(Type::String, Op::Const(Constant::String(list.join(","))));
                     elements.push(joined);
