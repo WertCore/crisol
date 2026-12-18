@@ -13378,3 +13378,83 @@ optional and strict (108); `cargo test -p crisol-frontend` (the IR corpus is unc
   `HasProperty`~~ — fixed after the merge: both strict stores walk the global object's prototype
   chain (`chain_has`), so `'use strict'; toString = 1` writes the global object
   (`strict_assignment_to_an_inherited_global_resolves`).
+
+## D-452
+
+**RegExp buffer boundaries: `\A`, `\z` and `\Z` are assertions in the Unicode modes, built from what
+the engine already has, and stay identity escapes outside them; in a Unicode mode a `lastIndex`
+between the halves of a pair starts the match at the pair; and `Array.prototype.sort` of a length of
+one touches nothing.**
+
+Status: Accepted
+
+CI's test262 pin moves from 85c7677 to 1ad4043dde, six upstream commits. Every new or changed case
+in them was fetched at 1ad4043dde with the whole `harness/` (and `harness/sm/`) into a private root,
+`/tmp/d452-t262`, laid out like a checkout: 17 new cases, two modified ones and `features.txt`.
+`features.txt` gains `regexp-buffer-boundaries` among the proposals. The runner parses a case's
+`features` but never skips on them, so those cases simply run.
+
+*Buffer boundaries (proposal-regexp-buffer-boundaries; 11 new cases).* In vendored `regress`'s
+`consume_term`, with `u` or `v`, `\` followed by `A`, `z` or `Z` is an Assertion (marked `crisol:`):
+- `\A` holds where `EndIndex` is 0 and `\z` where it is the input's length, whatever `m` says. That
+  is exactly `^` and `$` without multiline, so they are those anchors with `multiline: false`. A
+  pattern led by `\A` gets the start-anchored search for free.
+- `\Z` holds at the end, before a final `LineTerminator`, or before a final `<CR><LF>` (so also
+  between them). It is the lookahead `(?=\r\n\z|[\n\r  ]\z|\z)` built as IR. A first cut
+  gave it its own instruction, executed by both backends: that grew hello world's `__text` by 956
+  bytes, since every input type monomorphises the backtracker. The composed lookahead adds nothing
+  to the matcher. A lookahead runs forwards even inside a lookbehind, which is what the
+  `(?<=x\Z)` cases need.
+- None takes a quantifier, unlike a lookahead in Annex B: `\A*`, `\z{1}`, `\Z??` are SyntaxErrors.
+- `[\A]` is still a SyntaxError in a Unicode mode. Outside the Unicode modes the escape is untouched,
+  so `/^\A$/` matches `"A"` (Annex B's `SourceCharacterIdentityEscape`).
+The literal check at compile time (D-367) uses the same parser, so `/\A/u` builds and `/\A*/u` is
+an early error.
+
+*`lastIndex` between the halves of a pair (4 cases).* `RegExpBuiltinExec` now matches against the
+code points of the string and starts at the one `lastIndex` falls in. So with `u` or `v`, a
+`lastIndex` on a trail surrogate that follows a lead starts the match at the lead, sticky included;
+`index` and the `d` indices report the lead, and `lastIndex` ends after the pair. Crisol did the
+opposite on purpose: `run_pattern` moved such a `lastIndex` *past* the pair. That bump is gone.
+`JsRegExp::exec_units` steps back to the lead instead (`mid_pair`), for any string, not only
+well-formed ones, since a pair is a pair either way. The text path's `byte_of_code_unit` rounds down
+to the character's start rather than up. A non-Unicode pattern still starts on the trail.
+
+*`Array.prototype.sort` (1 case).* Step 4, "if length ≤ 1, return obj", comes before
+`SortIndexedProperties`, so a length of one reads and writes no element.
+
+*`number-zero-sign`* (`0 * -5`, `-5 * 0`) already passed; nothing changed.
+
+*Modified cases.* `unicode_restricted_identity_escape_alpha.js` and `sm/RegExp/unicode-disallow-
+extended.js` now treat `\A`, `\z`, `\Z` as valid in `u` mode. Their old versions, in the older local
+checkout, are the only two slice failures below and are superseded at the pin.
+
+*Measured (test262).*
+- **The 19 new or modified cases at 1ad4043dde: 19/19 pass.**
+- **Regression slices**, local checkout (older than the pin) against CI's run at 26ca571:
+  `built-ins/RegExp`, `annexB/built-ins/RegExp`, `staging/sm/RegExp`,
+  `built-ins/Array/prototype/sort`, `language/expressions/multiplication` (the substring filter also
+takes in the 17 `RegExpStringIteratorPrototype` cases): 2,145/2,147. The two failures are the old
+versions of the two modified files; their versions at the pin pass. The
+  five cases CI ran there but the local checkout lacks (`sort/delete-holes` and four
+  `RegExp/unicodeSets/*-ignorecase`) were fetched at the pin: 5/5. No case that passed in CI fails,
+  apart from the two superseded files.
+
+*Verified.*
+- New acceptance tests `regexp_buffer_boundaries_d452` and
+  `regexp_last_index_mid_pair_and_short_sort_d452`.
+- The acceptance slices `regex`, `regexp`, `sort`, `surrogate`, `sticky`, `last_index`, `unicode`,
+  `match`, `replace` and `split`: 68/68, with a fresh `crisol-abi` and `CRISOL_REQUIRE_BUILD=1`.
+- `cargo test -p crisol-builtins`; vendored `regress`'s own tests (`cargo test --manifest-path
+  vendor/regress/Cargo.toml`, in a private target dir); `cargo fmt --all --check`; `cargo clippy
+  --workspace --all-targets --all-features -D warnings`.
+
+*Size and speed.* Release builds under the release lock, macOS arm64, every build linked from one
+archive path (`/tmp/d452-tmp/target-rel/release`):
+- **Hello world: 25f0143 2,801,784 → 2,801,720 bytes.** `regress` is linked into every program. The
+  dedicated-instruction version was 2,801,880 bytes.
+- **A regexp-heavy loop** (60,000 rounds of a global `exec` over e-mail addresses, a `\p{L}+/gu`
+  scan of text with astral characters, an anchored `test` and a global `replace`), five interleaved
+  runs: 25f0143 1.30/1.33/1.26/1.26/1.26 s → 1.26/1.25/1.26/1.25/1.24 s.
+
+*Not done.* Nothing that a case needs.
