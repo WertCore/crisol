@@ -128,7 +128,7 @@ impl Lowering {
         let message = if twice { SUPER_TWICE } else { THIS_UNBOUND };
         let text = self.emit(
             Type::String,
-            Op::Const(Constant::String(message.to_owned())),
+            Op::Const(Constant::String(self.epilogue_message(message))),
         );
         let thrown = self.emit(
             Type::Unknown,

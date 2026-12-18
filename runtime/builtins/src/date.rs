@@ -384,7 +384,433 @@ pub fn to_utc_string(time: f64) -> Option<String> {
 pub fn parse(text: &str) -> f64 {
     parse_iso(text)
         .or_else(|| parse_printed(text.trim()))
+        .or_else(|| parse_heuristic(text))
         .map_or(f64::NAN, time_clip)
+}
+
+/// `year` as a non-ISO form writes it: under 50 is 20yy, 50 to 99 is 19yy (D-451).
+fn fixup_year(year: i64) -> i64 {
+    match year {
+        ..50 => year + 2000,
+        50..100 => year + 1900,
+        _ => year,
+    }
+}
+
+/// The 1-based month whose English name `word` begins with (three letters at least).
+fn month_prefixed(word: &[char]) -> Option<i64> {
+    if word.len() < 3 {
+        return None;
+    }
+    let prefix: String = word[..3].iter().map(char::to_ascii_lowercase).collect();
+    MONTH_NAMES
+        .iter()
+        .position(|name| name.eq_ignore_ascii_case(&prefix))
+        .and_then(|index| i64::try_from(index + 1).ok())
+}
+
+/// Up to `limit` digits at `*at`, advancing past them; `None` (and `*at` untouched) for none.
+fn up_to_digits(chars: &[char], at: &mut usize, limit: usize) -> Option<(i64, usize)> {
+    let start = *at;
+    let mut value = 0i64;
+    while *at < chars.len() && *at - start < limit && chars[*at].is_ascii_digit() {
+        value = value * 10 + i64::from(chars[*at] as u8 - b'0');
+        *at += 1;
+    }
+    (*at > start).then_some((value, *at - start))
+}
+
+/// `dd-MMM-yyyy`, `MMM-dd-yy` (a month name already read) and the like: `(year, month, day)`.
+fn dashed_named_prefix(chars: &[char], at: &mut usize, month: i64) -> Option<(i64, i64, i64)> {
+    let mut i = *at;
+    let (mut day, mut day_digits) = up_to_digits(chars, &mut i, 6)?;
+    if chars.get(i) != Some(&'-') {
+        return None;
+    }
+    i += 1;
+    let mut named = month;
+    if month < 0 {
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_alphabetic() {
+            i += 1;
+        }
+        named = month_prefixed(&chars[start..i])?;
+        if chars.get(i) != Some(&'-') {
+            return None;
+        }
+        i += 1;
+    }
+    let (mut year, mut year_digits) = up_to_digits(chars, &mut i, 6)?;
+    if chars.get(i).is_some_and(char::is_ascii_digit) {
+        return None;
+    }
+    if day > 31 && year <= 31 && year_digits < 4 {
+        std::mem::swap(&mut day, &mut year);
+        std::mem::swap(&mut day_digits, &mut year_digits);
+    }
+    if day > 31 || day_digits > 2 {
+        return None;
+    }
+    *at = i;
+    Some((fixup_year(year), named, day))
+}
+
+/// `yyyy-m-d`, `m-d-yyyy` with one- or two-digit fields — a date ahead of a space-separated time.
+fn dashed_numeric_prefix(chars: &[char], at: &mut usize) -> Option<(i64, i64, i64)> {
+    let mut i = *at;
+    let (first, _) = up_to_digits(chars, &mut i, 6)?;
+    if chars.get(i) != Some(&'-') {
+        return None;
+    }
+    i += 1;
+    let (second, _) = up_to_digits(chars, &mut i, 2)?;
+    if chars.get(i) != Some(&'-') {
+        return None;
+    }
+    i += 1;
+    let (third, _) = up_to_digits(chars, &mut i, 6)?;
+    // 1 to 12 first is a month; 0 or past 31 a year; 13 to 31 is ambiguous.
+    let (year, month, day) = match first {
+        1..=12 => (third, first, second),
+        0 | 32.. => (first, second, third),
+        _ => return None,
+    };
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    *at = i;
+    Some((fixup_year(year), month, day))
+}
+
+/// The implementation-defined fallback of `Date.parse` (§21.4.3.2: "any implementation-specific
+/// heuristics"), for strings neither the Date Time String Format nor the printed forms read
+/// (D-451). It reads what browsers read, with SpiderMonkey's rules where they differ:
+/// `1997-3-8 1:1:1.5` (one-digit fields, a space for the `T`), `3/8/97` and `97/3/8` (two-digit
+/// years: under 50 is 20yy, else 19yy), `8 Mar 1997`, `1997 Mar 8` and `Mar 1997 8` (a written
+/// month in any position), `12:30 PM`, `GMT-3`, `EST`, and parenthesised comments. A field it
+/// cannot place makes the whole string `NaN`. Local time is UTC here, so no offset is local.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one left-to-right scan whose state is the fields read so far"
+)]
+fn parse_heuristic(text: &str) -> Option<f64> {
+    let chars: Vec<char> = text.chars().collect();
+    let length = chars.len();
+    if length == 0 {
+        return None;
+    }
+    let is_delimiter = |c: char| matches!(c, ' ' | ',' | '.' | '-' | '/');
+    let mut at = 0;
+    let mut month = -1i64;
+    let mut seen_month_name = false;
+    // Words before the first number: a weekday is skipped, a month remembered.
+    while at < length {
+        let c = chars[at];
+        if is_delimiter(c) {
+            at += 1;
+            continue;
+        }
+        if !c.is_ascii_alphabetic() {
+            break;
+        }
+        let start = at;
+        while at < length && chars[at].is_ascii_alphabetic() {
+            at += 1;
+        }
+        if at >= length {
+            return None;
+        }
+        if let Some(named) = month_prefixed(&chars[start..at]) {
+            month = named;
+            seen_month_name = true;
+            if chars[at].is_ascii_digit() {
+                break;
+            }
+        } else if !is_delimiter(chars[at]) {
+            return None;
+        }
+        at += 1;
+    }
+    let (mut year, mut day) = (-1i64, -1i64);
+    let (mut hour, mut minute, mut second, mut millisecond) = (-1i64, -1i64, -1i64, 0i64);
+    let mut offset = -1i64;
+    let mut previous = '\0';
+    let mut seen_plus_minus = false;
+    let mut seen_full_year = false;
+    let mut negative_year = false;
+    let mut seen_gmt = false;
+    let dashed = dashed_named_prefix(&chars, &mut at, month)
+        .or_else(|| dashed_numeric_prefix(&chars, &mut at));
+    if let Some((y, m, d)) = dashed {
+        if chars.get(at).is_some_and(|c| matches!(c, 'T' | ':' | '+')) {
+            return None;
+        }
+        (year, month, day) = (y, m, d);
+    }
+    while at < length {
+        let mut c = chars[at];
+        at += 1;
+        if c == '\u{202F}' {
+            c = ' ';
+        }
+        if matches!(c, '+' | '-')
+            && ((seen_plus_minus && year != -1)
+                || (year != -1
+                    && hour == -1
+                    && !seen_gmt
+                    && !(at >= 2 && chars[at - 2].is_ascii_digit())))
+        {
+            return None;
+        }
+        if c <= ' ' || c == '.' || c == ',' {
+            continue;
+        }
+        if matches!(c, '/' | ':' | '+') {
+            previous = c;
+            continue;
+        }
+        if c == '-' {
+            if chars.get(at).is_some_and(char::is_ascii_digit) {
+                previous = c;
+            }
+            continue;
+        }
+        if c == '(' {
+            let mut depth = 1;
+            while at < length {
+                let inner = chars[at];
+                at += 1;
+                if inner == '(' {
+                    depth += 1;
+                } else if inner == ')' {
+                    depth -= 1;
+                    if depth <= 0 {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if c.is_ascii_digit() {
+            let start = at - 1;
+            let mut n = i64::from(c as u8 - b'0');
+            // Capped well past any field, so the arithmetic below cannot overflow.
+            while at < length && chars[at].is_ascii_digit() {
+                n = (n * 10 + i64::from(chars[at] as u8 - b'0')).min(10_000_000_000);
+                at += 1;
+            }
+            let digits = at - start;
+            let mut next = chars.get(at).copied().unwrap_or('\0');
+            if next == '\u{202F}' {
+                next = ' ';
+            }
+            let at_end = at >= length;
+            if previous == '-' && (offset != 0 || seen_plus_minus) && digits >= 4 && year < 0 {
+                // A negative, possibly zero-padded year (`-0001`), not an offset like `-08`.
+                year = n;
+                seen_full_year = true;
+                negative_year = true;
+            } else if matches!(previous, '+' | '-') && (seen_gmt || hour != -1) {
+                // An offset: `GMT-3`, `-0430`; the `:30` of `GMT+4:30` comes below.
+                seen_plus_minus = true;
+                let mut minutes = if n < 24 && digits <= 2 {
+                    n * 60
+                } else {
+                    n % 100 + n / 100 * 60
+                };
+                if previous == '+' {
+                    minutes = -minutes;
+                }
+                if offset != 0 && offset != -1 {
+                    return None;
+                }
+                offset = minutes;
+            } else if previous == '/' && month >= 0 && day >= 0 && year < 0 {
+                if next <= ' ' || next == ',' || next == '/' || at_end {
+                    year = n;
+                } else {
+                    return None;
+                }
+            } else if next == ':' {
+                if hour < 0 {
+                    hour = n;
+                } else if minute < 0 {
+                    minute = n;
+                } else {
+                    return None;
+                }
+            } else if next == '/' {
+                // Kept 1-based until it is known to be the month.
+                if month < 0 {
+                    month = n;
+                } else if day < 0 {
+                    day = n;
+                } else {
+                    return None;
+                }
+            } else if !at_end
+                && next != ','
+                && next > ' '
+                && next != '-'
+                && next != '('
+                && (next != '.' || second != -1)
+                && !(hour != -1 && matches!(next, 'Z' | 'z' | '+'))
+                && (!next.is_ascii_alphabetic()
+                    || (month != -1
+                        && !(matches!(next, 'A' | 'a' | 'P' | 'p')
+                            && at + 1 < length
+                            && matches!(chars[at + 1], 'M' | 'm'))))
+            {
+                return None;
+            } else if seen_plus_minus && n < 60 {
+                offset = if offset < 0 { offset - n } else { offset + n };
+            } else if hour >= 0 && minute < 0 {
+                minute = n;
+            } else if previous == ':' && minute >= 0 && second < 0 {
+                second = n;
+                if next == '.' {
+                    at += 1;
+                    let start = at;
+                    let mut factor = 100;
+                    millisecond = 0;
+                    while at < length && chars[at].is_ascii_digit() {
+                        if at - start < 3 {
+                            millisecond += i64::from(chars[at] as u8 - b'0') * factor;
+                            factor /= 10;
+                        }
+                        at += 1;
+                    }
+                    if at == start {
+                        return None;
+                    }
+                }
+            } else if month < 0 {
+                month = n;
+            } else if day < 0 {
+                day = n;
+            } else if year < 0 {
+                year = n;
+                seen_full_year = digits >= 4;
+            } else {
+                return None;
+            }
+            previous = '\0';
+            continue;
+        }
+        if c.is_ascii_alphabetic() {
+            let start = at - 1;
+            while at < length && chars[at].is_ascii_alphabetic() {
+                at += 1;
+            }
+            let word = &chars[start..at];
+            if let Some(named) = month_prefixed(word) {
+                // A second month name replaces the first; a first one moves a number already
+                // read as the month on to the day or the year.
+                if !seen_month_name && month >= 0 {
+                    if day < 0 {
+                        day = month;
+                    } else if year < 0 {
+                        // `f l month` reads as `f month l` and `month f l` do.
+                        if day > 0 {
+                            year = day;
+                            day = month;
+                        } else {
+                            year = month;
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                seen_month_name = true;
+                month = named;
+                previous = '\0';
+                continue;
+            }
+            let lower: String = word.iter().map(char::to_ascii_lowercase).collect();
+            match lower.as_str() {
+                "am" | "pm" => {
+                    if !(0..=12).contains(&hour) {
+                        return None;
+                    }
+                    if lower == "am" && hour == 12 {
+                        hour = 0;
+                    } else if lower == "pm" && hour != 12 {
+                        hour += 12;
+                    }
+                }
+                "gmt" | "z" | "ut" | "utc" => {
+                    seen_gmt = true;
+                    offset = 0;
+                }
+                "est" => offset = 5 * 60,
+                "edt" | "cst" => offset = if lower == "edt" { 4 * 60 } else { 6 * 60 },
+                "cdt" | "mst" => offset = if lower == "cdt" { 5 * 60 } else { 7 * 60 },
+                "mdt" | "pst" => offset = if lower == "mdt" { 6 * 60 } else { 8 * 60 },
+                "pdt" => offset = 7 * 60,
+                _ => return None,
+            }
+            previous = '\0';
+            continue;
+        }
+        return None;
+    }
+    // A lone number: 1 to 12 is that month of 2001, 13 to 31 nothing, anything else a year.
+    if month != -1 && year < 0 && day < 0 {
+        if (13..=31).contains(&month) {
+            return None;
+        }
+        day = 1;
+        if (1..=12).contains(&month) {
+            year = 2001;
+        } else {
+            year = fixup_year(month);
+            month = 1;
+        }
+    }
+    if year < 0 || month < 0 || day < 0 {
+        return None;
+    }
+    if dashed.is_none() {
+        if seen_month_name {
+            // `month f l`, `f month l` and `f l month` are one date: the year is `l`, or `f` when
+            // that cannot be a day.
+            if day >= 100 && month >= 100 {
+                return None;
+            }
+            if year > 0 && (day == 0 || day > 31) && !seen_full_year {
+                std::mem::swap(&mut year, &mut day);
+            }
+            if day <= 0 || day > 31 {
+                return None;
+            }
+        } else if (1..=12).contains(&month) && (1..=31).contains(&day) {
+            // month/day/year
+        } else if month > 31 && day <= 12 && year <= 31 && !seen_full_year {
+            // year/month/day
+            (year, month, day) = (month, day, year);
+        } else {
+            return None;
+        }
+        year = fixup_year(year);
+        if negative_year {
+            year = -year;
+        }
+    }
+    let shift = if offset == -1 { 0 } else { offset * 60_000 };
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "every field is a bounded run of digits"
+    )]
+    let time = make_date(
+        days_from_civil(year, month - 1, day) as f64,
+        make_time(
+            hour.max(0) as f64,
+            minute.max(0) as f64,
+            second.max(0) as f64,
+            millisecond as f64,
+        ),
+    ) + shift as f64;
+    Some(time)
 }
 
 /// Exactly `count` ASCII digits at `*at`, advancing past them.
@@ -549,6 +975,11 @@ fn parse_printed(text: &str) -> Option<f64> {
         None => (month_named(second)?, number(first)?),
     };
     let year_word = words.next()?;
+    // The printed forms always spell four digits at least; a shorter year is a two-digit one
+    // for the heuristic fallback to read (D-451).
+    if year_word.trim_start_matches('-').len() < 4 {
+        return None;
+    }
     let year = match year_word.strip_prefix('-') {
         Some(digits) => -number(digits)?,
         None => number(year_word)?,

@@ -322,6 +322,7 @@ pub fn lower_eval(name: &str, source: &str) -> Result<Lowered, ParseFailed> {
         Vec::new(),
         false,
         None,
+        None,
     )
 }
 
@@ -346,6 +347,7 @@ pub fn lower_indirect_eval(
         Vec::new(),
         escaped,
         Some(lexical),
+        None,
     )
 }
 
@@ -408,6 +410,7 @@ pub fn lower_eval_escaped(name: &str, source: &str) -> Result<Lowered, ParseFail
         crate::early::Unit::Global,
         Vec::new(),
         true,
+        None,
         None,
     )
 }
@@ -843,6 +846,8 @@ fn lower_eval_unit(
     escaped_source: bool,
     // The global lexical environment's names, when the unit takes its object (D-438).
     lexical: Option<Vec<String>>,
+    // The unit whose `import()`s an inline direct eval's are (D-451): checked here as that unit's.
+    importer: Option<u32>,
 ) -> Result<Lowered, ParseFailed> {
     let allocator = Allocator::default();
     let parsed = match unit {
@@ -864,6 +869,7 @@ fn lower_eval_unit(
     lowering.completion = Some(0);
     lowering.publish_vars = !lowering.strict;
     lowering.escaped_source = escaped_source;
+    lowering.script_importer = importer;
     if let Some(lexical) = lexical {
         // A sloppy eval's `var` may not name a global lexical declaration (§19.2.1.3 step 3.a).
         if !lowering.strict
@@ -2100,6 +2106,15 @@ struct Lowering {
     /// escape (`wtf8::to_escaped`, D-437): every U+FFFD in a string, template or pattern is then an
     /// escape to decode, never a literal replacement character.
     escaped_source: bool,
+    /// For each inline direct eval being lowered (D-387), innermost last: the source offsets of
+    /// its tagged templates, in order (D-451). Each evaluation of eval code is a new parse, so its
+    /// sites are new each time: a template there is cached in a table the eval makes on entry —
+    /// the hidden binding [`EVAL_TEMPLATES`] — at the index of its offset here, not in the realm's
+    /// registry under a number fixed at build time.
+    eval_template_sites: Vec<Vec<u32>>,
+    /// Whether the error being lowered is a derived constructor's construction failure — its
+    /// `return` of a non-object, or `this` never bound — rather than its body's (D-451).
+    construct_epilogue: bool,
     /// Whether a call through a *local* binding named `eval` may be a direct eval (D-447): only
     /// when the program can hand `%eval%` to one — it names `eval` other than as a callee, or has a
     /// `with` — so a program with its own `function eval` never links the run-time compiler.
@@ -2346,6 +2361,32 @@ const GEN_YIELD_SIGNAL: f64 = 0.0;
 const GEN_DONE_SIGNAL: f64 = 1.0;
 /// Numbers tagged template sites, across every unit this process lowers (D-432).
 static TEMPLATE_SITES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// The hidden binding of an inline direct eval's template table (D-451) — a name no identifier can
+/// spell, captured by the eval's functions as any binding is.
+const EVAL_TEMPLATES: &str = " templates";
+/// The mark at the head of a derived constructor's construction-failure message (D-451): the
+/// runtime raises the error without it and, when the constructor was called from another realm,
+/// raises it again in that realm. The runtime's `CONSTRUCT_EPILOGUE` is the same character.
+const CONSTRUCT_EPILOGUE: char = '\u{1}';
+
+/// The source offsets of every tagged template in `program`, in order (D-451).
+fn tagged_template_sites(program: &Program<'_>) -> Vec<u32> {
+    use oxc_ast_visit::Visit;
+    struct Sites(Vec<u32>);
+    impl<'a> Visit<'a> for Sites {
+        fn visit_tagged_template_expression(
+            &mut self,
+            expression: &oxc_ast::ast::TaggedTemplateExpression<'a>,
+        ) {
+            self.0.push(expression.span.start);
+            oxc_ast_visit::walk::walk_tagged_template_expression(self, expression);
+        }
+    }
+    let mut sites = Sites(Vec::new());
+    sites.visit_program(program);
+    sites.0.sort_unstable();
+    sites.0
+}
 /// A sync `yield*` suspending on the inner iterator's result object itself, which `next` hands
 /// to the caller as it is — `GeneratorYield(innerResult)`, never re-wrapped (D-432).
 const GEN_YIELD_RAW_SIGNAL: f64 = 2.0;
@@ -2383,6 +2424,8 @@ impl Lowering {
             publish_vars: false,
             script_globals: false,
             escaped_source: false,
+            eval_template_sites: Vec::new(),
+            construct_epilogue: false,
             local_eval_direct: true,
             next_js_name: None,
             binds_arguments: Vec::new(),
@@ -3550,6 +3593,11 @@ impl Lowering {
             Expression::Identifier(identifier) => {
                 return self.delete_name(identifier.name.as_str());
             }
+            // `delete a?.b` (D-451): the chain's member reference is deleted, or the answer is
+            // `true` when the chain short-circuits before it.
+            Expression::ChainExpression(chain) if chain.expression.is_member_expression() => {
+                return self.delete_chain(chain);
+            }
             other => {
                 self.expression(other);
                 return self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
@@ -3564,6 +3612,62 @@ impl Lowering {
             },
         );
         self.propagate(removed)
+    }
+
+    /// `delete a?.b` / `delete a?.[k]` (§13.5.1.2 with OptionalChain's evaluation): the base and
+    /// every link evaluate as a read would, a nullish `?.` short-circuits the whole to `true`, and
+    /// otherwise the last member is deleted. A chain ending in a private name is an early error.
+    fn delete_chain(&mut self, chain: &oxc_ast::ast::ChainExpression<'_>) -> ValueId {
+        let result = self.temporary();
+        let short = self.new_block();
+        let end = self.new_block();
+        let (object, key) = match chain.expression.as_member_expression() {
+            Some(oxc_ast::ast::MemberExpression::StaticMemberExpression(member)) => {
+                let object = self.chain_expr(&member.object, short);
+                if member.optional {
+                    self.short_circuit_if_nullish(object, short);
+                }
+                let key = self.emit(
+                    Type::String,
+                    Op::Const(Constant::String(member.property.name.to_string())),
+                );
+                (object, key)
+            }
+            Some(oxc_ast::ast::MemberExpression::ComputedMemberExpression(member)) => {
+                let object = self.chain_expr(&member.object, short);
+                if member.optional {
+                    self.short_circuit_if_nullish(object, short);
+                }
+                (object, self.expression(&member.expression))
+            }
+            _ => {
+                self.chain(chain);
+                return self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+            }
+        };
+        let removed = self.emit(
+            Type::Bool,
+            Op::Delete {
+                object,
+                key,
+                strict: self.strict,
+            },
+        );
+        let removed = self.propagate(removed);
+        self.write(result, removed);
+        self.terminate(Terminator::Jump {
+            target: end,
+            args: Vec::new(),
+        });
+        self.switch_to(short);
+        let yes = self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+        self.write(result, yes);
+        self.terminate(Terminator::Jump {
+            target: end,
+            args: Vec::new(),
+        });
+        self.switch_to(end);
+        self.read(result)
     }
 
     /// `delete name` in sloppy code (strict code cannot say it): a declared binding — a local, a
@@ -6424,7 +6528,11 @@ impl Lowering {
     /// What a derived constructor's `return value` answers (D-423): `value` when it is an object,
     /// the `this` binding when it is `undefined`, and otherwise a `TypeError`.
     fn derived_return(&mut self, value: ValueId) -> ValueId {
-        // Both failures are the construction's, not the body's: no `catch` in it sees them.
+        // Both failures are the construction's, not the body's: no `catch` in it sees them. They
+        // are made in the realm of the code that constructed (§10.2.2 steps 10–12 run after the
+        // callee's context is gone), which the runtime fixes up when that is another realm: their
+        // messages carry [`CONSTRUCT_EPILOGUE`] (D-451).
+        let was_epilogue = std::mem::replace(&mut self.construct_epilogue, true);
         let handlers = std::mem::take(&mut self.scope_mut().handlers);
         let out = self.temporary();
         self.write(out, value);
@@ -6467,7 +6575,18 @@ impl Lowering {
         self.switch_to(join);
         let result = self.read(out);
         self.scope_mut().handlers = handlers;
+        self.construct_epilogue = was_epilogue;
         result
+    }
+
+    /// `message` as an error the current [`Lowering::construct_epilogue`] raises: marked with
+    /// [`CONSTRUCT_EPILOGUE`] there (D-451), unchanged elsewhere.
+    pub(super) fn epilogue_message(&self, message: &str) -> String {
+        if self.construct_epilogue {
+            format!("{CONSTRUCT_EPILOGUE}{message}")
+        } else {
+            message.to_owned()
+        }
     }
 
     /// `break`/`continue` to `target`, running any finallys the jump crosses first (D-253). A jump
@@ -7607,12 +7726,19 @@ impl Lowering {
             in_field: self.eval_permits.in_field,
             new_target,
         };
-        let mut source =
-            match lower_eval_unit("eval", &parse_text, unit, private_names, escaped, None) {
-                Ok(unit) if unit.is_faithful() => parse_text,
-                Ok(_) => return None,
-                Err(failed) => syntax_error_source(&failed),
-            };
+        let mut source = match lower_eval_unit(
+            "eval",
+            &parse_text,
+            unit,
+            private_names,
+            escaped,
+            None,
+            self.module_index.or(self.script_importer),
+        ) {
+            Ok(unit) if unit.is_faithful() => parse_text,
+            Ok(_) => return None,
+            Err(failed) => syntax_error_source(&failed),
+        };
         // **A sloppy eval in a parameter list may not declare `var arguments`** when the function
         // has an `arguments` binding there — any ordinary function, or an arrow with a parameter of
         // that name (§19.2.1.3 EvalDeclarationInstantiation): a `SyntaxError` when the call runs.
@@ -7757,7 +7883,23 @@ impl Lowering {
                 self.parameter_eval_vars.insert((owner, name.clone()));
             }
         }
+        // Its tagged templates are new sites each evaluation (D-451): a table of their objects,
+        // made here, `undefined` until each is first reached.
+        let sites = tagged_template_sites(&parsed.program);
+        if !sites.is_empty() {
+            names.push(EVAL_TEMPLATES.to_owned());
+        }
         let saved = self.enter_lexical(names);
+        if !sites.is_empty() {
+            let elements = sites
+                .iter()
+                .map(|_| self.emit(Type::Undefined, Op::Const(Constant::Undefined)))
+                .collect();
+            let table = self.emit(Type::Object(None), Op::CreateArray { elements });
+            let slot = self.slot(EVAL_TEMPLATES);
+            self.write(slot, table);
+        }
+        self.eval_template_sites.push(sites);
         let was_dynamic = self.dynamic_vars.clone();
         let was_depth_dynamic = self.dynamic_depth;
         let at_top = self.scopes.len() == 1 && self.function_eval.is_none();
@@ -7889,6 +8031,7 @@ impl Lowering {
         for statement in body {
             self.statement(statement);
         }
+        self.eval_template_sites.pop();
         self.leave_lexical(saved);
         self.dynamic_vars = was_dynamic;
         self.dynamic_depth = was_depth_dynamic;
@@ -8387,6 +8530,62 @@ impl Lowering {
         !self.resolves(name)
             && !(name == "arguments" && !self.binds_arguments.is_empty())
             && !self.module_imports.contains_key(name)
+    }
+
+    /// Whether evaluating `expression` can run no code of the program's and so cannot create a
+    /// global (D-451): a literal, a template without substitutions, a function or arrow, a binding
+    /// read that resolves to a slot, the immutable globals, and arrays and plain objects of those.
+    /// A strict assignment to an undeclared name asks the global object first only when its right
+    /// side is not inert.
+    fn inert_value(&self, expression: &Expression<'_>) -> bool {
+        match expression {
+            Expression::NumericLiteral(_)
+            | Expression::StringLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::FunctionExpression(_)
+            | Expression::ArrowFunctionExpression(_) => true,
+            Expression::TemplateLiteral(template) => template.expressions.is_empty(),
+            Expression::Identifier(identifier) => {
+                let name = identifier.name.as_str();
+                self.with_scopes.is_empty()
+                    && (!self.strict_unresolved(name)
+                        || matches!(name, "undefined" | "NaN" | "Infinity"))
+            }
+            Expression::ParenthesizedExpression(inner) => self.inert_value(&inner.expression),
+            Expression::UnaryExpression(unary) => {
+                matches!(
+                    unary.operator,
+                    UnaryOperator::UnaryNegation
+                        | UnaryOperator::LogicalNot
+                        | UnaryOperator::Void
+                        | UnaryOperator::Typeof
+                ) && matches!(
+                    unary.argument,
+                    Expression::NumericLiteral(_)
+                        | Expression::StringLiteral(_)
+                        | Expression::BooleanLiteral(_)
+                        | Expression::NullLiteral(_)
+                )
+            }
+            Expression::ArrayExpression(array) => array.elements.iter().all(|element| {
+                element
+                    .as_expression()
+                    .map_or(element.is_elision(), |inner| self.inert_value(inner))
+            }),
+            Expression::ObjectExpression(object) => object.properties.iter().all(|property| {
+                matches!(
+                    property,
+                    ObjectPropertyKind::ObjectProperty(property)
+                        if !property.computed
+                            && property.kind == oxc_ast::ast::PropertyKind::Init
+                            && self.inert_value(&property.value)
+                )
+            }),
+            _ => false,
+        }
     }
 
     /// Assigns `value` to the variable `name` — a slot, or the global in the strict unresolved case.
@@ -9769,6 +9968,76 @@ impl Lowering {
                         None => reference,
                     };
                     self.super_put(reference, value);
+                    return value;
+                }
+                // A strict `x = v` to a name no declaration binds (D-451): the reference is resolved
+                // — the global object asked whether it has `x` — *before* the right side runs, and
+                // an unresolvable one is the `ReferenceError` even if the right side made the
+                // property (`x = (this.x = 5)`). Only a right side that can run code can make it,
+                // so an inert one (a literal, a function, a local) keeps the single checked store.
+                if self.strict
+                    && let oxc_ast::ast::AssignmentTarget::AssignmentTargetIdentifier(identifier) =
+                        &assignment.left
+                    && self.strict_unresolved(identifier.name.as_str())
+                    && !self.is_dynamic_var(identifier.name.as_str())
+                    && !self.inert_value(&assignment.right)
+                {
+                    let name = identifier.name.as_str();
+                    let key = self.emit(Type::String, Op::Const(Constant::String(name.to_owned())));
+                    let existed = self.emit(
+                        Type::Bool,
+                        Op::Unary {
+                            op: UnaryOp::GlobalHas,
+                            operand: key,
+                        },
+                    );
+                    let existed = self.propagate(existed);
+                    let parked = (self.scope().generator.is_some()
+                        && self.expression_may_yield(&assignment.right))
+                    .then(|| self.spill(existed));
+                    let value = if identifier.span.start == assignment.span.start {
+                        self.named_value(&assignment.right, name)
+                    } else {
+                        self.value_expression(&assignment.right)
+                    };
+                    let existed = match parked {
+                        Some(slot) => self.reload(slot),
+                        None => existed,
+                    };
+                    let present = self.new_block();
+                    let missing = self.new_block();
+                    let join = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        condition: existed,
+                        then_block: present,
+                        then_args: Vec::new(),
+                        else_block: missing,
+                        else_args: Vec::new(),
+                    });
+                    self.switch_to(missing);
+                    let text = self.emit(
+                        Type::String,
+                        Op::Const(Constant::String(format!("{name} is not defined"))),
+                    );
+                    let thrown = self.emit(
+                        Type::Unknown,
+                        Op::Unary {
+                            op: UnaryOp::ThrowReferenceError,
+                            operand: text,
+                        },
+                    );
+                    self.propagate(thrown);
+                    self.terminate(Terminator::Jump {
+                        target: join,
+                        args: Vec::new(),
+                    });
+                    self.switch_to(present);
+                    self.global_store(name, value);
+                    self.terminate(Terminator::Jump {
+                        target: join,
+                        args: Vec::new(),
+                    });
+                    self.switch_to(join);
                     return value;
                 }
                 // Plain `=`. The right side is evaluated first, so a `yield` there is safe: the
@@ -12735,13 +13004,10 @@ impl Lowering {
         });
 
         // `return(received)`: forwarded, or — with no `return` — the delegating generator returns.
-        // An async generator awaits a value it is returned with first (`AsyncGeneratorYield`).
+        // An async generator's value was awaited once already, by the runtime before it resumed the
+        // body (`AsyncGeneratorUnwrapYieldResumption`, D-423); awaiting it here too was a second
+        // `then` lookup and a tick ahead of `GetMethod(iterator, "return")` (D-451).
         self.switch_to(forward_return);
-        if is_async {
-            let received = self.read(received_slot);
-            let received = self.yield_value(received, true);
-            self.write(received_slot, received);
-        }
         let iterator = self.read(iterator_slot);
         let method = self.emit(
             Type::Unknown,
@@ -15280,7 +15546,7 @@ impl Lowering {
     fn throw_type_error(&mut self, message: &str) -> ValueId {
         let text = self.emit(
             Type::String,
-            Op::Const(Constant::String(message.to_owned())),
+            Op::Const(Constant::String(self.epilogue_message(message))),
         );
         let thrown = self.emit(
             Type::Unknown,
@@ -15939,13 +16205,39 @@ impl Lowering {
         let site_number =
             f64::from(TEMPLATE_SITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
         let site = self.emit(Type::Number, Op::Const(Constant::Number(site_number)));
-        let cached = self.emit(
-            Type::Unknown,
-            Op::Unary {
-                op: UnaryOp::TemplateCached,
-                operand: site,
-            },
-        );
+        // In an inline direct eval, the eval's own table at the site's index (D-451): a full array
+        // of `undefined`s, so the read never reaches `Array.prototype`.
+        let in_eval = self
+            .eval_template_sites
+            .last()
+            .and_then(|sites| sites.binary_search(&tagged.span.start).ok())
+            .filter(|_| self.resolves(EVAL_TEMPLATES));
+        let eval_table = in_eval.map(|index| {
+            let slot = self.slot(EVAL_TEMPLATES);
+            let table = self.read(slot);
+            #[expect(clippy::cast_precision_loss, reason = "a count of template sites")]
+            let index = self.emit(Type::Number, Op::Const(Constant::Number(index as f64)));
+            (table, index)
+        });
+        let cached = match eval_table {
+            Some((table, index)) => {
+                let cached = self.emit(
+                    Type::Unknown,
+                    Op::ComputedLoad {
+                        object: table,
+                        key: index,
+                    },
+                );
+                self.propagate(cached)
+            }
+            None => self.emit(
+                Type::Unknown,
+                Op::Unary {
+                    op: UnaryOp::TemplateCached,
+                    operand: site,
+                },
+            ),
+        };
         let template_slot = self.temporary();
         self.write(template_slot, cached);
         let undefined = self.emit(Type::Undefined, Op::Const(Constant::Undefined));
@@ -16012,6 +16304,18 @@ impl Lowering {
             },
         );
         let sealed = self.propagate(sealed);
+        if let Some((table, index)) = eval_table {
+            let stored = self.emit(
+                Type::Unknown,
+                Op::ComputedStore {
+                    object: table,
+                    key: index,
+                    value: sealed,
+                    strict: false,
+                },
+            );
+            self.propagate(stored);
+        }
         self.write(template_slot, sealed);
         self.terminate(Terminator::Jump {
             target: join,

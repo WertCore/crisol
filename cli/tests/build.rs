@@ -19967,5 +19967,175 @@ fn eval_variable_environment_is_modelled_apart_from_parameters_and_blocks_d450()
          return r.join();",
         "localparam,SyntaxError,42g,truefalseq,4:false:4,5:true:outer,number:number,\
          undefined:undefined,undefined",
+
+/// D-451's realms: `GetPrototypeFromConstructor` takes a run-time function constructor's default
+/// from `new.target`'s realm; a derived constructor's construction failure is the constructing
+/// realm's error; a property read on a string from another realm reaches the current realm's
+/// `String.prototype`; `AggregateError`'s `errors` is configurable and made in its own realm.
+#[test]
+fn realms_default_prototypes_and_construction_failures_d451() {
+    check(
+        "d451-realm-prototypes",
+        "var other = $262.createRealm().global; var C = new other.Function(); C.prototype = null; \
+         var r = [Object.getPrototypeOf(Reflect.construct(Function, [], C)) === other.Function.prototype]; \
+         var G = other.eval('(function* () {})').constructor; \
+         var g = Reflect.construct(Object.getPrototypeOf(function* () {}).constructor, [], C); \
+         r.push(Object.getPrototypeOf(g) === G.prototype); \
+         var A = other.eval('(async function () {})').constructor; \
+         r.push(Object.getPrototypeOf(Reflect.construct(Object.getPrototypeOf(async function () {}).constructor, [], C)) === A.prototype); \
+         r.push(Object.getPrototypeOf(Reflect.construct(Array, [], C)) === other.Array.prototype); \
+         var D = other.eval('0, class extends Object { constructor() { return null; } }'); \
+         try { new D(); } catch (e) { r.push(e.constructor === TypeError); } \
+         var E = other.eval('(class extends Object { constructor() {} })'); \
+         try { new E(); } catch (e) { r.push(e.constructor === ReferenceError); } \
+         var F = other.eval('(class extends Object { constructor() { this; } })'); \
+         try { new F(); } catch (e) { r.push(e.constructor === other.ReferenceError); } \
+         other.String.prototype.d451 = 'theirs'; other.value = 'abc'; \
+         r.push(other.eval('value.d451'), other.eval('value[\"d451\"]'), other.eval('value.length')); \
+         var errors = new other.AggregateError([1]).errors; \
+         var d = Object.getOwnPropertyDescriptor(new AggregateError([]), 'errors'); \
+         r.push(Object.getPrototypeOf(errors) === other.Array.prototype, d.configurable, d.enumerable, d.writable); \
+         return r.join();",
+        "true,true,true,true,true,true,true,theirs,theirs,3,true,true,false,true",
+    );
+}
+
+/// D-451's language fixes: a strict assignment to an undeclared name is resolved before its right
+/// side runs; `delete` of an optional chain deletes; a tagged template in an inline `eval` is a new
+/// site each evaluation and one site within it; an async generator's `yield*` awaits a `return`
+/// value once before asking the delegate for `return`.
+#[test]
+fn global_resolution_optional_delete_and_eval_templates_d451() {
+    check(
+        "d451-global-assign",
+        "var r = []; function run(f) { try { f(); r.push('ok'); } catch (e) { r.push(e.name); } } \
+         run(function () { 'use strict'; d451a = (globalThis.d451a = 5); }); \
+         run(function () { 'use strict'; d451b = 1; }); \
+         globalThis.d451c = 0; \
+         run(function () { 'use strict'; for (var i = 0; i < 3; i++) d451c = d451c + 1; }); \
+         run(function () { 'use strict'; d451c = (delete globalThis.d451c, 1); }); \
+         globalThis.d451d = 0; \
+         run(function () { 'use strict'; var f = function* () { d451d = yield 1; }; var it = f(); it.next(); it.next(4); }); \
+         run(function () { d451e = 2; }); \
+         r.push(globalThis.d451a, d451d, d451e); \
+         return r.join();",
+        "ReferenceError,ReferenceError,ok,ReferenceError,ok,ok,5,4,2",
+    );
+    check(
+        "d451-delete-chain",
+        "var o = { x: 1, y: 2, z: { w: 3 } }; var r = [delete o?.x, 'x' in o, delete o?.['y'], 'y' in o]; \
+         r.push(delete o.z?.w, 'w' in o.z, delete null?.x, delete undefined?.a.b, delete o.q?.r); \
+         try { delete o?.q.r.s; } catch (e) { r.push(e.name); } \
+         return r.join();",
+        "true,false,true,false,true,false,true,true,true,TypeError",
+    );
+    check(
+        "d451-eval-templates",
+        "var objs = []; function tag(t) { objs.push(t); } var keep = []; \
+         for (var a = 0; a < 2; a++) { eval('(function () { for (var b = 0; b < 2; b++) tag`${a}${b}`; })(); keep.push(function () { tag`x`; });'); } \
+         keep[0](); keep[0](); keep[1](); \
+         return [objs[0] === objs[1], objs[1] !== objs[2], objs[2] === objs[3], objs[4] === objs[5], objs[5] !== objs[6], Object.isFrozen(objs[0])].join();",
+        "true,true,true,true,true,true",
+    );
+    check(
+        "d451-yield-star-return",
+        "var log = []; var inner = { [Symbol.asyncIterator]() { return this; }, next() { return { done: false }; }, \
+           get return() { log.push('get return'); } }; \
+         async function* f() { log.push('start'); yield* inner; } \
+         Promise.resolve(0).then(() => log.push('tick 1')).then(() => log.push('tick 2')).then(() => log.push('tick 3')) \
+           .then(() => print(log.join())); \
+         var it = f(); it.next(); it.return({ get then() { log.push('get then'); } }); return 'started';",
+        "start,tick 1,get then,tick 2,get return,get then,tick 3\nstarted",
+    );
+}
+
+/// D-451's `Date.parse` fallback: SpiderMonkey's heuristics for the strings the Date Time String
+/// Format does not cover — one-digit fields and a space for the `T`, two-digit years, a written
+/// month anywhere — and `NaN` for what stays ambiguous.
+#[test]
+fn date_parse_falls_back_to_browser_heuristics_d451() {
+    check(
+        "d451-date-heuristics",
+        "var p = function (s) { return Date.parse(s); }; \
+         var r = [p('1997-3-8 1:1:1.5') === Date.UTC(1997, 2, 8, 1, 1, 1, 500), \
+           p('+001997-3-8 11:19:20') === Date.UTC(1997, 2, 8, 11, 19, 20), \
+           p('1997-03-08 11:19:10-07') === Date.UTC(1997, 2, 8, 18, 19, 10), \
+           p('3/8/97') === Date.UTC(1997, 2, 8), p('97/3/8') === Date.UTC(1997, 2, 8), \
+           p('5/1/0') === Date.UTC(2000, 4, 1), p('may 1 150') === Date.UTC(150, 4, 1), \
+           p('1 may 1999') === p('1999 may 1'), p('1 2020 may') === Date.UTC(2020, 4, 1), \
+           p('Mar 8 1997 1:30 PM GMT') === Date.UTC(1997, 2, 8, 13, 30), \
+           p('Thu Jan 01 1970 00:00:00 GMT+0000 (Coordinated Universal Time)') === 0]; \
+         r.push(p('1997-03-08 11'), p('1997-3-8T11:19:20'), p('99/1/99'), p('13/13/13'), p('may 0 0'), \
+           p('may 1999 1999'), p('foo_1'), p('1997-03-08T')); \
+         return r.join();",
+        "true,true,true,true,true,true,true,true,true,true,true,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN",
+    );
+}
+
+/// D-451's modules: `import … with { type: 'bytes' }` is a `Uint8Array` over an immutable
+/// `ArrayBuffer` of the file's bytes, whatever they are; a private field cannot be added to a
+/// deferred namespace, and asking does not evaluate it; an `import()` in an inline `eval` is the
+/// script's.
+#[test]
+fn bytes_modules_deferred_namespaces_and_eval_imports_d451() {
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let directory = std::env::temp_dir().join("crisol-modules-d451-bytes");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a working directory");
+    std::fs::write(
+        directory.join("data.bin"),
+        [0x89_u8, 0x00, 0xff, 0x0a, 0x80],
+    )
+    .expect("bytes");
+    std::fs::write(directory.join("empty.bin"), []).expect("empty");
+    std::fs::write(directory.join("code.js"), "throw 1;").expect("code");
+    std::fs::write(
+        directory.join("main.js"),
+        "import data from './data.bin' with { type: 'bytes' }; \
+         import empty from './empty.bin' with { type: 'bytes' }; \
+         import code from './code.js' with { type: 'bytes' }; \
+         print([data instanceof Uint8Array, Array.from(data), data.buffer.immutable, empty.length, \
+           empty.buffer.immutable, String.fromCharCode(...code)].join(' ')); \
+         try { data[0] = 1; } catch (e) { print(e.name); } \
+         try { data.buffer.transfer(); } catch (e) { print(e.name); } \
+         import('./data.bin', { with: { type: 'bytes' } }).then(ns => print(ns.default === data));",
+    )
+    .expect("main");
+    let binary = directory.join("main");
+    crisol::build::build_modules(&directory.join("main.js"), &binary, &runtime)
+        .unwrap_or_else(|error| panic!("the bytes modules should build: {error}"));
+    let expected = "true 137,0,255,10,128 true 0 true throw 1;\nTypeError\nTypeError\ntrue";
+    assert_eq!(execute("d451-bytes", &binary, false), expected);
+    assert_eq!(execute("d451-bytes", &binary, true), expected);
+    let _ = std::fs::remove_dir_all(&directory);
+
+    check_modules(
+        "d451-defer-private",
+        &[
+            ("dep.js", "print('evaluated'); export const x = 1;"),
+            (
+                "main.js",
+                "import defer * as ns from './dep.js'; \
+                 class Marker extends function (o) { return o; } { #mark = 1; static has(o) { return #mark in o; } } \
+                 try { new Marker(ns); print('added'); } catch (e) { print(e.name); } \
+                 print(Marker.has(ns)); print(Object.isExtensible(ns)); print(ns.x);",
+            ),
+        ],
+        "main.js",
+        "TypeError\nfalse\nfalse\nevaluated\n1",
+    );
+    check_script_importing(
+        "d451-eval-import",
+        &[
+            ("lazy.js", "export default 42;"),
+            (
+                "main.js",
+                "var p = eval(\"import('./lazy.js');\"); print(p instanceof Promise); \
+                 p.then(ns => print(ns.default));",
+            ),
+        ],
+        "true\n42\nundefined",
     );
 }

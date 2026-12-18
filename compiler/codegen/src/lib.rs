@@ -323,6 +323,7 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
         crisol_ir::UnaryOp::ThrowTypeError,
         "crisol_throw_type_error",
     ),
+    (crisol_ir::UnaryOp::GlobalHas, "crisol_global_has"),
 ];
 
 /// The symbol holding the addresses of the program's compiled functions.

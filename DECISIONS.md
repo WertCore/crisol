@@ -13186,3 +13186,126 @@ archive path (`/tmp/d450-tmp/target-rel/release`):
 - `new`, spread calls and `call`/`apply` report `null` as the caller.
 
 No target case needs either.
+
+## D-451
+
+**The last of the whole-corpus failures outside D-450's area: cross-realm defaults and construction
+failures, bytes modules, a private field on a namespace, `import()` and tagged templates in an
+inline `eval`, an async `yield*` that awaited a `return` twice, a strict assignment resolved before
+its right side, `delete a?.b`, `AggregateError`'s `errors`, and SpiderMonkey's `Date.parse`
+fallback.**
+
+Status: Accepted
+
+CI's whole-corpus run at 26ca571 passed 53,957 of 54,005 (99.911%). D-450 takes eval variable
+environments, mapped `arguments` in generators and async functions, `f.caller`/`f.arguments` and
+the `staging/sm/{regress,extensions,lexical-environment}` and eval cases; this takes the rest. The
+local test262 checkout is older than CI's pin (tc39/test262@85c7677), so every target case, its
+`_FIXTURE`s (the `.bin`, `.json`, `.png` and `.txt` ones byte for byte) and the whole `harness/`
+were fetched at the pin into a private root and run there. By root cause:
+
+*Realms (11: the seven `{Function,GeneratorFunction,AsyncFunction,AsyncGeneratorFunction}/proto-
+from-ctor-realm*`, `Function/internals/Construct/derived-{return-val,this-uninitialized}-realm`,
+`types/reference/get-value-prop-base-primitive-realm`, `sm/Error/AggregateError`).* `$262.
+createRealm` was not a one-realm relink: D-400's realms are real (each its own intrinsics, a switch
+around every call into another realm), and the four failures had four causes.
+- **A realm's intrinsic was found by the address of its `thread_local!` key.** `intrinsic_in_realm`
+  looked the cell up in `REALM_CELLS` with `ptr::eq(known, cell)`; a `thread_local!` key is a
+  `const`, so `&FUNCTION_PROTOTYPE` written in `create_dynamic_function` was a promoted copy at
+  another address and matched nothing — `relink_to_realm_of` silently kept the current realm's
+  `%Function.prototype%`. (`&ARRAY_PROTOTYPE` happened to be merged with the table's, which is why
+  `Reflect.construct(Array, [], C)` worked.) Cells are now compared by the thread's storage
+  (`cell.with(ptr::from_ref)`), here and in the one other key comparison.
+- **A derived constructor's construction failure is the constructing realm's error.** `return 1`
+  (a `TypeError`) and a `this` never bound (a `ReferenceError`) are raised by `[[Construct]]` after
+  the callee's context is gone (§10.2.2 steps 10–12), but crisol checks them in the callee's own
+  epilogue, under its realm. The frontend now marks those two messages (`derived_return` sets
+  `construct_epilogue`; the message gets a leading U+0001), and the runtime's
+  `crisol_throw_type_error`/`crisol_throw_uninitialized` strip the mark and — only once a second
+  realm exists — remember the error. `cross_realm_call`, the switch around a call into another
+  realm, raises a remembered failure again in the caller's realm when it is what the callee
+  returned; a construction in one realm (`crisol_construct_result`, `crisol_super_result`) forgets
+  it, so a failure an outer constructor's body lets through stays its body's error. A `this` read
+  before `super()` in the body is still the callee's realm's, as it must be.
+- **A string carries the realm that made it.** A string cell links its realm's `%String.prototype%`,
+  so `value.test262` on a string made in the other realm missed the current one's. As D-433 did for
+  symbols, a named read on a string (`crisol_property_load`, which computed reads reach too) starts
+  at the current realm's prototype once a second realm exists — `length` and indices stay its own.
+- `AggregateError`'s `errors` was defined non-configurable (`define_hidden`);
+  `CreateNonEnumerableDataPropertyOrThrow` makes it configurable (`define_linking`). The array was
+  already made in the constructor's realm.
+
+*Bytes modules (5 REFUSED "module graph": `import/import-bytes/bytes-from-{empty,js,json,png,txt}`).*
+`import x from './f' with { type: 'bytes' }` (stage 3, with immutable `ArrayBuffer`s) is
+`CreateBytesModule`: `export default` a `Uint8Array` over an immutable buffer of the file's bytes.
+The graph read every module with `read_to_string`, so a PNG could not load, and `bytes` was an
+unknown type. A `bytes` module is now read as bytes and compiled from
+`export default new Uint8Array(Uint8Array.fromBase64("…").buffer.transferToImmutable());` — base64
+is a third over the file, a string constant like any other, decoded once natively when the module
+evaluates, and `transferToImmutable` makes the buffer immutable without a copy. Only a program
+that imports bytes names `fromBase64` and `transferToImmutable`, so only it links them.
+
+*A private field on a namespace (1: `import-defer/evaluation-triggers/ignore-private-name-
+access`).* `PrivateFieldAdd` asks `? IsExtensible(O)` first (the nonextensible-applies-to-private
+proposal); `crisol_private_add` read the object's own extensibility slot, and a module namespace is
+a proxy (D-420) whose target is the non-extensible one. A proxy now answers through
+`[[IsExtensible]]` — its trap or its target — so adding to a namespace is the `TypeError`, and a
+deferred one is not evaluated by the question.
+
+*`import()` in an inline `eval` (1: `dynamic-import/usage-from-eval`).* A literal direct `eval` is
+lowered inline (D-387), but its text's `import('./m')` was in no unit's table (the scan did not
+read eval text) and the faithfulness check lowered it with no importer, so the eval fell to the
+run-time compiler, which refuses `import()`. The scan (`scan_program`) now also reads the text of a
+literal `eval` that mentions `import` and adds its `import()` specifiers to the unit's, and the
+check lowers the text as the importing unit's (`lower_eval_unit`'s new `importer`).
+
+*Tagged templates in an inline `eval` (1: `tagged-template/cache-eval-inner-function`).* Each
+evaluation of eval code parses it anew, so its tagged templates are new Parse Nodes and new
+`[[TemplateMap]]` entries each time — but one site within that evaluation, its nested functions
+included. The inline lowering numbered sites once, at build time. An inline eval with tagged
+templates now makes, on entry, a table of `undefined`s — one per site, so no read reaches
+`Array.prototype` — bound to a hidden lexical name (`" templates"`) its functions capture like any
+binding; a template there is cached at its site's index in that table instead of the realm's
+registry. No new operation: the table is an ordinary array, read and written with `ComputedLoad`/
+`ComputedStore`. An eval without tagged templates is lowered as before.
+
+*Async `yield*` and `return` (1: `async-generator/yield-star-return-then-getter-ticks`).* A
+`return(v)` resuming an async generator at a `yield` is awaited by the runtime before the body
+resumes (`AsyncGeneratorUnwrapYieldResumption`, D-423); `yield*`'s return branch awaited it a
+second time before `GetMethod(iterator, "return")` — one extra `then` lookup and a tick. Removed.
+
+*A strict assignment to an undeclared name (1: `identifier-resolution/assign-to-global-undefined`).*
+`x = (this.x = 5)` in strict code with `x` declared nowhere is a `ReferenceError`: the reference is
+resolved — unresolvable — before the right side makes the property, and `PutValue` throws after
+it. The strict global store checked for the property only when storing. Now, for a strict `x = v`
+whose name no declaration binds, whose right side is not inert, the lowering asks the global
+object first (`UnaryOp::GlobalHas` → `crisol_global_has`, a new runtime symbol, in
+`runtime_symbols()` through `UNARY_SYMBOLS`, `SYMBOLS` and the JIT table: `HasProperty`, as the
+object record asks it), runs the right side, and throws if the name was not there — otherwise the
+strict store, which still throws if the right side deleted it. "Inert" is a right side that runs no
+code of the program's: a literal, a template without substitutions, a function or arrow, a binding
+that resolves to a slot, `undefined`/`NaN`/`Infinity`, and arrays and plain objects of those. So
+sloppy code, a declared name, and `x = 1` pay nothing; only a strict assignment to a global the
+program never declared, with a right side that can run code, pays one lookup.
+
+*`delete a?.b` (1: `sm/expressions/optional-chain`).* `delete` of an optional chain evaluated the
+chain and answered `true` without deleting. It now evaluates the chain's object with the chain's
+short-circuits and deletes the last member (`delete_chain`), answering `true` when a `?.`
+short-circuits.
+
+*SpiderMonkey's `Date.parse` fallback (2: `sm/Date/{non-iso,two-digit-years}`).* §21.4.3.2 lets a
+string outside the Date Time String Format be read "with any implementation-specific heuristics";
+crisol read only its own printed forms. `parse` now falls back, after the format and the printed
+forms, to a scan with SpiderMonkey's rules (`parse_heuristic`, written for crisol from
+SpiderMonkey's documented behaviour): a dashed date with one-digit fields or an unpadded year and a
+space before the time (`1997-3-8 1:1:1.5`, `+001997-3-8 11:19:20`), and never a `T` after one;
+`m/d/y` and `y/m/d` with a two-digit year (under 50 is 20yy, else 19yy) and 13 to 31 first refused
+as ambiguous; a written month before, between or after the numbers (`may 1 99`, `1 99 may`,
+`1999 may 1`); `AM`/`PM`; `GMT±h[:mm]`, `±hhmm`, `Z`, `UT`/`UTC`/`GMT` and the four US zones; a
+weekday, commas and parenthesised comments ignored. The printed forms keep precedence but now need
+a year of four digits or more, as they print it, so `may 1 0` is the year 2000 as `5/1/0` is. Local
+time is UTC here (`date.rs`), so no fallback string is read as local.
+
+*Not taken: `sm/generators/iteration`.* With its one mapped-`arguments` case (`g14`, `arguments[0] =
+…` in a sloppy generator then `yield a`) removed, the file passes; that case is D-450's mapped
+`arguments` in generators, left to it.

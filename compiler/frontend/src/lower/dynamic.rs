@@ -168,6 +168,28 @@ pub(super) fn scan_program(program: &Program<'_>, source: &str) -> Scan {
         fn visit_import_meta(&mut self, _meta: &oxc_ast::ast::ImportMeta) {
             self.meta = true;
         }
+        // A direct `eval` of text known at build time is lowered inline (D-387), its `import()`s
+        // with it: they are this unit's, resolved against its table (D-451).
+        fn visit_call_expression(&mut self, call: &oxc_ast::ast::CallExpression<'a>) {
+            if let Expression::Identifier(callee) = call.callee.without_parentheses()
+                && callee.name == "eval"
+                && let Some(text) = call
+                    .arguments
+                    .first()
+                    .and_then(oxc_ast::ast::Argument::as_expression)
+                    .and_then(literal_specifier)
+                && text.contains("import")
+            {
+                let allocator = Allocator::default();
+                let parsed = Parser::new(&allocator, &text, SourceType::cjs()).parse();
+                if parsed.diagnostics.is_empty() {
+                    let inner = scan_program(&parsed.program, &text);
+                    self.imports |= inner.imports;
+                    self.literal.extend(inner.dynamics);
+                }
+            }
+            walk::walk_call_expression(self, call);
+        }
         fn visit_import_expression(&mut self, import: &oxc_ast::ast::ImportExpression<'a>) {
             self.imports = true;
             match literal_specifier(&import.source) {
@@ -620,8 +642,12 @@ impl Graph {
         // The host's module-source module has no file (D-437): its one export is its
         // `[[ModuleSource]]`, read by a source-phase import under `MODULE_SOURCE_EXPORT`.
         let host = self.types[index].as_deref() == Some(HOST_MODULE_SOURCE_TYPE);
+        // A bytes module's file is any bytes at all, not text (D-451).
+        let bytes = self.types[index].as_deref() == Some(BYTES_TYPE);
         let read = if host {
             Ok(String::new())
+        } else if bytes {
+            std::fs::read(&path).map(|contents| bytes_source(&contents))
         } else {
             std::fs::read_to_string(&path)
         };
@@ -640,7 +666,7 @@ impl Graph {
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         // A JSON or text module is compiled from a module that exports it as `default` (D-420).
         let source = match self.types[index].as_deref() {
-            None => source,
+            None | Some(BYTES_TYPE) => source,
             Some(module_type) => match synthetic_source(module_type, &source) {
                 Ok(synthetic) => synthetic,
                 Err((class, message)) => {
@@ -968,6 +994,35 @@ pub(super) fn module_graph(entry: &Path) -> Result<Graph, ModuleError> {
         }
     }
     Ok(graph)
+}
+
+/// The `type` of a bytes module (the import-bytes proposal, D-451).
+const BYTES_TYPE: &str = "bytes";
+
+/// The module a bytes module is compiled from (D-451): `CreateBytesModule` — `export default` of a
+/// `Uint8Array` over an **immutable** `ArrayBuffer` holding the file's bytes. The bytes travel as
+/// base64 (a third over the file, a string constant like any other) and are decoded once, natively,
+/// by `Uint8Array.fromBase64` when the module evaluates; `transferToImmutable` then makes the buffer
+/// immutable without copying. Only a program that imports bytes names either, so only it links them.
+fn bytes_source(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let triple = chunk.iter().enumerate().fold(0u32, |sum, (at, byte)| {
+            sum | u32::from(*byte) << (16 - 8 * at)
+        });
+        for position in 0..4 {
+            if position <= chunk.len() {
+                let sextet = (triple >> (18 - 6 * position)) & 63;
+                encoded.push(char::from(ALPHABET[sextet as usize]));
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+    format!(
+        "export default new Uint8Array(Uint8Array.fromBase64(\"{encoded}\").buffer.transferToImmutable());\n"
+    )
 }
 
 /// The module a JSON or text module is compiled from (D-420): `export default` of the text as a

@@ -155,6 +155,8 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_enumerate_live",
     // `eval(x)` is direct only when the name resolves to `%eval%` (D-437).
     "crisol_is_intrinsic_eval",
+    // A strict assignment to an undeclared name resolves before its right side (D-451).
+    "crisol_global_has",
     "crisol_subtract",
     "crisol_multiply",
     "crisol_divide",
@@ -2240,9 +2242,13 @@ fn intrinsic_in_realm_now(realm: u32, cell: &'static IntrinsicCell) -> Option<Gc
     if realm == current_realm() {
         return cell.with(std::cell::Cell::get);
     }
+    // **By the thread's storage, not the key's address** (D-451): a `thread_local!` key is a
+    // `const`, so each `&KEY` may be a promoted copy of its own — `&FUNCTION_PROTOTYPE` in one
+    // function did not equal the one in this table, and every cross-realm default from it was lost.
+    let storage = cell.with(std::ptr::from_ref);
     let index = REALM_CELLS
         .iter()
-        .position(|known| std::ptr::eq(*known, cell))?;
+        .position(|known| std::ptr::eq(known.with(std::ptr::from_ref), storage))?;
     REALMS.with(|realms| {
         realms.try_borrow().ok().and_then(|realms| {
             realms
@@ -2359,6 +2365,16 @@ extern "C" fn cross_realm_call(
     let previous = enter_realm(realm);
     let result = function(closure, this_value, new_target, argc, argv);
     enter_realm(previous);
+    // A derived constructor's construction failure is the constructing realm's error (D-451): the
+    // one this callee raised as it returned is raised again here, in the caller's realm.
+    let failure = CONSTRUCT_FAILURE.with(|failure| failure.borrow_mut().take());
+    if let Some((error, kind, message)) = failure
+        && Value::from_bits(result).is_exception()
+        && PENDING.with(std::cell::Cell::get) == error
+        && realm != previous
+    {
+        return raise(&message, kind);
+    }
     result
 }
 
@@ -9811,8 +9827,9 @@ extern "C" fn make_aggregate_error(
                 };
                 let array = with_rooted(&values, || array_of_values(&values));
                 with_rooted(&[array], || {
+                    // `CreateNonEnumerableDataPropertyOrThrow`: writable and configurable (D-451).
                     with_runtime(|runtime| {
-                        runtime.define_hidden(target, "errors", Value::from_bits(array));
+                        runtime.define_linking(target, "errors", Value::from_bits(array));
                     });
                 });
                 error
@@ -20681,6 +20698,7 @@ fn is_native_function(callee: u64) -> bool {
 pub extern "C" fn crisol_super_result(callee: u64, receiver: u64, result: u64) -> u64 {
     let returned = Value::from_bits(result);
     if returned.is_exception() {
+        construct_failure_seen();
         return result;
     }
     if result == receiver || returned.kind() != crisol_value::Kind::Object {
@@ -25434,7 +25452,11 @@ impl Runtime {
             let Some(method) = existing else {
                 continue;
             };
-            if std::ptr::eq(cell, &ARRAY_PROTOTYPE) {
+            // Compared by storage: a `thread_local!` key's address is a promoted `const`'s (D-451).
+            if std::ptr::eq(
+                cell.with(std::ptr::from_ref),
+                ARRAY_PROTOTYPE.with(std::ptr::from_ref),
+            ) {
                 ARRAY_VALUES_INTRINSIC.with(|intrinsic| {
                     intrinsic.set(method.as_address().map(GcRef::from_address));
                 });
@@ -28973,6 +28995,17 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
     {
         return get_with_receiver(prototype.to_value().to_bits(), &key, object);
     }
+    // **Nor has a string** (D-451): its cell links the `String.prototype` of the realm that made
+    // it, but `ToObject` makes a `String` of the current realm. Its own `length` and indices are
+    // its own whatever the realm; anything else is looked up from the current realm's prototype.
+    if multi_realm()
+        && Value::from_bits(object).kind() == crisol_value::Kind::String
+        && name != "length"
+        && canonical_index(name).is_none()
+        && let Some(prototype) = STRING_PROTOTYPE.with(std::cell::Cell::get)
+    {
+        return get_with_receiver(prototype.to_value().to_bits(), &key, object);
+    }
 
     // **A typed array's integer index reads its buffer, not a slot.** Only a digit-leading key
     // can name an element — `length`, `buffer` and the methods are found by the ordinary walk on
@@ -29356,6 +29389,7 @@ pub extern "C" fn crisol_construct_result(this_value: u64, returned: u64) -> u64
     // perfectly good empty object, and the `try` around it never saw anything. The literal
     // form `/(/ ` raised correctly, which is what made the two disagree.
     if Value::from_bits(returned).is_exception() {
+        construct_failure_seen();
         return returned;
     }
     if Value::from_bits(returned).kind() == crisol_value::Kind::Object {
@@ -34270,6 +34304,21 @@ pub unsafe extern "C" fn crisol_global_store_strict(
         // SAFETY: as above.
         unsafe { property_store::<true>(global, name, length, value) }
     })
+}
+
+/// The global environment's `HasBinding(name)` (`UnaryOp::GlobalHas`, D-451), for a strict
+/// assignment to a name no declaration binds: asked *before* the right side runs, so a property
+/// the right side creates does not make an unresolvable reference resolvable. `HasProperty`, as
+/// the object record asks it — a proxy on the global object's prototype chain sees the query.
+/// `name` is a string value; the answer is a boolean value or the exception signal.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_global_has(name: u64) -> u64 {
+    let global = crisol_global_object();
+    if Value::from_bits(global).is_undefined() {
+        return Value::FALSE.to_bits();
+    }
+    with_rooted(&[global, name], || crisol_in(name, global))
 }
 
 /// A **sloppy** assignment to a name that resolves to no binding (D-403): `PutValue` on an
@@ -42692,6 +42741,9 @@ pub extern "C" fn crisol_throw_const_assign(name: u64) -> u64 {
 #[must_use]
 pub extern "C" fn crisol_throw_uninitialized(name: u64) -> u64 {
     let text = text_of(name).unwrap_or_default();
+    if let Some(message) = text.strip_prefix(CONSTRUCT_EPILOGUE) {
+        return raise_construct_failure(message, "ReferenceError");
+    }
     if text.contains(' ') {
         return raise(&text, "ReferenceError");
     }
@@ -42707,7 +42759,47 @@ pub extern "C" fn crisol_throw_uninitialized(name: u64) -> u64 {
 #[must_use]
 pub extern "C" fn crisol_throw_type_error(message: u64) -> u64 {
     let text = text_of(message).unwrap_or_default();
+    if let Some(message) = text.strip_prefix(CONSTRUCT_EPILOGUE) {
+        return raise_construct_failure(message, "TypeError");
+    }
     raise(&text, "TypeError")
+}
+
+/// The mark the frontend puts at the head of a derived constructor's construction-failure message
+/// (D-451) — the frontend's `CONSTRUCT_EPILOGUE`.
+const CONSTRUCT_EPILOGUE: char = '\u{1}';
+
+thread_local! {
+    /// The construction failure just raised (D-451): the error, its kind and its message — what
+    /// [`cross_realm_call`] needs to raise it again in the constructing realm. Set only once a
+    /// second realm exists.
+    static CONSTRUCT_FAILURE: RefCell<Option<(u64, &'static str, String)>> =
+        const { RefCell::new(None) };
+}
+
+/// A derived constructor's construction failure (D-451): its `return` of a non-object (a
+/// `TypeError`) or its `this` never bound (a `ReferenceError`). §10.2.2 raises both after the
+/// callee's execution context is gone, so the error belongs to the realm of the code that
+/// constructed. It is raised here, in the callee's realm; when a second realm exists it is also
+/// remembered, so that the realm switch around a call from another realm can raise it again there.
+fn raise_construct_failure(message: &str, kind: &'static str) -> u64 {
+    let thrown = raise(message, kind);
+    if multi_realm() {
+        let error = PENDING.with(std::cell::Cell::get);
+        CONSTRUCT_FAILURE.with(|failure| {
+            *failure.borrow_mut() = Some((error, kind, message.to_owned()));
+        });
+    }
+    thrown
+}
+
+/// Forgets a remembered construction failure once a construction in one realm has seen it: an
+/// error the body of an outer constructor then lets through is its body's, not a failure of its
+/// own (D-451).
+fn construct_failure_seen() {
+    if multi_realm() {
+        CONSTRUCT_FAILURE.with(|failure| failure.borrow_mut().take());
+    }
 }
 
 /// A strict-mode reference to a `with` object's binding that no longer exists when it is read or
@@ -42927,15 +43019,26 @@ pub extern "C" fn crisol_private_add(object: u64, name: u64, value: u64) -> u64 
     let (Some(handle), Some(key)) = (private_holder(object), private_key_of(name)) else {
         return raise("cannot add a private member to a non-object", "TypeError");
     };
-    if private_slot(handle, &key).is_some() {
+    // `? IsExtensible(O)` comes first: a proxy answers through its handler, or its target's
+    // extensibility — a module namespace (a proxy over a non-extensible target, D-420) refuses, a
+    // deferred one without evaluating its module (D-451).
+    let extensible = if proxy_parts(object).is_some() {
+        match with_rooted(&[object, name, value], || is_extensible_checked(object)) {
+            Ok(extensible) => extensible,
+            Err(thrown) => return thrown,
+        }
+    } else {
+        is_extensible(object)
+    };
+    if !extensible {
         return raise(
-            "cannot initialize a private member twice on the same object",
+            "cannot add a private member to a non-extensible object",
             "TypeError",
         );
     }
-    if !is_extensible(object) {
+    if private_slot(handle, &key).is_some() {
         return raise(
-            "cannot add a private member to a non-extensible object",
+            "cannot initialize a private member twice on the same object",
             "TypeError",
         );
     }

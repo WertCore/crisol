@@ -481,6 +481,10 @@ pub enum UnaryOp {
     /// Whether the operand is the realm's own `%eval%` (D-437): `eval(x)` with computed text is a
     /// direct eval only then, and otherwise an ordinary call. A comparison; never fails.
     IsIntrinsicEval,
+    /// The global object's `HasBinding` for the name the operand spells (D-451): whether a strict
+    /// assignment to an undeclared name resolves, asked before its right side runs. `HasProperty`,
+    /// so a proxy on the global object's prototype chain sees it and may throw.
+    GlobalHas,
 }
 
 impl UnaryOp {
@@ -517,6 +521,7 @@ impl UnaryOp {
             Self::SuperConstructor => "super-constructor",
             Self::AsyncFromSyncIterator => "async-from-sync-iterator",
             Self::IsIntrinsicEval => "is-intrinsic-eval",
+            Self::GlobalHas => "global-has",
         }
     }
 }
@@ -1142,7 +1147,8 @@ impl Op {
                         | UnaryOp::ToKey
                         | UnaryOp::ThrowReferenceError
                         | UnaryOp::SuperConstructor
-                        | UnaryOp::AsyncFromSyncIterator,
+                        | UnaryOp::AsyncFromSyncIterator
+                        | UnaryOp::GlobalHas,
                     ..
                 }
                 // Adding an element can grow the object; a refusal allocates its `TypeError`.
