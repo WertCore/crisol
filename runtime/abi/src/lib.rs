@@ -18674,12 +18674,22 @@ fn match_all_with_species(this_value: u64, subject: u64, species: Option<u64>) -
         if let Some(thrown) = set_honoring(matcher, "lastIndex", cursor_value) {
             return thrown;
         }
-        make_regexp_string_iterator(matcher, subject, flags_text.contains('g'))
+        make_regexp_string_iterator(
+            matcher,
+            subject,
+            flags_text.contains('g'),
+            flags_text.contains('u') || flags_text.contains('v'),
+        )
     })
 }
 
 /// Builds a `%RegExpStringIteratorPrototype%` iterator holding the state its `next` steps.
-fn make_regexp_string_iterator(matcher: u64, subject: u64, global: bool) -> u64 {
+///
+/// `unicode` is `CreateRegExpStringIterator`'s *fullUnicode*: an empty match is stepped with
+/// `AdvanceStringIndex`, past a whole surrogate pair. Stepping one code unit left `lastIndex`
+/// inside the pair, which a `u`/`v` match starts back at (D-452) — the same empty match again, for
+/// ever. Kept with `global` in one slot: bit 1 global, bit 2 full Unicode.
+fn make_regexp_string_iterator(matcher: u64, subject: u64, global: bool, unicode: bool) -> u64 {
     with_rooted(&[matcher, subject], || {
         let iterator = crisol_create_object();
         with_rooted(&[iterator, matcher, subject], || {
@@ -18692,7 +18702,7 @@ fn make_regexp_string_iterator(matcher: u64, subject: u64, global: bool) -> u64 
                 runtime.define_slot(
                     handle,
                     REGEXP_ITER_GLOBAL,
-                    Value::number(if global { 1.0 } else { 0.0 }),
+                    Value::number(f64::from(u8::from(global) | (u8::from(unicode) << 1))),
                 );
                 runtime.define_slot(handle, REGEXP_ITER_DONE, Value::number(0.0));
                 if let Some(prototype) = REGEXP_STRING_ITERATOR_PROTOTYPE.with(std::cell::Cell::get)
@@ -18731,7 +18741,14 @@ extern "C" fn regexp_string_iterator_next(
     // Read like the array iterator reads `__target`: hidden object slots are not named lookups.
     let matcher = slot_of(this_value, REGEXP_ITER_MATCHER);
     let subject = slot_of(this_value, REGEXP_ITER_SUBJECT);
-    let global = slot_number(this_value, REGEXP_ITER_GLOBAL).unwrap_or(0.0) != 0.0;
+    let modes = slot_number(this_value, REGEXP_ITER_GLOBAL).unwrap_or(0.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the slot holds 0..=3"
+    )]
+    let modes = modes as u8;
+    let (global, unicode) = (modes & 1 != 0, modes & 2 != 0);
     with_rooted(&[this_value, matcher, subject], || {
         let result = regexp_exec_value(matcher, subject);
         if Value::from_bits(result).is_exception() {
@@ -18759,8 +18776,14 @@ extern "C" fn regexp_string_iterator_next(
                         return Err(held);
                     }
                     let at = to_length_bits(held)?;
+                    // `AdvanceStringIndex(S, thisIndex, fullUnicode)`.
+                    let next = if unicode {
+                        match_subject(subject)?.0.advance(at, true)
+                    } else {
+                        at + 1
+                    };
                     #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
-                    let next = Value::number(at as f64 + 1.0).to_bits();
+                    let next = Value::number(next as f64).to_bits();
                     set_honoring(matcher, "lastIndex", next).map_or(Ok(()), Err)
                 });
                 if let Err(thrown) = stepped {

@@ -20191,6 +20191,22 @@ fn regexp_buffer_boundaries_d452() {
     );
 }
 
+/// **`matchAll` steps an empty match by a code point under `u`/`v`** (`CreateRegExpStringIterator`'s
+/// *fullUnicode*). One code unit left `lastIndex` inside a pair, which a Unicode match starts back
+/// at (D-452), so `/(?:)/gu` over an astral character found the same empty match for ever.
+#[test]
+fn match_all_steps_an_empty_unicode_match_past_a_pair() {
+    check(
+        "match-all-empty-unicode",
+        "var s = 'a\\u{1F600}b'; \
+         var u = [...s.matchAll(/(?:)/gu)].map(m => m.index); \
+         var v = [...s.matchAll(/(?:)/gv)].map(m => m.index); \
+         var plain = [...s.matchAll(/(?:)/g)].map(m => m.index); \
+         return u.join() + ';' + v.join() + ';' + plain.join();",
+        "0,1,3,4;0,1,3,4;0,1,2,3,4",
+    );
+}
+
 /// D-452: in a Unicode mode a `lastIndex` between the halves of a pair names the pair, so the match
 /// — sticky too — starts there, `index` and the `d` indices report the lead, and `lastIndex` ends
 /// after the pair. A non-Unicode pattern still starts at the trail. `Array.prototype.sort` of a
