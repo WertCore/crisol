@@ -34,6 +34,13 @@ on:
           of a k·n split, so a finer split bisects it.
         required: false
         default: ''
+      test262_ref:
+        description: >-
+          With whole_corpus_shards, the test262 commit to measure (a SHA, branch or tag). Empty
+          measures upstream's latest main. Either way it is resolved to one SHA before any shard
+          starts, and the SHA is recorded in the summary and the artifact.
+        required: false
+        default: ''
 
 # One run per ref. A push to a branch with an open pull request fires **two** workflows — the
 # `push` (or `pull_request`) event and any manual dispatch — and each spawns the whole matrix.
@@ -467,14 +474,28 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
+      test262: ${{ steps.plan.outputs.test262 }}
     steps:
       - id: plan
         shell: bash
         env:
           SHARDS: ${{ inputs.whole_corpus_shards }}
           ONLY: ${{ inputs.whole_corpus_only_shard }}
+          TEST262_REF: ${{ inputs.test262_ref }}
         run: |
           set -euo pipefail
+          # test262 is resolved to one commit here, once: every shard checks out that SHA, so shards
+          # started minutes apart cannot measure different corpora. Latest main by default (the run
+          # tracks upstream without a pin to move); a given ref reproduces an earlier run.
+          ref="${TEST262_REF:-main}"
+          if [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            sha="$ref"
+          else
+            sha=$(git ls-remote https://github.com/tc39/test262.git "refs/heads/$ref" "refs/tags/$ref" | head -n 1 | cut -f1)
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::cannot resolve test262 ref '$ref'"; exit 1; }
+          echo "test262=$sha" >> "$GITHUB_OUTPUT"
+          echo "::notice title=test262::measuring tc39/test262 $sha (from '$ref')"
           # A run holds at most 256 jobs, so a finer split is only for running a few of its shards.
           [[ "$SHARDS" =~ ^[0-9]+$ ]] && [ "$SHARDS" -ge 1 ] && { [ "$SHARDS" -le 256 ] || [ -n "$ONLY" ]; }
           count="$SHARDS"
@@ -506,10 +527,9 @@ jobs:
       - name: Fetch the test262 corpus
         shell: bash
         env:
-          # Pinned so every shard of a run, and successive runs, measure the same corpus: with
-          # `main`, upstream additions surfaced as regressions and shards started minutes apart
-          # could disagree. Move the pin on purpose, in its own commit.
-          TEST262_REF: 1ad4043dde692c50c4fe9da7501784ff1526f403
+          # The one commit whole-plan resolved, so every shard measures the same corpus. Runs at
+          # different commits are compared per unique path; the SHA is in each run's artifact.
+          TEST262_REF: ${{ needs.whole-plan.outputs.test262 }}
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/test262"
@@ -572,7 +592,7 @@ jobs:
           if-no-files-found: warn
 
   whole-total:
-    needs: whole-shard
+    needs: [whole-plan, whole-shard]
     if: always() && github.event_name == 'workflow_dispatch' && inputs.whole_corpus_shards != ''
     runs-on: ubuntu-latest
     steps:
@@ -584,11 +604,16 @@ jobs:
 
       - name: Add up the shards
         shell: bash
+        env:
+          TEST262_SHA: ${{ needs.whole-plan.outputs.test262 }}
         run: |
           set -euo pipefail
           cat results/*.tsv | sort -t$'\t' -k2 > all.tsv
+          echo "$TEST262_SHA" > test262-ref.txt
           {
             echo "## test262, whole corpus"
+            echo
+            echo "tc39/test262 at \`$TEST262_SHA\`"
             echo
             echo "| outcome | cases |"
             echo "|---|---|"
@@ -615,4 +640,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: test262-whole-corpus
-          path: all.tsv
+          path: |
+            all.tsv
+            test262-ref.txt
