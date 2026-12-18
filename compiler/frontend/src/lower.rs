@@ -12192,7 +12192,7 @@ impl Lowering {
             match (&param.pattern, &param.initializer) {
                 (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) => {
                     let slot = self.declare(identifier.name.as_str());
-                    // **A shared parameter gets its cell here, in the stub** (D-453), before any
+                    // **A shared parameter gets its cell here, in the stub** (D-457), before any
                     // default can capture it, and the stub hands the body that cell rather than
                     // the value in it — so a closure in a default and a closure in the body share
                     // one binding. The body treats the parameter as the cell it is
@@ -12268,7 +12268,7 @@ impl Lowering {
         for (position, name) in parameter_names.iter().enumerate() {
             let Some(frame) = frame else { break };
             let slot = self.slot(name);
-            // A shared parameter's **cell** goes on the frame, not the value in it (D-453): the body
+            // A shared parameter's **cell** goes on the frame, not the value in it (D-457): the body
             // reads and writes it as a cell, and a closure in a default holds the same one.
             let value = if position < bound_by_parameters && self.scope().cells.contains(&slot) {
                 self.emit(Type::Unknown, Op::Load { slot })
@@ -12385,7 +12385,7 @@ impl Lowering {
             is_async_generator,
             wants_arguments,
             |lowering| {
-                // **A shared parameter arrives as its cell** (D-453): the stub made it and put it on
+                // **A shared parameter arrives as its cell** (D-457): the stub made it and put it on
                 // the frame, so the body reads and writes it through the cell rather than making a
                 // second one. Exactly the names the stub gave cells — the parameter list's own, when
                 // shared and not mapped (D-450) — so the two agree without looking at each other.
@@ -14000,7 +14000,7 @@ impl Lowering {
                 (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) => {
                     let slot = self.declare(identifier.name.as_str());
                     if self.shared.contains(identifier.name.as_str()) && !maps {
-                        // **Into its cell now, before a later parameter's code runs** (D-453): a
+                        // **Into its cell now, before a later parameter's code runs** (D-457): a
                         // closure in a default — `(a, b = () => a)` — captures `a` as the cell it
                         // is, and wrapping it only after every default ran left that closure
                         // holding the bare argument where a cell belongs, so it read `undefined`.

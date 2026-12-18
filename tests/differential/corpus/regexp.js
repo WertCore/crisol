@@ -1,0 +1,12 @@
+const re = /(\d+)-(?<word>[a-z]+)/g;
+const text = "12-ab, 345-cde; 6-f";
+let m;
+while ((m = re.exec(text)) !== null) print(m[0] + "|" + m[1] + "|" + m.groups.word + "|" + m.index + "|" + re.lastIndex);
+print(text.replace(/(\d+)-([a-z]+)/g, "$2=$1")); print(text.replace(/\d+/g, d => d * 2));
+print(text.match(/\d+/g).join()); print("a1b22c333".split(/\d+/).join("|")); print("a1b2".split(/(\d)/).join("|"));
+print(/^[\w.]+@[\w.]+$/.test("x.y@z.com") + "," + /colou?r/i.test("COLOR") + "," + /a.c/s.test("a\nc") + "," + /a.c/.test("a\nc"));
+const sticky = /foo/y; sticky.lastIndex = 3; print(sticky.test("barfoo") + "," + sticky.lastIndex);
+print([..."a1b2c3".matchAll(/[a-z](\d)/g)].map(x => x[1] + "@" + x.index).join());
+print(/(?<=\$)\d+/.exec("cost $42")[0] + " " + /(a)|(b)/.exec("b")[1] + " " + "aBc".replace(/b/i, "[$&]"));
+print(String(/x\/y/gi) + " " + /x/gimsuy.flags + " " + new RegExp("a+", "g").source);
+print("The Quick Brown".replace(/\b(\w)(\w*)/g, (all, first, rest) => rest + first.toLowerCase() + "ay"));

@@ -1,0 +1,10 @@
+const money = { amount: 5, [Symbol.toPrimitive](hint) { return hint === "number" ? this.amount : hint === "string" ? "$" + this.amount : "default:" + this.amount; } };
+print(+money); print(`${money}`); print(money + ""); print(money * 2); print(String(money)); print(money == "default:5");
+class Even { static [Symbol.hasInstance](n) { return n % 2 === 0; } } print(2 instanceof Even); print(3 instanceof Even);
+const tagged = { get [Symbol.toStringTag]() { return "Tagged"; } }; print(Object.prototype.toString.call(tagged)); print(String(tagged));
+const s1 = Symbol("desc"), s2 = Symbol.for("shared"); print(s1.toString() + " " + s1.description + " " + (Symbol.for("shared") === s2) + " " + Symbol.keyFor(s2));
+print(typeof Symbol.iterator + " " + Symbol.iterator.toString() + " " + (Object(s1) instanceof Symbol));
+const spreadable = { length: 2, 0: "a", 1: "b", [Symbol.isConcatSpreadable]: true }; print([1].concat(spreadable).join());
+const unscopable = Array.prototype[Symbol.unscopables]; print(unscopable.flat + " " + Object.getPrototypeOf(unscopable));
+const o = { [s1]: 1, regular: 2 }; print(JSON.stringify(o) + " " + Object.getOwnPropertySymbols(o).length + " " + (s1 in o));
+const matcher = { [Symbol.replace](s, r) { return s.split("").join(r); } }; print("abc".replace(matcher, "-"));

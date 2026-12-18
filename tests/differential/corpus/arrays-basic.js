@@ -1,0 +1,13 @@
+const a = [5, 1, 4];
+a.push(2, 3); print(a.join()); print(a.pop()); print(a.shift()); a.unshift(9, 8); print(a.join()); print(a.length);
+print(a.indexOf(4) + "," + a.lastIndexOf(9) + "," + a.includes(8) + "," + a.find(x => x < 5) + "," + a.findIndex(x => x > 100));
+print(a.map(x => x * 2).filter(x => x > 5).reduce((s, x) => s + x, 0));
+print([1, 2, 3, 4].reduceRight((acc, x) => acc + x, "") + " " + [[1, 2], [3]].map(p => p.length).join());
+print(a.slice(1, 3).join() + " " + a.concat([1, [2, 3]]).length + " " + [3, 1, 2].reverse().join());
+const sp = [1, 2, 3, 4, 5]; print(sp.splice(1, 2, "a", "b", "c").join() + "/" + sp.join());
+print(Array.isArray([]) + "," + Array.isArray({ length: 0 }) + "," + Array.of(7).length + "," + Array(3).length + "," + Array.from("abc").join());
+print([1, [2, [3, [4]]]].flat().length + "," + [1, [2, [3, [4]]]].flat(Infinity).join() + "," + [1, 2].flatMap(x => [x, x * 10]).join());
+print([0, 1, 2].fill(9, 1).join() + " " + [1, 2, 3, 4, 5].copyWithin(0, 3).join() + " " + [..."ab"].entries().next().value.join());
+print([1, 2, 3].some(x => x > 2) + "," + [].every(x => false) + "," + [NaN].includes(NaN) + "," + [NaN].indexOf(NaN));
+print([1, 2, 3].join(undefined) + " " + [null, undefined, 1].join("-") + " " + [[1, 2], [3]].toString() + " " + String([]));
+const big = []; big[5] = 1; print(big.length); big.length = 2; print(big.length + "," + big[5]);

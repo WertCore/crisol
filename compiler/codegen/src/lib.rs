@@ -1974,7 +1974,7 @@ impl Lowering<'_> {
         let closure = incoming[0];
         // A generator's outer stub reads its own closure again at `MakeGenerator`, after
         // allocations, so the collector has to see it there. So does a function with a **rest
-        // parameter** (D-453): its prologue allocates the rest array before reading its captures
+        // parameter** (D-457): its prologue allocates the rest array before reading its captures
         // out of the closure, and the caller need not keep a closure alive past the call it makes
         // — `mk(5)(1)` holds it nowhere else — so under GC stress every capture read `undefined`.
         if function.rest.is_some()
