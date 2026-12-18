@@ -2120,6 +2120,9 @@ struct Lowering {
     /// their parameters are read and written through it ([`Op::ParamGet`]/[`Op::ParamSet`]) rather
     /// than through their slots. Absent for every other function, which is almost all of them.
     mapped: HashMap<usize, MappedParameters>,
+    /// The `var`s a direct eval in a function's parameter list declared, by (function, name): bindings
+    /// of the parameters' environment, which the body's own `var` of the name does not share (D-450).
+    parameter_eval_vars: std::collections::HashSet<(usize, String)>,
     /// The `with` statements whose bodies are being lowered, innermost last (D-405). Lowering-wide
     /// rather than per-scope, so a function nested in the body sees them too. Empty — and every
     /// identifier lowered exactly as without `with` — everywhere else.
@@ -2366,6 +2369,7 @@ impl Lowering {
             module_index: None,
             module_imports: HashMap::new(),
             mapped: HashMap::new(),
+            parameter_eval_vars: std::collections::HashSet::new(),
             with_scopes: Vec::new(),
             early_errors: Vec::new(),
             immutable: HashMap::new(),
@@ -7667,6 +7671,15 @@ impl Lowering {
         if strict {
             // A strict eval has a variable environment of its own.
             names.extend(vars.iter().cloned());
+        }
+        // A sloppy eval in the parameter list declares in the parameters' environment (D-450).
+        if !strict
+            && let Some((owner, _, _)) = self.in_parameters
+            && owner == self.scope().function
+        {
+            for name in &vars {
+                self.parameter_eval_vars.insert((owner, name.clone()));
+            }
         }
         let saved = self.enter_lexical(names);
         let was_dynamic = self.dynamic_vars.clone();
@@ -13640,13 +13653,17 @@ impl Lowering {
             // afresh here — `m(f = () => x) { var x; }` leaves `f` reading the outer `x`.
             let mut body_vars = Vec::new();
             collect_var_names(&body.statements, &mut body_vars);
+            // Nor the binding a direct eval in the parameter list declared (D-450): that eval's
+            // `var`s live in the parameters' environment, which a closure among the parameters
+            // keeps, and the body's `var` of the name is a new binding of its own, `undefined`.
             for name in body_vars {
                 if !parameters.contains(&name)
-                    && self
+                    && (self
                         .scope()
                         .captures
                         .iter()
                         .any(|(captured, _)| *captured == name)
+                        || self.parameter_eval_vars.contains(&(index, name.clone())))
                 {
                     self.scope_mut().slots.remove(&name);
                 }
