@@ -1477,8 +1477,8 @@ fn super_targets_eval_permits_and_escaped_modifiers() {
 /// are no labels, `let` is one in sloppy code; a `for-in` initializer is a sloppy plain `var`'s
 /// only, and it runs; Annex B's call targets throw a `ReferenceError` after the call; `super()?.x`;
 /// a run-time direct eval sees its caller's `new.target`, through parentheses and a local `eval`;
-/// labelled functions hoist; block functions block nested Annex B hoisting; `arguments` stays the
-/// arguments object beside a block `function arguments`; a computed field names its function.
+/// labelled functions hoist; block functions block nested Annex B hoisting; a block `function
+/// arguments` replaces the arguments object once evaluated (D-450); a computed field names its function.
 #[test]
 fn evaluation_order_early_errors_and_annex_b_targets() {
     check(
@@ -1532,7 +1532,7 @@ fn evaluation_order_early_errors_and_annex_b_targets() {
          (function () { var s = [typeof arguments]; { s.push(typeof arguments); function arguments() {} } \
            s.push(typeof arguments); r.push(s.join('+')); })(); \
          return r.join();",
-        "true+true,false+false,undefined,1,9,3,3,true,object+function+object",
+        "true+true,false+false,undefined,1,9,3,3,true,object+function+function",
     );
     check(
         "labelled-functions-and-computed-field-names",
