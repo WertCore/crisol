@@ -19412,7 +19412,8 @@ fn link_on_use_built_ins_follow_the_names_a_program_uses() {
 /// their order on the global object (functions, then `var`s), a `var` a hoisted function reads is
 /// still the one it sees, and thousands of them build into a small program — made first and bound
 /// afterwards, each cell was a stack-map root at every binding between, and 7,800 `var`s made a
-/// 2.2 GB object file.
+/// 2.2 GB object file. The size check is on that object file, so it means the same on every
+/// platform.
 #[test]
 fn top_level_vars_bind_without_a_quadratic_stack_map() {
     check(
@@ -19432,17 +19433,20 @@ fn top_level_vars_bind_without_a_quadratic_stack_map() {
         return;
     };
     assert_eq!(output, "true,7");
-    let binary = std::env::temp_dir()
-        .join("crisol-acceptance-many-global-vars")
-        .join("main");
-    let size = std::fs::metadata(&binary).map_or(0, |metadata| metadata.len());
+    // The compiled program's own object file, which holds the stack map, is what is measured — not
+    // the linked binary. The binary adds the debug runtime, and on Linux that keeps its DWARF
+    // (~118 MB here against ~8 MB on macOS, where debug info stays in the archive), which would
+    // hide the stack map behind a platform's link. Quadratic, 3,000 `var`s are ~325 MB of object;
+    // linear, they are ~0.5 MB.
+    let directory = std::env::temp_dir().join("crisol-acceptance-many-global-vars");
+    let size = std::fs::metadata(directory.join("crisol-program.o"))
+        .expect("the build leaves the program's object file beside the binary")
+        .len();
     assert!(
-        size < 64 << 20,
-        "3,000 top-level vars made a {size}-byte program"
+        size < 16 << 20,
+        "3,000 top-level vars made a {size}-byte object file"
     );
-    if let Some(directory) = binary.parent() {
-        let _ = std::fs::remove_dir_all(directory);
-    }
+    let _ = std::fs::remove_dir_all(directory);
 }
 
 /// The named load and store fast paths (D-443) answer exactly what the general paths do: an own data
