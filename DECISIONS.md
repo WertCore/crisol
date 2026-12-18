@@ -13459,6 +13459,111 @@ archive path (`/tmp/d452-tmp/target-rel/release`):
 
 *Not done.* Nothing that a case needs.
 
+## D-453
+
+**M13's benchmark: ten programs in `bench/js`, built by a release crisol and run against QuickJS and
+Node.js by `bench/run.py`, in a dispatch-only workflow (`bench.yml`) on Linux x86-64 and macOS
+arm64. It only measures. The numbers decide §7's M13 kill criterion and which of §M13's three call
+optimisations comes first.**
+
+Status: Accepted (method). Results pending: see the placeholder below.
+
+§M13 makes a QuickJS comparison unconditional *inside* the milestone, because §7's second kill
+criterion fires right after it: "if AOT output is not at least 2x QuickJS on representative
+application code, the compiler is not earning its complexity." Nothing measured that before this
+entry. The work is measurement only. No compiler or runtime code changes here.
+
+*The programs.* Plain scripts with no `require`, `import` or I/O. Each is deterministic (an
+xorshift generator where it needs data, never `Math.random`) and prints one line: its name and an
+int32 checksum. That way no float formatting can differ between engines, and the three outputs
+can be compared byte for byte before any timing counts.
+- `hello`: startup only.
+- `calls`: recursion (`fib(25)`), closures over mutable state, a callback passed to a higher-order
+  function, chained method calls, `forEach`/`reduce`. The uniform call convention is the main
+  suspect, so this one is the call path.
+- `objects`: a small class allocated per step with a getter, a three-level `extends` hierarchy
+  dispatched polymorphically, same-shape literals read and written by name, and computed keys
+  (§3.4).
+- `arrays`: `push`/`pop`, `map`/`filter`/`reduce`/`sort` with a comparator,
+  `slice`/`reverse`/`concat`, `some`/`every`/`findIndex`, and a dense indexed loop.
+- `strings`: `+=`, `slice`, `indexOf`, template literals, `split`/`join`, `toUpperCase`,
+  `charCodeAt` hashing.
+- `numeric`: a sieve, `Math.imul` hashing, a Mandelbrot grid (float arithmetic, counted in
+  integers), a matrix multiply on nested arrays.
+- `regexp`: `exec` with groups, `test`, global `replace` with a string and with a function,
+  `split`, `matchAll`.
+- `json`: `stringify` and `parse` of a 2,000-item document, then a walk over it.
+- `collections`: `Map`/`Set` with number and string keys: set, get, delete, iterate.
+- `alloc`: binary trees built and dropped around a long-lived one, plus a million short-lived
+  objects. This is GC pressure.
+
+Each program has one `const SCALE = n;`, sized so Node.js takes about 0.15–0.6 s on an M-series
+laptop and QuickJS about 1–2 s. Node.js's own figure is mostly startup at this size. Sizing to
+"0.2–2 s on Node" would have put QuickJS, the engine the criterion is about, at 10–60 s a run. The
+driver's `--scale` replaces every program's `SCALE` for a smoke run, and the report says so.
+
+*Printing.* crisol and QuickJS have `print`, and Node.js has only `console.log`, so every program
+ends with `const log = typeof print === "function" ? print : console.log;`. `crisol build` also
+prints a script's completion value, which is `undefined` after that final call. The driver drops
+exactly one trailing `undefined` line from crisol's output and changes nothing else.
+
+*The driver (`bench/run.py`).* Python, standard library only, because a bare runner has it and
+this is orchestration rather than product code. For each program:
+1. `crisol build`, timed. This is compile plus link, with the release `crisol` and the
+   `libcrisol_abi.a` next to it. The binary's size is recorded too.
+2. One run on each engine, and the three outputs must be identical. A mismatch, a crash or a
+   timeout marks the program and skips its timing. The run as a whole then exits non-zero, so a
+   wrong answer cannot be reported as fast. This run also serves as the warm-up.
+3. `--runs` timed runs (default 5), round-robin across the engines, so drift on a shared runner
+   lands on all three alike.
+Wall time comes from `perf_counter` around the child. Peak RSS comes from the child's own `rusage`
+through `wait4`, which is the figure `/usr/bin/time -v`/`-l` prints, without parsing two output
+formats. The report gives median and minimum wall time, peak RSS, speed-up (the other engine's
+median ÷ crisol's, so above 1 means crisol is faster) against QuickJS and against Node.js, and the
+geometric mean of each speed-up over every program except `hello`. It goes to
+`$GITHUB_STEP_SUMMARY`, and to `results.json`, `results.tsv` and `summary.md` in the uploaded
+artifact.
+
+*The workflow (`.github/workflows/bench.yml`).* `workflow_dispatch` only, with inputs `runs`,
+`only` and `scale`. Each run is a thin-LTO release build plus about 150 engine runs per platform,
+which is the wrong cost for every push. The two jobs are Linux x86-64 on `ubuntu-24.04` and macOS
+arm64 on `macos-15`. Both images are pinned rather than `-latest`, so a roll cannot move numbers
+that are meant to be compared. Each job has `continue-on-error` and `fail-fast: false`, so a
+starved macOS queue does not hold up or cancel the Linux table. Node.js is pinned to 22.15.0
+through `actions/setup-node`. QuickJS is Bellard's 2026-06-04 release, built from the tarball and
+checked against its SHA-256 (`b376e839…70ad2a`), not a distribution package whose version floats
+with the image. The toolchain and cache follow `ci.yml`, with a cache key of its own because
+`target/release` shares nothing with the debug tree. A cached `libcrisol_abi.a` is deleted before
+the build, for the reason `ci.yml` gives. `ci.yml` is unchanged.
+
+*What the numbers will decide.*
+- **§7, after M13.** Read the geometric-mean speed-up against QuickJS, and the per-program column
+  for the "representative application code" programs: `objects`, `arrays`, `strings`, `json`,
+  `collections`. At 2x or more, M13 has earned its complexity. Below 2x, §7 says re-evaluate (an
+  embedded interpreter, with the UI engine as the differentiator) rather than tune past it.
+- **Which call optimisation comes first.** If `calls` (and `objects`' dispatch) is where crisol
+  falls furthest behind QuickJS, take §M13's three optimisations in their written order. Removing
+  the `crisol_closure_code` call costs nothing to try. If another program is the outlier, the
+  call path is not the bottleneck, and this entry's results should say what is.
+- **Startup and size.** `hello` and the binary-size column are the AOT claim's other half: a native
+  binary should start faster than either engine.
+
+*Observed while building the suite (not a measurement).* A debug crisol (`opt-level = 1` runtime)
+on this Mac matched Node.js and QuickJS on every program: at `SCALE = 1` for all ten, and at the
+committed scale for all but `collections`. That run was not timed for the record. Two things from
+it are worth checking against the release numbers:
+- `collections` took about 15 s at `SCALE = 1`, against QuickJS's 0.08 s. That is roughly 20 times
+  the gap seen on every other program.
+- Cranelift is never given an `opt_level` (`compiler/codegen/src/lib.rs` sets only `is_pic` and
+  `preserve_frame_pointers`), so program code is generated at Cranelift's default, `none`.
+
+*Results.*
+
+> **PLACEHOLDER: to be filled from the first CI run of `bench.yml`.** Record the run URL, the commit,
+> both platforms' tables (median/min wall, peak RSS, compile time, binary size), the two geometric
+> means, and the verdict against §7's 2x. Then name the call optimisation, or the other bottleneck,
+> that the numbers point to.
+
 ## D-454
 
 **A nightly test262 regression run: the whole corpus at upstream's latest, compared case by case with
