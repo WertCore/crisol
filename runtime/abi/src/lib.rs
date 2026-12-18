@@ -1567,8 +1567,14 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         agent_roots(&mut roots);
         // The closures and arguments of active calls, when `f.caller`/`f.arguments` are linked
         // (D-450).
-        if let Some(hooks) = reflection::HOOKS.get() {
-            (hooks.roots)(&mut roots);
+        if let Some(walk) = reflection::hook(reflection::ROOTS) {
+            walk(
+                std::ptr::addr_of_mut!(roots) as u64,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            );
         }
         // The microtask queue. It is data rather than closures precisely so this walk is
         // possible — a queue of `Box<dyn FnOnce>` hides its captures from the collector, and
@@ -4274,6 +4280,7 @@ extern "C" fn throw_type_error_call(
 }
 
 /// Whether `value` is a closure the frontend marked as a sloppy-mode ordinary function (D-431).
+#[inline(always)]
 fn is_sloppy_function(value: u64) -> bool {
     let Some(handle) = handle_of(value) else {
         return false;
@@ -29135,9 +29142,18 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
             Some((functions, _)) => {
                 let getter = element_at(functions, 0);
                 // `f.caller`/`f.arguments` of an active call, when linked (D-450).
-                if let Some(hooks) = reflection::HOOKS.get()
-                    && let Some(answer) = (hooks.get)(getter, object, key.as_str())
-                {
+                let answer =
+                    reflection::hook(reflection::ANSWER).map_or(Value::EMPTY.to_bits(), |answer| {
+                        let text = key.as_str();
+                        answer(
+                            getter,
+                            object,
+                            text.as_ptr() as u64,
+                            text.len() as u64,
+                            std::ptr::null(),
+                        )
+                    });
+                if answer != Value::EMPTY.to_bits() {
                     answer
                 } else if is_callable(getter) {
                     call_value(getter, object, &[])

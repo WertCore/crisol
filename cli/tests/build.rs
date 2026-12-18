@@ -19833,9 +19833,18 @@ fn function_caller_and_arguments_of_an_active_call_d450() {
         crisol::build::needs_call_tracking(&lowered, dynamic)
     };
     assert!(!tracks("print('Hello, world!');", false));
-    assert!(!tracks("function f(a) { return arguments[0] + a; } return f(1);", false));
-    assert!(tracks("function f() { return f.caller; } return f();", false));
-    assert!(tracks("function f() { return f.arguments; } return f();", false));
+    assert!(!tracks(
+        "function f(a) { return arguments[0] + a; } return f(1);",
+        false
+    ));
+    assert!(tracks(
+        "function f() { return f.caller; } return f();",
+        false
+    ));
+    assert!(tracks(
+        "function f() { return f.arguments; } return f();",
+        false
+    ));
     assert!(tracks("return Reflect.get(f, 'caller');", false));
     assert!(!tracks("return eval(s + 'f.caller');", false));
     assert!(tracks("return eval(s + 'f.caller');", true));
@@ -19853,7 +19862,7 @@ fn function_caller_and_arguments_of_an_active_call_d450() {
          function gen() { return (function* () { yield nonstrict(); })().next().value; } \
          out.push(gen() === null); \
          function rec(n) { if (n) return rec(n - 1); return rec.caller === rec; } \
-         out.push(rec(3)); \
+         out.push(rec(300)); \
          function thrower() { throw 1; } \
          function catcher() { try { thrower(); } catch (e) {} return nonstrict(); } \
          out.push(catcher() === catcher); \

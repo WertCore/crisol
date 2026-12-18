@@ -34,49 +34,137 @@ struct Activation {
     frame: usize,
 }
 
+/// The activations of one thread, outermost first: a buffer grown by hand rather than a `Vec`, so
+/// a program that never tracks calls carries no instantiation of the vector's growth for this type
+/// (identical-code folding keeps the name of every folded copy in the binary) and the thread-local
+/// needs no destructor. A thread's buffer lives as long as the thread.
+#[derive(Clone, Copy)]
+struct Activations {
+    records: *mut Activation,
+    length: usize,
+    capacity: usize,
+}
+
+impl Activations {
+    /// The live records.
+    fn records(&self) -> &[Activation] {
+        if self.records.is_null() {
+            return &[];
+        }
+        // SAFETY: `records` holds `length` initialised records (`push`).
+        unsafe { std::slice::from_raw_parts(self.records, self.length) }
+    }
+
+    /// Appends `record`, doubling the buffer when full.
+    fn push(&mut self, record: Activation) {
+        if self.length == self.capacity {
+            let capacity = (self.capacity * 2).max(64);
+            let Ok(layout) = std::alloc::Layout::array::<Activation>(capacity) else {
+                return;
+            };
+            // SAFETY: a non-zero layout; the old buffer, when there is one, was allocated with the
+            // layout of its own capacity.
+            let grown = unsafe {
+                if self.records.is_null() {
+                    std::alloc::alloc(layout)
+                } else {
+                    let old =
+                        std::alloc::Layout::array::<Activation>(self.capacity).unwrap_or(layout);
+                    std::alloc::realloc(self.records.cast(), old, layout.size())
+                }
+            };
+            if grown.is_null() {
+                return;
+            }
+            self.records = grown.cast();
+            self.capacity = capacity;
+        }
+        // SAFETY: `length < capacity`, inside the buffer.
+        unsafe { self.records.add(self.length).write(record) };
+        self.length += 1;
+    }
+
+    /// Drops every record of a frame at or below `frame`: calls that have returned. Stacks grow
+    /// down, so those are the top of the stack.
+    fn unwind(&mut self, frame: usize) {
+        while self.length > 0 && self.records()[self.length - 1].frame <= frame {
+            self.length -= 1;
+        }
+    }
+}
+
 thread_local! {
-    /// The activations of this thread, outermost first.
-    static ACTIVATIONS: RefCell<Vec<Activation>> =
-        const { RefCell::new(Vec::new()) };
+    /// This thread's activations.
+    static ACTIVATIONS: std::cell::Cell<Activations> = const {
+        std::cell::Cell::new(Activations {
+            records: std::ptr::null_mut(),
+            length: 0,
+            capacity: 0,
+        })
+    };
 }
 
-/// What [`crisol_enable_call_reflection`] installs: the `caller`/`arguments` answer the property load
-/// asks for, and the roots the collector adds.
-pub(super) struct Hooks {
-    /// `getter`'s answer for `key` on `receiver`, when it is `%ThrowTypeError%` reached as a sloppy
-    /// function's `caller` or `arguments`.
-    pub(super) get: fn(u64, u64, &str) -> Option<u64>,
-    /// Every closure and argument a live activation holds.
-    pub(super) roots: fn(&mut Vec<GcRef>),
+/// Runs `body` over this thread's activations, storing back what it changed.
+fn with_activations<R>(body: impl FnOnce(&mut Activations) -> R) -> R {
+    ACTIVATIONS.with(|cell| {
+        let mut activations = cell.get();
+        let answer = body(&mut activations);
+        cell.set(activations);
+        answer
+    })
 }
-
-/// Empty until a program that reads `caller` or `arguments` starts.
-pub(super) static HOOKS: std::sync::OnceLock<Hooks> = std::sync::OnceLock::new();
 
 /// Turns the legacy reflection on (D-450): called by the entry point of a program built tracking
 /// calls, before any of its code runs. The run-time compiler then tracks the functions it compiles
 /// too. Idempotent.
+///
+/// It is an extension slot (D-433) whose two "natives" are never installed as functions: the
+/// answer the property load asks for ([`ANSWER`]) and the roots the collector adds ([`ROOTS`]).
+/// Riding on the existing table keeps every other program free of even a static of its own.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_enable_call_reflection() {
-    let _ = HOOKS.set(Hooks {
-        get: legacy_get,
-        roots: activation_roots,
+    let _ = extensions::EXTENSIONS[extensions::CALL_REFLECTION].set(extensions::ExtensionHooks {
+        natives: &[answer, roots],
+        constructors: &[],
+        install: |_| {},
     });
+}
+
+/// The index of the property-load answer among the slot's natives.
+pub(super) const ANSWER: usize = 0;
+/// The index of the roots walk among the slot's natives.
+pub(super) const ROOTS: usize = 1;
+
+/// One of the slot's two entry points, when the program tracks calls.
+pub(super) fn hook(index: usize) -> Option<Native> {
+    extensions::EXTENSIONS[extensions::CALL_REFLECTION]
+        .get()
+        .and_then(|hooks| hooks.natives.get(index).copied())
 }
 
 /// Whether calls are tracked — the run-time compiler asks before compiling a unit.
 pub(super) fn tracking() -> bool {
-    HOOKS.get().is_some()
+    hook(ANSWER).is_some()
 }
 
-/// Drops every record of a frame at or below `frame`: calls that have returned.
-fn unwind(activations: &mut Vec<Activation>, frame: usize) {
-    while activations
-        .last()
-        .is_some_and(|activation| activation.frame <= frame)
-    {
-        activations.pop();
-    }
+/// [`legacy_get`] in the slot's calling convention: `(getter, receiver, key, key length)`, answering
+/// the hole when it has nothing to say.
+extern "C" fn answer(getter: u64, receiver: u64, key: u64, length: u64, _: *const u64) -> u64 {
+    // SAFETY: the property load passes a live `&str`'s pointer and length.
+    let bytes = unsafe { std::slice::from_raw_parts(key as *const u8, length as usize) };
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|key| legacy_get(getter, receiver, key))
+        .unwrap_or(Value::EMPTY.to_bits())
+}
+
+/// [`activation_roots`] in the slot's calling convention: the first operand is the collector's
+/// `&mut Vec<GcRef>`.
+extern "C" fn roots(into: u64, _: u64, _: u64, _: u64, _: *const u64) -> u64 {
+    // SAFETY: the collector passes its own live, exclusively borrowed root list.
+    let into = unsafe { &mut *(into as *mut Vec<GcRef>) };
+    activation_roots(into);
+    0
 }
 
 /// Records an activation of a sloppy function: its closure, `argc`/`argv` as it received them, and
@@ -87,37 +175,28 @@ fn unwind(activations: &mut Vec<Activation>, frame: usize) {
 /// `argv` must stay readable for `argc` values until the matching [`crisol_call_leave`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn crisol_call_enter(callee: u64, argc: u64, argv: *const u64, frame: usize) {
-    ACTIVATIONS.with(|activations| {
-        if let Ok(mut activations) = activations.try_borrow_mut() {
-            unwind(&mut activations, frame);
-            activations.push(Activation {
-                callee,
-                argc,
-                argv,
-                frame,
-            });
-        }
+    with_activations(|activations| {
+        activations.unwind(frame);
+        activations.push(Activation {
+            callee,
+            argc,
+            argv,
+            frame,
+        });
     });
 }
 
 /// Drops the activation of the frame at `frame`, on its way out.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_call_leave(frame: usize) {
-    ACTIVATIONS.with(|activations| {
-        if let Ok(mut activations) = activations.try_borrow_mut() {
-            unwind(&mut activations, frame);
-        }
-    });
+    with_activations(|activations| activations.unwind(frame));
 }
 
 /// The closures and arguments of every live activation. `arguments` is built from `argv` when read,
 /// and a parameter nothing uses after the prologue is in no stack map, so the values are rooted here.
 fn activation_roots(roots: &mut Vec<GcRef>) {
-    ACTIVATIONS.with(|activations| {
-        let Ok(activations) = activations.try_borrow() else {
-            return;
-        };
-        for activation in activations.iter() {
+    with_activations(|activations| {
+        for activation in activations.records() {
             roots.extend(
                 Value::from_bits(activation.callee)
                     .as_address()
@@ -126,7 +205,11 @@ fn activation_roots(roots: &mut Vec<GcRef>) {
             for index in 0..activation.argc as usize {
                 // SAFETY: a live activation's `argv` holds `argc` values (`crisol_call_enter`).
                 let value = unsafe { *activation.argv.add(index) };
-                roots.extend(Value::from_bits(value).as_address().map(GcRef::from_address));
+                roots.extend(
+                    Value::from_bits(value)
+                        .as_address()
+                        .map(GcRef::from_address),
+                );
             }
         }
     });
@@ -138,7 +221,9 @@ fn activation_roots(roots: &mut Vec<GcRef>) {
 /// arguments object over the arguments of its most recent activation.
 fn legacy_get(getter: u64, receiver: u64, key: &str) -> Option<u64> {
     if !matches!(key, "caller" | "arguments")
-        || THROW_TYPE_ERROR.with(std::cell::Cell::get).map(|thrower| thrower.to_value().to_bits())
+        || THROW_TYPE_ERROR
+            .with(std::cell::Cell::get)
+            .map(|thrower| thrower.to_value().to_bits())
             != Some(getter)
         || !is_sloppy_function(receiver)
     {
@@ -146,16 +231,14 @@ fn legacy_get(getter: u64, receiver: u64, key: &str) -> Option<u64> {
     }
     // A local of this frame lies below every live activation's frame.
     let here = std::ptr::addr_of!(key) as usize;
-    let found = ACTIVATIONS.with(|activations| {
-        let mut activations = activations.try_borrow_mut().ok()?;
-        unwind(&mut activations, here);
-        let index = activations
+    let found = with_activations(|activations| {
+        activations.unwind(here);
+        let records = activations.records();
+        let index = records
             .iter()
             .rposition(|activation| activation.callee == receiver)?;
-        let below = index
-            .checked_sub(1)
-            .map(|below| activations[below]);
-        Some((activations[index], below))
+        let below = index.checked_sub(1).map(|below| records[below]);
+        Some((records[index], below))
     });
     let Some((activation, below)) = found else {
         return Some(Value::NULL.to_bits());
@@ -170,7 +253,5 @@ fn legacy_get(getter: u64, receiver: u64, key: &str) -> Option<u64> {
     }
     // SAFETY: a live activation's `argv` holds `argc` values; they and the callee are rooted by
     // `activation_roots` while the object is made.
-    Some(unsafe {
-        crisol_create_arguments(activation.argc, activation.argv, activation.callee, 0)
-    })
+    Some(unsafe { crisol_create_arguments(activation.argc, activation.argv, activation.callee, 0) })
 }

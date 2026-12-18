@@ -581,13 +581,21 @@ pub fn lower_eval_direct(
         None => (scope.environment.as_slice(), &[][..]),
     };
     if !outer_names.is_empty() {
-        pushed.push((environment.clone(), true, Some(outer_names.iter().cloned().collect())));
+        pushed.push((
+            environment.clone(),
+            true,
+            Some(outer_names.iter().cloned().collect()),
+        ));
     }
     if scope.variables {
         pushed.push((variables.clone(), true, None));
     }
     pushed.extend(withs.iter().rev().map(|with| (with.clone(), false, None)));
-    pushed.push((environment.clone(), true, Some(inner_names.iter().cloned().collect())));
+    pushed.push((
+        environment.clone(),
+        true,
+        Some(inner_names.iter().cloned().collect()),
+    ));
     for (slot_name, declarative, names) in pushed {
         lowering.with_scopes.push(WithScope {
             slot_name,

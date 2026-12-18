@@ -34,10 +34,12 @@ pub(super) const ASYNC_FROM_SYNC: usize = 6;
 pub(super) const JSON_METHODS: usize = 7;
 pub(super) const FUNCTION_BIND: usize = 8;
 pub(super) const HAS_INSTANCE: usize = 9;
+/// `f.caller`/`f.arguments` (D-450): its two entries are hooks, never installed as functions.
+pub(super) const CALL_REFLECTION: usize = 10;
 
 /// Every extension, by slot; empty until its enable function runs.
-pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 10] =
-    [const { std::sync::OnceLock::new() }; 10];
+pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 11] =
+    [const { std::sync::OnceLock::new() }; 11];
 
 /// Where the extensions' natives begin: past `Temporal`'s range.
 pub(super) const EXTENSIONS_BASE: usize = 1 << 22;
