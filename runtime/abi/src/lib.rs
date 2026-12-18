@@ -3109,6 +3109,11 @@ extern "C" fn array_sort(
     live.push(object);
     settle(with_rooted(&live, || {
         let length = indexed_length(object)?;
+        // **Nothing to order at a length of one or less**: the receiver comes back untouched,
+        // with no element read or written (ecma262 step 4, D-452).
+        if length <= 1 {
+            return Ok(object);
+        }
         let sorted = sort_indexed_properties(object, length, comparator, true)?;
         with_rooted(&sorted, || {
             for (index, value) in sorted.iter().enumerate() {
@@ -16590,30 +16595,14 @@ fn match_subject(bits: u64) -> Result<(std::rc::Rc<MatchSubject>, u64), u64> {
 
 /// One `RegExpBuiltinExec` match against `subject`: an ASCII string by bytes, which are its code
 /// units, and anything else by UTF-16 code units (D-395, D-444). A Unicode-mode pattern reads the
-/// units as code points, so a well-formed string matches as it would as text — including a
-/// `lastIndex` between the halves of a pair, which starts the search after the pair, as the text
-/// search this replaced did (a well-formed string has no lone trail to start on).
+/// units as code points, so a well-formed string matches as it would as text. A `lastIndex`
+/// between the halves of a pair starts the match at the pair (`exec_units`, D-452).
 fn run_pattern(
     pattern: &mut crisol_builtins::JsRegExp,
     subject: &MatchSubject,
 ) -> Option<crisol_builtins::Captured> {
     match &subject.units {
-        Some(units) => {
-            let flags = pattern.flags();
-            let at = pattern.last_index();
-            if (flags.unicode || flags.unicode_sets)
-                && flags.uses_last_index()
-                && subject.contents.as_text().is_some()
-                && at > 0
-                && units
-                    .get(at)
-                    .is_some_and(|unit| (0xDC00..0xE000).contains(unit))
-                && (0xD800..0xDC00).contains(&units[at - 1])
-            {
-                pattern.set_last_index(at + 1);
-            }
-            pattern.exec_units(units)
-        }
+        Some(units) => pattern.exec_units(units),
         None => pattern.exec_ascii(subject.contents.as_text().unwrap_or_default()),
     }
 }

@@ -318,8 +318,12 @@ impl JsRegExp {
     /// [`JsRegExp::exec`] over UTF-16 code units: a Unicode-mode pattern reads them as code points
     /// (a lone surrogate is one of its own), any other pattern one unit at a time, as the
     /// specification's two matchers do. **Every offset in the result is a code-unit index.**
+    ///
+    /// **A `lastIndex` between the halves of a pair starts at the pair** in a Unicode mode (D-452):
+    /// the input is the string's code points, and `lastIndex` names the one it falls in, so the
+    /// match — sticky too — begins at the lead and `index` reports it.
     pub fn exec_units(&mut self, units: &[u16]) -> Option<Captured> {
-        let start = if self.flags.uses_last_index() {
+        let mut start = if self.flags.uses_last_index() {
             self.last_index
         } else {
             0
@@ -330,7 +334,11 @@ impl JsRegExp {
             }
             return None;
         }
-        let found = if self.flags.unicode || self.flags.unicode_sets {
+        let unicode = self.flags.unicode || self.flags.unicode_sets;
+        if unicode && mid_pair(units, start) {
+            start -= 1;
+        }
+        let found = if unicode {
             self.regex.find_from_utf16(units, start).next()
         } else {
             self.regex.find_from_ucs2(units, start).next()
@@ -585,12 +593,23 @@ fn byte_of_code_unit(text: &str, units: usize) -> usize {
     }
     let mut seen = 0;
     for (byte, ch) in text.char_indices() {
-        if seen >= units {
+        // An index between the halves of a pair is the pair's own character (D-452). Only a
+        // Unicode-mode pattern reaches here with a supplementary character (`wants_units`).
+        if seen + ch.len_utf16() > units {
             return byte;
         }
         seen += ch.len_utf16();
     }
     text.len()
+}
+
+/// Whether code-unit index `at` falls between the lead and trail of a surrogate pair.
+fn mid_pair(units: &[u16], at: usize) -> bool {
+    at > 0
+        && units
+            .get(at)
+            .is_some_and(|unit| (0xDC00..0xE000).contains(unit))
+        && (0xD800..0xDC00).contains(&units[at - 1])
 }
 
 /// UTF-16 code-unit index of byte offset `byte`, which a match boundary always is.

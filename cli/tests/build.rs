@@ -20166,3 +20166,48 @@ fn bytes_modules_deferred_namespaces_and_eval_imports_d451() {
         "true\n42\nundefined",
     );
 }
+
+/// D-452: RegExp buffer boundaries. In a Unicode mode (`u` or `v`) `\A` holds at the start of the
+/// input and `\z` at its end, whatever `m` says, and `\Z` also before a final line terminator or
+/// `<CR><LF>` — inside lookarounds too; none takes a quantifier, and `[\A]` is still an error.
+/// Outside Unicode modes they are the letters (Annex B).
+#[test]
+fn regexp_buffer_boundaries_d452() {
+    check(
+        "d452-buffer-boundaries",
+        "var r = []; \
+         function syntax(s, f) { try { new RegExp(s, f); return 'ok'; } catch (e) { return e.name; } } \
+         r.push(/\\Ax/u.test('x'), /\\Ax/um.test('y\\nx'), /x\\z/vm.test('x\\n'), /x\\z/v.test('x')); \
+         r.push(/x\\Z/u.test('x\\r\\n'), /x\\Z/u.test('x\\n\\n'), /x\\r\\Z\\n/u.test('x\\r\\n'), \
+           /\\Z/u.exec('x\\n\\n').index, /(?<=x\\Z)./su.exec('x\\u2028')[0] === '\\u2028'); \
+         r.push(/^\\A\\z\\Z$/.test('AzZ'), /\\Ax/.test('x')); \
+         r.push(syntax('\\\\A*', 'u'), syntax('\\\\z{1}', 'v'), syntax('\\\\Z?', 'u'), \
+           syntax('[\\\\A]', 'u'), syntax('\\\\Z', 'v')); \
+         var re = /\\Ax/uy; re.lastIndex = 1; r.push(re.test('xx')); \
+         r.push('xx'.replace(/\\Ax/ug, 'y')); \
+         return r.join();",
+        "true,false,false,true,true,false,true,2,true,true,false,\
+         SyntaxError,SyntaxError,SyntaxError,SyntaxError,ok,false,yx",
+    );
+}
+
+/// D-452: in a Unicode mode a `lastIndex` between the halves of a pair names the pair, so the match
+/// — sticky too — starts there, `index` and the `d` indices report the lead, and `lastIndex` ends
+/// after the pair. A non-Unicode pattern still starts at the trail. `Array.prototype.sort` of a
+/// length of one reads and writes nothing.
+#[test]
+fn regexp_last_index_mid_pair_and_short_sort_d452() {
+    check(
+        "d452-mid-pair",
+        "var r = []; var s = '\\uD83D\\uDE00\\uD83D\\uDE01'; \
+         var g = /./gu; g.lastIndex = 3; var m = g.exec(s); r.push(m.index, m[0] === '\\uD83D\\uDE01', g.lastIndex); \
+         var y = /./vy; y.lastIndex = 1; m = y.exec(s); r.push(m.index, y.lastIndex); \
+         var d = /(.)/gud; d.lastIndex = 1; m = d.exec(s + 'x'); r.push(m.indices[0].join('-'), m.indices[1].join('-')); \
+         var n = /./g; n.lastIndex = 1; m = n.exec(s); r.push(m.index, m[0] === '\\uDE00'); \
+         var touched = 0; \
+         var o = { length: 1, get 0() { touched++; return 0; }, set 0(v) { touched++; } }; \
+         r.push(Array.prototype.sort.call(o) === o, touched); \
+         return r.join();",
+        "2,true,4,0,2,0-2,0-2,1,true,true,0",
+    );
+}

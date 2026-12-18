@@ -661,6 +661,44 @@ where
                                 unicode_icase: self.flags.unicode && self.flags.icase,
                             });
                         }
+                        // crisol: Term :: Assertion :: [+UnicodeMode] \A, \z, \Z (RegExp buffer
+                        // boundaries). `\A` is the start of the input and `\z` its end — `^` and
+                        // `$` without multiline, whatever the `m` flag says. `\Z` is the end or
+                        // before a final line terminator or <CR><LF>: built from what the engine
+                        // has, `(?=\r\n\z|[\n\r  ]\z|\z)`, so it adds no instruction. An
+                        // Assertion takes no quantifier. Outside Unicode modes the three stay
+                        // identity escapes (Annex B).
+                        'A' | 'z' | 'Z' if self.flags.unicode || self.flags.unicode_sets => {
+                            self.consume(c);
+                            let anchor = |anchor_type| ir::Node::Anchor {
+                                anchor_type,
+                                multiline: false,
+                            };
+                            let end = || anchor(ir::AnchorType::EndOfLine);
+                            result.push(match to_char_sat(c) {
+                                'A' => anchor(ir::AnchorType::StartOfLine),
+                                'z' => end(),
+                                _ => ir::Node::LookaroundAssertion {
+                                    negate: false,
+                                    backwards: false,
+                                    start_group: self.group_count,
+                                    end_group: self.group_count,
+                                    contents: Box::new(make_alt(vec![
+                                        make_cat(vec![
+                                            ir::Node::Char { c: 0x0D },
+                                            ir::Node::Char { c: 0x0A },
+                                            end(),
+                                        ]),
+                                        make_cat(vec![
+                                            ir::Node::CharSet(vec![0x0A, 0x0D, 0x2028, 0x2029]),
+                                            end(),
+                                        ]),
+                                        end(),
+                                    ])),
+                                },
+                            });
+                            quantifier_allowed = false;
+                        }
                         // Term :: Atom :: \ AtomEscape :: CharacterEscape :: c AsciiLetter
                         // Term :: ExtendedAtom :: \ [lookahead = c]
                         'c' if !self.flags.unicode => {
