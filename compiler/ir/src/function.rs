@@ -1647,6 +1647,12 @@ pub struct Function {
     /// Zero everywhere else: those functions keep their parameters in slots and get the unmapped
     /// object, exactly as before.
     pub mapped_parameters: u32,
+    /// A sloppy ordinary function (a closure of it is made with `sloppy` set): one whose active
+    /// call `f.caller` and `f.arguments` can observe (D-450). A backend asked to track calls
+    /// records such a function's activation on entry and drops it on return; every other function,
+    /// and every function of a program that never reads `caller` or `arguments` off a function,
+    /// is compiled exactly as before.
+    pub legacy_reflection: bool,
     /// A slot filled in the prologue with a fresh `Array` of the arguments from `start` on —
     /// a rest parameter (`...rest`, `start` = the fixed parameter count), or an implicit derived
     /// constructor forwarding everything (`start` = 0).
@@ -1730,6 +1736,7 @@ impl Function {
             arguments_slot: None,
             strict_arguments: false,
             mapped_parameters: 0,
+            legacy_reflection: false,
             rest: None,
             new_target_slot: None,
             captures: Vec::new(),

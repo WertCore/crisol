@@ -98,6 +98,7 @@ mod global_lexical;
 #[cfg(feature = "intl")]
 mod intl;
 mod legacy_regexp;
+mod reflection;
 mod shadow_realm;
 mod stack;
 #[cfg(feature = "temporal")]
@@ -113,6 +114,7 @@ pub use extensions::{
     crisol_enable_host_gc, crisol_enable_json, crisol_enable_legacy_regexp,
     crisol_enable_regexp_rewrite, crisol_enable_sum_precise, crisol_enable_weak_collections,
 };
+pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
 pub use stack::{STACK_LIMIT, crisol_stack_overflow};
 
 /// Every byte the program allocates is counted against its memory limit (D-439): see
@@ -212,6 +214,9 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_param_get",
     "crisol_param_set",
     "crisol_rest_from",
+    // A sloppy function's activation, for `f.caller`/`f.arguments` (D-450).
+    "crisol_call_enter",
+    "crisol_call_leave",
     "crisol_global_load_optional",
     "crisol_relational",
     "crisol_name_computed",
@@ -1560,6 +1565,11 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         waiter_roots(&mut roots);
         // What `$262.agent.receiveBroadcast` was given (D-422).
         agent_roots(&mut roots);
+        // The closures and arguments of active calls, when `f.caller`/`f.arguments` are linked
+        // (D-450).
+        if let Some(hooks) = reflection::HOOKS.get() {
+            (hooks.roots)(&mut roots);
+        }
         // The microtask queue. It is data rather than closures precisely so this walk is
         // possible — a queue of `Box<dyn FnOnce>` hides its captures from the collector, and
         // a settled value reachable only from one would be freed under it. Everything *else*
@@ -29124,7 +29134,12 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
         Found::Get(pair) => match elements_of(pair) {
             Some((functions, _)) => {
                 let getter = element_at(functions, 0);
-                if is_callable(getter) {
+                // `f.caller`/`f.arguments` of an active call, when linked (D-450).
+                if let Some(hooks) = reflection::HOOKS.get()
+                    && let Some(answer) = (hooks.get)(getter, object, key.as_str())
+                {
+                    answer
+                } else if is_callable(getter) {
                     call_value(getter, object, &[])
                 } else {
                     // A setter with no getter reads as `undefined`, which is the whole of what

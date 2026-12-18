@@ -7127,7 +7127,7 @@ impl Lowering {
     fn read(&mut self, slot: u32) -> ValueId {
         // A parameter of a mapped-`arguments` function lives on the `arguments` object (D-399).
         if let Some((arguments, index)) = self.mapped_parameter(slot) {
-            let object = self.emit(Type::Object(None), Op::Load { slot: arguments });
+            let object = self.mapped_arguments(arguments);
             return self.emit(
                 Type::Unknown,
                 Op::ParamGet {
@@ -7179,7 +7179,7 @@ impl Lowering {
     /// a generator local.
     fn write(&mut self, slot: u32, value: ValueId) {
         if let Some((arguments, index)) = self.mapped_parameter(slot) {
-            let object = self.emit(Type::Object(None), Op::Load { slot: arguments });
+            let object = self.mapped_arguments(arguments);
             self.emit_effect(Op::ParamSet {
                 arguments: object,
                 index,
@@ -7228,6 +7228,16 @@ impl Lowering {
             return;
         }
         self.emit_effect(Op::Store { slot, value });
+    }
+
+    /// The mapped `arguments` object held in `slot` (D-399): a plain slot in an ordinary function, a
+    /// generator local on the suspended frame in a generator or async body (D-450), so it is read
+    /// fresh after every resumption.
+    fn mapped_arguments(&mut self, slot: u32) -> ValueId {
+        if self.gen_local_key(slot).is_some() {
+            return self.read(slot);
+        }
+        self.emit(Type::Object(None), Op::Load { slot })
     }
 
     /// When `slot` is a parameter of the current function and that function's `arguments` object is
@@ -11672,6 +11682,12 @@ impl Lowering {
         // the arguments object in its prologue and hands it to the body like a parameter. An async
         // arrow has none of its own, and a body that never names it pays nothing.
         let wants_arguments = binds_this && mentions_arguments(params, body);
+        // **A sloppy generator or async function with simple parameters maps its `arguments`**
+        // (D-450), under D-399's rule: the stub builds the mapped object, and the body reads and
+        // writes each parameter through it (`ParamGet`/`ParamSet`) instead of its own frame key.
+        let maps = wants_arguments
+            && !self.strict
+            && body.is_some_and(|body| maps_arguments(params, body));
         let (body_id, body_captures) = self.lower_generator_body(
             name,
             params,
@@ -11680,6 +11696,7 @@ impl Lowering {
             is_async,
             is_async_generator,
             wants_arguments,
+            maps,
         );
 
         let index = self.functions.len();
@@ -11725,9 +11742,13 @@ impl Lowering {
                             oxc_ast::ast::BindingPattern::BindingIdentifier(_)
                         )
                 });
-            // Unmapped either way: the parameters live on the generator's frame, so a mapped
-            // object's aliasing could not be kept; a sloppy simple list keeps a callable `callee`.
+            // A sloppy simple list keeps a callable `callee`; a mapped one (D-450) aliases the
+            // parameters, which the body then reads through the object.
             self.functions[index].strict_arguments = self.strict || !simple;
+            if maps {
+                self.functions[index].mapped_parameters =
+                    u32::try_from(params.items.len()).unwrap_or(u32::MAX);
+            }
         }
         // The outer stub binds its parameters exactly as an ordinary function does — defaults
         // applied, patterns destructured, the rest gathered — into its own locals, then copies each
@@ -11913,6 +11934,8 @@ impl Lowering {
         is_async: bool,
         is_async_generator: bool,
         wants_arguments: bool,
+        // The stub maps `arguments` (D-450): the parameters are read through it.
+        maps: bool,
     ) -> (FunctionId, Vec<String>) {
         let mut parameters = Vec::new();
         for param in &params.items {
@@ -11935,6 +11958,9 @@ impl Lowering {
             wants_arguments,
             |lowering| {
                 if let Some(body) = body {
+                    if maps {
+                        lowering.map_generator_parameters(params);
+                    }
                     let variables = lowering.enter_eval_variables(&body.statements);
                     lowering.hoist_annexb(&body.statements, &parameters);
                     // Hoist here, exactly as an ordinary function body does (D-291): a `var` read
@@ -11966,6 +11992,31 @@ impl Lowering {
                 }
             },
         )
+    }
+
+    /// In a generator or async body whose stub maps `arguments` (D-450): keeps a private copy of the
+    /// object on the frame — so a sloppy `arguments = …` does not move the parameters, and the copy
+    /// survives suspension — and routes every parameter's read and write through it, as D-399 does
+    /// for an ordinary function's slots. Runs in the start block, so a resumption skips it.
+    fn map_generator_parameters(&mut self, params: &oxc_ast::ast::FormalParameters<'_>) {
+        let slots: Vec<u32> = params
+            .items
+            .iter()
+            .filter_map(|param| param.pattern.get_binding_identifier())
+            .map(|identifier| self.slot(identifier.name.as_str()))
+            .collect();
+        let arguments_slot = self.slot("arguments");
+        let object = self.read(arguments_slot);
+        let private = self.declare(" mapped arguments");
+        self.write(private, object);
+        let function = self.scope().function;
+        self.mapped.insert(
+            function,
+            MappedParameters {
+                arguments: private,
+                slots,
+            },
+        );
     }
 
     /// [`Lowering::lower_generator_body`] with what the start block runs given as `contents` — a
@@ -13703,6 +13754,10 @@ impl Lowering {
         let constructor = !self.non_constructors.contains(&function.0);
         // A non-strict ordinary function: the legacy `caller`/`arguments` apply (D-431).
         let sloppy = constructor && self.functions[function.index() as usize].sloppy_this;
+        // Its active calls are what `f.caller`/`f.arguments` report (D-450).
+        if sloppy {
+            self.functions[function.index() as usize].legacy_reflection = true;
+        }
         let closure = self.emit(
             Type::Object(None),
             Op::Closure {

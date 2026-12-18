@@ -129,6 +129,8 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_array_initialize,
         crisol_create_constant_array,
         crisol_rest_from,
+        crisol_call_enter,
+        crisol_call_leave,
         crisol_create_arguments,
         crisol_param_get,
         crisol_param_set,
@@ -258,6 +260,8 @@ fn compile(lowered: &crisol_frontend::Lowered) -> Result<*const u8, Refusal> {
         let Some(jit) = jit.as_mut() else {
             return Err("no JIT".to_owned());
         };
+        // A program built tracking calls tracks the functions it compiles at run time too (D-450).
+        jit.set_call_tracking(super::reflection::tracking());
         jit.compile_unit(&lowered.functions, base)
             .map_err(|error| error.to_string())
     });

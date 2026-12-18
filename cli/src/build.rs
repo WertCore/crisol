@@ -322,6 +322,30 @@ fn names_any(lowered: &crisol_frontend::Lowered, names: &[&str]) -> bool {
     })
 }
 
+/// The enable function of `f.caller`/`f.arguments` (D-450).
+const CALL_REFLECTION: &str = "crisol_enable_call_reflection";
+
+/// Whether a lowered program can read `caller` or `arguments` off a function (D-450): it reads a
+/// property by either name, or holds either as a string (`Reflect.get(f, "caller")`, a computed
+/// key). A program that can compile code at run time also counts when one of its strings merely
+/// *contains* `caller` or `.arguments` — the text it hands `eval` or `Function` is usually such a
+/// string. Only such a program has its sloppy functions record their activations; every other one
+/// compiles exactly as before and links none of it.
+#[must_use]
+pub fn needs_call_tracking(lowered: &crisol_frontend::Lowered, dynamic_code: bool) -> bool {
+    use crisol_ir::Op;
+    names_any(lowered, &["caller", "arguments"])
+        || (dynamic_code
+            && lowered.functions.iter().any(|function| {
+                function.blocks.iter().any(|block| {
+                    block.instructions.iter().any(|instruction| {
+                        matches!(&instruction.op, Op::Const(crisol_ir::Constant::String(text))
+                            if text.contains("caller") || text.contains(".arguments"))
+                    })
+                })
+            }))
+}
+
 /// The enable functions of the link-on-use built-ins a lowered program needs (D-433).
 #[must_use]
 pub fn needed_extensions(
@@ -770,6 +794,10 @@ fn compile_and_link(
     let mut backend = Cranelift::new(host_triple()).map_err(|error| BuildError::Codegen {
         message: error.to_string(),
     })?;
+    // `f.caller`/`f.arguments` of an active call (D-450): only a program that can read them
+    // compiles its sloppy functions to record their activations.
+    let track_calls = needs_call_tracking(lowered, dynamic_code);
+    backend.set_call_tracking(track_calls);
     for function in &lowered.functions {
         backend
             .compile(function)
@@ -784,7 +812,10 @@ fn compile_and_link(
     let realms = dynamic_code || needs_realms(lowered);
     let intl = dynamic_code || needs_intl(lowered);
     let temporal = dynamic_code || needs_temporal(lowered);
-    let extensions = needed_extensions(lowered, dynamic_code);
+    let mut extensions = needed_extensions(lowered, dynamic_code);
+    if track_calls {
+        extensions.push(CALL_REFLECTION);
+    }
     // **The source table only when the program wrote a function** (D-431): every function the
     // program creates can reach `Function.prototype.toString` (any string conversion of it does),
     // so no narrower rule is sound — but a program with none, a hello world, links no table.

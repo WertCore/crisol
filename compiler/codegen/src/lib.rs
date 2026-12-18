@@ -238,6 +238,9 @@ const CREATE_ARGUMENTS_SYMBOL: &str = "crisol_create_arguments";
 const PARAM_GET_SYMBOL: &str = "crisol_param_get";
 const PARAM_SET_SYMBOL: &str = "crisol_param_set";
 const REST_FROM_SYMBOL: &str = "crisol_rest_from";
+// A tracked sloppy function's activation record, pushed on entry and dropped on return (D-450).
+const CALL_ENTER_SYMBOL: &str = "crisol_call_enter";
+const CALL_LEAVE_SYMBOL: &str = "crisol_call_leave";
 const GLOBAL_LOAD_OPTIONAL_SYMBOL: &str = "crisol_global_load_optional";
 const RELATIONAL_SYMBOL: &str = "crisol_relational";
 // The strict-code variants of the stores and `delete` (D-385): same signatures as the sloppy ones,
@@ -453,6 +456,11 @@ struct ObjectHelpers<T> {
     param_set: T,
     /// `crisol_rest_from(argc, argv, start) -> array` — a rest parameter
     rest_from: T,
+    /// `crisol_call_enter(closure, argc, argv, frame)` — records a sloppy function's activation for
+    /// `f.caller`/`f.arguments` (D-450), only in a program that tracks calls
+    call_enter: T,
+    /// `crisol_call_leave(frame)` — drops it again on return
+    call_leave: T,
     /// `crisol_global_load_optional(name, length) -> value or undefined`
     global_load_optional: T,
     /// `crisol_relational(left, right, which) -> boolean`
@@ -669,6 +677,14 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     create_arguments.params.push(AbiParam::new(types::I64));
     create_arguments.returns.push(AbiParam::new(types::I64));
 
+    let mut call_enter = module.make_signature();
+    call_enter.params.push(AbiParam::new(types::I64));
+    call_enter.params.push(AbiParam::new(types::I64));
+    call_enter.params.push(AbiParam::new(pointer));
+    call_enter.params.push(AbiParam::new(pointer));
+    let mut call_leave = module.make_signature();
+    call_leave.params.push(AbiParam::new(pointer));
+
     let mut rest_from = module.make_signature();
     rest_from.params.push(AbiParam::new(types::I64));
     rest_from.params.push(AbiParam::new(pointer));
@@ -818,6 +834,8 @@ fn declare_object_helpers<M: cranelift_module::Module>(
         param_get: declare(PARAM_GET_SYMBOL, &computed_load)?,
         param_set: declare(PARAM_SET_SYMBOL, &computed_store)?,
         rest_from: declare(REST_FROM_SYMBOL, &rest_from)?,
+        call_enter: declare(CALL_ENTER_SYMBOL, &call_enter)?,
+        call_leave: declare(CALL_LEAVE_SYMBOL, &call_leave)?,
         global_load_optional: declare(GLOBAL_LOAD_OPTIONAL_SYMBOL, &global_load_optional)?,
         relational: declare(RELATIONAL_SYMBOL, &relational)?,
         store_strict: declare(PROPERTY_STORE_STRICT_SYMBOL, &store)?,
@@ -1168,6 +1186,8 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         ARRAY_INITIALIZE_SYMBOL,
         CREATE_CONSTANT_ARRAY_SYMBOL,
         REST_FROM_SYMBOL,
+        CALL_ENTER_SYMBOL,
+        CALL_LEAVE_SYMBOL,
         CREATE_ARGUMENTS_SYMBOL,
         PARAM_GET_SYMBOL,
         PARAM_SET_SYMBOL,
@@ -1224,6 +1244,9 @@ pub struct Cranelift {
     functions: Vec<(u32, cranelift_module::FuncId)>,
     /// Each compiled function's `[[SourceText]]`, against its `FunctionId` (D-431).
     sources: Vec<(u32, crisol_ir::SourceText)>,
+    /// Whether sloppy functions record their activations (D-450): see
+    /// [`Cranelift::set_call_tracking`].
+    track_calls: bool,
 }
 
 impl std::fmt::Debug for Cranelift {
@@ -1319,7 +1342,16 @@ impl Cranelift {
             stack_limit,
             functions: Vec::new(),
             sources: Vec::new(),
+            track_calls: false,
         })
+    }
+
+    /// Makes every sloppy ordinary function compiled from now on record its activation — its
+    /// closure, its arguments and its frame — on entry, and drop it on return (D-450), which is what
+    /// `f.caller` and `f.arguments` read. Off by default: a program that never reads either pays
+    /// nothing, not even the two calls.
+    pub fn set_call_tracking(&mut self, on: bool) {
+        self.track_calls = on;
     }
 }
 
@@ -1681,6 +1713,12 @@ impl Backend for Cranelift {
             rest_from: self
                 .module
                 .declare_func_in_func(self.objects.rest_from, &mut context.func),
+            call_enter: self
+                .module
+                .declare_func_in_func(self.objects.call_enter, &mut context.func),
+            call_leave: self
+                .module
+                .declare_func_in_func(self.objects.call_leave, &mut context.func),
             global_load_optional: self
                 .module
                 .declare_func_in_func(self.objects.global_load_optional, &mut context.func),
@@ -1752,6 +1790,7 @@ impl Backend for Cranelift {
             // Ahead of time a closure names its function by its own id: the table the program
             // registers is indexed exactly that way.
             function_base: 0,
+            track_calls: self.track_calls,
         };
         lowering.lower(function)?;
         // `finalize` needs the target's frontend config in this version — it is what decides
@@ -1849,6 +1888,8 @@ struct Lowering<'a> {
     /// time it moves the unit's functions into an index space of their own, so a closure the JIT
     /// makes never names one of the program's functions (D-381).
     function_base: u32,
+    /// Record each sloppy function's activation for `f.caller`/`f.arguments` (D-450).
+    track_calls: bool,
 }
 
 impl Lowering<'_> {
@@ -1924,6 +1965,17 @@ impl Lowering<'_> {
         self.closure = Some(closure);
         let argc = incoming[3];
         let argv = incoming[4];
+        // **A tracked sloppy function records its activation** (D-450): its closure, arguments and
+        // frame pointer, which `f.caller`/`f.arguments` look up. After the stack guard, so a call
+        // that overflows records nothing; every `return` drops it again.
+        // From here on `track_calls` means "this function records", which every `return` asks.
+        self.track_calls &= function.legacy_reflection;
+        if self.track_calls {
+            let frame = self.builder.ins().get_frame_pointer(self.pointer);
+            self.builder
+                .ins()
+                .call(self.objects.call_enter, &[closure, argc, argv, frame]);
+        }
         // `this` goes to the slot the function says holds it. An arrow has none: it captures
         // the enclosing `this` instead, so the value arrives as a capture below and the one
         // passed here is ignored.
@@ -3321,6 +3373,12 @@ impl Lowering<'_> {
                         .ins()
                         .iconst(types::I64, crisol_value::Value::UNDEFINED.to_bits() as i64),
                 };
+                // A thrown exception leaves through here too (it is a returned signal), so this
+                // is every way out of an activation that recorded itself (D-450).
+                if self.track_calls {
+                    let frame = self.builder.ins().get_frame_pointer(self.pointer);
+                    self.builder.ins().call(self.objects.call_leave, &[frame]);
+                }
                 self.builder.ins().return_(&[value]);
             }
             Terminator::Throw(_) => {
@@ -3361,6 +3419,8 @@ pub struct Jit {
     /// How many units [`Jit::compile_unit`] has compiled, which keeps their symbols distinct: every
     /// unit has a function 0, and the module outlives all of them.
     units: u32,
+    /// Whether sloppy functions record their activations (D-450): see [`Jit::set_call_tracking`].
+    track_calls: bool,
 }
 
 /// One function [`Jit::compile_unit`] put in memory.
@@ -3437,7 +3497,14 @@ impl Jit {
             stack_limit,
             compiled: HashMap::new(),
             units: 0,
+            track_calls: false,
         })
+    }
+
+    /// As [`Cranelift::set_call_tracking`], for code compiled at run time: on when the program was
+    /// built tracking calls, so a run-time function's activations are seen as well (D-450).
+    pub fn set_call_tracking(&mut self, on: bool) {
+        self.track_calls = on;
     }
 
     /// Compiles a function and makes it callable.
@@ -3714,6 +3781,12 @@ impl Jit {
             rest_from: self
                 .module
                 .declare_func_in_func(self.objects.rest_from, &mut context.func),
+            call_enter: self
+                .module
+                .declare_func_in_func(self.objects.call_enter, &mut context.func),
+            call_leave: self
+                .module
+                .declare_func_in_func(self.objects.call_leave, &mut context.func),
             global_load_optional: self
                 .module
                 .declare_func_in_func(self.objects.global_load_optional, &mut context.func),
@@ -3783,6 +3856,7 @@ impl Jit {
             pointer,
             uniform,
             function_base,
+            track_calls: self.track_calls,
         };
         lowering.lower(function)?;
         lowering.builder.finalize(frontend_config);
