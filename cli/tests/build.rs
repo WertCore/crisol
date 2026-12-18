@@ -19972,6 +19972,8 @@ fn eval_variable_environment_is_modelled_apart_from_parameters_and_blocks_d450()
          return r.join();",
         "localparam,SyntaxError,42g,truefalseq,4:false:4,5:true:outer,number:number,\
          undefined:undefined,undefined",
+    );
+}
 
 /// D-451's realms: `GetPrototypeFromConstructor` takes a run-time function constructor's default
 /// from `new.target`'s realm; a derived constructor's construction failure is the constructing
