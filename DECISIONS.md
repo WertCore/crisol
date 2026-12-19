@@ -15055,6 +15055,28 @@ limit with `CRISOL_MAX_MEMORY`, which also lowers the collection trigger to half
   closure (`name`/`length`), and shapes carry a `HashMap` of transitions each. D-462's cached
   closure shape and per-shape attributes (D-459 item 10's second half) are the fix for the first.
 
+### Verification
+
+- `cargo test -p crisol-gc`: all pass (32 collector tests, unchanged).
+- The acceptance suite (`CRISOL_REQUIRE_BUILD=1 cargo test -p crisol --all-features --test build`,
+  every program plain and under `CRISOL_GC_STRESS=1`): **681/681** after stage 1 alone, after the
+  D-462 merge plus stage 2, after stage 3, and on the final head (the stricter cache mask).
+- The differential harness (`CRISOL_DIFFERENTIAL=1 CRISOL_DIFF_GENERATED=200`): **0 divergences, all
+  legs agree on 259** after stage 2, after stage 3, and on the final head.
+- test262, local checkout, `CRISOL_TEST262_SCOPE=all`, final head: `built-ins/{Object, Proxy,
+  Reflect, Function, WeakRef, FinalizationRegistry, ShadowRealm}`, `language/expressions/{assignment,
+  property-accessors, delete, super, new, call, object}`, `language/arguments-object`,
+  `language/statements/class/subclass` (and the annexB cases those names match): **7,281/7,281**.
+  A wider first run (adding `language/{statements,expressions}/class` and `built-ins/String/prototype`)
+  ran out of its two-hour slot on this shared machine before reporting; the whole corpus is CI's.
+- A hand check of cache invalidation (`ic_sanity.js`: own and inherited loads, a prototype method
+  replaced and deleted, a data property made an accessor, `Object.freeze`, a proxy, a deleted and
+  re-added property, an object past five slots, `Object.setPrototypeOf`, a constructor adding
+  properties, a setter added to the prototype after the add cache filled, primitive and `null`
+  receivers) prints what Node prints, plain and under GC stress.
+- `cargo clippy -p crisol-gc -p crisol-value -p crisol-abi -p crisol-codegen --all-targets
+  --all-features -- -D warnings` and `cargo fmt --all --check` are clean.
+
 ### Assumptions and limits
 
 - **A site record is per program, not per thread.** Shape numbers are per runtime, so a site filled
