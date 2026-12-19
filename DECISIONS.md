@@ -14898,8 +14898,10 @@ wrongly.
 
 Each named `PropertyLoad`/`PropertyStore` site gets a 32-byte writable record in the program's data.
 - **Own load, in generated code**: the value is object-tagged → slot → chunk (one load) → cell →
-  header word with the mark bit, the generation and the slot-count nibble masked off → compare with
-  the site's word → load the slot at the site's byte offset. A handful of instructions and two
+  header word with the mark bit and the generation masked off → compare with the site's word →
+  load the slot at the site's byte offset. The body's slot count stays in the compared bits, so a
+  cached offset is always a slot the collector traces, even for an object whose slot count
+  disagreed with its shape. A handful of instructions and two
   dependent loads beyond the table load; no call. The runtime fills the site only when `own_data`
   found the key in a body slot and the object was not `DELETED`/`ACCESSOR`/`EXOTIC`, so a hit
   implies exactly what `own_data` and the accessor test checked.

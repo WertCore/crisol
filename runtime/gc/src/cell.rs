@@ -73,10 +73,15 @@ const INLINE_MASK: u64 = 0b1111 << INLINE_SHIFT;
 /// Where the generation starts.
 pub(crate) const GENERATION_SHIFT: u32 = 48;
 
-/// The header bits a cache compares: shape, flags and where internals live — everything but the
-/// mark bit, the body's current slot count and the generation. Two objects with equal masked
+/// The header bits a cache compares: shape, flags, where internals live and how many slots the
+/// body holds — everything but the mark bit and the generation. Two objects with equal masked
 /// headers have the same properties in the same places with the same summary of attributes.
-pub const CACHE_MASK: u64 = (SHAPE_MASK | 0xFF << 32 | INTERNALS_MASK | INTERNALS_OUT) & !MARKED;
+///
+/// The body's slot count is compared although the shape normally implies it, so that a cached
+/// offset is always inside the slots the collector traces: a store through a cache can never
+/// write a body word the object does not count as a slot, whatever produced the object.
+pub const CACHE_MASK: u64 =
+    (SHAPE_MASK | 0xFF << 32 | INTERNALS_MASK | INTERNALS_OUT | INLINE_MASK) & !MARKED;
 
 /// Moves every time a cell flagged [`PROTO`] changes in a way that could change a lookup that
 /// walks past it: a property added, an attribute or a tombstone changed, its prototype replaced,
