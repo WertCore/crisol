@@ -7,6 +7,7 @@
 
 #![doc(html_root_url = "https://docs.rs/crisol-gc/0.0.0")]
 
+pub mod cell;
 mod handle;
 mod heap;
 pub mod memory;

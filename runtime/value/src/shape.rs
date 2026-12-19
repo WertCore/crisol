@@ -47,6 +47,14 @@ impl ShapeId {
     pub const fn index(self) -> u32 {
         self.0
     }
+
+    /// The shape whose [`ShapeId::index`] is `index`, for a store that keeps the bare number — the
+    /// collector's cell header (D-463). Says nothing about whether such a shape exists.
+    #[inline]
+    #[must_use]
+    pub const fn from_index(index: u32) -> Self {
+        Self(index)
+    }
 }
 
 /// What a property permits, beyond holding a value.

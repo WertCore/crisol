@@ -1,0 +1,504 @@
+//! Where heap cells live, and what one looks like in memory (D-463).
+//!
+//! A cell is 64 bytes at an address that never changes while it is live: chunks of
+//! [`CHUNK_CELLS`] cells are allocated once and never moved, and a handle's slot names a chunk and
+//! an index in it. One process-wide directory, [`CELL_CHUNKS`], maps a chunk number to its
+//! address, so anything holding a handle — the runtime, or generated code, which reaches the
+//! directory as the symbol `crisol_cell_chunks` — finds the cell with one shift, one load and one
+//! add, and needs no thread-local and no borrow to do it.
+//!
+//! The layout is part of the contract with generated code, which is why the offsets and the bits
+//! are public constants rather than private details:
+//!
+//! ```text
+//! word 0     shape u32 | flags u8 | layout u8 | generation u16     (the header word)
+//! word 1     prototype: a packed GcRef, or NO_PROTOTYPE
+//! word 2     ext: *mut Ext, null when nothing lives out of line
+//! word 3..7  body: five words — property slots from the front, internals from the back
+//! ```
+
+use std::alloc::Layout;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+
+use crisol_value::{Attributes, Value};
+
+/// How many bits of a slot index pick the cell within its chunk.
+pub const CHUNK_BITS: u32 = 12;
+/// Cells per chunk: 4,096 cells of 64 bytes, 256 KiB.
+pub const CHUNK_CELLS: usize = 1 << CHUNK_BITS;
+/// How many chunks the 31-bit slot space has room for, and so the directory's length.
+pub const DIRECTORY_LEN: usize = 1 << (31 - CHUNK_BITS);
+/// The size of one cell, and its alignment.
+pub const CELL_BYTES: usize = 64;
+/// The words of a cell's body.
+pub const BODY_WORDS: usize = 5;
+/// The byte offset of the body within a cell.
+pub const BODY_OFFSET: usize = 24;
+/// The byte offset of the prototype word.
+pub const PROTOTYPE_OFFSET: usize = 8;
+/// The byte offset of internal 0 when it is kept in the body: the body's last word.
+pub const INTERNAL_ZERO_OFFSET: usize = BODY_OFFSET + 8 * (BODY_WORDS - 1);
+
+/// The prototype word of a cell with no prototype. No packed handle has all 64 bits set.
+pub const NO_PROTOTYPE: u64 = u64::MAX;
+
+/// The header's shape bits.
+pub const SHAPE_MASK: u64 = 0xFFFF_FFFF;
+/// The cell holds an object (or string, symbol, BigInt) rather than being free.
+pub const LIVE: u64 = 1 << 32;
+/// Reached by the current collection. Clear whenever the collector is not running.
+pub const MARKED: u64 = 1 << 33;
+/// Some slot is a tombstone (D-386).
+pub const DELETED: u64 = 1 << 34;
+/// Some slot holds an accessor pair.
+pub const ACCESSOR: u64 = 1 << 35;
+/// Some data slot is not writable.
+pub const READONLY: u64 = 1 << 36;
+/// The cell is, or has been, some object's prototype; changes to it move [`PROTO_EPOCH`].
+pub const PROTO: u64 = 1 << 37;
+/// A string's text is in body words 0 and 1.
+pub const TEXT: u64 = 1 << 38;
+/// The runtime marked the object exotic (a proxy): no cache may describe it.
+pub const EXOTIC: u64 = 1 << 39;
+/// The layout's count of internals kept in the body, 0 to 5.
+pub(crate) const INTERNALS_SHIFT: u32 = 40;
+const INTERNALS_MASK: u64 = 0b111 << INTERNALS_SHIFT;
+/// The internals live in `Ext` instead (there are more than five).
+pub const INTERNALS_OUT: u64 = 1 << 43;
+/// The layout's count of property slots in the body now, 0 to 5.
+const INLINE_SHIFT: u32 = 44;
+const INLINE_MASK: u64 = 0b1111 << INLINE_SHIFT;
+/// Where the generation starts.
+pub(crate) const GENERATION_SHIFT: u32 = 48;
+
+/// The header bits a cache compares: shape, flags and where internals live — everything but the
+/// mark bit, the body's current slot count and the generation. Two objects with equal masked
+/// headers have the same properties in the same places with the same summary of attributes.
+pub const CACHE_MASK: u64 = (SHAPE_MASK | 0xFF << 32 | INTERNALS_MASK | INTERNALS_OUT) & !MARKED;
+
+/// Moves every time a cell flagged [`PROTO`] changes in a way that could change a lookup that
+/// walks past it: a property added, an attribute or a tombstone changed, its prototype replaced,
+/// or it made exotic. A cache that remembered "nothing up this chain until here" is valid only
+/// while this has not moved. Process-wide, so an agent's prototypes moving it costs another
+/// thread's caches a miss and nothing worse.
+#[unsafe(export_name = "crisol_proto_epoch")]
+pub static PROTO_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Advances [`PROTO_EPOCH`].
+#[inline]
+pub(crate) fn bump_epoch() {
+    PROTO_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The chunk directory: chunk number → the address of its first cell, null for a chunk no heap
+/// owns. Zero-filled storage, so only the pages naming chunks in use are ever touched.
+#[unsafe(export_name = "crisol_cell_chunks")]
+pub static CELL_CHUNKS: [AtomicPtr<Cell>; DIRECTORY_LEN] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; DIRECTORY_LEN];
+
+/// The next chunk number never handed out.
+static NEXT_CHUNK: AtomicU32 = AtomicU32::new(0);
+/// Chunk numbers a dropped heap gave back.
+static FREE_CHUNKS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// One cell. See the module docs for the layout.
+#[repr(C, align(64))]
+#[derive(Debug)]
+pub struct Cell {
+    pub(crate) header: u64,
+    pub(crate) prototype: u64,
+    pub(crate) ext: *mut Ext,
+    pub(crate) body: [u64; BODY_WORDS],
+}
+
+const _: () = assert!(size_of::<Cell>() == CELL_BYTES);
+
+/// What a cell keeps out of line, allocated only when it needs any of it.
+#[derive(Debug, Default)]
+pub(crate) struct Ext {
+    /// Property slots past the body's room, in order.
+    pub(crate) overflow: Vec<Value>,
+    /// The internals, when [`INTERNALS_OUT`] says they are here.
+    pub(crate) internals: Vec<Value>,
+    /// Indexed elements, for an array.
+    pub(crate) elements: Option<Vec<Value>>,
+    /// A string's text when it could not go in the body.
+    pub(crate) text: Option<Box<str>>,
+    /// The byte store.
+    pub(crate) bytes: Option<Box<[u8]>>,
+    /// What each property permits, for the ones that are not the default.
+    pub(crate) attributes: Option<HashMap<u32, Attributes>>,
+    /// Slots a `delete` has removed, though the shape still names them.
+    pub(crate) deleted: Option<HashSet<u32>>,
+}
+
+/// The layout of one chunk's memory.
+fn chunk_layout() -> Layout {
+    Layout::from_size_align(CHUNK_CELLS * CELL_BYTES, CELL_BYTES).expect("a valid layout")
+}
+
+/// Allocates a chunk of free cells and registers it, returning its number.
+pub(crate) fn new_chunk() -> u32 {
+    let number = FREE_CHUNKS
+        .lock()
+        .ok()
+        .and_then(|mut free| free.pop())
+        .unwrap_or_else(|| NEXT_CHUNK.fetch_add(1, Ordering::Relaxed));
+    assert!(
+        (number as usize) < DIRECTORY_LEN,
+        "the heap's slot space is exhausted"
+    );
+    // SAFETY: the layout has a non-zero size. Zeroed memory is a run of free cells: a zero header
+    // is not `LIVE`, with generation zero.
+    let memory = unsafe { std::alloc::alloc_zeroed(chunk_layout()) };
+    if memory.is_null() {
+        std::alloc::handle_alloc_error(chunk_layout());
+    }
+    CELL_CHUNKS[number as usize].store(memory.cast(), Ordering::Release);
+    number
+}
+
+/// Unregisters chunk `number` and frees its memory. Its live cells must already be emptied.
+pub(crate) fn free_chunk(number: u32) {
+    let memory = CELL_CHUNKS[number as usize].swap(std::ptr::null_mut(), Ordering::AcqRel);
+    if !memory.is_null() {
+        // SAFETY: allocated by `new_chunk` with this layout, and unregistered above, so nothing
+        // can reach it any more.
+        unsafe { std::alloc::dealloc(memory.cast(), chunk_layout()) };
+    }
+    if let Ok(mut free) = FREE_CHUNKS.lock() {
+        free.push(number);
+    }
+}
+
+/// The address of the cell `slot` names, or `None` if no chunk holds it. Not a liveness check.
+#[inline]
+#[must_use]
+pub fn cell_address(slot: u32) -> Option<*mut Cell> {
+    let chunk = CELL_CHUNKS
+        .get((slot >> CHUNK_BITS) as usize)?
+        .load(Ordering::Relaxed);
+    if chunk.is_null() {
+        return None;
+    }
+    // SAFETY: a registered chunk holds `CHUNK_CELLS` cells, and the index is masked below that.
+    Some(unsafe { chunk.add(slot as usize & (CHUNK_CELLS - 1)) })
+}
+
+impl Cell {
+    /// The header bits a live cell answering to `generation` has set, under [`Cell::LIVENESS`].
+    #[inline]
+    pub(crate) const fn live_bits(generation: u16) -> u64 {
+        LIVE | (generation as u64) << GENERATION_SHIFT
+    }
+
+    /// The bits [`Cell::live_bits`] is compared under.
+    pub(crate) const LIVENESS: u64 = LIVE | 0xFFFF << GENERATION_SHIFT;
+
+    #[inline]
+    pub(crate) const fn generation(&self) -> u16 {
+        (self.header >> GENERATION_SHIFT) as u16
+    }
+
+    #[inline]
+    pub(crate) const fn has(&self, flag: u64) -> bool {
+        self.header & flag != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_flag(&mut self, flag: u64, on: bool) {
+        if on {
+            self.header |= flag;
+        } else {
+            self.header &= !flag;
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn shape_bits(&self) -> u32 {
+        (self.header & SHAPE_MASK) as u32
+    }
+
+    #[inline]
+    pub(crate) fn set_shape_bits(&mut self, shape: u32) {
+        self.header = (self.header & !SHAPE_MASK) | u64::from(shape);
+    }
+
+    /// Internals kept in the body.
+    #[inline]
+    pub(crate) const fn inline_internals(&self) -> usize {
+        ((self.header & INTERNALS_MASK) >> INTERNALS_SHIFT) as usize
+    }
+
+    /// Property slots the body has room for.
+    #[inline]
+    pub(crate) const fn slot_room(&self) -> usize {
+        BODY_WORDS - self.inline_internals()
+    }
+
+    /// Property slots in the body now.
+    #[inline]
+    pub(crate) const fn inline_slots(&self) -> usize {
+        ((self.header & INLINE_MASK) >> INLINE_SHIFT) as usize
+    }
+
+    #[inline]
+    pub(crate) fn set_inline_slots(&mut self, count: usize) {
+        self.header = (self.header & !INLINE_MASK) | (count as u64) << INLINE_SHIFT;
+    }
+
+    #[inline]
+    pub(crate) fn ext(&self) -> Option<&Ext> {
+        // SAFETY: `ext` is null or a `Box<Ext>` this cell owns.
+        unsafe { self.ext.as_ref() }
+    }
+
+    #[inline]
+    pub(crate) fn ext_mut(&mut self) -> Option<&mut Ext> {
+        // SAFETY: as for `ext`, and `&mut self` makes the access exclusive.
+        unsafe { self.ext.as_mut() }
+    }
+
+    /// The out-of-line part, made if the cell had none.
+    pub(crate) fn ext_or_make(&mut self) -> &mut Ext {
+        if self.ext.is_null() {
+            self.ext = Box::into_raw(Box::default());
+        }
+        // SAFETY: just made non-null, and owned by this cell.
+        unsafe { &mut *self.ext }
+    }
+
+    /// How many property slots the object has.
+    #[inline]
+    pub(crate) fn slot_count(&self) -> usize {
+        self.inline_slots() + self.ext().map_or(0, |ext| ext.overflow.len())
+    }
+
+    /// Where property slot `slot` lives, if the object has it.
+    #[inline]
+    pub(crate) fn slot(&self, slot: usize) -> Option<Value> {
+        if slot < self.inline_slots() {
+            return Some(Value::from_bits(self.body[slot]));
+        }
+        self.ext()?
+            .overflow
+            .get(slot.checked_sub(self.slot_room())?)
+            .copied()
+    }
+
+    /// Writes property slot `slot`, returning whether the object has it.
+    #[inline]
+    pub(crate) fn set_slot(&mut self, slot: usize, value: Value) -> bool {
+        if slot < self.inline_slots() {
+            self.body[slot] = value.to_bits();
+            return true;
+        }
+        let room = self.slot_room();
+        match slot
+            .checked_sub(room)
+            .and_then(|at| self.ext_mut()?.overflow.get_mut(at))
+        {
+            Some(existing) => {
+                *existing = value;
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn internal(&self, index: usize) -> Option<Value> {
+        if self.has(INTERNALS_OUT) {
+            return self.ext()?.internals.get(index).copied();
+        }
+        (index < self.inline_internals())
+            .then(|| Value::from_bits(self.body[BODY_WORDS - 1 - index]))
+    }
+
+    #[inline]
+    pub(crate) fn set_internal(&mut self, index: usize, value: Value) -> bool {
+        if self.has(INTERNALS_OUT) {
+            return match self.ext_mut().and_then(|ext| ext.internals.get_mut(index)) {
+                Some(existing) => {
+                    *existing = value;
+                    true
+                }
+                None => false,
+            };
+        }
+        if index < self.inline_internals() {
+            self.body[BODY_WORDS - 1 - index] = value.to_bits();
+            return true;
+        }
+        false
+    }
+
+    /// The text kept in the body, if it is there.
+    #[inline]
+    pub(crate) fn inline_text(&self) -> Option<&str> {
+        if !self.has(TEXT) {
+            return None;
+        }
+        let pointer = std::ptr::with_exposed_provenance::<u8>(self.body[0] as usize);
+        let length = self.body[1] as usize;
+        // SAFETY: with `TEXT` set, body words 0 and 1 are the parts of a `Box<str>` this cell owns,
+        // whose address was exposed when it was stored.
+        Some(unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(pointer, length)) })
+    }
+
+    /// Takes the text out of the body, clearing `TEXT`.
+    pub(crate) fn take_inline_text(&mut self) -> Option<Box<str>> {
+        if !self.has(TEXT) {
+            return None;
+        }
+        let pointer = std::ptr::with_exposed_provenance_mut::<u8>(self.body[0] as usize);
+        let length = self.body[1] as usize;
+        self.set_flag(TEXT, false);
+        self.body[0] = Value::UNDEFINED.to_bits();
+        self.body[1] = Value::UNDEFINED.to_bits();
+        // SAFETY: the parts of the `Box<str>` `put_text` stored, now no longer referenced.
+        Some(unsafe {
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, length) as *mut str)
+        })
+    }
+
+    /// Keeps `text` in the body. The body must hold no slots and at most three internals.
+    pub(crate) fn put_inline_text(&mut self, text: Box<str>) {
+        debug_assert!(self.inline_slots() == 0 && self.inline_internals() <= 3);
+        let length = text.len();
+        let pointer = Box::into_raw(text).cast::<u8>();
+        self.body[0] = pointer.expose_provenance() as u64;
+        self.body[1] = length as u64;
+        self.set_flag(TEXT, true);
+    }
+
+    /// Every reference the cell holds, for the collector.
+    pub(crate) fn trace(&self, out: &mut Vec<u64>) {
+        let push = |out: &mut Vec<u64>, value: Value| {
+            if let Some(address) = value.as_address() {
+                out.push(address.get());
+            }
+        };
+        if !self.has(TEXT) {
+            for word in &self.body[..self.inline_slots()] {
+                push(out, Value::from_bits(*word));
+            }
+        }
+        if !self.has(INTERNALS_OUT) {
+            for word in &self.body[BODY_WORDS - self.inline_internals()..] {
+                push(out, Value::from_bits(*word));
+            }
+        }
+        if self.prototype != NO_PROTOTYPE {
+            out.push(self.prototype);
+        }
+        if let Some(ext) = self.ext() {
+            for value in ext.overflow.iter().chain(&ext.internals) {
+                push(out, *value);
+            }
+            for value in ext.elements.iter().flatten() {
+                push(out, *value);
+            }
+        }
+    }
+
+    /// Releases everything the cell owns and marks it free.
+    pub(crate) fn empty(&mut self) {
+        drop(self.take_inline_text());
+        if !self.ext.is_null() {
+            // SAFETY: a `Box<Ext>` this cell owns, released exactly once and then forgotten.
+            drop(unsafe { Box::from_raw(self.ext) });
+            self.ext = std::ptr::null_mut();
+        }
+        self.header &= 0xFFFF << GENERATION_SHIFT;
+        self.prototype = NO_PROTOTYPE;
+    }
+}
+
+/// The bytes of one inline-cache site record in a program's data (D-463): the first word is the
+/// masked header an own body-slot hit compares, the second that slot's byte offset. The rest
+/// belong to the runtime.
+pub const IC_SITE_BYTES: usize = 72;
+
+/// Reads and writes through a packed handle without a `Heap` — the runtime's inline-cache paths,
+/// which run before anything has looked up the thread's runtime (D-463).
+///
+/// Every function checks the handle against a live cell, as `Heap`'s methods do.
+pub mod raw {
+    use super::{Cell, cell_address};
+    use crisol_value::{Address, Value};
+
+    /// The live cell a packed handle names.
+    ///
+    /// # Safety
+    ///
+    /// The handle must name a cell of the calling thread's heap, or no cell at all.
+    #[inline]
+    unsafe fn cell(packed: u64) -> Option<*mut Cell> {
+        let handle = crate::GcRef::from_address(Address::new(packed)?);
+        let pointer = cell_address(handle.slot())?;
+        // SAFETY: a registered chunk's cell of this thread's heap.
+        let header = unsafe { (*pointer).header };
+        (header & Cell::LIVENESS == Cell::live_bits(handle.generation())).then_some(pointer)
+    }
+
+    /// The header word under [`super::CACHE_MASK`].
+    ///
+    /// # Safety
+    ///
+    /// As for every function here: the handle names a cell of this thread's heap, or none.
+    #[inline]
+    #[must_use]
+    pub unsafe fn cache_word(packed: u64) -> Option<u64> {
+        // SAFETY: the caller's promise.
+        let cell = unsafe { cell(packed)? };
+        // SAFETY: a live cell, only read.
+        Some(unsafe { (*cell).header } & super::CACHE_MASK)
+    }
+
+    /// The prototype word: a packed handle or [`super::NO_PROTOTYPE`].
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn prototype_word(packed: u64) -> Option<u64> {
+        // SAFETY: the caller's promise.
+        let cell = unsafe { cell(packed)? };
+        // SAFETY: a live cell, only read.
+        Some(unsafe { (*cell).prototype })
+    }
+
+    /// Property slot `slot`.
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn load_slot(packed: u64, slot: u32) -> Option<Value> {
+        // SAFETY: the caller's promise.
+        let cell = unsafe { cell(packed)? };
+        // SAFETY: a live cell, only read.
+        unsafe { (*cell).slot(slot as usize) }
+    }
+
+    /// Writes property slot `slot`, returning whether the object has it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`], and no reference into the cell may be live (no `Heap::with_*` body
+    /// is running).
+    #[inline]
+    pub unsafe fn store_slot(packed: u64, slot: u32, value: Value) -> bool {
+        // SAFETY: the caller's promise.
+        let Some(cell) = (unsafe { cell(packed) }) else {
+            return false;
+        };
+        // SAFETY: a live cell, and the caller promised no other reference to it.
+        unsafe { (*cell).set_slot(slot as usize, value) }
+    }
+}

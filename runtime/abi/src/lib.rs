@@ -36435,6 +36435,8 @@ fn new_proxy_object(target: u64, handler: u64) -> u64 {
             let proxy = scope.alloc_with_internals(shape, 0, 3);
             let handle = proxy.handle();
             runtime.heap.set_internal(handle, 0, PROXY_MARKER);
+            // No inline cache may describe a proxy (D-463).
+            runtime.heap.set_exotic(handle);
             runtime
                 .heap
                 .set_internal(handle, PROXY_TARGET_SLOT, Value::from_bits(target));
