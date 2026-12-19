@@ -323,7 +323,7 @@ fn a_safepoint_produces_stack_map_entries() {
             result: Some(allocated),
             ty: Type::Unknown,
             op: Op::Binary {
-                op: BinaryOp::Add,
+                op: BinaryOp::Remainder,
                 left: kept,
                 right: kept,
             },
@@ -424,7 +424,7 @@ fn a_safepoint_reports_where_live_values_sit() {
             result: Some(called),
             ty: Type::Unknown,
             op: Op::Binary {
-                op: BinaryOp::Add,
+                op: BinaryOp::Remainder,
                 left: kept,
                 right: kept,
             },
@@ -470,7 +470,7 @@ fn the_object_carries_a_stack_map_table() {
             result: Some(called),
             ty: Type::Unknown,
             op: Op::Binary {
-                op: BinaryOp::Add,
+                op: BinaryOp::Remainder,
                 left: kept,
                 right: kept,
             },

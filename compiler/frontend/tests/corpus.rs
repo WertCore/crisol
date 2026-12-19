@@ -428,11 +428,18 @@ fn nullish_coalescing_tests_for_null_not_for_falsiness() {
 fn addition_is_not_typed_as_a_number() {
     // `+` may concatenate, so typing its result `Number` would let codegen emit a float add for
     // a string concatenation. Every other arithmetic operator coerces with `ToNumber`.
-    let add = lower("add", "let a = 1 + 2;").expect("parses");
+    let add = lower("add", r#"let a = 1 + "2";"#).expect("parses");
     assert!(
         add.program().to_string().contains("unknown = + "),
         "`+` is unknown until something proves otherwise:\n{}",
         add.program()
+    );
+    // Two proven Numbers are what proves otherwise (D-462): no concatenation, no BigInt.
+    let numbers = lower("numbers", "let a = 1 + 2;").expect("parses");
+    assert!(
+        numbers.program().to_string().contains("number = + "),
+        "`+` on two numbers is a number:\n{}",
+        numbers.program()
     );
 
     let subtract = lower("subtract", "let a = 1 - 2;").expect("parses");

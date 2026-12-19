@@ -774,6 +774,23 @@ fn from_number(number: f64) -> u64 {
     Value::number(number).to_bits()
 }
 
+/// Both operands as numbers when both are numbers — the arithmetic helpers' fast path (D-462).
+///
+/// A number operand needs no `ToPrimitive`, no `ToNumeric` and no rooting, and two numbers can be
+/// neither a string concatenation nor a BigInt operation, so each helper computes straight away.
+/// Anything else (a string, a BigInt, an object, a symbol) takes the general path unchanged.
+#[inline(always)]
+fn both_numbers(left: u64, right: u64) -> Option<(f64, f64)> {
+    let (left, right) = (Value::from_bits(left), Value::from_bits(right));
+    if left.is_number() && right.is_number() {
+        return Some((
+            f64::from_bits(left.to_bits()),
+            f64::from_bits(right.to_bits()),
+        ));
+    }
+    None
+}
+
 /// The specification's `ToInt32`.
 ///
 /// Not a cast. `NaN`, the infinities and `±0` all give `0`; everything else truncates toward
@@ -783,6 +800,17 @@ fn from_number(number: f64) -> u64 {
 /// wrong in a way that still produces a number.
 #[must_use]
 pub fn to_int32(number: f64) -> i32 {
+    // **Already in range**: truncation toward zero is the whole conversion, and a cast does exactly
+    // that (D-462). `NaN` fails both comparisons and `-0` casts to `0`; everything else takes the
+    // modular path below.
+    if number > -2_147_483_649.0 && number < 2_147_483_648.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "checked to truncate into i32's range just above"
+        )]
+        let truncated = number as i32;
+        return truncated;
+    }
     if !number.is_finite() || number == 0.0 {
         return 0;
     }
@@ -823,6 +851,10 @@ pub fn to_uint32(number: f64) -> u32 {
 /// the body; the `extern "C"` surface is what the backend emits calls to.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
+    // Two numbers add, and nothing else needs asking (D-462).
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(a + b);
+    }
     // **`+` concatenates when either operand is a string**, and adds otherwise. The test is on
     // the operands rather than on both being numbers, because `1 + "2"` is `"12"` and not `3`.
     let (left_kind, right_kind) = (
@@ -968,6 +1000,9 @@ fn numeric_operands(left: u64, right: u64) -> Result<(u64, u64), u64> {
 /// `left - right`, for callers that could not prove both operands numeric.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_subtract(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(a - b);
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -981,6 +1016,9 @@ pub extern "C" fn crisol_subtract(left: u64, right: u64) -> u64 {
 /// `left * right`.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_multiply(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(a * b);
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -994,6 +1032,9 @@ pub extern "C" fn crisol_multiply(left: u64, right: u64) -> u64 {
 /// `left / right`.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_divide(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(a / b);
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1011,6 +1052,9 @@ pub extern "C" fn crisol_divide(left: u64, right: u64) -> u64 {
 /// this is a one-liner and not a correction.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_remainder(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(a % b);
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1037,6 +1081,9 @@ pub extern "C" fn crisol_exponent(left: u64, right: u64) -> u64 {
 /// `left & right`, on int32 — or on the full BigInts when either is one.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_bit_and(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_int32(a) & to_int32(b)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1052,6 +1099,9 @@ pub extern "C" fn crisol_bit_and(left: u64, right: u64) -> u64 {
 /// `left | right`, on int32.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_bit_or(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_int32(a) | to_int32(b)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1067,6 +1117,9 @@ pub extern "C" fn crisol_bit_or(left: u64, right: u64) -> u64 {
 /// `left ^ right`, on int32.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_bit_xor(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_int32(a) ^ to_int32(b)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1086,6 +1139,9 @@ pub extern "C" fn crisol_bit_xor(left: u64, right: u64) -> u64 {
 /// matching what the hardware happens to do.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_shift_left(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_int32(a) << (to_uint32(b) & 31)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1100,6 +1156,9 @@ pub extern "C" fn crisol_shift_left(left: u64, right: u64) -> u64 {
 /// `left >> right`, sign-propagating.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_shift_right(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_int32(a) >> (to_uint32(b) & 31)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1117,6 +1176,9 @@ pub extern "C" fn crisol_shift_right(left: u64, right: u64) -> u64 {
 /// than `-1`. That is also the reason it cannot be folded in with the other two.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_unsigned_shift_right(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_uint32(a) >> (to_uint32(b) & 31)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -4406,7 +4468,7 @@ extern "C" fn error_stack_set(
             }
             // `Set(this, "stack", value, true)` — the generic `[[Set]]`, so a proxy's `set` trap
             // answering `false` is the `TypeError` a throwing `Set` makes of it.
-            match set_with_receiver(this_value, &PropertyKey::new("stack"), value, this_value) {
+            match set_with_receiver(this_value, &named_key("stack"), value, this_value) {
                 Ok(true) => Value::UNDEFINED.to_bits(),
                 Ok(false) => raise("cannot set stack", "TypeError"),
                 Err(thrown) => thrown,
@@ -8539,7 +8601,7 @@ fn frame_get(generator: u64, key: &str) -> u64 {
         return Value::UNDEFINED.to_bits();
     };
     with_runtime(|runtime| {
-        let key = PropertyKey::new(key);
+        let key = named_key(key);
         runtime
             .heap
             .shape_of(frame)
@@ -8605,7 +8667,7 @@ fn give_generator_prototype(closure: u64, inherited: Option<GcRef>) {
             let scope = runtime.heap.scope();
             let instances = scope.alloc(shape, 0);
             runtime.heap.set_prototype(instances.handle(), inherited);
-            let key = PropertyKey::new("prototype");
+            let key = named_key("prototype");
             let (target, slot, width) = {
                 let mut shapes = runtime.shapes.borrow_mut();
                 let current = runtime
@@ -8659,7 +8721,7 @@ pub extern "C" fn crisol_function_kind(closure: u64, kind: u64) -> u64 {
             // non-configurable, and an async function is simply never meant to have had one.
             if let Some(handle) = handle_of(closure) {
                 with_runtime(|runtime| {
-                    let key = PropertyKey::new("prototype");
+                    let key = named_key("prototype");
                     if let Some(slot) = runtime
                         .heap
                         .shape_of(handle)
@@ -9748,7 +9810,7 @@ fn install_error_cause(error: u64, options: u64) -> Option<u64> {
                 // `CreateNonEnumerableDataPropertyOrThrow`: writable and configurable, not enumerable.
                 with_runtime(|runtime| {
                     runtime.define_hidden(target, "cause", Value::from_bits(cause));
-                    let key = PropertyKey::new("cause");
+                    let key = named_key("cause");
                     if let Some(slot) = runtime
                         .heap
                         .shape_of(target)
@@ -9797,7 +9859,7 @@ fn build_error_object(closure: u64, this_value: u64, message: u64) -> u64 {
             if plain {
                 let prototype = handle_of(closure).and_then(|closure| {
                     with_runtime(|runtime| {
-                        let key = PropertyKey::new("prototype");
+                        let key = named_key("prototype");
                         let shape = runtime.heap.shape_of(closure)?;
                         let slot = runtime.shapes.borrow().lookup(shape, &key)?;
                         runtime
@@ -12842,7 +12904,7 @@ fn combine_finish(capability: u64, values: u64, how: Combine) -> u64 {
                 if let Some(handle) = handle_of(error) {
                     with_runtime(|runtime| {
                         runtime.define(handle, "errors", Value::from_bits(values));
-                        let key = PropertyKey::new("errors");
+                        let key = named_key("errors");
                         if let Some(slot) = runtime
                             .heap
                             .shape_of(handle)
@@ -16602,14 +16664,15 @@ fn match_privately(rx: u64) -> bool {
         return false;
     }
     let builtin: Native = regexp_exec;
-    own_property_keyed(rx, &PropertyKey::new("exec")).is_none()
-        && own_property_keyed(prototype.to_value().to_bits(), &PropertyKey::new("exec"))
-            .is_some_and(|(_, exec)| {
+    own_property_keyed(rx, &named_key("exec")).is_none()
+        && own_property_keyed(prototype.to_value().to_bits(), &named_key("exec")).is_some_and(
+            |(_, exec)| {
                 // An accessor's slot holds its getter/setter pair, never the method itself.
                 is_callable(exec.to_bits())
                     && std::ptr::eq(closure_code(exec.to_bits()), builtin as *const u8)
-            })
-        && own_property_keyed(rx, &PropertyKey::new("lastIndex"))
+            },
+        )
+        && own_property_keyed(rx, &named_key("lastIndex"))
             .is_some_and(|(_, value)| value.as_number().is_some())
         && !own_non_writable_data(rx, "lastIndex")
 }
@@ -18050,7 +18113,7 @@ fn set_honoring(object: u64, name: &str, value: u64) -> Option<u64> {
 /// callable setter. A `Set` with `Throw=true` on such a property throws; an own data property found
 /// first (writable or not) means this is not that case.
 fn setterless_accessor(object: u64, name: &str) -> bool {
-    let key = PropertyKey::new(name);
+    let key = named_key(name);
     let mut current = handle_of(object);
     for _ in 0..PROTOTYPE_CHAIN_LIMIT {
         let Some(handle) = current else {
@@ -18090,7 +18153,7 @@ fn own_non_writable_data(object: u64, name: &str) -> bool {
     let Some(handle) = handle_of(object) else {
         return false;
     };
-    let key = PropertyKey::new(name);
+    let key = named_key(name);
     with_runtime(|runtime| {
         let Some(shape) = runtime.heap.shape_of(handle) else {
             return false;
@@ -19894,6 +19957,39 @@ extern "C" fn string_char_code_at(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // **A string receiver and a number (or absent) position read one code unit where the string
+    // lies** (D-462), instead of transcoding the whole receiver to UTF-16 on every call. Neither
+    // `ToString` of a string nor `ToIntegerOrInfinity` of a number runs user code, so the order of
+    // the steps is unobservable here; any other receiver or position takes the general path.
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let position = Value::from_bits(unsafe { argument(argc, argv, 0) });
+    if Value::from_bits(this_value).kind() == crisol_value::Kind::String
+        && (position.is_number() || position.is_undefined())
+    {
+        // `ToIntegerOrInfinity`: `NaN` and `undefined` are 0, anything else truncates.
+        let index =
+            position.as_number().map_or(
+                0.0,
+                |number| {
+                    if number.is_nan() { 0.0 } else { number.trunc() }
+                },
+            );
+        if index < 0.0 || !index.is_finite() {
+            return from_number(f64::NAN);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked non-negative and finite"
+        )]
+        let at = index as usize;
+        return with_string_bytes(this_value, |bytes, _| unit_at(bytes, at))
+            .flatten()
+            .map_or_else(
+                || from_number(f64::NAN),
+                |unit| from_number(f64::from(unit)),
+            );
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
@@ -20635,7 +20731,7 @@ extern "C" fn function_bind(
             // infinite, otherwise truncated, less the bound arguments and never below zero. A
             // getter that throws, on `length` or `name`, makes `bind` throw.
             let has_length = match with_rooted(&[bound], || {
-                has_own_property(this_value, &PropertyKey::new("length"))
+                has_own_property(this_value, &named_key("length"))
             }) {
                 Ok(has) => has,
                 Err(thrown) => return thrown,
@@ -20944,11 +21040,55 @@ pub unsafe extern "C" fn crisol_property_define(
     length: u64,
     value: u64,
 ) -> u64 {
+    // **A fresh literal's new key, or one it already holds as a plain data property** (D-462),
+    // straight to its slot: `own_data` has ruled out a proxy, an exotic object, a special key and
+    // a deleted one, and answers from its cache. An absent key on an extensible object is added
+    // (no inherited setter or read-only property matters to a define); a present one with the
+    // default attributes is overwritten in place, which is all `CreateDataPropertyOrThrow` does to
+    // it. Anything else (an accessor, non-default attributes, a non-extensible object) takes the
+    // general path.
+    if let Some(handle) = handle_of(object)
+        && Value::from_bits(object).kind() == crisol_value::Kind::Object
+        && let Ok(width) = usize::try_from(length)
+        && !key.is_null()
+    {
+        // SAFETY: the caller guarantees `length` readable bytes at `key`.
+        let bytes = unsafe { std::slice::from_raw_parts(key, width) };
+        let defined = with_runtime(|runtime| match own_data(runtime, handle, bytes)? {
+            Own::Slot(slot) => {
+                if runtime.heap.attributes_of(handle, slot) != crisol_value::Attributes::DATA {
+                    return None;
+                }
+                runtime.heap.set(handle, slot, Value::from_bits(value));
+                Some(())
+            }
+            Own::Absent { key, extensible } => {
+                if !extensible {
+                    return None;
+                }
+                let current = runtime.heap.shape_of(handle)?;
+                let (shape, slot, width) = {
+                    let mut shapes = runtime.shapes.try_borrow_mut().ok()?;
+                    let shape = shapes.add(current, &key);
+                    let slot = shapes.lookup(shape, &key)?;
+                    (shape, slot.index(), shapes.len(shape) as usize)
+                };
+                if shape == current || !runtime.heap.transition(handle, shape, width) {
+                    return None;
+                }
+                runtime.heap.set(handle, slot, Value::from_bits(value));
+                Some(())
+            }
+        });
+        if defined.is_some() {
+            return Value::UNDEFINED.to_bits();
+        }
+    }
     // SAFETY: the caller guarantees the bytes.
     let Some(name) = (unsafe { key_text(key, length) }) else {
         return Value::UNDEFINED.to_bits();
     };
-    define_literal_property(object, &PropertyKey::new(name), value)
+    define_literal_property(object, &named_key(name), value)
 }
 
 /// `{ [key]: value }` in an object literal — the key through `ToPropertyKey`.
@@ -21822,10 +21962,90 @@ fn define_keyed_ignoring_writability(handle: GcRef, key: &PropertyKey, value: u6
 pub(crate) struct Slot(pub(crate) &'static str);
 
 impl Slot {
-    /// The key the slot lives under.
+    /// The key the slot lives under — made once per slot name and cloned after (D-462).
     fn key(self) -> PropertyKey {
-        PropertyKey::internal(self.0)
+        // A slot's name is a `&'static str`, so its address and length identify its text.
+        let address = self.0.as_ptr() as usize;
+        let at = key_cache_index(address, SLOT_KEY_ENTRIES);
+        SLOT_KEYS
+            .try_with(|cache| {
+                let mut cache = cache.try_borrow_mut().ok()?;
+                if cache.is_empty() {
+                    cache.resize(SLOT_KEY_ENTRIES, None);
+                }
+                if let Some((known, length, key)) = &cache[at]
+                    && *known == address
+                    && *length == self.0.len()
+                {
+                    return Some(key.clone());
+                }
+                let key = PropertyKey::internal(self.0);
+                cache[at] = Some((address, self.0.len(), key.clone()));
+                Some(key)
+            })
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| PropertyKey::internal(self.0))
     }
+}
+
+/// Entries in [`SLOT_KEYS`]; a power of two.
+const SLOT_KEY_ENTRIES: usize = 256;
+
+/// Entries in [`NAMED_KEYS`]; a power of two.
+const NAMED_KEY_ENTRIES: usize = 1024;
+
+thread_local! {
+    /// [`Slot::key`]'s keys by the slot name's address (D-462). Building one is an `Arc<str>`
+    /// allocation and a hash, and the hidden-slot probes (`plain_array`, `is_extensible`, the
+    /// element rules, a RegExp's state) ask for several per call.
+    static SLOT_KEYS: RefCell<Vec<Option<(usize, usize, PropertyKey)>>> =
+        const { RefCell::new(Vec::new()) };
+
+    /// [`named_key`]'s keys by the name's address, checked against the text (D-462).
+    static NAMED_KEYS: RefCell<Vec<Option<(usize, PropertyKey)>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// The entry of a direct-mapped key cache of `entries` (a power of two) for a text at `address`:
+/// a multiplicative hash, top bits taken, as [`own_data`] does — neighbouring constants differ by a
+/// byte and must not share an entry.
+fn key_cache_index(address: usize, entries: usize) -> usize {
+    let mixed = (address as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    usize::try_from(mixed >> (64 - entries.trailing_zeros())).unwrap_or(0)
+}
+
+/// `PropertyKey::new(name)`, without the allocation when the same text at the same address was
+/// asked for before (D-462).
+///
+/// A compiled program passes each property name from one constant address, and the runtime names
+/// its own from string literals, so nearly every lookup that misses [`own_data`]'s cache — a method
+/// on a prototype, a global, a literal's define, a built-in's own probe — asks for a key it asked
+/// for before. The entry is checked against the text, since a temporary buffer can reuse an
+/// address; the answer is a clone (a reference-count increment) of a key equal in every way to a
+/// fresh one, so nothing that compares or hashes keys can tell the difference.
+fn named_key(name: &str) -> PropertyKey {
+    let address = name.as_ptr() as usize;
+    let at = key_cache_index(address, NAMED_KEY_ENTRIES);
+    NAMED_KEYS
+        .try_with(|cache| {
+            let mut cache = cache.try_borrow_mut().ok()?;
+            if cache.is_empty() {
+                cache.resize(NAMED_KEY_ENTRIES, None);
+            }
+            if let Some((known, key)) = &cache[at]
+                && *known == address
+                && key.as_str() == name
+            {
+                return Some(key.clone());
+            }
+            let key = PropertyKey::new(name);
+            cache[at] = Some((address, key.clone()));
+            Some(key)
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| PropertyKey::new(name))
 }
 
 /// Internal slot `slot` of `object` and its storage index, if `object` has it.
@@ -21865,7 +22085,7 @@ fn slot_number(object: u64, slot: Slot) -> Option<f64> {
 }
 
 fn own_property(object: u64, name: &str) -> Option<(u32, Value)> {
-    own_property_keyed(object, &PropertyKey::new(name))
+    own_property_keyed(object, &named_key(name))
 }
 
 /// [`own_property`] for a key that may name a symbol.
@@ -22031,7 +22251,7 @@ fn index_store_intercepted(object: u64, index: usize) -> bool {
     if !absent {
         return false;
     }
-    let key = PropertyKey::new(&number_text(index_as_f64(index)));
+    let key = named_key(&number_text(index_as_f64(index)));
     with_runtime(|runtime| {
         // **An accessor element is a hole plus a slot**, so the array's own slot under the index is
         // asked first: its setter receives the write (or a getter-only one refuses it). Storing into
@@ -22569,7 +22789,7 @@ fn typed_array_on_chain(object: u64, name: &str) -> Option<(u64, bool)> {
     if !typed_arrays_exist() || !is_typed_numeric_key(name) {
         return None;
     }
-    let key = PropertyKey::new(name);
+    let key = named_key(name);
     let index = canonical_index(name);
     let mut current = handle_of(object)
         .and_then(|handle| with_runtime(|runtime| runtime.heap.prototype_of(handle)));
@@ -22940,7 +23160,7 @@ fn ordinary_define_own_property_unmapped(
         && let Some(cell) = binding_cell_of(pair.to_bits())
     {
         with_rooted(&[target, cell, value.to_bits()], || {
-            store_with_key(cell, &PropertyKey::new(BINDING_VALUE), value.to_bits())
+            store_with_key(cell, &named_key(BINDING_VALUE), value.to_bits())
         });
         with_runtime(|runtime| {
             runtime.heap.set_attributes(
@@ -23356,7 +23576,7 @@ extern "C" fn object_group_by(
                     };
                     let property = match property {
                         Ok(Some(property)) => property,
-                        Ok(None) => PropertyKey::new("undefined"),
+                        Ok(None) => named_key("undefined"),
                         Err(thrown) => {
                             let _ = iterator_close(iterator);
                             return thrown;
@@ -25339,18 +25559,18 @@ extern "C" fn object_from_entries(
                             if Value::from_bits(entry).kind() != crisol_value::Kind::Object {
                                 return Err(raise("an entry must be an object", "TypeError"));
                             }
-                            let key = load_with_key(entry, &PropertyKey::new("0"));
+                            let key = load_with_key(entry, &named_key("0"));
                             if Value::from_bits(key).is_exception() {
                                 return Err(key);
                             }
                             hold(holder, Value::from_bits(key));
-                            let value = load_with_key(entry, &PropertyKey::new("1"));
+                            let value = load_with_key(entry, &named_key("1"));
                             if Value::from_bits(value).is_exception() {
                                 return Err(value);
                             }
                             hold(holder, Value::from_bits(value));
-                            let property = to_property_key(key)?
-                                .unwrap_or_else(|| PropertyKey::new("undefined"));
+                            let property =
+                                to_property_key(key)?.unwrap_or_else(|| named_key("undefined"));
                             create_data_property_keyed(object, &property, value, holder)
                         })();
                         if let Err(thrown) = outcome {
@@ -25729,7 +25949,7 @@ impl Runtime {
             return;
         };
         let iterator = {
-            let key = PropertyKey::new("iterator");
+            let key = named_key("iterator");
             self.heap
                 .shape_of(symbol)
                 .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
@@ -25765,7 +25985,7 @@ impl Runtime {
                 continue;
             };
             let existing = {
-                let named = PropertyKey::new(name);
+                let named = named_key(name);
                 self.heap
                     .shape_of(prototype)
                     .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
@@ -25785,7 +26005,7 @@ impl Runtime {
                 if let Some(iterator_prototype) =
                     ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get)
                 {
-                    let named = PropertyKey::new("next");
+                    let named = named_key("next");
                     let next = self
                         .heap
                         .shape_of(iterator_prototype)
@@ -25808,7 +26028,7 @@ impl Runtime {
         // read off `Symbol` the way the regular-expression ones below are.
         if let Some(prototype) = TYPED_ARRAY_PROTOTYPE.with(std::cell::Cell::get) {
             let tag = {
-                let named = PropertyKey::new("toStringTag");
+                let named = named_key("toStringTag");
                 self.heap
                     .shape_of(symbol)
                     .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
@@ -25896,7 +26116,7 @@ impl Runtime {
             // prototype properties (D-308, D-412); `%IteratorHelperPrototype%`'s is the data
             // property `"Iterator Helper"`, defined with the other tags below.
             let tag = {
-                let named = PropertyKey::new("toStringTag");
+                let named = named_key("toStringTag");
                 self.heap
                     .shape_of(symbol)
                     .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
@@ -25921,7 +26141,7 @@ impl Runtime {
 
             // `%Iterator.prototype%[Symbol.dispose]` calls `this.return()` (D-412).
             let dispose = {
-                let named = PropertyKey::new("dispose");
+                let named = named_key("dispose");
                 self.heap
                     .shape_of(symbol)
                     .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
@@ -25986,7 +26206,7 @@ impl Runtime {
                 // `constructor` is a get/set accessor like the tag (D-412).
                 self.install_named_accessor_pair(
                     iterator_prototype.handle(),
-                    &PropertyKey::new("constructor"),
+                    &named_key("constructor"),
                     iterator_static_natives_base() + ITERATOR_CONSTRUCTOR_GETTER,
                     iterator_static_natives_base() + ITERATOR_CONSTRUCTOR_SETTER,
                     "constructor",
@@ -26026,7 +26246,7 @@ impl Runtime {
                 // `[Symbol.toStringTag]` is the string `"RegExp String Iterator"` — a data property,
                 // not a getter, which is what `Object.prototype.toString.call(rx.matchAll(s))` reads.
                 let tag = {
-                    let named = PropertyKey::new("toStringTag");
+                    let named = named_key("toStringTag");
                     self.heap
                         .shape_of(symbol)
                         .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
@@ -26068,7 +26288,7 @@ impl Runtime {
         // `[Symbol.asyncIterator]`, which answers `this` (D-267).
         if let Some(prototype) = ASYNC_GENERATOR_PROTOTYPE.with(std::cell::Cell::get) {
             let async_iterator = {
-                let async_key = PropertyKey::new("asyncIterator");
+                let async_key = named_key("asyncIterator");
                 self.heap
                     .shape_of(symbol)
                     .and_then(|shape| self.shapes.borrow().lookup(shape, &async_key))
@@ -26110,7 +26330,7 @@ impl Runtime {
                 );
             }
             let async_symbol = {
-                let named = PropertyKey::new("asyncIterator");
+                let named = named_key("asyncIterator");
                 self.heap
                     .shape_of(symbol)
                     .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
@@ -26129,7 +26349,7 @@ impl Runtime {
             }
             // `[Symbol.asyncDispose]` awaits `this.return()` (D-421).
             let async_dispose = {
-                let named = PropertyKey::new("asyncDispose");
+                let named = named_key("asyncDispose");
                 self.heap
                     .shape_of(symbol)
                     .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
@@ -26152,7 +26372,7 @@ impl Runtime {
                 self.define_named(function, "name", text);
             }
             let tag = {
-                let named = PropertyKey::new("toStringTag");
+                let named = named_key("toStringTag");
                 self.heap
                     .shape_of(symbol)
                     .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
@@ -26223,7 +26443,7 @@ impl Runtime {
             return;
         };
         for (offset, name) in REGEXP_SYMBOL_NAMES.iter().enumerate() {
-            let named = PropertyKey::new(name);
+            let named = named_key(name);
             let held = self
                 .heap
                 .shape_of(symbol)
@@ -26270,7 +26490,7 @@ impl Runtime {
         // iterator it returns is lazy, so unlike the eager `String.prototype.matchAll` it cannot
         // hang on an `exec` that never ends, and it honours an overridden `exec`.
         {
-            let named = PropertyKey::new("matchAll");
+            let named = named_key("matchAll");
             let address = self
                 .heap
                 .shape_of(symbol)
@@ -26319,7 +26539,7 @@ impl Runtime {
         .collect::<Vec<_>>();
         for constructor in species_holders {
             {
-                let named = PropertyKey::new("species");
+                let named = named_key("species");
                 let address = self
                     .heap
                     .shape_of(symbol)
@@ -26352,7 +26572,7 @@ impl Runtime {
         // something to read.
         self.build_function_kind_prototypes();
         let tag = {
-            let named = PropertyKey::new("toStringTag");
+            let named = named_key("toStringTag");
             self.heap
                 .shape_of(symbol)
                 .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
@@ -26508,7 +26728,7 @@ impl Runtime {
             self.define_named(getter, "length", Value::number(0.0));
         }
         let error_prototype = self.global_object(globals, "Error").and_then(|error| {
-            let key = PropertyKey::new("prototype");
+            let key = named_key("prototype");
             self.heap
                 .shape_of(error)
                 .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
@@ -26524,7 +26744,7 @@ impl Runtime {
             self.define_named(getter, "name", name);
             self.define_named(getter, "length", Value::number(0.0));
             let setter = self.native_function(base + ERROR_STACK_SET);
-            let key = PropertyKey::new("stack");
+            let key = named_key("stack");
             if let Some(pair) = self
                 .heap
                 .shape_of(prototype)
@@ -26653,7 +26873,7 @@ impl Runtime {
 
     /// The global named `name`, if it is an object.
     fn global_object(&self, globals: GcRef, name: &str) -> Option<GcRef> {
-        let key = PropertyKey::new(name);
+        let key = named_key(name);
         let shape = self.heap.shape_of(globals)?;
         let slot = self.shapes.borrow().lookup(shape, &key)?;
         let value = self.heap.get(globals, slot.index())?;
@@ -26667,7 +26887,7 @@ impl Runtime {
             let held = self
                 .shapes
                 .borrow()
-                .lookup(cell_shape, &PropertyKey::new(BINDING_VALUE))?;
+                .lookup(cell_shape, &named_key(BINDING_VALUE))?;
             self.heap.get(cell, held.index())?
         } else {
             value
@@ -26817,7 +27037,7 @@ impl Runtime {
             let Some(constructor) = self.global_object(globals.handle(), name) else {
                 continue;
             };
-            let key = PropertyKey::new("prototype");
+            let key = named_key("prototype");
             let prototype = self
                 .heap
                 .shape_of(constructor)
@@ -27048,7 +27268,7 @@ impl Runtime {
         if let Some(symbol) = self.global_object(globals.handle(), "Symbol")
             && let Some(prototype) = ARRAY_PROTOTYPE.with(std::cell::Cell::get)
         {
-            let named = PropertyKey::new("unscopables");
+            let named = named_key("unscopables");
             let address = self
                 .heap
                 .shape_of(symbol)
@@ -27224,7 +27444,7 @@ impl Runtime {
                 (function, "prototype", false),
                 (prototype.handle(), "constructor", true),
             ] {
-                let key = PropertyKey::new(key);
+                let key = named_key(key);
                 if let Some(slot) = self
                     .heap
                     .shape_of(object)
@@ -27249,7 +27469,7 @@ impl Runtime {
                     (prototype.handle(), "prototype"),
                     (instances, "constructor"),
                 ] {
-                    let key = PropertyKey::new(name);
+                    let key = named_key(name);
                     if let Some(slot) = self
                         .heap
                         .shape_of(object)
@@ -27319,7 +27539,7 @@ impl Runtime {
         // **`Number.parseFloat`/`Number.parseInt` are the global functions themselves**
         // (`Number.parseFloat === parseFloat`), not look-alikes built from the same native.
         let lookup = |object: GcRef, name: &str| {
-            let key = PropertyKey::new(name);
+            let key = named_key(name);
             self.heap
                 .shape_of(object)
                 .and_then(|shape| self.shapes.borrow().lookup(shape, &key))
@@ -27376,7 +27596,7 @@ impl Runtime {
             else {
                 continue;
             };
-            let key = PropertyKey::new("prototype");
+            let key = named_key("prototype");
             let prototype_slot = self
                 .heap
                 .shape_of(constructor)
@@ -27432,7 +27652,7 @@ impl Runtime {
             return None;
         }
         let symbol = intrinsic_in_realm(0, &SYMBOL_INTRINSIC)?;
-        let key = PropertyKey::new(name);
+        let key = named_key(name);
         let shape = self.heap.shape_of(symbol)?;
         let slot = self.shapes.borrow().lookup(shape, &key)?;
         self.heap
@@ -27462,7 +27682,7 @@ impl Runtime {
         // The symptom is a method that is `undefined` under GC stress and fine without it.
         self.define(object, name, value);
 
-        let key = PropertyKey::new(name);
+        let key = named_key(name);
         let slot = self
             .heap
             .shape_of(object)
@@ -27505,7 +27725,7 @@ impl Runtime {
     /// work where `f.name = "x"` silently does nothing.
     fn define_named(&self, object: GcRef, name: &str, value: Value) {
         self.define(object, name, value);
-        let key = PropertyKey::new(name);
+        let key = named_key(name);
         let slot = self
             .heap
             .shape_of(object)
@@ -27531,7 +27751,7 @@ impl Runtime {
     /// `Object.prototype.constructor` has to keep being called `Object`.
     fn define_linking(&self, object: GcRef, name: &str, value: Value) {
         self.define(object, name, value);
-        let key = PropertyKey::new(name);
+        let key = named_key(name);
         let slot = self
             .heap
             .shape_of(object)
@@ -27558,7 +27778,7 @@ impl Runtime {
     /// not meant to change.
     fn define_frozen(&self, object: GcRef, name: &str, value: Value) {
         self.define(object, name, value);
-        let key = PropertyKey::new(name);
+        let key = named_key(name);
         let slot = self
             .heap
             .shape_of(object)
@@ -27585,7 +27805,7 @@ impl Runtime {
     /// which a real internal slot would not be.
     fn define_hidden(&self, object: GcRef, name: &str, value: Value) {
         self.define(object, name, value);
-        let key = PropertyKey::new(name);
+        let key = named_key(name);
         let slot = self
             .heap
             .shape_of(object)
@@ -27611,7 +27831,7 @@ impl Runtime {
     /// (the matcher reads `[[OriginalSource]]`/`[[OriginalFlags]]`, not the overridable view).
     fn define_internal(&self, object: GcRef, name: &str, value: Value) {
         self.define(object, name, value);
-        let key = PropertyKey::new(name);
+        let key = named_key(name);
         let slot = self
             .heap
             .shape_of(object)
@@ -27766,7 +27986,7 @@ impl Runtime {
     /// Defines `alias` on `object` as the same function object `name` already holds — a method
     /// property (writable, configurable, not enumerable) whose `name` stays the original's.
     fn alias_method(&self, object: GcRef, name: &str, alias: &str) {
-        let key = PropertyKey::new(name);
+        let key = named_key(name);
         let value = self
             .heap
             .shape_of(object)
@@ -27858,7 +28078,7 @@ impl Runtime {
         let Some(symbol) = self.global_object(globals, "Symbol") else {
             return;
         };
-        let named = PropertyKey::new("toPrimitive");
+        let named = named_key("toPrimitive");
         let Some(address) = self
             .heap
             .shape_of(symbol)
@@ -28012,14 +28232,14 @@ impl Runtime {
         // `Set.prototype.keys` *is* `Set.prototype.values` — the same function object.
         if let Some(prototype) = SET_PROTOTYPE.with(std::cell::Cell::get) {
             let values = {
-                let named = PropertyKey::new("values");
+                let named = named_key("values");
                 self.heap
                     .shape_of(prototype)
                     .and_then(|shape| self.shapes.borrow().lookup(shape, &named))
                     .and_then(|slot| self.heap.get(prototype, slot.index()))
             };
             if let Some(values) = values {
-                self.define_keyed(prototype, &PropertyKey::new("keys"), values);
+                self.define_keyed(prototype, &named_key("keys"), values);
             }
         }
     }
@@ -28055,7 +28275,7 @@ impl Runtime {
     /// enumerable but is configurable. The stored value is the `[getter, setter]` pair the read
     /// path decodes (see `crisol_property_load`).
     fn install_accessor(&self, object: GcRef, name: &str, getter: GcRef) {
-        self.install_accessor_keyed(object, &PropertyKey::new(name), getter);
+        self.install_accessor_keyed(object, &named_key(name), getter);
     }
 
     /// [`Runtime::install_accessor`], with the getter given the `length` (0) and `name`
@@ -28081,7 +28301,7 @@ impl Runtime {
         getter: GcRef,
         setter: Option<GcRef>,
     ) {
-        self.install_accessor_pair_keyed(object, &PropertyKey::new(name), getter, setter);
+        self.install_accessor_pair_keyed(object, &named_key(name), getter, setter);
     }
 
     /// An accessor whose getter and setter are the natives at `getter` and `setter`, named
@@ -28169,7 +28389,7 @@ impl Runtime {
         let Some(source) = ARRAY_PROTOTYPE.with(std::cell::Cell::get) else {
             return;
         };
-        let key = PropertyKey::new("toString");
+        let key = named_key("toString");
         let method = self
             .heap
             .shape_of(source)
@@ -28648,7 +28868,7 @@ unsafe fn property_store<const STRICT: bool>(
         let Some(name) = (unsafe { key_text(key, length) }) else {
             return Value::UNDEFINED.to_bits();
         };
-        return proxy_store::<STRICT>(object, target, handler, &PropertyKey::new(name), value);
+        return proxy_store::<STRICT>(object, target, handler, &named_key(name), value);
     }
     // **A primitive receiver has nowhere to put a property** (`OrdinarySet` with a non-object
     // receiver), so strict code raises unless a setter up the wrapper's chain takes the write.
@@ -28658,7 +28878,7 @@ unsafe fn property_store<const STRICT: bool>(
         let Some(name) = (unsafe { key_text(key, length) }) else {
             return Value::UNDEFINED.to_bits();
         };
-        return primitive_store::<STRICT>(object, &PropertyKey::new(name), value);
+        return primitive_store::<STRICT>(object, &named_key(name), value);
     }
     let Some(handle) = handle_of(object) else {
         return nullish_access(object);
@@ -28709,7 +28929,7 @@ unsafe fn property_store<const STRICT: bool>(
     let Some(name) = (unsafe { key_text(key, length) }) else {
         return Value::UNDEFINED.to_bits();
     };
-    let key = PropertyKey::new(name);
+    let key = named_key(name);
 
     // **A typed array's integer index writes its buffer, not a slot.** Digit-leading only, as
     // the load is. The coercion of `value` runs even for an out-of-range index — it can observe a
@@ -29118,8 +29338,14 @@ enum Own {
 /// the shape alone, which is why those are read from the object on every hit.
 fn own_data(runtime: &Runtime, handle: GcRef, bytes: &[u8]) -> Option<Own> {
     let shape = runtime.heap.shape_of(handle)?;
-    let at = ((bytes.as_ptr() as usize >> 3) ^ (shape.index() as usize).wrapping_mul(0x9E37_79B9))
-        & (OWN_SLOTS - 1);
+    // **Every bit of the key's address counts** (D-459). The backend packs key constants byte by
+    // byte (`"a"`, `"b"`, `"c"` sit one byte apart), so the `address >> 3` this used to take gave up
+    // to eight keys of one object the same entry, and `o.a + o.b + o.c` evicted itself on every
+    // read. A multiplicative hash of address and shape, top bits taken, spreads them.
+    let mixed = ((bytes.as_ptr() as u64) ^ (u64::from(shape.index()) << 40))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    // The top bits pick the entry: fewer than `OWN_SLOTS`, so the conversion cannot fail.
+    let at = usize::try_from(mixed >> (64 - OWN_SLOTS.trailing_zeros())).unwrap_or(0);
     let found = {
         let mut cache = runtime.own_slots.try_borrow_mut().ok()?;
         if cache.is_empty() {
@@ -29144,7 +29370,7 @@ fn own_data(runtime: &Runtime, handle: GcRef, bytes: &[u8]) -> Option<Own> {
                 if special || shapes.is_exotic(shape) {
                     return None;
                 }
-                let key = PropertyKey::new(name);
+                let key = named_key(name);
                 let slot = shapes.lookup(shape, &key).map(|slot| slot.index());
                 // Marked non-extensible by a slot that is never removed, so its presence in the
                 // shape is the answer (a shape without it is an extensible object's).
@@ -29162,7 +29388,7 @@ fn own_data(runtime: &Runtime, handle: GcRef, bytes: &[u8]) -> Option<Own> {
             }
         }
     };
-    if runtime.heap.internal(handle, 0) == Some(PROXY_MARKER) {
+    if any_proxy() && runtime.heap.internal(handle, 0) == Some(PROXY_MARKER) {
         return None;
     }
     if let Own::Slot(slot) = found
@@ -29209,7 +29435,7 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
         let Some(name) = (unsafe { key_text(key, length) }) else {
             return Value::UNDEFINED.to_bits();
         };
-        return proxy_load(object, target, handler, &PropertyKey::new(name));
+        return proxy_load(object, target, handler, &named_key(name));
     }
     // An ordinary object's own data property, straight from its slot (D-443).
     if Value::from_bits(object).kind() == crisol_value::Kind::Object
@@ -29284,7 +29510,7 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
             // or a property further up, `toLocaleString` on `Object.prototype`) takes the
             // general walk below with the primitive as receiver.
             let found = runtime.heap.shape_of(prototype).and_then(|shape| {
-                let key = PropertyKey::new(name);
+                let key = named_key(name);
                 runtime.shapes.borrow().lookup(shape, &key)
             });
             match found {
@@ -29300,13 +29526,13 @@ pub unsafe extern "C" fn crisol_property_load(object: u64, key: *const u8, lengt
                 _ => Err(prototype.to_value().to_bits()),
             }
         })
-        .unwrap_or_else(|prototype| get_with_receiver(prototype, &PropertyKey::new(name), object));
+        .unwrap_or_else(|prototype| get_with_receiver(prototype, &named_key(name), object));
     };
     // SAFETY: as above.
     let Some(name) = (unsafe { key_text(key, length) }) else {
         return Value::UNDEFINED.to_bits();
     };
-    let key = PropertyKey::new(name);
+    let key = named_key(name);
 
     // **A symbol or a string has no realm** (D-433, D-451) — see [`primitive_load_in_realm`].
     if multi_realm()
@@ -29550,7 +29776,7 @@ fn allocate_receiver(callee: u64) -> u64 {
 
 /// The own `prototype` slot of `callee` — its value and whether it is an accessor — read directly.
 fn own_prototype_slot(callee: u64) -> Option<(Option<Value>, bool)> {
-    let key = PropertyKey::new("prototype");
+    let key = named_key("prototype");
     handle_of(callee).and_then(|handle| {
         with_runtime(|runtime| {
             let shape = runtime.heap.shape_of(handle)?;
@@ -30083,7 +30309,7 @@ fn give_function_prototype(closure_bits: u64) {
             runtime
                 .heap
                 .shape_of(handle)
-                .and_then(|current| shapes.lookup(current, &PropertyKey::new("prototype")))
+                .and_then(|current| shapes.lookup(current, &named_key("prototype")))
                 .is_some()
         };
         if !constructor || has {
@@ -30105,7 +30331,7 @@ fn give_function_prototype(closure_bits: u64) {
         // `String.prototype.charAt.call(new F)` reads `"[object Object]"` rather than failing to
         // find any `toString` at all.
         runtime.inherit_from_object(prototype.handle());
-        let key = PropertyKey::new("prototype");
+        let key = named_key("prototype");
         let (target, slot, width) = {
             let mut shapes = runtime.shapes.borrow_mut();
             let current = runtime
@@ -30144,6 +30370,75 @@ fn give_function_prototype(closure_bits: u64) {
     });
 }
 
+/// The root shape, the shape a closure at it has once named (the root plus `length` then `name`),
+/// the `length` and `name` slots, and the width — see [`NAMED_CLOSURE_SHAPE`].
+type NamedClosureShape = (
+    crisol_value::ShapeId,
+    crisol_value::ShapeId,
+    u32,
+    u32,
+    usize,
+);
+
+thread_local! {
+    /// [`NamedClosureShape`], made once per thread's runtime (D-462). A shape never changes once
+    /// made and a thread's runtime is never replaced, so the entry never goes stale.
+    static NAMED_CLOSURE_SHAPE: std::cell::Cell<Option<NamedClosureShape>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`crisol_name_closure`] for a closure still at the root shape, which is every closure the
+/// moment it is made: one transition straight to the cached named shape and two slot writes,
+/// rather than two shape lookups, two additions and two transitions. Answers whether it applied;
+/// a closure already carrying properties (a NamedEvaluation rename) takes the general loop.
+fn name_fresh_closure(runtime: &Runtime, handle: GcRef, name: u64, length: u64) -> bool {
+    let Some(current) = runtime.heap.shape_of(handle) else {
+        return false;
+    };
+    let cached = NAMED_CLOSURE_SHAPE
+        .get()
+        .filter(|(root, ..)| *root == current);
+    let (target, length_slot, name_slot, width) = match cached {
+        Some((_, target, length_slot, name_slot, width)) => (target, length_slot, name_slot, width),
+        None => {
+            let Ok(mut shapes) = runtime.shapes.try_borrow_mut() else {
+                return false;
+            };
+            let root = shapes.root();
+            if current != root {
+                return false;
+            }
+            let (length_key, name_key) = (named_key("length"), named_key("name"));
+            let with_length = shapes.add(root, &length_key);
+            let target = shapes.add(with_length, &name_key);
+            let (Some(length_slot), Some(name_slot)) = (
+                shapes.lookup(target, &length_key),
+                shapes.lookup(target, &name_key),
+            ) else {
+                return false;
+            };
+            let width = shapes.len(target) as usize;
+            let entry = (target, length_slot.index(), name_slot.index(), width);
+            NAMED_CLOSURE_SHAPE.set(Some((root, entry.0, entry.1, entry.2, entry.3)));
+            entry
+        }
+    };
+    if !runtime.heap.transition(handle, target, width) {
+        return false;
+    }
+    let attributes = crisol_value::Attributes {
+        writable: false,
+        enumerable: false,
+        configurable: true,
+        accessor: false,
+    };
+    for (slot, value) in [(length_slot, length), (name_slot, name)] {
+        runtime.heap.set(handle, slot, Value::from_bits(value));
+        runtime.heap.set_attributes(handle, slot, attributes);
+    }
+    true
+}
+
 /// Stamps a freshly made closure with its `.length` and `.name` (D-298) — each a non-enumerable,
 /// non-writable, configurable own data property, `length` defined first so it precedes `name` in the
 /// own-key order the specification fixes. `length` is a number and `name` a string, both computed by
@@ -30155,8 +30450,11 @@ pub extern "C" fn crisol_name_closure(closure: u64, name: u64, length: u64) {
     };
     with_rooted(&[closure, name, length], || {
         with_runtime(|runtime| {
+            if name_fresh_closure(runtime, handle, name, length) {
+                return;
+            }
             for (key_name, value) in [("length", length), ("name", name)] {
-                let key = PropertyKey::new(key_name);
+                let key = named_key(key_name);
                 // Overwrite the property in place when it is already present — a NamedEvaluation
                 // rename (`{ m() {} }`) names the closure a second time, and re-adding the key would
                 // transition to a shape with a duplicate slot the reader never sees (D-298).
@@ -30520,6 +30818,26 @@ thread_local! {
         RefCell::new(std::collections::HashSet::new());
 }
 
+/// Whether `shape` names no index-like key (`"0"`, `"17"`), answered once per shape and remembered
+/// in [`INDEX_FREE_SHAPES`]. Symbols never are; deleted slots are counted, which only errs safe.
+fn shape_free_of_indices(runtime: &Runtime, shape: crisol_value::ShapeId) -> bool {
+    INDEX_FREE_SHAPES.with(|cache| {
+        if cache.borrow().contains(&shape) {
+            return true;
+        }
+        let free = runtime
+            .shapes
+            .borrow()
+            .properties(shape)
+            .iter()
+            .all(|(key, _)| key.is_symbol() || canonical_index(key.as_str()).is_none());
+        if free {
+            cache.borrow_mut().insert(shape);
+        }
+        free
+    })
+}
+
 /// Whether nothing on `object`'s prototype chain holds an index-named property — no inherited
 /// element, accessor or setter a write to a fresh index could reach. What lets `push` and
 /// `unshift` grow an array raw; `Array.prototype` with a `"0"` setter takes the full `[[Set]]`.
@@ -30543,24 +30861,10 @@ fn chain_free_of_indices(object: u64) -> bool {
             {
                 return false;
             }
-            let Some(shape) = runtime.heap.shape_of(step) else {
-                return true;
-            };
-            INDEX_FREE_SHAPES.with(|cache| {
-                if cache.borrow().contains(&shape) {
-                    return true;
-                }
-                let free = runtime
-                    .shapes
-                    .borrow()
-                    .properties(shape)
-                    .iter()
-                    .all(|(key, _)| key.is_symbol() || canonical_index(key.as_str()).is_none());
-                if free {
-                    cache.borrow_mut().insert(shape);
-                }
-                free
-            })
+            runtime
+                .heap
+                .shape_of(step)
+                .is_none_or(|shape| shape_free_of_indices(runtime, shape))
         });
         if !free {
             return false;
@@ -30579,6 +30883,14 @@ fn create_index_or_throw(target: u64, index: usize, value: u64) -> Result<(), u6
     if index <= DENSE_ELEMENT_LIMIT
         && let Some((handle, count)) = plain_array(target)
         && ((index < count && element_present(handle, index))
+            // A shape with no index-named key cannot hold this one (D-462): the probe that spelled
+            // the index out and walked the shape is only for the rare array that has one.
+            || with_runtime(|runtime| {
+                runtime
+                    .heap
+                    .shape_of(handle)
+                    .is_some_and(|shape| shape_free_of_indices(runtime, shape))
+            })
             || own_property(target, &number_text(index_as_f64(index))).is_none())
     {
         with_runtime(|runtime| {
@@ -30631,7 +30943,7 @@ enum SetPlan {
 /// addition a non-extensible object (or a non-writable array `length`) refuses. A proxy or typed
 /// array on the chain answers for itself in the store.
 fn set_plan(object: u64, name: &str) -> SetPlan {
-    let key = PropertyKey::new(name);
+    let key = named_key(name);
     let mut current = object;
     for _ in 0..PROTOTYPE_CHAIN_LIMIT {
         // A typed array answers its numeric keys itself; any other key — `length` among them, an
@@ -33052,15 +33364,13 @@ fn key_of(key: Value) -> Option<PropertyKey> {
     }
     key.as_number().map_or_else(
         || match key.kind() {
-            crisol_value::Kind::Undefined => Some(PropertyKey::new("undefined")),
-            crisol_value::Kind::Null => Some(PropertyKey::new("null")),
-            crisol_value::Kind::Boolean => {
-                Some(PropertyKey::new(if key.as_boolean().unwrap_or(false) {
-                    "true"
-                } else {
-                    "false"
-                }))
-            }
+            crisol_value::Kind::Undefined => Some(named_key("undefined")),
+            crisol_value::Kind::Null => Some(named_key("null")),
+            crisol_value::Kind::Boolean => Some(named_key(if key.as_boolean().unwrap_or(false) {
+                "true"
+            } else {
+                "false"
+            })),
             // **A symbol names a property by identity, not by spelling.** `None` here read as
             // a missing property, which is why `obj[Symbol.iterator]` could neither be set
             // nor found and every iterator protocol was out of reach (D-149).
@@ -33075,7 +33385,7 @@ fn key_of(key: Value) -> Option<PropertyKey> {
                 .map(|address| PropertyKey::symbol(address, "")),
             _ => None,
         },
-        |number| Some(PropertyKey::new(&number_text(number))),
+        |number| Some(named_key(&number_text(number))),
     )
 }
 
@@ -34266,6 +34576,9 @@ pub extern "C" fn crisol_to_numeric(value: u64) -> u64 {
 /// One step of `++`/`--`: `ToNumeric`, then `Number::add` or `BigInt::add` with the matching
 /// one — so a BigInt counter stays a BigInt rather than throwing on a mixed `+ 1` (D-427).
 fn numeric_step(value: u64, delta: i8) -> u64 {
+    if let Some(number) = Value::from_bits(value).as_number() {
+        return from_number(number + f64::from(delta));
+    }
     let value = match numeric_operand(value) {
         Ok(value) => value,
         Err(thrown) => return thrown,
@@ -34458,7 +34771,6 @@ pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64
     let Some(text) = (unsafe { key_text(name, length) }) else {
         return Value::UNDEFINED.to_bits();
     };
-    let key = PropertyKey::new(text);
     // **Inside `with_runtime`, and that is load-bearing.** `GLOBALS` is filled while the
     // runtime is constructed, and the runtime is constructed lazily on first use — so reading
     // the cell first finds `None` whenever a global is the first thing a program touches,
@@ -34476,18 +34788,31 @@ pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64
         let Some(globals) = GLOBALS.with(std::cell::Cell::get) else {
             return Found::Walk;
         };
-        let slot = runtime
-            .heap
-            .shape_of(globals)
-            .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key))
-            .filter(|slot| !runtime.heap.is_deleted(globals, slot.index()));
+        // **By the name's address and the global object's shape first** (D-462): the cache every
+        // named access uses ([`own_data`]), so `Math` in a loop is a hit rather than a walk of the
+        // global object's shape. A global added changes the shape and a deleted one is a tombstone,
+        // both of which a hit checks; a name the cache does not answer (`length`, a numeric one)
+        // takes the walk.
+        let slot = match own_data(runtime, globals, text.as_bytes()) {
+            Some(Own::Slot(slot)) => Some(slot),
+            Some(Own::Absent { .. }) => None,
+            None => {
+                let key = named_key(text);
+                runtime
+                    .heap
+                    .shape_of(globals)
+                    .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key))
+                    .filter(|slot| !runtime.heap.is_deleted(globals, slot.index()))
+                    .map(|slot| slot.index())
+            }
+        };
         let Some(slot) = slot else {
             return Found::Walk;
         };
-        let Some(value) = runtime.heap.get(globals, slot.index()) else {
+        let Some(value) = runtime.heap.get(globals, slot) else {
             return Found::Walk;
         };
-        if !runtime.heap.attributes_of(globals, slot.index()).accessor {
+        if !runtime.heap.attributes_of(globals, slot).accessor {
             return Found::Value(value.to_bits());
         }
         // The pair's third element is the binding's cell; read here so `with_runtime` is not
@@ -34560,7 +34885,7 @@ fn error_prototype(kind: &str) -> Option<GcRef> {
     with_runtime(|runtime| {
         let globals = GLOBALS.with(std::cell::Cell::get)?;
         let constructor = runtime.global_object(globals, kind)?;
-        let key = PropertyKey::new("prototype");
+        let key = named_key("prototype");
         let shape = runtime.heap.shape_of(constructor)?;
         let slot = runtime.shapes.borrow().lookup(shape, &key)?;
         runtime
@@ -34624,7 +34949,7 @@ fn global_has_binding(global: u64, text: &str) -> bool {
 
 /// Whether `text` names a live property of `handle` or of anything up its prototype chain.
 fn chain_has(handle: GcRef, text: &str) -> bool {
-    let key = PropertyKey::new(text);
+    let key = named_key(text);
     with_runtime(|runtime| {
         let mut current = Some(handle);
         for _ in 0..PROTOTYPE_CHAIN_LIMIT {
@@ -34710,7 +35035,7 @@ pub unsafe extern "C" fn crisol_global_store_resolved(
         let before = before.map(|index| index as u32);
         if before != Some(current.index()) {
             let shapes = runtime.shapes.borrow();
-            let key = PropertyKey::new(text);
+            let key = named_key(text);
             let had = before
                 .and_then(|index| shapes.id(index))
                 .is_some_and(|shape| shapes.lookup(shape, &key).is_some());
@@ -34814,7 +35139,7 @@ extern "C" fn global_binding_set(
     with_rooted(&[closure, value], || {
         let cell = slot_of(closure, BINDING_CELL);
         with_rooted(&[cell], || {
-            store_with_key(cell, &PropertyKey::new(BINDING_VALUE), value)
+            store_with_key(cell, &named_key(BINDING_VALUE), value)
         });
     });
     Value::UNDEFINED.to_bits()
@@ -34881,7 +35206,7 @@ unsafe fn bind_global(
     if Value::from_bits(global).is_undefined() || handle_of(cell).is_none() {
         return Value::UNDEFINED.to_bits();
     }
-    let key = PropertyKey::new(text);
+    let key = named_key(text);
     with_rooted(&[global, cell], || {
         let current = crisol_builtins::Target::own_property(&HeapTarget(global), &key);
         match current {
@@ -34910,7 +35235,7 @@ unsafe fn bind_global(
                 } else {
                     // A `var` names the property that is already there and keeps its value.
                     with_rooted(&[value.to_bits()], || {
-                        store_with_key(cell, &PropertyKey::new(BINDING_VALUE), value.to_bits())
+                        store_with_key(cell, &named_key(BINDING_VALUE), value.to_bits())
                     });
                     if writable && binding_cell_of_key(global, &key).is_none() {
                         install_global_binding(global, &key, cell, enumerable, configurable);
@@ -34993,7 +35318,7 @@ unsafe fn bind_eval(name: *const u8, length: u64, cell: u64, function: bool) -> 
         if let Some(text) = unsafe { key_text(name, length) } {
             let global = crisol_global_object();
             if !Value::from_bits(global).is_undefined()
-                && let Some(existing) = binding_cell_of_key(global, &PropertyKey::new(text))
+                && let Some(existing) = binding_cell_of_key(global, &named_key(text))
             {
                 return existing;
             }
@@ -35010,7 +35335,7 @@ unsafe fn bind_eval(name: *const u8, length: u64, cell: u64, function: bool) -> 
     if Value::from_bits(global).is_undefined() {
         return Value::UNDEFINED.to_bits();
     }
-    let key = PropertyKey::new(text);
+    let key = named_key(text);
     let current = with_rooted(&[global], || {
         crisol_builtins::Target::own_property(&HeapTarget(global), &key)
     });
@@ -35449,7 +35774,7 @@ fn default_array_iteration(value: u64) -> bool {
         ARRAY_ITERATOR_NEXT_INTRINSIC.with(std::cell::Cell::get),
     ) {
         (Some(iterator_prototype), Some(next)) => {
-            own(iterator_prototype, &PropertyKey::new("next")) == Some(next.to_value())
+            own(iterator_prototype, &named_key("next")) == Some(next.to_value())
         }
         _ => true,
     }
@@ -35577,11 +35902,30 @@ const PROXY_TARGET_SLOT: u32 = 1;
 /// Internal slot holding a proxy's handler, or `null` once revoked.
 const PROXY_HANDLER_SLOT: u32 = 2;
 
+/// Whether any proxy has been made, by any agent, since the process started (D-462).
+///
+/// Set by [`new_proxy_object`] — the one place a proxy cell is made, `Proxy`, `Proxy.revocable`
+/// and every realm's constructor included — before the proxy exists, and never cleared. Until it
+/// is set no object can carry [`PROXY_MARKER`], so [`proxy_parts`] answers `None` without reaching
+/// the heap: the per-access probe (a TLS lookup, a borrow and an internal-slot read) is gone from
+/// every program that never makes a proxy. Process-wide like [`MULTI_REALM`], so an agent thread
+/// that makes one is seen by all.
+static ANY_PROXY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`ANY_PROXY`].
+#[inline]
+fn any_proxy() -> bool {
+    ANY_PROXY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A proxy's target and handler, or `None` if this is not a proxy.
 ///
 /// The one integer compare every property access pays. Ordered so the common answer costs a
 /// single slot read.
 fn proxy_parts(object: u64) -> Option<(u64, u64)> {
+    if !any_proxy() {
+        return None;
+    }
     let handle = handle_of(object)?;
     with_runtime(|runtime| {
         if runtime.heap.internal(handle, 0)? != PROXY_MARKER {
@@ -36428,6 +36772,8 @@ extern "C" fn make_proxy(
 
 /// Allocates the proxy cell: the marker, the target and the handler, in internal slots.
 fn new_proxy_object(target: u64, handler: u64) -> u64 {
+    // Before the cell exists, so no access can see a proxy while the flag still says none.
+    ANY_PROXY.store(true, std::sync::atomic::Ordering::Relaxed);
     with_rooted(&[target, handler], || {
         with_runtime(|runtime| {
             let shape = runtime.shapes.borrow().root();
@@ -37087,7 +37433,7 @@ fn well_known_symbol(name: &str) -> Option<u64> {
             Some(symbol) => symbol,
             None => runtime.global_object(GLOBALS.with(std::cell::Cell::get)?, "Symbol")?,
         };
-        let key = PropertyKey::new(name);
+        let key = named_key(name);
         let shape = runtime.heap.shape_of(symbol)?;
         let slot = runtime.shapes.borrow().lookup(shape, &key)?;
         runtime
@@ -39234,7 +39580,7 @@ extern "C" fn iterator_constructor_setter(
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    setter_ignoring_prototype(this_value, &PropertyKey::new("constructor"), value)
+    setter_ignoring_prototype(this_value, &named_key("constructor"), value)
 }
 
 /// `Iterator()` — the abstract constructor: it exists so `Iterator.prototype` and the helpers are
@@ -43383,8 +43729,7 @@ pub extern "C" fn crisol_template_object(site: u64, cooked: u64) -> u64 {
                 enumerable: Some(false),
                 configurable: Some(false),
             };
-            if let Err(thrown) =
-                define_own_property(cooked, &PropertyKey::new("raw"), &descriptor, cooked)
+            if let Err(thrown) = define_own_property(cooked, &named_key("raw"), &descriptor, cooked)
             {
                 return thrown;
             }
@@ -43655,7 +44000,7 @@ pub unsafe extern "C" fn crisol_create_arguments(
             };
             #[expect(clippy::cast_precision_loss, reason = "an argument count is small")]
             let length = Value::number(argc as f64).to_bits();
-            define(&PropertyKey::new("length"), data(length, false));
+            define(&named_key("length"), data(length, false));
             for (index, value) in given.iter().enumerate() {
                 define(&PropertyKey::new(&index.to_string()), data(*value, true));
             }
@@ -43664,7 +44009,7 @@ pub unsafe extern "C" fn crisol_create_arguments(
             {
                 define(&key, data(values.to_value().to_bits(), false));
             }
-            let callee_key = PropertyKey::new("callee");
+            let callee_key = named_key("callee");
             if !strict {
                 define(&callee_key, data(callee, false));
             } else if let Some(thrower) = THROW_TYPE_ERROR.with(std::cell::Cell::get) {
@@ -44001,6 +44346,17 @@ pub unsafe extern "C" fn crisol_global_load_optional(name: *const u8, length: u6
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_relational(left: u64, right: u64, which: u64) -> u64 {
+    // Two numbers compare as IEEE does — `NaN` makes all four false — with nothing to convert or
+    // root (D-462).
+    if let Some((a, b)) = both_numbers(left, right) {
+        let outcome = match which {
+            0 => a < b,
+            1 => a <= b,
+            2 => a > b,
+            _ => a >= b,
+        };
+        return boolean(outcome).to_bits();
+    }
     with_rooted(&[left, right], || {
         // `ToPrimitive(…, number)`, left then right, and a throw from either is the answer (the call
         // site checks for it). A primitive comes straight back without a call.
