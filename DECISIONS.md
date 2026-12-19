@@ -14792,3 +14792,143 @@ On the final tree (item 10 plus the clippy type alias), debug build, this machin
 
 Not verified: Linux (timings and the speed-up are macOS arm64 only), the full test262 corpus (only
 the areas above), and QuickJS side by side (none on this machine).
+
+## D-465
+
+**M15 part 2: `requestAnimationFrame` and `cancelAnimationFrame` with HTML's semantics, an event
+loop that runs in turns (one task, its microtasks, then a frame if one is due), and a frame source
+that is a 60 Hz clock for a command-line program or a window's redraw for a windowed host. Linked
+on use; hello world is unchanged.**
+
+Status: Accepted (the windowed side is a seam and a simulated driver; a compiled program cannot open
+a window until M16 links a host into it)
+
+*Where it lives.* `runtime/abi/src/frames.rs`, extension slot `ANIMATION_FRAMES` (13), next to the
+timers (D-461). Its natives are the two globals, then three hooks: `ROOTS`, `WAIT` (milliseconds
+until a clock source's frame is due) and `RUN_DUE` (run that frame if it is due). The build links
+the slot when the program names either global; naming one also links the timers, since the frames
+run in their loop. The timers' loop, root walk and `WAIT` hook reach the frames only through the
+slot's hooks, so a program with only timers links none of the frame code.
+
+*The loop, in turns.* `crisol_run_event_loop` is now a loop over `event_loop_turn()`, which is HTML
+§8.1.7.3 with the timers as the one task source:
+1. drain the microtasks (and report a failed `queueMicrotask` callback);
+2. take the oldest due timer, if any, run it, and drain again;
+3. "update the rendering": if a frame is due on a clock source, run it;
+4. answer `Ran` if anything ran, else `WaitUntil(earliest of next timer, next frame)`, else `Idle`.
+
+The command-line driver sleeps on `WaitUntil` and returns on `Idle`. So a due timer runs before a
+due frame, and when several timers and a frame are due together the order is timer, frame, timer
+(`d465-both-due`). For a program without rAF the order is D-461's exactly: one timer per turn, the
+microtasks after each. `Atomics.waitAsync`'s drain (D-415) is bounded by a due frame as by a timer.
+
+*Semantics* (HTML §8.10 "Animation frames"; Node has no rAF, so the specification is the
+reference):
+- `requestAnimationFrame(callback)`: a non-callable or missing callback is a `TypeError` (WebIDL's
+  callback-function conversion). The callback goes into the map of animation frame callbacks under
+  the next identifier, a per-global `unsigned long` counter from 1, separate from the timers'.
+- `cancelAnimationFrame(handle)`: removes the entry. The handle is converted as WebIDL's
+  `unsigned long` (`ToNumber`, so a symbol or BigInt is a `TypeError`; then modulo 2^32, so `"5"`
+  and `5 + 2**32` name handle 5). A missing argument is a `TypeError`. Unknown handles do nothing.
+- "Run the animation frame callbacks": the frame takes the map's keys when it starts; for each one
+  still in the map it removes it and invokes the callback with « timestamp » and `this` undefined
+  (so a sloppy callback sees the global object). Callbacks requested before the frame all run, in
+  order, with one timestamp; one requested during the frame runs in the next; one cancelled by an
+  earlier callback of the same frame does not run.
+- After each callback, "clean up after running script" performs a microtask checkpoint.
+- The rendering (`FrameSource::present`: style, layout, paint for a window; nothing for a
+  command-line program) runs after the callbacks.
+- The timestamp is a `DOMHighResTimeStamp`: milliseconds on the time origin's clock, where the
+  origin is the program's start (the slot's enable call). For the 60 Hz clock it is the frame's
+  tick, not the moment the loop woke.
+- Globals are writable, enumerable and configurable with `length` 1, as WebIDL defines `Window`
+  operations.
+- **One departure:** a throwing callback is the program's uncaught error, reported at once with
+  exit status 1, exactly as a timer's is (D-461). HTML reports the exception and carries on; this
+  host's report of an uncaught error ends the program, and a frame callback is not treated
+  differently from a timer's.
+
+*Frame sources.* `pub trait FrameSource { fn request_frame(&mut self, now) -> Option<f64>; fn
+present(&mut self, timestamp) {} }`. `request_frame` is called for the first request since the
+last frame started.
+- `FixedRate` (60 Hz, every command-line program): answers the first tick strictly after `now` and
+  after the last scheduled tick, so a frame is never early and never shares a tick. The loop sleeps
+  until it; nothing polls. A program that animates for a second (60 chained frames plus a 25 ms
+  interval) takes 1.01 s wall time and 0.00 s user and system time (release, macOS arm64).
+- `HostFrames::new(redraw)`: calls `redraw` (`winit`'s `Window::request_redraw`) and answers `None`.
+  The host then calls `run_animation_frame(animation_frame_clock())` from `RedrawRequested`, and
+  presents from `present` or after the call.
+
+*The windowed seam, and what waits for M16.* A compiled program reaches no UI host today: the
+`winit` loops are in `crisol-ui`'s Rust examples, and `crisol-dom` has no JavaScript caller. M16 is
+that bridge. What the runtime now gives it, as Rust items of `crisol-abi`: `set_frame_source`,
+`event_loop_turn`/`Turn`, `run_animation_frame`, `animation_frame_clock`. The intended driver:
+- `about_to_wait`: `event_loop_turn()`. `Ran` → `ControlFlow::WaitUntil(now)` (OS events get in
+  between tasks, no sleep); `WaitUntil(t)` → `ControlFlow::WaitUntil(t)`; `Idle` →
+  `ControlFlow::Wait`; `Threw` → report and exit.
+- `RedrawRequested` (vsync paced by the surface's present mode): `run_animation_frame`, then style,
+  layout and paint of whatever the callbacks dirtied (D-38 marking, one pass per frame as M16's
+  note asks). A DOM change outside rAF also requests a redraw; that is host code, not runtime code.
+
+So there is one loop, `winit`'s, waiting for the earliest of the next timer, a redraw and OS events,
+with no busy-waiting. `runtime/abi/tests/frames.rs` drives it exactly that way with a fake window
+(a flag where `request_redraw` would be, the redraw delivered when the loop would wait): the
+callbacks run on redraw with their microtasks between them, `present` comes after them, the loop
+sleeps towards a 60 ms timer, and the whole run takes a handful of turns. The program in it is
+compiled at run time through `eval`, because a compiled program cannot be linked into a test.
+Not done until M16: linking a host into a compiled program, real vsync timestamps, and the
+redraw-on-dirty request.
+
+*Rooting.* Pending callbacks live in a thread-local list that the timers' `ROOTS` hook walks
+through this slot's. A running callback is rooted for its call; its handle has already left the
+map.
+
+*The ordering suite.* Node cannot be the reference, and a Node shim cannot be faithful: HTML drains
+the microtasks between two callbacks of one frame, and Node drains only between macrotasks, where
+its own timers could run. So a corpus program may carry `<name>.expected`, the reference written
+from the standard, in the harness's rendered form (lines, then `[end] completed` or
+`[end] uncaught <kind>`); with one, the Node and QuickJS legs are not run. Four programs use it:
+`event-loop-raf-ordering`, `-cancel`, `-timers`, `-uncaught`. Nothing in them races a zero-delay
+timer against a frame, which a browser does not order either.
+
+*Size.* Release, macOS arm64, this worktree under the release lock, baseline `81c34c2`:
+- hello world **2,531,608 → 2,531,608 bytes**, identical symbols (`__text` +56 bytes inside
+  `__TEXT`'s page);
+- one `setTimeout`: 2,548,952 → 2,549,064 (+112): `event_loop_turn` is outlined, and the turn
+  checks the frame hooks. Forcing it inline made things worse (+480, and hello world +112 through a
+  `__MergedGlobals` split), so it stays outlined;
+- one `requestAnimationFrame`: 2,583,744 (+34,680 over the timer program).
+
+*Verified.*
+- Acceptance tests (`d465`), each run plain and under `CRISOL_GC_STRESS=1`:
+  `animation_frames_are_linked_on_use_d465` (the link rule, absence with only timers, descriptors,
+  WebIDL `TypeError`s), `animation_frame_callbacks_run_in_order_with_microtasks_between_d465`,
+  `a_frame_shares_one_timestamp_and_requests_during_it_wait_d465` (one timestamp per frame, `this`,
+  a later frame ≥ 16 ms later, three chained frames ≥ 30 ms of wall time),
+  `cancelling_animation_frames_d465`, `animation_frames_and_timers_interleave_d465` (including the
+  timer, frame, timer case and an `async` function awaiting frames),
+  `pending_animation_frames_root_their_callbacks_d465`,
+  `a_throwing_animation_frame_callback_is_an_uncaught_error_d465`,
+  `a_module_awaits_an_animation_frame_d465`.
+- The full acceptance suite (`CRISOL_REQUIRE_BUILD=1 cargo test -p crisol --all-features --test
+  build`): 689/689. (`link_on_use_built_ins_follow_the_names_a_program_uses` counts 13 extensions
+  for a program that compiles code at run time, up from 12.)
+- `crisol-abi`'s own tests: `FixedRate`'s tick arithmetic, `HostFrames`, and the windowed driver
+  in `tests/frames.rs`. The rest of the workspace (`--exclude crisol`): 1,010 passed. The headless
+  `todo` example runs.
+- Differential (`CRISOL_DIFFERENTIAL=1`, 63 corpus programs and seeds 1..=50): 113/113 agree, the
+  four rAF programs against their `.expected`; the `event-loop` slice also under
+  `CRISOL_DIFF_GC_STRESS=1`, 16/16. A deliberately wrong `.expected` line fails the run.
+- test262, local checkout, `CRISOL_TEST262_SCOPE=all` over `built-ins/Promise`,
+  `built-ins/Atomics` and `language/expressions/await`: 1,143/1,143.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  and `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features` are clean.
+
+*Not done.*
+- Windowed compiled programs (M16): the host linked into a program, vsync timestamps from the
+  surface, a redraw requested when the DOM is dirtied outside rAF.
+- HTML's "report the exception and continue" for a throwing callback (see above), the 4 ms nested
+  timer clamp (D-461 keeps Node's), and a frame skipped when nothing is pending (a frame runs only
+  when a callback is pending).
+- `performance.now()`, which would share the time origin's clock with the timestamps.
+- Linux and Windows were not run locally; the code uses only `Instant` and `thread::sleep`.
