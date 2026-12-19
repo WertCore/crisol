@@ -2007,7 +2007,16 @@ impl Lowering<'_> {
         if let Some(slot) = function.this_slot {
             // A sloppy function's `this` is coerced on entry (`OrdinaryCallBindThis`): nullish is
             // the global object and a primitive is boxed. A strict one binds the value as passed.
-            let this_value = if function.sloppy_this {
+            // **Only when something reads the binding** (D-462). The coercion has no effect a
+            // program can see except through `this` itself, and every read of it — the body's, an
+            // arrow's capture, a generator's frame, a direct eval's — is a `Load` of this slot. A
+            // function with none (`fib`, `add`) keeps the value as passed and skips the call.
+            let read = function.blocks.iter().any(|block| {
+                block.instructions.iter().any(
+                    |instruction| matches!(instruction.op, Op::Load { slot: read } if read == slot),
+                )
+            });
+            let this_value = if function.sloppy_this && read {
                 let call = self
                     .builder
                     .ins()
