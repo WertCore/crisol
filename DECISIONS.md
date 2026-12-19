@@ -14792,3 +14792,120 @@ On the final tree (item 10 plus the clippy type alias), debug build, this machin
 
 Not verified: Linux (timings and the speed-up are macOS arm64 only), the full test262 corpus (only
 the areas above), and QuickJS side by side (none on this machine).
+
+## D-464
+
+**`Date.prototype.setYear` reads the date before it converts the year; `ToIntlMathematicalValue`
+bounds a string by the Number it would round to; and `Intl.PluralRules` `select` and `selectRange`
+take an Intl mathematical value, so a BigInt is chosen for and a string keeps its digits.**
+
+Status: Accepted
+
+The whole corpus passed at test262 `1ad4043dde`. At `2d7b22ad52` six new cases failed, none of them
+a regression:
+- two `annexB/…/setYear/date-value-read-before-tonumber-time-part-correct-*`;
+- `intl402/NumberFormat/prototype/format/intl-mathematical-bounds`;
+- `intl402/PluralRules/prototype/select/bigint`, `select/string-rounding-mode` and
+  `selectRange/bigint`.
+
+*`setYear` (Annex B.2.3.2).* Step 3 reads `[[DateValue]]` and step 4 runs `ToNumber(year)`, so the
+month, day and time of day the new year is combined with are the ones from before the `valueOf`
+ran. `date_set_year` converted the year, then called `date_set` with the year as a Number, and
+`date_set` read the date again. A `valueOf` that called `setTime(NaN)` made the date start from +0
+(hours 0), and one that called `setTime(36 h)` moved it a day and twelve hours. `date_set` is now
+two halves:
+- the receiver check, the date read and the argument conversions;
+- `date_set_fields`, the arithmetic and the store, from a date value it is handed.
+
+`setYear` reads the date first, converts the year, applies MakeFullYear (`NaN` stays `NaN`, a
+truncated 0–99 is 19xx) and calls `date_set_fields` with `DATE_YEAR`. It also starts from +0 for an
+invalid date, as `setFullYear` does. The other setters are unchanged. They already read first.
+
+*`ToIntlMathematicalValue`, step 9.* A string's exact value was kept however large it was, so
+2¹⁰²⁴ − 2⁹⁷⁰ written out in 309 digits formatted as those digits. The specification bounds a
+string's value by `RoundMVResult(abs(intlMV))`, the Number it would round to:
+- if that is `+∞𝔽`, the value is `±∞`;
+- if it is `+0𝔽`, the value is `0`, or negative zero for a negative value;
+- otherwise the exact value stays, every digit of it.
+
+`Numeric::bounded` decides this by parsing the decimal (`digits` `e` `exponent`, which `from_text`
+has already read from decimal, hexadecimal, octal or binary) as an `f64`. Rust's parser rounds a
+decimal of any length correctly, ties to even, so 2¹⁰²⁴ − 2⁹⁷⁰, halfway between the largest double
+and 2¹⁰²⁴, is `∞`, and one less is finite. The specification lets `RoundMVResult` look at only 20
+significant digits and choose either neighbour, but exact rounding is one of the choices it allows,
+and the test needs it to tell the two numbers apart. A BigInt returns at step 2, before the bound,
+and a Number is already a Number.
+
+*`select` and `selectRange`.* Both converted with `ToNumber`, so a BigInt threw a `TypeError`, and
+`"1.0000000000000001"` became the Number 1. Under `roundingMode: "ceil"` that is shown as `1` where
+the string's value is shown as `2`. Both now convert with `ToIntlMathematicalValue`, as
+`Intl.NumberFormat` does. `resolve_plural` takes the resulting `Numeric`: `NaN` and `±∞` are
+`"other"`, and a finite value is rounded and formatted from its exact digits. It also returns the
+formatted text, and `selectRange` follows ResolvePluralRange's step 4: a range whose two ends format
+alike is that one value's category. With the ICU4X range data still not linked (`plural_range`
+answers the end's category), that changes no answer today, but it keeps the shape the
+specification has once range data is linked.
+
+*Size.* Release hello world (`print("Hello, world!")`), macOS arm64, this worktree's one source path
+and target directory, under the release lock: **2,531,592 → 2,531,592 bytes**, with the same symbols (`nm`) and
+`__text` +552 bytes inside `__TEXT`'s page. The Date setters are linked into every program, so
+theirs is the only change hello world carries. The Intl changes are all
+under `crisol_enable_intl`, which a program that does not name `Intl` does not link.
+
+*Verified.*
+- The six cases pass.
+- test262 at `2d7b22ad52` (`CRISOL_TEST262_SCOPE=all`) over `annexB/built-ins/Date`,
+  `built-ins/Date`, `intl402/NumberFormat`, `intl402/PluralRules` and `intl402/Intl`: 1,011/1,017
+  before (the six), 1,017/1,017 after, and no case changed but those six.
+- New acceptance tests:
+  - `set_year_reads_the_date_before_converting_the_year_d464`;
+  - `intl_strings_are_bounded_by_the_number_range_d464`;
+  - `plural_rules_select_an_intl_mathematical_value_d464`.
+
+  Node 22.15 (with `TZ=UTC`) has not caught up with most of these, so the expectations are the
+  specification's:
+  - it reads the date after the `valueOf` in `setYear`;
+  - it throws on a BigInt in `select`, and reads a string there as a Number;
+  - it formats a 1,200-bit hexadecimal string as a finite number.
+
+  Where it does implement the behaviour, it agrees: the decimal strings at the bound, `"1e±400"`,
+  `-0`, the BigInt that is not bounded, and the Number cases.
+- The full acceptance suite (`CRISOL_REQUIRE_BUILD=1`, `--all-features`) passes, 684/684.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -D warnings`
+  and `cargo doc --workspace --no-deps --all-features` with `-D warnings` are clean.
+
+*Not done.* `RoundMVResult` is applied to strings only, as the specification says; a Number argument
+needs none. Plural range data is still not linked (above).
+
+## D-466
+
+**The differential job's QuickJS is the pinned, hash-checked build bench.yml uses, not Ubuntu's
+`quickjs` package; and every network or setup step in differential.yml, bench.yml and ci.yml's
+whole-corpus jobs has a `timeout-minutes` of its own.**
+
+Status: Accepted. CI workflows only; no Rust changes.
+
+*QuickJS.* differential.yml installed `quickjs` with apt: on ubuntu-24.04 that is the 2021-03-27
+release, unpinned (it moves with the runner image) and missing years of newer language features.
+The interp-vs-Node leg is advisory (D-457) and reported 114 divergences, likely many of them the
+old package rather than anything about the programs. bench.yml already built Bellard's
+`quickjs-2026-06-04.tar.xz` from source, checked against SHA-256
+`b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a`. That build is now a composite
+action, `.github/actions/quickjs`, used by both workflows with the same `QUICKJS_VERSION` /
+`QUICKJS_SHA256` env pins (move them together). It caches the built `qjs` with `actions/cache`,
+keyed on runner OS, architecture, version and hash, so it is downloaded and compiled once per pin;
+it puts `qjs` on `PATH` (where `cli/tests/differential.rs` looks when `CRISOL_DIFF_QJS` is unset)
+and exports `QJS` (what bench.yml hands `bench/run.py`). The first differential run after this
+shows how many of the 114 advisory QuickJS divergences were the old package.
+
+*Timeouts.* A setup step (`actions/setup-node` in differential.yml, run 50452189871) hung for 55
+minutes and used up the job's 45-minute limit. Each such step now fails on its own clock instead:
+checkout 5 (10 for whole-total's full-history clone), setup-node 5, rust-toolchain 10, rust-cache
+15, the QuickJS action 10, bench's apt install 10; in ci.yml, whole-plan's `plan` 5 and `baseline`
+15, whole-shard's test262 fetch 15, whole-total's artifact download 15 and its baseline comparison
+(an artifact download and a test262 clone) 30. The long steps — the differential suite, the
+benchmark, the test262 shards — keep their job limits; nothing the jobs do changed.
+
+Verified: `actionlint` reports nothing new (ci.yml's five pre-existing findings only). Not
+verified: a run on GitHub (the cache, the PATH hand-off and the new divergence count are first seen
+on the next differential run).
