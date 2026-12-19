@@ -13872,3 +13872,94 @@ and `expressions/async-arrow-function`: 612/612. `statements/generators/`, `expr
 - The generator does not yet write programs that use `eval`, `with`, getters on the global object,
   labelled `continue` across `finally`, `Proxy`, typed arrays or regular expressions. The hand corpus
   covers the last three.
+
+## D-456
+
+**Cranelift compiles at `opt_level = "speed"`, ahead of time and at run time; it shrinks generated
+code by a quarter and does not change run time.**
+
+Status: Accepted
+
+Both ISAs crisol builds — the object module's (`Codegen::new`) and the run-time compiler's
+(`Jit::new`, D-381) — set `is_pic`/`preserve_frame_pointers` and nothing else, so every function
+was compiled at Cranelift's default, `none`. Both now set `opt_level` from one constant,
+`OPT_LEVEL` in `compiler/codegen/src/lib.rs`. In Cranelift 0.135 the level gates exactly one thing,
+the e-graph pass in `Context::optimize` (GVN, constant folding and algebraic rewrites, LICM, and
+alias analysis: redundant-load and dead-store elimination, store-to-load forwarding). `speed` and
+`speed_and_size` run the same pipeline, so there is no third option to measure.
+
+*Why it cannot move a root.* The collector's roots are the user stack maps (D-93, D-371), and by
+the time the e-graph pass runs they are explicit CLIF: `FunctionBuilder::finalize` has already
+stored every value marked `declare_value_needs_stack_map` to a stack slot before each safepoint and
+reloaded it after, and the call carries the slots. The alias analysis treats every call as
+observing and fencing all memory, so a spill before a call is never a dead store and a reload after
+it is never forwarded from before it. Frame layout is the ABI's, not the optimiser's: the frame
+record still sits at the top of the frame and `active_size` is still what the row carries
+(D-371). And the collector never moves a cell, so a value the optimiser keeps in a register across
+a call — a reused address computation, say — is still the same object afterwards. Nothing in the
+stack-map path changed.
+
+*Verified.*
+- **Acceptance, `cargo test -p crisol --all-features --test build` with `CRISOL_REQUIRE_BUILD=1`
+  and a fresh `crisol-abi`: 663/663** (every program run twice, the second under
+  `CRISOL_GC_STRESS=1`). The run passed 627 before the shell's one-hour limit stopped it, none
+  failing; the other 36 were run by name afterwards and passed.
+- **test262**, local checkout, `CRISOL_TEST262_SCOPE=all`, debug runtime:
+  - `language/statements/{try,generators,class/subclass}`, `language/expressions/async-generator`,
+    `built-ins/Promise` and `built-ins/Array/prototype/sort` (the filter also takes in their
+    `annexB` counterparts): **2,028/2,028**. 67 of them first came back REFUSED with a linker
+    error, in one contiguous run while the disk was nearly full; all 67, run again by path, pass.
+  - A wider first run (`language/expressions/class` and all of `built-ins/Array/prototype` as well)
+    was stopped for time after 378 cases (`annexB` and `Array.prototype.at` through `fill`): 378/378.
+  - **Under `CRISOL_GC_STRESS=1`**: `language/statements/generators`, `built-ins/Promise/all` and
+    `built-ins/Array/prototype/sort`, 417/418. The one CRASH,
+    `sort/comparefn-resizable-buffer.js`, passes alone through the same runner and setting three
+    times out of three and five times out of five run directly. It takes 2.3 s alone under stress on
+    the debug runtime and took 5.6 s once with the machine loaded, against the runner's 10 s limit,
+    which reports a timeout as a crash. So this is read as a timeout, not a miscompile. The release
+    binary of the case passes under stress at both levels.
+- `cargo fmt --all --check`; `cargo clippy -p crisol-codegen --all-targets --all-features -D
+  warnings`.
+
+*Size and speed.* Release builds under the release lock, macOS arm64 (Apple M2), f7f87e6 with
+`none` against the same tree with `speed`, each its own `crisol` and `libcrisol_abi.a`. The
+programs are the M13 benchmark's (D-453, `bench/js`) without `collections.js`, run directly
+rather than through `bench/run.py`; three interleaved runs each, median shown, while two other
+agents were compiling — so a few per cent either way is noise. Every output matched Node.js under
+both.
+
+| program | run `none` s | run `speed` s | ratio | compile `none` s | compile `speed` s | generated code `none` → `speed` bytes | binary `none` → `speed` bytes |
+|---|---|---|---|---|---|---|---|
+| hello | 0.006 | 0.005 | 1.07 | 0.151 | 0.198 | 668 → 468 | 2,801,784 → 2,801,800 |
+| alloc | 12.703 | 12.602 | 1.01 | 0.188 | 0.143 | 6,748 → 5,000 | 2,855,800 → 2,855,816 |
+| arrays | 8.142 | 8.215 | 0.99 | 0.141 | 0.142 | 16,452 → 11,932 | 2,873,560 → 2,873,560 |
+| calls | 15.704 | 15.814 | 0.99 | 0.147 | 0.170 | 14,712 → 11,268 | 2,889,432 → 2,889,448 |
+| json | 8.222 | 8.195 | 1.00 | 0.139 | 0.142 | 9,244 → 6,552 | 2,931,416 → 2,914,904 |
+| numeric | 6.924 | 6.870 | 1.01 | 0.142 | 0.146 | 12,068 → 8,124 | 2,855,544 → 2,855,560 |
+| objects | 18.281 | 18.782 | 0.97 | 0.141 | 0.150 | 24,664 → 18,256 | 2,923,960 → 2,907,448 |
+| regexp | 23.633 | 22.492 | 1.05 | 0.238 | 0.204 | 11,016 → 7,844 | 2,891,288 → 2,891,288 |
+| strings | 15.032 | 15.169 | 0.99 | 0.145 | 0.209 | 10,696 → 7,760 | 2,855,720 → 2,855,720 |
+
+"Generated code" is `_crisol_program` through the last `_crisol_fn*` in the linked binary.
+- **Run time: unchanged** (geometric mean of the ratios 1.00 without hello world). The benchmark's
+  time is in the runtime's helpers, which `rustc` already optimises: generated code is mostly
+  calls into them (ROADMAP §M13's three call optimisations are about exactly that), and the
+  e-graph pass has little to fold between calls. It should start to matter once those land and
+  more work stays in generated code.
+- **Generated code: 26–33% smaller** in every program (hello world 30%). Binaries are page-rounded
+  and the generated code is under 1% of them, so most do not move; `json` and `objects` drop one
+  16 KB page. A larger program — every benchmark program four times over, each wrapped in an
+  uncalled function, 46 KB of source — is 5,275,296 → 5,159,600 bytes (−2.2%).
+- **Compile time: about +5% where it is measurable.** The single programs are 0.14–0.24 s and
+  within noise; the 46 KB program, seven interleaved builds, median 0.293 → 0.307 s, and
+  `objects.js` 0.110 → 0.112 s. Run-time compilation (`eval`, `new Function`) pays the same
+  proportion on what it compiles.
+
+Taken because it is free where it is not a gain: smaller code, the same speed, a few per cent of
+compile time, and no change to the collector's contract. It is one constant to set back to
+`"none"` if a miscompile is ever suspected, which is the first thing to try.
+
+*Not done.*
+- Not measured on Linux or Windows; CI's acceptance job (which runs GC stress on every target)
+  covers correctness there, and the stack-map argument above does not depend on the target.
+- The whole test262 corpus was not run locally (it is CI's); only the slices above.

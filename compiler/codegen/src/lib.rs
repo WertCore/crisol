@@ -142,6 +142,19 @@ pub trait Backend {
     fn finish(self) -> Result<Vec<u8>, CodegenError>;
 }
 
+/// Cranelift's optimisation level, for the program ahead of time and for run-time code alike
+/// (D-456).
+///
+/// `"speed"` runs Cranelift's e-graph pass (GVN, constant folding, LICM, alias analysis) before
+/// lowering; `"none"`, Cranelift's default, skips it. `"speed_and_size"` is the same pipeline in
+/// this Cranelift version, so it is not a separate choice. The pass is safe for the collector's
+/// stack maps because they are explicit by the time it runs: `finalize` has already spilled every
+/// value declared with `declare_value_needs_stack_map` to a stack slot before each safepoint and
+/// reloaded it after, and a call observes and fences all memory in its alias analysis — no spill
+/// is dropped and no reload is forwarded across one. The collector does not move cells, so a
+/// value kept in a register across a call is still the same object afterwards.
+const OPT_LEVEL: &str = "speed";
+
 /// Which runtime symbol each operator calls.
 ///
 /// The names are the contract with `crisol-abi`, and **nothing connects the two sides until
@@ -1307,6 +1320,11 @@ impl Cranelift {
         // for code that must be.
         flags
             .set("preserve_frame_pointers", "true")
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        flags
+            .set("opt_level", OPT_LEVEL)
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
@@ -3489,6 +3507,11 @@ impl Jit {
         let mut flags = settings::builder();
         flags
             .set("preserve_frame_pointers", "true")
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        flags
+            .set("opt_level", OPT_LEVEL)
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
