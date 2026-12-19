@@ -1,0 +1,10 @@
+const m = new Map([["b", 1], ["a", 2]]); m.set(NaN, "nan").set(-0, "zero").set("b", 3);
+print(m.size + " " + m.get(NaN) + " " + m.get(0) + " " + [...m.keys()].map(String).join());
+m.delete("b"); m.set("b", 4); print(JSON.stringify([...m]));
+const s = new Set([3, 1, 3, 2, NaN, NaN, 0, -0]); print(s.size + " " + [...s].join());
+s.delete(1); s.add(1); print([...s].join());
+const seen = []; const live = new Set([1, 2, 3]); for (const v of live) { seen.push(v); if (v === 1) { live.delete(2); live.add(4); } } print(seen.join());
+const order = []; new Map([[1, "x"], [2, "y"]]).forEach((v, k, map) => order.push(k + v + map.size)); print(order.join());
+const k1 = {}, k2 = {}; const om = new Map([[k1, 1], [k2, 2]]); print(om.get(k1) + om.get(k2) + " " + om.has({}));
+const wm = new WeakMap([[k1, "w"]]); const ws = new WeakSet([k2]); print(wm.get(k1) + ws.has(k2) + ws.has(k1));
+print(Object.prototype.toString.call(m) + " " + typeof m[Symbol.iterator] + " " + (m.entries === m[Symbol.iterator]));

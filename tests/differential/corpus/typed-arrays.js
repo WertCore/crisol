@@ -1,0 +1,11 @@
+const u8 = new Uint8Array([255, 256, -1, 1.7, 300]); print(u8.join());
+const c8 = new Uint8ClampedArray([255, 256, -1, 1.5, 2.5, 300]); print(c8.join());
+const i16 = Int16Array.from([32767, 32768, -32769]); print(i16.join());
+const f32 = new Float32Array([0.1, 1e40, -0, NaN]); print(Array.from(f32).map(String).join());
+const buf = new ArrayBuffer(8); const view = new DataView(buf);
+view.setUint32(0, 0x01020304); view.setUint32(4, 0x01020304, true); print(new Uint8Array(buf).join());
+view.setFloat64(0, Math.PI); print(view.getFloat64(0) + " " + view.getUint8(0) + " " + view.getInt16(6, true));
+const sub = new Uint8Array(buf, 2, 4); sub[0] = 99; print(new Uint8Array(buf)[2] + " " + sub.length + " " + sub.byteOffset);
+print(Array.from(new Int32Array([5, 1, 10]).sort()).join() + " " + new Float64Array(3).fill(1.5).reduce((a, b) => a + b));
+print(Object.prototype.toString.call(u8) + " " + u8.BYTES_PER_ELEMENT + " " + Float64Array.BYTES_PER_ELEMENT);
+const bigs = new BigInt64Array([2n ** 63n, -1n]); print(bigs.join());

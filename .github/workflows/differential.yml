@@ -1,0 +1,133 @@
+name: Differential
+
+# §M14: the same programs through crisol's AOT path, the dev-mode engine (a standalone QuickJS until
+# `crisol dev` exists) and Node, compared (D-457). `cli/tests/differential.rs` is the harness;
+# `tests/differential/README.md` says what is compared and how.
+#
+# **A workflow of its own rather than a job in ci.yml**, for three reasons. It has triggers ci.yml
+# does not: a nightly run with a fresh seed, which is what makes the generator a fuzzer rather than
+# a fixed corpus, and dispatch inputs (seed, count) that have nothing to do with test262's. It needs
+# a Node and a QuickJS that no other job installs. And it is Linux-only and self-contained, so it can
+# go red, be re-run or be cancelled without touching the matrix, whose concurrency group cancels
+# whole runs.
+#
+# On pushes and pull requests the seed is fixed, so a red run is the commit's doing and re-running it
+# reproduces it. The nightly run moves the seed every night; a failure there names the seeds to
+# reproduce with, and the program goes into the uploaded artifact.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      seed:
+        description: The first generated program's seed.
+        required: false
+        default: '1'
+      count:
+        description: How many generated programs to run, on top of the hand-written corpus.
+        required: false
+        default: '300'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  differential:
+    name: AOT vs dev-mode vs Node (Linux x86_64)
+    # Pinned for the reason ci.yml pins its Linux job: `latest` moves under a green branch.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      # The dev-mode leg's stand-in. Ubuntu 24.04 ships QuickJS 2021-03-27 as `qjs`.
+      - name: Install QuickJS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends quickjs
+          command -v qjs
+
+      # The reference. Pinned to a major so the reference cannot change under a green branch.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # `cargo test` does not build the `staticlib` a compiled program links against, and a cached
+      # one would be another commit's runtime (see ci.yml's step of the same name).
+      - name: Build the runtime archive
+        run: |
+          rm -f target/debug/libcrisol_abi.a target/release/libcrisol_abi.a
+          cargo build -p crisol-abi
+
+      - name: Choose the programs
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          INPUT_SEED: ${{ inputs.seed }}
+          INPUT_COUNT: ${{ inputs.count }}
+        run: |
+          set -euo pipefail
+          case "$EVENT" in
+            schedule)
+              # A fresh range every night, clear of the fixed one below.
+              seed=$((1000000 + RUN_NUMBER * 1000)); count=1000 ;;
+            workflow_dispatch)
+              seed="${INPUT_SEED:-1}"; count="${INPUT_COUNT:-300}" ;;
+            *)
+              seed=1; count=300 ;;
+          esac
+          [[ "$seed" =~ ^[0-9]+$ && "$count" =~ ^[0-9]+$ ]]
+          echo "CRISOL_DIFF_SEED=$seed" >> "$GITHUB_ENV"
+          echo "CRISOL_DIFF_GENERATED=$count" >> "$GITHUB_ENV"
+          echo "seeds $seed..$((seed + count - 1))"
+
+      - name: Run the differential suite
+        shell: bash
+        env:
+          # Absent Node, archive or QuickJS is a broken workflow here, not a machine without them.
+          CRISOL_REQUIRE_DIFFERENTIAL: 1
+          CRISOL_REQUIRE_INTERP: 1
+          # Every binary also runs collecting on every allocation: the run that finds rooting bugs.
+          CRISOL_DIFF_GC_STRESS: 1
+          CRISOL_DIFF_JOBS: 4
+        run: |
+          set -euo pipefail
+          cargo test -p crisol --test differential -- --nocapture 2>&1 | tee "$RUNNER_TEMP/differential.log"
+
+      - name: Publish the summary
+        if: always()
+        shell: bash
+        run: |
+          log="$RUNNER_TEMP/differential.log"
+          {
+            echo "## Differential (seeds from ${CRISOL_DIFF_SEED:-?}, ${CRISOL_DIFF_GENERATED:-?} generated)"
+            echo
+            echo '```'
+            if [ -f "$log" ]; then
+              { grep -E '^differential:|^  (aot|every)' "$log" || echo "no summary line"; } | head -20
+            else
+              echo "no log: the run did not get far enough to produce one"
+            fi
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: differential-failures
+          path: |
+            target/tmp/differential-failures
+            ${{ runner.temp }}/differential.log
+          if-no-files-found: ignore

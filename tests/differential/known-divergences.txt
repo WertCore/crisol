@@ -1,0 +1,7 @@
+# Programs whose AOT output is known to differ from Node's, one per line: `name # reason`.
+#
+# `name` is a corpus file's stem (`classes`) or a generated program's (`gen-<seed>`). Each entry is
+# an open crisol bug, not an accepted difference: the run fails if a listed program diverges in a
+# way not listed, and also if it stops diverging, so an entry is removed in the commit that fixes it.
+
+scoping-and-hoisting # D-457: a body `var a` does not get its own binding when the parameters have expressions (FunctionDeclarationInstantiation step 28), so `(a, b = () => a) => { var a = "body"; return b(); }` gives "body", not "param"

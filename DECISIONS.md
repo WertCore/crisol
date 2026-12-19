@@ -13729,3 +13729,146 @@ source path and one target directory (`/tmp/d455-base`, `/tmp/d455-rel`):
   the string concatenation that builds keys.
 - The table is rebuilt by rehashing every live key, which for long string keys means rereading
   them. Storing each hash beside its ordinal would avoid that at twice the table's memory.
+
+## D-457
+
+**M14 starts: a differential harness that runs each program through crisol's AOT path, the dev-mode
+engine and Node and compares what they print; a seeded generator of deterministic programs; a
+hand-written corpus; and a CI workflow of its own. The dev-mode leg is a standalone QuickJS until
+`crisol dev` exists, and its divergences are reported, not failed on.**
+
+Status: Provisional (the dev-mode leg changes when the `rquickjs` bridge lands, M17)
+
+*Where it lives.* `cli/tests/differential.rs` is the harness, an integration test of `crisol` like
+`test262.rs`, because the AOT leg is `crisol::build::build_script` called in-process. The data is
+under `tests/differential/`: `corpus/*.js` (47 programs, one feature area each), `runners/node.js`
+and `runners/quickjs.mjs`, and `known-divergences.txt`. The generator is
+`tests/support/jsgen.rs`, included by `#[path]` the way the test262 metadata parser is, so it needs
+no crate of its own. It is off unless `CRISOL_DIFFERENTIAL=1`, skipping cleanly without a `node` or
+a runtime archive; `CRISOL_REQUIRE_DIFFERENTIAL=1` turns either absence into a failure, as
+`CRISOL_REQUIRE_TEST262` does. Opt-in rather than on whenever `node` is found, because every GitHub
+runner has a `node`, so the four-platform matrix in ci.yml would have started compiling and linking
+fifty programs on Windows on the strength of a harness only ever run on macOS. It widens to the
+matrix once it has a record on Linux.
+
+*The dev-mode leg.* There is no dev mode to call. `crisol dev` and `crisol run` print
+"unimplemented", `runtime/interp` is a five-line stub, and `rquickjs` is not a dependency. Adding the
+bridge is M17's work. So the leg is a standalone `qjs` running `runners/quickjs.mjs`: the engine
+`rquickjs` embeds, so what QuickJS and Node disagree about is found now rather than when the bridge
+lands. Its divergences are printed and do not fail the run, since they are QuickJS's and nothing in
+this repository can fix them. AOT divergences fail it. When `crisol dev` can run a file, the leg
+becomes `crisol dev` and the D-03 rule applies to it in full: any AOT/interpreter divergence is a P0.
+`qjs` was not run locally, because building QuickJS from source on this machine was refused, so the
+runner's first execution is CI's (Ubuntu 24.04's `quickjs`, 2021-03-27).
+
+*What is compared.* Every leg runs the program as an ECMAScript **Script** (Node through
+`vm.runInThisContext`, QuickJS through `std.evalScript`), so top-level `var` and functions are
+global bindings everywhere. The runners reproduce crisol's entry protocol rather than the reverse:
+- `print(value)`, one argument, one line: primitives by `ToString`, a BigInt with `n`, anything else
+  `[unprintable]` (crisol's `crisol_print` says why it cannot; normalised to the short form).
+  `console` is not ECMAScript and crisol has none.
+- An uncaught throw is `uncaught: <description>` on stderr and exit status 1, reported after the
+  microtask queue drains (crisol's entry drains, then checks). Only the description's **leading
+  kind**, the text before the first `": "`, is compared, because engine error messages are
+  implementation-defined and differ between every pair of engines. Programs that care about a
+  message catch and print it.
+- **The completion value is dropped.** crisol's entry prints its program's result as a last line,
+  and a Script's is always `undefined`. The first run had the runners print the completion value
+  too, and all five completion programs in the corpus diverged on it. That line is host output, not
+  language: what a host does with a Script's completion value is up to it. A completed AOT run loses
+  its last line and the runners print nothing.
+- A crisol parse error counts as `uncaught SyntaxError`; any other build failure is its own ending,
+  `refused`.
+A divergence reports both endings and a minimal line diff (LCS, two lines of context, `-` the
+reference). The program and its diff go to `target/tmp/differential-failures/`.
+
+*Known divergences.* `known-divergences.txt` lists programs expected to diverge on the AOT leg, each
+with its reason. They are expected, not skipped: a listed program that starts agreeing fails the
+run until it is taken off, so the list only shrinks on purpose.
+
+*The generator.* SplitMix64, written out, so a seed's program depends on `jsgen.rs` alone. A program
+is four to nine independent block-scoped snippets drawn from seventeen kinds (arithmetic over edge
+numbers, int32 conversions, strings, number formatting, arrays and sorting, object key order and
+JSON, closures, classes with private and static members, control flow, exceptions with engine-raised
+errors, recursion, `Map`/`Set`, generators and iterators, destructuring and tagged templates,
+promise and `async` ordering, BigInt, property descriptors). Eight percent end in an uncaught throw.
+It is typed, so an expression only reads a variable of a kind it can use without throwing. It
+avoids what the specification leaves open: implementation-approximated maths (`sin`, `exp`,
+non-integer or negative `**`), host APIs, error messages, `toLocale*`, `toString(radix)` of
+non-integers, inconsistent sort comparators. A program's first line names its seed and the command
+that reruns it. `the_generator_is_deterministic_and_its_programs_parse` runs without any engine on
+every `cargo test`: 300 seeds, each reproducible and distinct, each parsed by the frontend.
+
+*CI.* `.github/workflows/differential.yml`, not a job in ci.yml. It needs triggers ci.yml lacks: a
+nightly run with a moving seed, which is what makes the generator a fuzzer, and dispatch inputs for
+seed and count. It also installs a Node and a QuickJS no other job wants. Being Linux-only and
+self-contained, it can go red, rerun or be cancelled without touching ci.yml's matrix and its
+whole-run concurrency group. Pushes and pull requests use seeds 1..=300 so a red run belongs to the
+commit; the nightly run takes 1,000 from `1000000 + run_number × 1000`. Every binary also runs under
+`CRISOL_GC_STRESS=1`. Ubuntu 24.04, Node 22, four programs at a time, 45-minute ceiling. Locally a
+program costs under a second for both runs on two jobs, so 347 programs should take a few
+minutes on the runner's four cores after the build.
+
+*What the first runs found* (the corpus + seeds 1..=250, then the corpus + seeds 1..=100 under GC
+stress; macOS arm64, debug build):
+- **Harness: the completion value** (above). Five corpus programs.
+- **Corpus: `10 ** -5`.** Node prints `0.000009999999999999999`. `Number::exponentiate` is
+  implementation-approximated, so the corpus may not ask; removed. The generator already kept `**`
+  to non-negative integer powers of small integers.
+- **Generator: `queueMicrotask`.** Fourteen of the first fifty seeds ended in `ReferenceError` on the
+  AOT leg. `queueMicrotask` is HTML's, not ECMAScript's, and crisol has none until M15; the
+  generator uses a promise job instead. **Generator: a sealed object's `delete` in strict mode**
+  throws, and a quarter of programs are strict; it is caught now.
+- **crisol bug, fixed: a closure in a parameter default read an earlier parameter as
+  `undefined`.** `function f(a, b = () => a) { return b(); }` gave `undefined` whenever `a` was
+  shared, which is whenever any `a` anywhere in the program is assigned and mentioned in a function
+  (D-97's by-name rule). A shared parameter was wrapped in its cell only after every default had run,
+  so the default's closure captured the bare argument where a cell belongs. When the list has
+  parameter expressions, the cell is now made as each plain parameter is declared.
+- **crisol bug, fixed: a generator's or async function's shared parameter read `undefined` in any
+  closure.** `function* g(a) { const f = () => a; a = 2; yield f(); }` yielded `undefined`, with no
+  default needed. The outer stub copied the parameter's *value* onto the generator frame, but the
+  body's closures treat a shared name as a cell. The stub now makes the cell before any default runs
+  and stores the cell on the frame, and the body marks those parameters as cells instead of making
+  its own. A default's closure and the body's closures therefore share one binding:
+  `function* d(a, b = () => a) { a = 4; yield b(); }` yields 4. A mapped-`arguments` parameter
+  (D-450) never shares, on both sides.
+- **crisol bug, fixed: a function with a rest parameter lost its captures under GC stress.**
+  `function mk(k) { return function (...a) { return k; }; } mk(5)()` gave `undefined`. The prologue
+  allocates the rest array (`crisol_rest_from`) before reading captures out of the closure, and
+  nothing kept the closure alive: the caller need not hold it past the call. `crisol_create_arguments`
+  roots its callee for this reason and `crisol_rest_from` was never given one. The closure is now
+  declared as needing a stack map when the function has a rest parameter, which is how a generator
+  stub already keeps its closure.
+- **crisol bug, open: a body `var` does not get its own binding when the parameters have
+  expressions.** FunctionDeclarationInstantiation step 28 gives the body a separate variable
+  environment, initialised from the parameter of the same name, so
+  `function f(a, b = () => a) { var a = "body"; return b(); }` returns `"param"`. crisol shares one
+  binding and returns `"body"`. Listed as `scoping-and-hoisting` in `known-divergences.txt`. Not a
+  small change: it needs a second binding per redeclared name and a copy at body entry, in both
+  function paths.
+After these, the final run (47 corpus programs + seeds 1..=100, each binary also under GC stress,
+128 s on two jobs) agrees with Node on 146 of 147; the other is the listed one. Seeds 101..=250 agreed
+in an earlier run without GC stress. `parameter-scope-generators` joined the corpus for the
+generator fix.
+
+*Verified.* New acceptance tests `a_default_closure_sees_an_earlier_shared_parameter_d453`,
+`a_generator_parameter_closures_share_is_one_cell_d453` and
+`a_rest_parameter_function_keeps_its_captures_across_its_prologue_d453`. test262, local checkout,
+`dflt-params`, `scope-param`, `arguments-object/mapped`, `rest-param`, `statements/async-function`
+and `expressions/async-arrow-function`: 612/612. `statements/generators/`, `expressions/generators/`, `statements/async-generator/`,
+`expressions/async-function/` and `statements/for-of/`: 1,702/1,702.
+`cargo test -p crisol-frontend -p crisol-codegen` (the IR corpus is unchanged); the whole
+`cargo test -p crisol --test build`; `cargo fmt --all --check`; `cargo clippy --workspace
+--all-targets --all-features -- -D warnings`; `RUSTDOCFLAGS='-D warnings' cargo doc --workspace
+--no-deps --all-features`.
+
+*Not done.*
+- The 1,000-program zero-divergence acceptance. The generator produces 1,000 (`CRISOL_DIFF_EMIT=<dir>
+  CRISOL_DIFF_GENERATED=1000`, all of which Node runs and ends the way the generator intended), and
+  the nightly run attempts them. M14's acceptance names three legs, though, and one of them is a
+  stand-in until M17.
+- The parameter-expression variable environment, above.
+- The generator does not yet write programs that use `eval`, `with`, getters on the global object,
+  labelled `continue` across `finally`, `Proxy`, typed arrays or regular expressions. The hand corpus
+  covers the last three.
