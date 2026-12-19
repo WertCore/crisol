@@ -33,6 +33,12 @@
 //!   QuickJS behave so.
 //! - A program crisol refuses to parse counts as `uncaught SyntaxError`, which is what the other
 //!   legs report for it. Any other build failure is a divergence of its own (`refused`).
+//! - **A corpus program with a `<name>.expected` beside it is compared against that file**, not
+//!   Node, and has no interp leg (D-465). These use `requestAnimationFrame`, which neither engine
+//!   has: the file is written from the HTML standard, as the rendered lines of a run (the output,
+//!   then `[end] completed` or `[end] uncaught <kind>`). A shim in Node could not be faithful: HTML
+//!   drains the microtasks between two callbacks of one frame, and Node can only do that between
+//!   macrotasks, where its timers could run.
 //!
 //! # Driving it
 //!
@@ -112,6 +118,30 @@ struct Program {
     name: String,
     source: String,
     generated: bool,
+    /// The reference written from a specification, for a program no engine here can run as a
+    /// reference: `corpus/<name>.expected` (D-465). With one, the Node and QuickJS legs are not run.
+    expected: Option<Observation>,
+}
+
+/// Reads an `.expected` file: the reference's lines as [`Observation::rendered`] gives them, so the
+/// last line is the ending (`[end] completed` or `[end] uncaught <kind>`).
+fn parse_expected(text: &str) -> Observation {
+    let mut lines: Vec<String> = text
+        .replace("\r\n", "\n")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let end = match lines.pop().as_deref() {
+        Some("[end] completed") => End::Completed,
+        Some(last) => match last.strip_prefix("[end] uncaught ") {
+            Some(kind) => End::Uncaught(kind.to_owned()),
+            None => {
+                panic!("an .expected file ends with `[end] completed` or `[end] uncaught <kind>`")
+            }
+        },
+        None => panic!("an empty .expected file"),
+    };
+    Observation { lines, end }
 }
 
 /// How a leg's run ended.
@@ -295,18 +325,26 @@ fn run_program(setup: &Setup, index: usize, program: &Program) -> Legs {
     std::fs::write(&file, &program.source).expect("write the program");
 
     let runners = suite_root().join("runners");
-    let mut node = Command::new(&setup.node);
-    node.arg(runners.join("node.js")).arg(&file);
-    let node = observe(run(node, setup.timeout));
-
-    let interp = setup.qjs.as_ref().map(|qjs| {
-        let mut command = Command::new(qjs);
-        command
-            .arg("-m")
-            .arg(runners.join("quickjs.mjs"))
-            .arg(&file);
-        observe(run(command, setup.timeout))
+    // A program with a written reference uses what neither engine has (`requestAnimationFrame`):
+    // the reference is the file, and the interp leg has nothing to be compared on.
+    let node = program.expected.clone().unwrap_or_else(|| {
+        let mut node = Command::new(&setup.node);
+        node.arg(runners.join("node.js")).arg(&file);
+        observe(run(node, setup.timeout))
     });
+
+    let interp = setup
+        .qjs
+        .as_ref()
+        .filter(|_| program.expected.is_none())
+        .map(|qjs| {
+            let mut command = Command::new(qjs);
+            command
+                .arg("-m")
+                .arg(runners.join("quickjs.mjs"))
+                .arg(&file);
+            observe(run(command, setup.timeout))
+        });
 
     let binary = directory.join("main");
     let (aot, aot_stressed) = match crisol::build::build_script(&file, &binary, &setup.runtime) {
@@ -474,6 +512,9 @@ fn corpus() -> Vec<Program> {
                 .unwrap_or_default(),
             source: std::fs::read_to_string(&path).expect("read a corpus program"),
             generated: false,
+            expected: std::fs::read_to_string(path.with_extension("expected"))
+                .ok()
+                .map(|text| parse_expected(&text)),
         })
         .collect()
 }
@@ -490,7 +531,7 @@ fn compare(reference: &Observation, leg: &Observation) -> Verdict {
     } else {
         // The endings first, so a diff cut short still says how each run finished.
         Verdict::Diverges(format!(
-            "    node: {} after {} lines; this leg: {} after {} lines\n{}",
+            "    reference: {} after {} lines; this leg: {} after {} lines\n{}",
             reference.end,
             reference.lines.len(),
             leg.end,
@@ -563,6 +604,7 @@ fn programs_agree_across_aot_dev_mode_and_node() {
         name: format!("gen-{seed}"),
         source: jsgen::generate(seed),
         generated: true,
+        expected: None,
     }));
     if let Ok(filter) = std::env::var("CRISOL_DIFF_FILTER")
         && !filter.is_empty()
@@ -754,6 +796,32 @@ fn normalisation_and_diff_behave() {
         normalise_stdout(b"a\r\n[unprintable: the heap is not wired up yet]\nb\n"),
         ["a", "[unprintable]", "b"]
     );
+    // A written reference reads back as the observation it renders from (D-465).
+    let written = Observation {
+        lines: vec!["a".to_owned(), "b".to_owned()],
+        end: End::Uncaught("RangeError".to_owned()),
+    };
+    assert_eq!(parse_expected(&written.rendered().join("\n")), written);
+    assert_eq!(
+        parse_expected("x\r\n[end] completed\n"),
+        Observation {
+            lines: vec!["x".to_owned()],
+            end: End::Completed,
+        }
+    );
+    // Every one in the corpus belongs to a program, and parses (`corpus` panics otherwise).
+    let directory = suite_root().join("corpus");
+    for entry in std::fs::read_dir(&directory).expect("the corpus") {
+        let path = entry.expect("a corpus entry").path();
+        if path.extension().is_some_and(|ext| ext == "expected") {
+            assert!(
+                path.with_extension("js").is_file(),
+                "{} has no program",
+                path.display()
+            );
+        }
+    }
+    assert!(corpus().iter().any(|program| program.expected.is_some()));
     let expected: Vec<String> = ["1", "2", "3", "4", "5", "6", "7", "[end] completed"]
         .map(String::from)
         .to_vec();

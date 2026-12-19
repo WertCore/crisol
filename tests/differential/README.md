@@ -5,6 +5,7 @@ Identical programs run through the AOT path, dev-mode QuickJS and Node.js, with 
 | Path | What |
 |---|---|
 | `corpus/*.js` | The hand-written programs, one feature area each |
+| `corpus/*.expected` | The reference for a program no engine here can run as one, written from its specification |
 | `runners/node.js` | Runs a program under Node, the reference |
 | `runners/quickjs.mjs` | Runs a program under a standalone `qjs`, the dev-mode stand-in |
 | `known-divergences.txt` | Open AOT bugs the suite has found, each with its reason |
@@ -55,6 +56,13 @@ Every leg runs the program as an ECMAScript **Script** and implements crisol's e
   to the host, so the harness drops that line.
 - A program crisol refuses to parse counts as `uncaught SyntaxError`. Any other build failure is a
   divergence of its own (`refused`).
+- **A corpus program with a `<name>.expected` file beside it is compared against that file**, and
+  Node and QuickJS do not run it (D-465). That is how the `event-loop-raf-*` programs are checked:
+  neither engine has `requestAnimationFrame`, so their reference is written from the HTML standard,
+  in the form the harness renders a run — the output lines, then `[end] completed` or
+  `[end] uncaught <kind>`. A rAF shim in Node was rejected because it cannot be faithful: HTML
+  drains the microtasks between two callbacks of one frame, and Node drains only between
+  macrotasks, where its timers can run.
 
 ## Writing a program for it
 
@@ -69,6 +77,10 @@ specification leaves to the implementation or the host:
   takes: timers whose relative order depends on their delays are set in the same turn, or tens of
   milliseconds apart. A throw from a timer or `queueMicrotask` callback is an uncaught error
   reported at once, and a script that throws runs none of its timers.
+- `requestAnimationFrame` (D-465) only in a program with an `.expected` file. A frame comes from a
+  60 Hz clock, so nothing may race a zero-delay timer against a frame (a browser does not order
+  those either): anchor timers to frames by setting them in a callback, or keep them hundreds of
+  milliseconds apart.
 - No approximated maths: `Math.sin`, `exp`, `log`, `pow`/`**` with non-integer or negative exponents.
   V8 gives `10 ** -5` as `0.000009999999999999999`.
 - No implementation-defined text: error messages, `stack`, `Function.prototype.toString`,

@@ -19389,7 +19389,7 @@ fn link_on_use_built_ins_follow_the_names_a_program_uses() {
             "crisol_enable_regexp_rewrite"
         ]
     );
-    assert_eq!(needed("return 1;", true).len(), 12);
+    assert_eq!(needed("return 1;", true).len(), 13);
     // `Date.parse`'s heuristics only where `Date` is named (D-451).
     assert_eq!(
         needed("return new Date(s);", false),
@@ -19639,6 +19639,267 @@ fn a_module_awaits_a_timer_at_top_level_d461() {
         )],
         "main.mjs",
         "before\nafter\nmicrotask",
+    );
+}
+
+// ---- requestAnimationFrame (D-465) --------------------------------------------------------------
+//
+// Node has no `requestAnimationFrame`, so the expected outputs below are written from the HTML
+// standard: §8.10 "Animation frames" (`requestAnimationFrame`, `cancelAnimationFrame`, "run the
+// animation frame callbacks") and §8.1.7.3 "Processing model" (one task, the microtask checkpoint,
+// then "update the rendering", whose step 14 runs the animation frame callbacks). A command-line
+// program's frames come from a 60 Hz clock; the orders asserted here hold whatever the clock.
+
+/// The animation frame globals are linked on use, with the event loop they run in; a program with
+/// only timers has neither of them. Their descriptors are WebIDL's (writable, enumerable,
+/// configurable; `length` 1), and WebIDL's argument conversions throw `TypeError`s.
+#[test]
+fn animation_frames_are_linked_on_use_d465() {
+    let needed = |source: &str| {
+        let lowered = crisol_frontend::lower("t", source).expect("parses");
+        crisol::build::needed_extensions(&lowered, false)
+    };
+    for source in [
+        "requestAnimationFrame(f);",
+        "cancelAnimationFrame(1);",
+        "return globalThis.requestAnimationFrame;",
+    ] {
+        assert_eq!(
+            needed(source),
+            ["crisol_enable_timers", "crisol_enable_animation_frames"],
+            "{source}"
+        );
+    }
+    assert_eq!(needed("setTimeout(f, 1);"), ["crisol_enable_timers"]);
+    check(
+        "d465-not-linked",
+        "setTimeout(function () {}, 0); \
+         return [typeof globalThis['request' + 'AnimationFrame'], \
+                 typeof globalThis['cancel' + 'AnimationFrame']].join();",
+        "undefined,undefined",
+    );
+    check(
+        "d465-globals",
+        "var out = ['requestAnimationFrame', 'cancelAnimationFrame'].map(function (n) { \
+           var d = Object.getOwnPropertyDescriptor(globalThis, n); \
+           return [typeof d.value, d.value.name, d.value.length, d.writable, d.enumerable, \
+                   d.configurable].join(' '); \
+         }); \
+         [function () { requestAnimationFrame(); }, function () { requestAnimationFrame({}); }, \
+          function () { requestAnimationFrame('code'); }, function () { cancelAnimationFrame(); }, \
+          function () { cancelAnimationFrame(Symbol()); }, function () { cancelAnimationFrame(1n); } \
+         ].forEach(function (f) { \
+           try { f(); out.push('no'); } catch (e) { out.push(e instanceof TypeError); } \
+         }); \
+         cancelAnimationFrame(undefined); cancelAnimationFrame({}); \
+         return out.join(';');",
+        "function requestAnimationFrame 1 true true true;\
+         function cancelAnimationFrame 1 true true true;true;true;true;true;true;true",
+    );
+}
+
+/// Every callback requested before a frame runs in that frame, in the order requested, and the
+/// microtasks drain after each one (§8.10 "run the animation frame callbacks", step 3: each callback
+/// is invoked, and "clean up after running script" performs a microtask checkpoint). The script's
+/// microtasks run before any frame (§8.1.7.3: the checkpoint precedes "update the rendering"), so a
+/// callback requested from one of them joins the first frame.
+#[test]
+fn animation_frame_callbacks_run_in_order_with_microtasks_between_d465() {
+    check(
+        "d465-order",
+        "print('sync 1'); \
+         requestAnimationFrame(function () { \
+           print('raf 1'); \
+           Promise.resolve().then(function () { print('raf 1 promise'); }) \
+             .then(function () { print('raf 1 promise 2'); }); \
+           queueMicrotask(function () { print('raf 1 microtask'); }); \
+         }); \
+         requestAnimationFrame(function () { print('raf 2'); }); \
+         Promise.resolve().then(function () { print('promise'); }); \
+         queueMicrotask(function () { \
+           print('microtask'); \
+           requestAnimationFrame(function () { print('raf 3, from a microtask'); }); \
+         }); \
+         print('sync 2'); \
+         return 'end';",
+        "sync 1\nsync 2\npromise\nmicrotask\nraf 1\nraf 1 promise\nraf 1 microtask\n\
+         raf 1 promise 2\nraf 2\nraf 3, from a microtask\nend",
+    );
+}
+
+/// The callbacks of one frame share its timestamp, a `DOMHighResTimeStamp` on the time origin's
+/// clock; one requested during a frame runs in the next frame, with a later timestamp (§8.10: the
+/// frame takes the map's keys when it starts). `this` is undefined (WebIDL "invoke a callback
+/// function" with no `this`), so a sloppy callback sees the global object. Three chained frames take
+/// at least two periods of the 60 Hz clock.
+#[test]
+fn a_frame_shares_one_timestamp_and_requests_during_it_wait_d465() {
+    check(
+        "d465-frames",
+        "var first; var start = Date.now(); \
+         requestAnimationFrame(function (t) { \
+           first = t; \
+           print('a ' + typeof t + ' ' + (t > 0) + ' ' + (this === globalThis)); \
+           requestAnimationFrame(function (t2) { \
+             print('c ' + (t2 > first) + ' ' + (t2 - first >= 16)); \
+             requestAnimationFrame(function () { \
+               print('three frames took ' + (Date.now() - start >= 30)); \
+             }); \
+           }); \
+           requestAnimationFrame(function () { print('d'); }); \
+         }); \
+         requestAnimationFrame(function (t) { \
+           'use strict'; \
+           print('b ' + (t === first) + ' ' + (this === undefined) + ' ' + arguments.length); \
+         }); \
+         return 'end';",
+        "a number true true\nb true true 1\nc true true\nd\nthree frames took true\nend",
+    );
+}
+
+/// `cancelAnimationFrame` removes a pending callback, including one later in the running frame
+/// (§8.10 step 3.1: "if handle exists in callbacks"); cancelling a callback that has run, or an
+/// unknown handle, does nothing. Handles are a per-global counter from 1, separate from the timers',
+/// and converted as an `unsigned long` (`ToNumber`, modulo 2^32).
+#[test]
+fn cancelling_animation_frames_d465() {
+    check(
+        "d465-cancel",
+        "var a = requestAnimationFrame(function () { print('never a'); }); \
+         var b = requestAnimationFrame(function () { \
+           print('b'); \
+           cancelAnimationFrame(c); \
+           cancelAnimationFrame(b); \
+           cancelAnimationFrame(99); \
+         }); \
+         var c = requestAnimationFrame(function () { print('never c'); }); \
+         var d = requestAnimationFrame(function () { print('d'); }); \
+         cancelAnimationFrame(a); \
+         var e = requestAnimationFrame(function () { print('never e'); }); \
+         cancelAnimationFrame(String(e)); \
+         var f = requestAnimationFrame(function () { print('never f'); }); \
+         cancelAnimationFrame(f + 4294967296); \
+         var timer = setTimeout(function () {}, 0); \
+         return [a, b, c, d, e, f, timer].join();",
+        "b\nd\n1,2,3,4,5,6,1",
+    );
+}
+
+/// Frames against timers (§8.1.7.3). A timer set by a frame's callback runs after every callback
+/// of that frame, since the frame runs them all before the loop takes a task; a callback requested
+/// by a timer runs after it and its microtasks; a long timer runs after the first frame. Which of a
+/// zero-delay timer and a frame comes first depends on the clock in a browser too, so no case here
+/// sets the two up to race.
+///
+/// When both are due — a frame callback ran past the next tick and past two timers' delays — an
+/// iteration runs one task and its microtasks, then updates the rendering: timer, frame, timer.
+#[test]
+fn animation_frames_and_timers_interleave_d465() {
+    check(
+        "d465-timers",
+        "setTimeout(function () { \
+           print('timer at 200 ms'); \
+           requestAnimationFrame(function () { print('raf from the timer'); }); \
+           Promise.resolve().then(function () { print('timer promise'); }); \
+         }, 200); \
+         requestAnimationFrame(function () { \
+           print('raf 1'); \
+           setTimeout(function () { print('timeout from raf 1'); }, 0); \
+           Promise.resolve().then(function () { print('raf 1 promise'); }); \
+         }); \
+         requestAnimationFrame(function () { print('raf 2'); }); \
+         return 'end';",
+        "raf 1\nraf 1 promise\nraf 2\ntimeout from raf 1\ntimer at 200 ms\ntimer promise\n\
+         raf from the timer\nend",
+    );
+    check(
+        "d465-both-due",
+        "requestAnimationFrame(function () { \
+           setTimeout(function () { print('timer 1'); }, 0); \
+           setTimeout(function () { print('timer 2'); }, 0); \
+           requestAnimationFrame(function () { print('frame 2'); }); \
+           var until = Date.now() + 40; \
+           while (Date.now() < until) {} \
+           print('frame 1'); \
+         }); \
+         return 'end';",
+        "frame 1\ntimer 1\nframe 2\ntimer 2\nend",
+    );
+    // An `async` function awaiting frames, between a timer's.
+    check(
+        "d465-async",
+        "var frame = function () { return new Promise(function (r) { requestAnimationFrame(r); }); }; \
+         (async function () { \
+           var t1 = await frame(); \
+           print('frame 1'); \
+           var t2 = await frame(); \
+           print('frame 2 ' + (t2 > t1)); \
+           await new Promise(function (r) { setTimeout(r, 1); }); \
+           print('slept'); \
+         })(); \
+         return 'end';",
+        "frame 1\nframe 2 true\nslept\nend",
+    );
+}
+
+/// A pending animation frame callback is rooted until it runs (D-465): under GC stress the
+/// callbacks and their captures survive every collection in between.
+#[test]
+fn pending_animation_frames_root_their_callbacks_d465() {
+    check(
+        "d465-rooting",
+        "function make(n) { var held = { v: n, list: [n, n * 2] }; \
+           return function (t) { print('frame ' + held.v + held.list[1] + typeof t); }; } \
+         for (var i = 0; i < 3; i++) { requestAnimationFrame(make(i)); } \
+         requestAnimationFrame(function () { \
+           var s = { t: 'next frame' }; \
+           requestAnimationFrame(function () { print(s.t); }); \
+         }); \
+         for (var j = 0; j < 50; j++) { [{ garbage: j }]; } \
+         return 'end';",
+        "frame 00number\nframe 12number\nframe 24number\nnext frame\nend",
+    );
+}
+
+/// A callback that throws is the program's uncaught error, as a timer's is (D-461): the program
+/// reports it and exits with status 1 at once, running nothing more of the frame. HTML reports the
+/// exception and carries on; crisol's command-line host ends the program, as Node does for a timer.
+#[test]
+fn a_throwing_animation_frame_callback_is_an_uncaught_error_d465() {
+    check_uncaught(
+        "d465-raf-throws",
+        "requestAnimationFrame(function () { print('first'); }); \
+         requestAnimationFrame(function () { print('second'); \
+           Promise.resolve().then(function () { print('never'); }); \
+           throw new RangeError('boom'); }); \
+         requestAnimationFrame(function () { print('never'); }); \
+         setTimeout(function () { print('never'); }, 100);",
+        "first\nsecond",
+        "uncaught: RangeError: boom",
+    );
+    check_uncaught(
+        "d465-raf-microtask-throws",
+        "requestAnimationFrame(function () { print('first'); \
+           queueMicrotask(function () { throw new TypeError('bad'); }); }); \
+         requestAnimationFrame(function () { print('never'); });",
+        "first",
+        "uncaught: TypeError: bad",
+    );
+}
+
+/// An entry module awaits a frame at top level.
+#[test]
+fn a_module_awaits_an_animation_frame_d465() {
+    check_modules(
+        "d465-module",
+        &[(
+            "main.mjs",
+            "print('before'); \
+             var t = await new Promise(function (r) { requestAnimationFrame(r); }); \
+             print('after ' + typeof t);",
+        )],
+        "main.mjs",
+        "before\nafter number",
     );
 }
 
@@ -20725,5 +20986,75 @@ fn a_direct_eval_around_the_separate_var_environment_d458() {
          function e4(a, b = eval('var z = 1; () => z')) { var z = 2; return b() + '/' + z; } \
          return [e1('p'), e2('param'), e3('param'), e4(0)].join();",
         "e,param/body,body/param,1/2",
+    );
+}
+
+/// `Date.prototype.setYear` reads the date value before it converts the year (D-464, Annex
+/// B.2.3.2 steps 3–4), so a `valueOf` that moves the same date does not move the month, day and
+/// time of day the new year is combined with, and an invalid date still starts from +0. Node 22
+/// reads after (it prints `true,1,0,0,0,0` / `1999,0,2,12` / `947184800000`); the expectations
+/// are the specification's, as SpiderMonkey has them.
+#[test]
+fn set_year_reads_the_date_before_converting_the_year_d464() {
+    check(
+        "d464-set-year",
+        "var d = new Date(0); d.setUTCHours(1, 2, 3, 4); \
+         var r = d.setYear({ valueOf: function () { d.setTime(NaN); return 1; } }); \
+         var e = new Date(0); e.setUTCHours(12); \
+         e.setYear({ valueOf: function () { e.setTime(36 * 3600 * 1000); return 99; } }); \
+         var f = new Date(NaN); \
+         var s = f.setYear({ valueOf: function () { f.setTime(5e8); return 2000; } }); \
+         var g = new Date(0); var n = g.setYear(NaN); \
+         return [[r === d.getTime(), d.getYear(), d.getUTCHours(), d.getUTCMinutes(), \
+                  d.getUTCSeconds(), d.getUTCMilliseconds()].join(), \
+                 [e.getFullYear(), e.getUTCMonth(), e.getUTCDate(), e.getUTCHours()].join(), \
+                 s + ' ' + f.toISOString(), n + ' ' + g.getTime()].join(';');",
+        "true,1,1,2,3,4;1999,0,1,12;946684800000 2000-01-01T00:00:00.000Z;NaN NaN",
+    );
+}
+
+/// `ToIntlMathematicalValue` bounds a string by the Number it would round to (D-464, step 9): a
+/// string that rounds to ±∞ formats as `∞`, one that rounds to zero as `0`/`-0`, and anything
+/// between keeps every digit. 2¹⁰²⁴ − 2⁹⁷⁰ is the halfway point that ties to 2¹⁰²⁴. A BigInt is
+/// never bounded. Node 22 agrees on the decimal cases and the BigInt; it formats the 1,200-bit
+/// hexadecimal string as a finite number, against the specification.
+#[test]
+fn intl_strings_are_bounded_by_the_number_range_d464() {
+    check(
+        "d464-intl-bounds",
+        "var nf = new Intl.NumberFormat('en'); \
+         var half = 2n ** 1024n - 2n ** 970n; \
+         var big = String(half), less = String(half - 1n); \
+         return [nf.format(big), nf.format('-' + big), nf.format(less).length, \
+                 nf.format('-' + less).length, nf.format('1e400'), nf.format('-1e400'), \
+                 nf.format('1e-400'), nf.format('-1e-400'), nf.format('0x' + 'f'.repeat(300)), \
+                 nf.format('0b1' + '0'.repeat(1024)), nf.format('0o1' + '0'.repeat(342)), \
+                 nf.format(half).length, nf.format(-half).length, nf.format('12.50')].join('|');",
+        "∞|-∞|411|412|∞|-∞|0|-0|∞|∞|∞|411|412|12.5",
+    );
+}
+
+/// `Intl.PluralRules.prototype.select` and `selectRange` take an Intl mathematical value
+/// (D-464): a BigInt is chosen for by its value instead of throwing, a string by every digit it
+/// was written with (so `"1.0000000000000001"` under `ceil` is 2, where the Number is 1), and a
+/// `NaN` end of a range is still a `RangeError`. Node 22 throws on the BigInts and reads the
+/// strings as Numbers; the expectations are the specification's.
+#[test]
+fn plural_rules_select_an_intl_mathematical_value_d464() {
+    check(
+        "d464-plural-select",
+        "var en = new Intl.PluralRules('en'), pl = new Intl.PluralRules('pl'); \
+         var ceil = new Intl.PluralRules('en', { roundingMode: 'ceil', maximumFractionDigits: 0 }); \
+         var floor = new Intl.PluralRules('en', { roundingMode: 'floor', maximumFractionDigits: 0 }); \
+         var range; try { en.selectRange(1n, 'x'); } catch (e) { range = e.constructor.name; } \
+         return [[en.select(1n), en.select(2n), en.select(-1n), en.select(10n ** 30n)].join(), \
+                 [0n, 1n, 2n, 5n, 22n, 25n].map(function (n) { return pl.select(n); }).join(), \
+                 [ceil.select(1.0000000000000001), ceil.select('1.0000000000000001'), \
+                  floor.select(0.99999999999999999), floor.select('0.99999999999999999'), \
+                  en.select('1.0'), en.select('abc'), en.select('1e400')].join(), \
+                 [en.selectRange(1n, 2n), en.selectRange(1, 1n), pl.selectRange(1n, 5n), \
+                  pl.selectRange(2, 5n), range].join()].join(';');",
+        "one,other,one,other;many,one,few,many,few,many;one,other,one,other,one,other,other;\
+         other,one,many,many,RangeError",
     );
 }

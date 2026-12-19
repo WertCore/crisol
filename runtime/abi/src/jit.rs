@@ -197,6 +197,12 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         "crisol_cell_chunks",
         crisol_gc::cell::CELL_CHUNKS.as_ptr().cast::<u8>(),
     ));
+    // And the realm gate a direct call checks (D-463) — listed so the table answers every name
+    // `crisol_codegen::runtime_symbols` declares, even though run-time code keeps the old call.
+    table.push((
+        "crisol_multi_realm",
+        std::ptr::from_ref(&super::MULTI_REALM).cast::<u8>(),
+    ));
     table
 }
 

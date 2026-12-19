@@ -57,13 +57,17 @@ jobs:
             os: macos-15
             slug: macos-arm64
     steps:
+      # Every setup step has a timeout of its own (D-466): a hung download should fail in minutes,
+      # not hold a runner for the job's 180.
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       # The CLI links `crisol-render-wgpu` (for `crisol package`), which pulls in the windowing
       # crates; they need these headers to build on Linux. The GPU and font packages ci.yml also
       # installs are for tests, not for building.
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
+        timeout-minutes: 10
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -71,33 +75,28 @@ jobs:
             libxcursor-dev libgl1-mesa-dev
 
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
 
       # A key of its own: `target/release` shares nothing with ci.yml's debug `target`.
       - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 15
         with:
           key: bench-release
 
       - uses: actions/setup-node@v4
+        timeout-minutes: 5
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       # Bellard's QuickJS, built from the release tarball and checked against a pinned hash — not a
-      # distribution package, whose version would float with the runner image.
-      - name: Build QuickJS ${{ env.QUICKJS_VERSION }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          dir="$RUNNER_TEMP/quickjs"
-          mkdir -p "$dir"
-          cd "$dir"
-          tarball="quickjs-$QUICKJS_VERSION.tar.xz"
-          curl -sSfL -o "$tarball" "https://bellard.org/quickjs/$tarball"
-          echo "$QUICKJS_SHA256  $tarball" | shasum -a 256 -c -
-          tar xf "$tarball"
-          make -C "quickjs-$QUICKJS_VERSION" -j"$(getconf _NPROCESSORS_ONLN)" qjs
-          qjs="$dir/quickjs-$QUICKJS_VERSION/qjs"
-          "$qjs" -e 'print("qjs ok")'
-          echo "QJS=$qjs" >> "$GITHUB_ENV"
+      # distribution package, whose version would float with the runner image. The same action
+      # differential.yml uses (D-466); it caches the binary and exports its path as `QJS`.
+      - name: QuickJS ${{ env.QUICKJS_VERSION }}
+        uses: ./.github/actions/quickjs
+        timeout-minutes: 10
+        with:
+          version: ${{ env.QUICKJS_VERSION }}
+          sha256: ${{ env.QUICKJS_SHA256 }}
 
       # The compiler and the runtime archive it links every program against, both release. The CLI
       # finds `libcrisol_abi.a` next to its own executable, which is where this puts it. A cached

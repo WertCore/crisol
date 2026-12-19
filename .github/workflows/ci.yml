@@ -497,7 +497,10 @@ jobs:
       baseline_sha: ${{ steps.baseline.outputs.sha }}
       baseline_test262: ${{ steps.baseline.outputs.test262 }}
     steps:
+      # Network calls only (git ls-remote, the GitHub API, one artifact download): a hang fails the
+      # step in minutes rather than holding the run for hours (D-466).
       - id: plan
+        timeout-minutes: 5
         shell: bash
         env:
           SHARDS: ${{ inputs.whole_corpus_shards || '48' }}
@@ -534,6 +537,7 @@ jobs:
       # artifact has not expired. A partial run (`whole_corpus_only_shard`) names its artifact
       # differently, so it is never the baseline.
       - id: baseline
+        timeout-minutes: 15
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -583,11 +587,16 @@ jobs:
       matrix:
         shard: ${{ fromJSON(needs.whole-plan.outputs.shards) }}
     steps:
+      # Setup and fetch steps time out on their own (D-466); the shard itself keeps the job's 300.
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
       - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 15
 
       - name: Fetch the test262 corpus
+        timeout-minutes: 15
         shell: bash
         env:
           # The one commit whole-plan resolved, so every shard measures the same corpus. Runs at
@@ -662,12 +671,15 @@ jobs:
       actions: read
       contents: read
     steps:
-      # Full history, so the report can list the crisol commits since the baseline.
+      # Full history, so the report can list the crisol commits since the baseline. This and the
+      # download time out on their own (D-466).
       - uses: actions/checkout@v4
+        timeout-minutes: 10
         with:
           fetch-depth: 0
 
       - uses: actions/download-artifact@v4
+        timeout-minutes: 15
         with:
           pattern: results-*
           merge-multiple: true
@@ -714,8 +726,10 @@ jobs:
           cut -f1 all.tsv | sort | uniq -c
 
       # The regression report: this run against the baseline, case by case (tools/test262_report.py).
+      # Downloads the baseline artifact and clones test262 for the upstream diff.
       - name: Compare with the baseline
         id: report
+        timeout-minutes: 30
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
