@@ -1143,6 +1143,22 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
     } else if cfg!(target_os = "linux") {
         command.arg("-Wl,--gc-sections");
     }
+    // **No debug info and no symbol table in the program** (D-460). The runtime archive carries
+    // DWARF even from a release build: Rust's prebuilt `std`, `core` and `alloc` are compiled with
+    // it, and the archive holds their objects as they are. GNU ld copies the `.debug_*` sections of
+    // every object it keeps into the executable — `--gc-sections` collects only loaded sections —
+    // and that was 4 MB of a 7 MB hello world on Linux. ld64 leaves DWARF out but still writes a
+    // debug map and every local symbol. Nothing reads either at run time: the
+    // stack map and function tables are bound through relocations at link time (D-371), and the
+    // run-time compiler finds runtime functions through a table of addresses, not by name
+    // (`runtime/abi/src/jit.rs`). `CRISOL_KEEP_SYMBOLS` keeps both, for a debugger.
+    if std::env::var_os("CRISOL_KEEP_SYMBOLS").is_none() {
+        if cfg!(target_os = "macos") {
+            command.args(["-Wl,-S", "-Wl,-x"]);
+        } else if cfg!(target_os = "linux") {
+            command.arg("-Wl,--strip-all");
+        }
+    }
     let result = command.output().map_err(|error| BuildError::Link {
         message: format!("cannot run {compiler}: {error}"),
     })?;
