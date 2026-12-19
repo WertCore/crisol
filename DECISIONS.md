@@ -14876,3 +14876,36 @@ under `crisol_enable_intl`, which a program that does not name `Intl` does not l
 
 *Not done.* `RoundMVResult` is applied to strings only, as the specification says; a Number argument
 needs none. Plural range data is still not linked (above).
+
+## D-466
+
+**The differential job's QuickJS is the pinned, hash-checked build bench.yml uses, not Ubuntu's
+`quickjs` package; and every network or setup step in differential.yml, bench.yml and ci.yml's
+whole-corpus jobs has a `timeout-minutes` of its own.**
+
+Status: Accepted. CI workflows only; no Rust changes.
+
+*QuickJS.* differential.yml installed `quickjs` with apt: on ubuntu-24.04 that is the 2021-03-27
+release, unpinned (it moves with the runner image) and missing years of newer language features.
+The interp-vs-Node leg is advisory (D-457) and reported 114 divergences, likely many of them the
+old package rather than anything about the programs. bench.yml already built Bellard's
+`quickjs-2026-06-04.tar.xz` from source, checked against SHA-256
+`b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a`. That build is now a composite
+action, `.github/actions/quickjs`, used by both workflows with the same `QUICKJS_VERSION` /
+`QUICKJS_SHA256` env pins (move them together). It caches the built `qjs` with `actions/cache`,
+keyed on runner OS, architecture, version and hash, so it is downloaded and compiled once per pin;
+it puts `qjs` on `PATH` (where `cli/tests/differential.rs` looks when `CRISOL_DIFF_QJS` is unset)
+and exports `QJS` (what bench.yml hands `bench/run.py`). The first differential run after this
+shows how many of the 114 advisory QuickJS divergences were the old package.
+
+*Timeouts.* A setup step (`actions/setup-node` in differential.yml, run 50452189871) hung for 55
+minutes and used up the job's 45-minute limit. Each such step now fails on its own clock instead:
+checkout 5 (10 for whole-total's full-history clone), setup-node 5, rust-toolchain 10, rust-cache
+15, the QuickJS action 10, bench's apt install 10; in ci.yml, whole-plan's `plan` 5 and `baseline`
+15, whole-shard's test262 fetch 15, whole-total's artifact download 15 and its baseline comparison
+(an artifact download and a test262 clone) 30. The long steps — the differential suite, the
+benchmark, the test262 shards — keep their job limits; nothing the jobs do changed.
+
+Verified: `actionlint` reports nothing new (ci.yml's five pre-existing findings only). Not
+verified: a run on GitHub (the cache, the PATH hand-off and the new divergence count are first seen
+on the next differential run).

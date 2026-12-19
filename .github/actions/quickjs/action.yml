@@ -1,0 +1,71 @@
+name: QuickJS (pinned)
+description: >-
+  Bellard's QuickJS, built from the release tarball and checked against a pinned hash — not a
+  distribution package, whose version floats with the runner image (D-466). The built `qjs` is
+  cached per runner OS, architecture, version and hash, so it is downloaded and compiled once; the
+  hash is in the key, so moving the pin cannot restore another release's binary. Puts `qjs` on
+  PATH (where cli/tests/differential.rs looks for it) and exports its path as `QJS` (what
+  bench.yml passes to bench/run.py). Composite steps cannot carry `timeout-minutes`: give it to the
+  step that uses this action.
+
+inputs:
+  version:
+    description: The QuickJS release, as in `quickjs-<version>.tar.xz`.
+    required: true
+  sha256:
+    description: The release tarball's SHA-256.
+    required: true
+
+outputs:
+  qjs:
+    description: The absolute path of the built `qjs`.
+    value: ${{ steps.locate.outputs.qjs }}
+
+runs:
+  using: composite
+  steps:
+    - id: locate
+      shell: bash
+      env:
+        QUICKJS_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/quickjs-bin-$QUICKJS_VERSION"
+        echo "dir=$dir" >> "$GITHUB_OUTPUT"
+        echo "qjs=$dir/qjs" >> "$GITHUB_OUTPUT"
+
+    - id: cache
+      uses: actions/cache@v4
+      with:
+        path: ${{ steps.locate.outputs.dir }}
+        key: quickjs-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ inputs.sha256 }}
+
+    - name: Build QuickJS ${{ inputs.version }}
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        QUICKJS_VERSION: ${{ inputs.version }}
+        QUICKJS_SHA256: ${{ inputs.sha256 }}
+        DEST: ${{ steps.locate.outputs.dir }}
+      run: |
+        set -euo pipefail
+        src="$RUNNER_TEMP/quickjs-src"
+        mkdir -p "$src" "$DEST"
+        cd "$src"
+        tarball="quickjs-$QUICKJS_VERSION.tar.xz"
+        curl -sSfL --retry 3 --connect-timeout 30 -o "$tarball" "https://bellard.org/quickjs/$tarball"
+        echo "$QUICKJS_SHA256  $tarball" | shasum -a 256 -c -
+        tar xf "$tarball"
+        make -C "quickjs-$QUICKJS_VERSION" -j"$(getconf _NPROCESSORS_ONLN)" qjs
+        cp "quickjs-$QUICKJS_VERSION/qjs" "$DEST/qjs"
+
+    - name: Put qjs on PATH
+      shell: bash
+      env:
+        DIR: ${{ steps.locate.outputs.dir }}
+        QJS: ${{ steps.locate.outputs.qjs }}
+      run: |
+        set -euo pipefail
+        "$QJS" -e 'print("qjs ok")'
+        echo "$DIR" >> "$GITHUB_PATH"
+        echo "QJS=$QJS" >> "$GITHUB_ENV"
