@@ -30576,6 +30576,26 @@ thread_local! {
         RefCell::new(std::collections::HashSet::new());
 }
 
+/// Whether `shape` names no index-like key (`"0"`, `"17"`), answered once per shape and remembered
+/// in [`INDEX_FREE_SHAPES`]. Symbols never are; deleted slots are counted, which only errs safe.
+fn shape_free_of_indices(runtime: &Runtime, shape: crisol_value::ShapeId) -> bool {
+    INDEX_FREE_SHAPES.with(|cache| {
+        if cache.borrow().contains(&shape) {
+            return true;
+        }
+        let free = runtime
+            .shapes
+            .borrow()
+            .properties(shape)
+            .iter()
+            .all(|(key, _)| key.is_symbol() || canonical_index(key.as_str()).is_none());
+        if free {
+            cache.borrow_mut().insert(shape);
+        }
+        free
+    })
+}
+
 /// Whether nothing on `object`'s prototype chain holds an index-named property — no inherited
 /// element, accessor or setter a write to a fresh index could reach. What lets `push` and
 /// `unshift` grow an array raw; `Array.prototype` with a `"0"` setter takes the full `[[Set]]`.
@@ -30599,24 +30619,10 @@ fn chain_free_of_indices(object: u64) -> bool {
             {
                 return false;
             }
-            let Some(shape) = runtime.heap.shape_of(step) else {
-                return true;
-            };
-            INDEX_FREE_SHAPES.with(|cache| {
-                if cache.borrow().contains(&shape) {
-                    return true;
-                }
-                let free = runtime
-                    .shapes
-                    .borrow()
-                    .properties(shape)
-                    .iter()
-                    .all(|(key, _)| key.is_symbol() || canonical_index(key.as_str()).is_none());
-                if free {
-                    cache.borrow_mut().insert(shape);
-                }
-                free
-            })
+            runtime
+                .heap
+                .shape_of(step)
+                .is_none_or(|shape| shape_free_of_indices(runtime, shape))
         });
         if !free {
             return false;
@@ -30635,6 +30641,14 @@ fn create_index_or_throw(target: u64, index: usize, value: u64) -> Result<(), u6
     if index <= DENSE_ELEMENT_LIMIT
         && let Some((handle, count)) = plain_array(target)
         && ((index < count && element_present(handle, index))
+            // A shape with no index-named key cannot hold this one (D-462): the probe that spelled
+            // the index out and walked the shape is only for the rare array that has one.
+            || with_runtime(|runtime| {
+                runtime
+                    .heap
+                    .shape_of(handle)
+                    .is_some_and(|shape| shape_free_of_indices(runtime, shape))
+            })
             || own_property(target, &number_text(index_as_f64(index))).is_none())
     {
         with_runtime(|runtime| {
