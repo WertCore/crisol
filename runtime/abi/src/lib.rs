@@ -21028,6 +21028,50 @@ pub unsafe extern "C" fn crisol_property_define(
     length: u64,
     value: u64,
 ) -> u64 {
+    // **A fresh literal's new key, or one it already holds as a plain data property** (D-462),
+    // straight to its slot: `own_data` has ruled out a proxy, an exotic object, a special key and
+    // a deleted one, and answers from its cache. An absent key on an extensible object is added
+    // (no inherited setter or read-only property matters to a define); a present one with the
+    // default attributes is overwritten in place, which is all `CreateDataPropertyOrThrow` does to
+    // it. Anything else (an accessor, non-default attributes, a non-extensible object) takes the
+    // general path.
+    if let Some(handle) = handle_of(object)
+        && Value::from_bits(object).kind() == crisol_value::Kind::Object
+        && let Ok(width) = usize::try_from(length)
+        && !key.is_null()
+    {
+        // SAFETY: the caller guarantees `length` readable bytes at `key`.
+        let bytes = unsafe { std::slice::from_raw_parts(key, width) };
+        let defined = with_runtime(|runtime| match own_data(runtime, handle, bytes)? {
+            Own::Slot(slot) => {
+                if runtime.heap.attributes_of(handle, slot) != crisol_value::Attributes::DATA {
+                    return None;
+                }
+                runtime.heap.set(handle, slot, Value::from_bits(value));
+                Some(())
+            }
+            Own::Absent { key, extensible } => {
+                if !extensible {
+                    return None;
+                }
+                let current = runtime.heap.shape_of(handle)?;
+                let (shape, slot, width) = {
+                    let mut shapes = runtime.shapes.try_borrow_mut().ok()?;
+                    let shape = shapes.add(current, &key);
+                    let slot = shapes.lookup(shape, &key)?;
+                    (shape, slot.index(), shapes.len(shape) as usize)
+                };
+                if shape == current || !runtime.heap.transition(handle, shape, width) {
+                    return None;
+                }
+                runtime.heap.set(handle, slot, Value::from_bits(value));
+                Some(())
+            }
+        });
+        if defined.is_some() {
+            return Value::UNDEFINED.to_bits();
+        }
+    }
     // SAFETY: the caller guarantees the bytes.
     let Some(name) = (unsafe { key_text(key, length) }) else {
         return Value::UNDEFINED.to_bits();
