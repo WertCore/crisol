@@ -34643,7 +34643,6 @@ pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64
     let Some(text) = (unsafe { key_text(name, length) }) else {
         return Value::UNDEFINED.to_bits();
     };
-    let key = named_key(text);
     // **Inside `with_runtime`, and that is load-bearing.** `GLOBALS` is filled while the
     // runtime is constructed, and the runtime is constructed lazily on first use — so reading
     // the cell first finds `None` whenever a global is the first thing a program touches,
@@ -34661,18 +34660,31 @@ pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64
         let Some(globals) = GLOBALS.with(std::cell::Cell::get) else {
             return Found::Walk;
         };
-        let slot = runtime
-            .heap
-            .shape_of(globals)
-            .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key))
-            .filter(|slot| !runtime.heap.is_deleted(globals, slot.index()));
+        // **By the name's address and the global object's shape first** (D-462): the cache every
+        // named access uses ([`own_data`]), so `Math` in a loop is a hit rather than a walk of the
+        // global object's shape. A global added changes the shape and a deleted one is a tombstone,
+        // both of which a hit checks; a name the cache does not answer (`length`, a numeric one)
+        // takes the walk.
+        let slot = match own_data(runtime, globals, text.as_bytes()) {
+            Some(Own::Slot(slot)) => Some(slot),
+            Some(Own::Absent { .. }) => None,
+            None => {
+                let key = named_key(text);
+                runtime
+                    .heap
+                    .shape_of(globals)
+                    .and_then(|shape| runtime.shapes.borrow().lookup(shape, &key))
+                    .filter(|slot| !runtime.heap.is_deleted(globals, slot.index()))
+                    .map(|slot| slot.index())
+            }
+        };
         let Some(slot) = slot else {
             return Found::Walk;
         };
-        let Some(value) = runtime.heap.get(globals, slot.index()) else {
+        let Some(value) = runtime.heap.get(globals, slot) else {
             return Found::Walk;
         };
-        if !runtime.heap.attributes_of(globals, slot.index()).accessor {
+        if !runtime.heap.attributes_of(globals, slot).accessor {
             return Found::Value(value.to_bits());
         }
         // The pair's third element is the binding's cell; read here so `with_runtime` is not
