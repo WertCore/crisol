@@ -38,6 +38,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The dev-mode leg's stand-in, the same pinned, hash-checked build bench.yml measures against
+  # (D-466). Move the pin in both files together.
+  QUICKJS_VERSION: '2026-06-04'
+  QUICKJS_SHA256: b376e839b322978313d929fd20663b11ba58b75df5a46c126dd19ea2fa70ad2a
 
 jobs:
   differential:
@@ -46,22 +50,31 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
+      # Every setup step has a timeout of its own (D-466): a hung download (setup-node once sat for
+      # 55 minutes) should fail in minutes, not eat the job's 45.
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
-      # The dev-mode leg's stand-in. Ubuntu 24.04 ships QuickJS 2021-03-27 as `qjs`.
-      - name: Install QuickJS
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends quickjs
-          command -v qjs
+      # The dev-mode leg's stand-in: Bellard's QuickJS at the pin above, built once and cached,
+      # put on PATH as `qjs` (where the harness looks). Not Ubuntu's `quickjs` package, a 2021
+      # release that lacks newer features and floats with the runner image.
+      - name: QuickJS ${{ env.QUICKJS_VERSION }}
+        uses: ./.github/actions/quickjs
+        timeout-minutes: 10
+        with:
+          version: ${{ env.QUICKJS_VERSION }}
+          sha256: ${{ env.QUICKJS_SHA256 }}
 
       # The reference. Pinned to a major so the reference cannot change under a green branch.
       - uses: actions/setup-node@v4
+        timeout-minutes: 5
         with:
           node-version: '22'
 
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
       - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 15
 
       # `cargo test` does not build the `staticlib` a compiled program links against, and a cached
       # one would be another commit's runtime (see ci.yml's step of the same name).
