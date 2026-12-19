@@ -14031,3 +14031,115 @@ change: the local test262 checkout expects a block `function arguments() {}` *no
 follow the version CI pins. `cargo test -p crisol-frontend -p crisol-codegen`; `cargo fmt --all
 --check`; `cargo clippy --workspace --all-targets --all-features -- -D warnings`;
 `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features`.
+
+## D-460
+
+**The benchmark reads each program's peak RSS through a small C helper that forks it, because on
+Linux `ru_maxrss` carries the Python driver's own size across `execve`. And a compiled program is
+linked without debug info or a symbol table (`-Wl,--strip-all` on Linux, `-Wl,-S -Wl,-x` on
+macOS), which takes a Linux hello world from about 7 MB to about 2.7 MB.**
+
+Status: Accepted. The Linux halves are measured by emulation here and confirmed only by the next
+`bench.yml` run (see the end).
+
+The first `bench.yml` run (D-453; run 50409699828, commit `4c560f1`) had two numbers that were
+wrong for reasons that had nothing to do with crisol's code.
+
+*Peak RSS on Linux.* Every engine read at least 14.7 MiB, and QuickJS read exactly 14.7 for all
+nine programs, where macOS gave it 1.8–2.7 MiB on most of them. The driver forked each command
+from Python and read the child's `rusage` through `wait4` (D-453). On Linux that figure is not
+the program's own. When `execve` replaces a process's address space, the kernel folds the old
+space's high-water RSS into the process's `signal->maxrss` (`setmax_mm_hiwater_rss`, now in
+`exec_mm_put_old()` in `fs/exec.c`), and `wait4` reports the larger of that and the new image's.
+The child of a Python process has Python's pages mapped until exec, so 14.7 MiB, Python's size,
+was the floor for everything. `posix_spawn` does not avoid it: a `vfork`-style child exec's from
+the parent's address space and gets the parent's high-water mark the same way. macOS starts the
+count again at exec, which is why its column looked right.
+
+`bench/rusage.c` forks the command from a process of a few hundred KiB instead, times it with
+`CLOCK_MONOTONIC`, reads its `rusage` through `wait4`, and writes `status wall-ns rss-bytes` to a
+file. `run.py` compiles it with `cc` (which every runner has, since `crisol build` links with it)
+and runs every measured command under it, including `crisol build`, in a session of its own so a
+timeout kills the command and not just the helper. Rejected:
+- `/usr/bin/time -f %M` is the same mechanism, but GNU and BSD `time` differ in flags and output
+  and GNU `time` is not guaranteed on the image.
+- Polling `VmHWM` in `/proc/<pid>/status` races the exit: a zombie has no `Vm*` lines, so a
+  short program's last reading is lost.
+- `/proc/<pid>/clear_refs` with `5` resets the high-water mark only to the current RSS, which is
+  still Python's.
+
+Wall time now comes from the helper's monotonic clock around fork and wait, so the fork and exec
+of the helper itself are not counted. That is the same small constant for every engine.
+
+Checked on macOS against the old method, three runs each: a crisol hello world 3.06–3.09 MiB
+(was 3.08–3.11), Node.js 37.6 MiB (37.5–37.6), `/bin/echo` 1.11 (1.12), and a Python that
+allocates 50 MB 64.4 (64.5). So the macOS column does not move. Not run on Linux here. It is
+correct by construction: the helper's pre-exec image is tiny, so its child's floor is too.
+
+*Binary size on Linux.* Hello world was 7,068 KiB on Linux x86-64 against 2,736 KiB on macOS
+arm64. The runtime archive holds Rust's prebuilt `std`, `core` and `alloc` objects as they are,
+and those are compiled with DWARF even when crisol's own crates are not. In the x86-64 release
+archive (cross-built here), `crisol_abi`, Cranelift, oxc and ICU carry no `.debug_*` sections at
+all. `std` carries 3.1 MB of them, `core` 0.6 MB, `alloc` 0.24 MB, and the
+`compiler_builtins` units a little each. GNU ld copies the debug sections of every object it
+keeps into the executable, and `--gc-sections` collects only loaded sections, so all of that
+landed in every program. ld64 never copies DWARF into an executable, which is the whole
+platform difference. It does write a debug map (`N_OSO` stabs) and every local symbol.
+
+Linking that archive with `ld.lld --gc-sections -no-pie` here, rooted at the 133 runtime symbols
+a hello world references, reproduces the CI size and shows where it goes:
+
+| Linux x86-64 hello world (emulated link) | bytes |
+|---|---:|
+| as linked today (CI measured 7,068 KiB = 7,237,632) | 7,225,520 |
+| of which `.debug_str` + `.debug_info` + `.debug_ranges` + `.debug_line` | 4,110,703 |
+| `--strip-debug` | 3,072,168 |
+| `--strip-all` | 2,746,040 |
+
+So `cli/src/build.rs` now passes `-Wl,--strip-all` on Linux and `-Wl,-S -Wl,-x` on macOS
+(no debug map, no local symbols). macOS release, this Mac, commit `5e0eda4`'s runtime:
+
+| program (`SCALE = 1`) | before | after |
+|---|---:|---:|
+| hello | 2,924,264 | 2,531,992 |
+| alloc | 2,980,680 | 2,584,376 |
+| json | 3,060,040 | 2,653,080 |
+| objects | 3,049,688 | 2,651,224 |
+
+All ten programs print the same with and without, so −13% everywhere and link-on-use is
+unchanged (each program still links only what it reaches). `strip` on the binary afterwards
+would save another 70 KB (the global symbols), which ld64 has no flag for. Not worth a second
+tool.
+
+Nothing reads symbols or DWARF at run time, so dropping them is safe:
+- The stack map and function tables are bound through absolute relocations at static link time
+  (D-371). The symbol table is not consulted after the link.
+- The run-time compiler resolves runtime functions through a table of addresses
+  (`runtime_symbols` in `runtime/abi/src/jit.rs`), not `dlsym`.
+- No `dladdr`, `backtrace` or symbolisation call exists in `runtime/`, `compiler/` or `cli/`.
+- `dlsym`/`dladdr` would read `.dynsym`, which `--strip-all` keeps.
+- With `panic = "abort"` the only loss is names in a `RUST_BACKTRACE` dump and in a debugger.
+  `CRISOL_KEEP_SYMBOLS=1` at build time links as before, for that case.
+
+`calls` built stripped runs correctly under `CRISOL_GC_STRESS=1`, which collects at every
+allocation and so walks every compiled frame through the stack map.
+
+Rejected:
+- Turning debug info off for `std` itself (`-Z build-std`) needs nightly.
+- `--icf=all` is gold/lld only, and the CI link is GNU ld.
+
+*Verified here (macOS arm64).* The full acceptance suite (`CRISOL_REQUIRE_BUILD=1`, every program
+stripped, each run normally and under GC stress) passes 667/667. `cargo fmt --all --check` and
+`cargo clippy --workspace --all-targets --all-features -- -D warnings` are clean. `bench/run.py`
+smoke-ran `hello`, `calls` and `objects` at `--scale 1`, and its timeout path killed the
+command's whole process group.
+
+*What the next `bench.yml` run must confirm (Linux, not run here).*
+1. The QuickJS RSS column drops well below 14.7 MiB. Expect 1–3 MiB for most programs, as on
+   macOS.
+2. hello's binary is about 2,700 KiB, not 7,068. It must still print `hello`.
+3. Every program still matches Node.js byte for byte. A stripped binary that broke the stack map
+   would show up as a mismatch or crash under allocation (`alloc`, `json`).
+4. `ci.yml`'s Linux acceptance jobs (x86-64 and arm64) pass with the new link. The suite's
+   `check` runs each program once normally and once under `CRISOL_GC_STRESS`, so it is the broader
+   check that `--strip-all` costs the collector nothing.
