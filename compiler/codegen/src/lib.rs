@@ -1356,6 +1356,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         PROPERTY_STORE_IC_SYMBOL,
         PROPERTY_STORE_IC_STRICT_SYMBOL,
         CELL_CHUNKS_SYMBOL,
+        MULTI_REALM_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
