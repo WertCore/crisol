@@ -94,6 +94,7 @@ mod atomics;
 mod base64;
 mod disposable;
 mod extensions;
+mod frames;
 mod global_lexical;
 mod ic;
 #[cfg(feature = "intl")]
@@ -116,10 +117,14 @@ pub use extensions::{
     crisol_enable_host_gc, crisol_enable_json, crisol_enable_legacy_regexp,
     crisol_enable_regexp_rewrite, crisol_enable_sum_precise, crisol_enable_weak_collections,
 };
+pub use frames::{
+    FixedRate, FrameSource, HostFrames, animation_frame_clock, crisol_enable_animation_frames,
+    run_animation_frame, set_frame_source,
+};
 pub use ic::{crisol_property_load_ic, crisol_property_store_ic, crisol_property_store_ic_strict};
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
 pub use stack::{STACK_LIMIT, crisol_stack_overflow};
-pub use timers::{crisol_enable_timers, crisol_run_event_loop};
+pub use timers::{Turn, crisol_enable_timers, crisol_run_event_loop, event_loop_turn};
 
 /// Every byte the program allocates is counted against its memory limit (D-439): see
 /// [`crisol_gc::memory`].
@@ -11628,6 +11633,16 @@ fn date_set(this_value: u64, argc: u64, argv: *const u64, first: usize, count: u
     if let Err(thrown) = converted {
         return thrown;
     }
+    date_set_fields(this_value, time, &given[..supplied], first)
+}
+
+/// The arithmetic half of [`date_set`]: writes `given` over the fields of `time` from `first`
+/// on, and stores the result.
+///
+/// `time` is the date value read **before** any argument was coerced — the caller reads it
+/// first, as the specification does, so a `valueOf` that moves the date does not move what the
+/// setter starts from.
+fn date_set_fields(this_value: u64, time: f64, given: &[f64], first: usize) -> u64 {
     // Re-read after the coercions, which run user code that can collect.
     let Some(handle) = handle_of(this_value) else {
         return raise("not a date", "TypeError");
@@ -11659,7 +11674,7 @@ fn date_set(this_value: u64, argc: u64, argv: *const u64, first: usize, count: u
         fields.second as f64,
         fields.millisecond as f64,
     ];
-    for (index, value) in given.iter().enumerate().take(supplied) {
+    for (index, value) in given.iter().enumerate() {
         parts[first + index] = *value;
     }
     let stamp = crisol_builtins::time_clip(crisol_builtins::make_date(
@@ -11831,12 +11846,17 @@ extern "C" fn date_set_year(
     if own_slot(this_value, DATE_TIME).is_none() {
         return raise("not a date", "TypeError");
     }
+    // **The date value is read before the year is converted** (step 3, then step 4): a
+    // `valueOf` that calls `setTime` on this same date does not change the month, day and time
+    // of day the new year is combined with.
+    let time = time_of(this_value);
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let given = unsafe { argument(argc, argv, 0) };
-    let year = match with_rooted(&[this_value], || coerce_number(given)) {
+    let year = match with_rooted(&[this_value, given], || coerce_number(given)) {
         Ok(year) => year,
         Err(thrown) => return thrown,
     };
+    // MakeFullYear: `NaN` stays `NaN`, a truncated 0..=99 means 19xx, anything else is itself.
     let full = if year.is_nan() {
         f64::NAN
     } else {
@@ -11847,8 +11867,7 @@ extern "C" fn date_set_year(
             year
         }
     };
-    let argument = [Value::number(full).to_bits()];
-    date_set(this_value, 1, argument.as_ptr(), 0, 1)
+    date_set_fields(this_value, time, &[full], DATE_YEAR)
 }
 
 /// `Date.prototype.getTime` and `valueOf`.

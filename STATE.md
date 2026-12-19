@@ -3,7 +3,7 @@
 **Current milestone:** M13 — codegen. Its acceptance is met; what is left of it is the benchmark
 against QuickJS (and Node) that §7's kill criterion needs, which runs in CI (`bench.yml`). M14 —
 differential testing — has started beside it, and M15 — async and the event loop — with the timers
-and `queueMicrotask` of a command-line program (D-461).
+and `queueMicrotask` of a command-line program (D-461) and `requestAnimationFrame` (D-465).
 
 **test262: 100%.** The whole corpus — every case, not a sample — passes on CI: **54,022 of 54,022**
 unique paths at `23e7ee0` with the pin at tc39/test262 `1ad4043dde` (CI run 50293822063,
@@ -1948,9 +1948,20 @@ it, and hello world's size is unchanged.
 - **The ordering suite** is the `event-loop-*` programs in `tests/differential/corpus/`; each
   matches Node, also under GC stress. The runners make Node (and QuickJS) report a throwing
   callback the way crisol does.
-- **Not done:** `requestAnimationFrame` and the `winit` loop (the windowed host), `setImmediate`,
-  string handlers (a `TypeError`, as in Node), and `this` in a timer callback is the global object
-  where Node passes its `Timeout`.
+- **`requestAnimationFrame` and `cancelAnimationFrame`** (D-465, `runtime/abi/src/frames.rs`),
+  with HTML's semantics: every callback requested before a frame runs in it, in order, with one
+  timestamp, the microtasks drained after each; one requested during a frame waits for the next.
+  The loop is now HTML's processing model in turns (`event_loop_turn`): one due timer and its
+  microtasks, then a frame if one is due. Frames come from a `FrameSource`: a 60 Hz clock for a
+  command-line program, or a window's redraw (`HostFrames` + `run_animation_frame`), which is the
+  seam M16's host drives from `winit`'s `about_to_wait`/`RedrawRequested`. A compiled program
+  cannot open a window yet, so that side is exercised by a test that drives it as `winit` would.
+  Its own extension slot: hello world is unchanged, a timers-only program is 112 bytes larger.
+- **The rAF orderings** are `event-loop-raf-*` in the corpus, compared against `.expected` files
+  written from the HTML standard (Node has no rAF), and the `d465` acceptance tests.
+- **Not done:** windowed compiled programs (M16), `setImmediate`, string handlers (a `TypeError`,
+  as in Node), and `this` in a timer callback is the global object where Node passes its
+  `Timeout`.
 
 ---
 
