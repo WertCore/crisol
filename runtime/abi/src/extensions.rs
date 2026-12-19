@@ -42,10 +42,13 @@ pub(super) const CALL_REFLECTION: usize = 10;
 pub(super) const DATE_HEURISTICS: usize = 11;
 /// The timers, `queueMicrotask` and the event loop (D-461): five globals, then hooks.
 pub(super) const TIMERS: usize = 12;
+/// `requestAnimationFrame` and `cancelAnimationFrame` (D-465): two globals, then hooks the timers'
+/// event loop reaches. Never linked without [`TIMERS`].
+pub(super) const ANIMATION_FRAMES: usize = 13;
 
 /// Every extension, by slot; empty until its enable function runs.
-pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 13] =
-    [const { std::sync::OnceLock::new() }; 13];
+pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 14] =
+    [const { std::sync::OnceLock::new() }; 14];
 
 /// Native `index` of extension `slot`, when that extension is installed: how always-linked code
 /// reaches an extension's hooks without referencing them (D-461).

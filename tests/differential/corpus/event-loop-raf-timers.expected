@@ -1,0 +1,10 @@
+raf 1
+raf 1 promise
+raf 2
+awaited the frame number
+timeout from raf 1
+timer at 200 ms
+timer promise
+raf from the timer number
+timer at 400 ms
+[end] completed
