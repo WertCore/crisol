@@ -15081,3 +15081,145 @@ timer against a frame, which a browser does not order either.
   when a callback is pending).
 - `performance.now()`, which would share the time origin's clock with the timestamps.
 - Linux and Windows were not run locally; the code uses only `Instant` and `thread::sleep`.
+
+## D-468
+
+**M16 starts: the DOM host API. A compiled program that names `document` gets a DOM whose JavaScript
+half is compiled in ahead of its code and whose native half operates on the `crisol-tree` document
+by opaque integer handles; mutations render once per frame through the D-465 frame source; events
+dispatch with DOM §2.9's phases. Unmodified Preact 10.29.8 renders and updates a component tree —
+§M16's acceptance, met headless. Linked on use; hello world is unchanged.**
+
+Status: Accepted (the windowed host — a compiled program opening a `winit` window — is not done)
+
+*The seam.* Two halves:
+- **`dom/src/prelude.js`** (`crisol_dom::PRELUDE`): `document`, `EventTarget`, `Node`,
+  `CharacterData`, `Text`, `Element`, `HTMLElement` and five form-control subclasses, `SVGElement`,
+  `Document`, `Event` and `CustomEvent`/`UIEvent`/`MouseEvent`/`PointerEvent`/`KeyboardEvent`/
+  `FocusEvent`/`InputEvent`, `DOMException`, `DOMTokenList`, `CSSStyleDeclaration`. Plain
+  JavaScript, strict, with no regular-expression literals and no names that link other built-ins.
+- **`runtime/abi/src/dom.rs`**, extension slot `DOM` (14): one native, `__crisol_dom(op, a, b, c)`,
+  which the prelude takes off the global object (and deletes) before the program runs; then two
+  hooks, `ROOTS` and `RENDER`. Twenty operations: create element/text, kind, tag, parent/first/
+  last/next/previous, append/insert-before/remove (answering 0, or a code the prelude turns into a
+  `HierarchyRequestError` or `NotFoundError`), text get/set, attribute get/set/remove, the host
+  dispatcher, the clock. Mutations go through `crisol_dom::Dom`, so they mark exactly what D-38
+  says.
+
+Why the split: everything that holds a JavaScript value (wrappers, listener lists, event state,
+expandos, styles) is an ordinary object in the prelude, so the collector sees it with no new
+rooting, and §3.1's hazard does not arise. The one JavaScript value Rust holds, the host dispatcher,
+is walked by `ROOTS`, reached from the frames' walk, which the timers' reaches: `lib.rs`'s root walk
+is untouched. The runtime surface the DOM uses is the extension table, `define_linking` and
+`call_value`, nothing of the object model D-463 is redesigning. The prelude is also the "one
+interface" §M16 asks of the AOT path and the dev-mode interpreter: any engine that provides the
+native can run it.
+
+*Handles.* A node is `NodeId::to_bits()` as a number (generation above index: exact while a slot's
+generation is below 2^21). JavaScript never holds a pointer, and a stale handle fails the tree's
+liveness check. **Wrapper identity**: the prelude keeps a `Map` from handle to wrapper and makes
+each wrapper once, so a node is always the same object (Preact stores its vnode tree on DOM nodes,
+so an expando must survive). The map is strong, so wrappers and their nodes live as long as the
+program: a removed node is never freed. Releasing them needs weak references and detached-subtree
+collection, later.
+
+*Link on use.* The build lowers the program; if it names `document` (a global read, a property
+read or the string), it lowers it again with the prelude inserted after the hashbang and directive
+prologue (`crisol_frontend::directive_prologue_end`), behind a `;` so a directive written without a
+semicolon is not called by the prelude's opening parenthesis. `"use strict"` keeps applying to the
+program. Naming `document` links `crisol_enable_timers`, `crisol_enable_animation_frames` and
+`crisol_enable_dom`, so the entry point runs the event loop. Only `document`: `Node` or `Event`
+alone are common words (a linked list's `Node` class) that should not link a document. Code
+compiled at run time does **not** link the DOM, unlike every other extension: it never gets the
+prelude, and the hidden binding would otherwise sit on the global object of every `eval` program
+(test262 runs many).
+
+*Frames.* `frames.rs` gains `request_rendering()`: a mutation asks for a frame as
+`requestAnimationFrame` would, but with no callback; during a frame it only marks the frame as
+needing a render. `run_animation_frame` runs the callbacks, then `RENDER` once if anything asked,
+then `FrameSource::present`. So a burst of mutations (a thousand `appendChild`s, a whole Preact
+render) is one render in the next frame. The renderer is a `DomRenderer` the host installs with
+`set_dom_renderer`. A command-line program has `Headless`, which clears the dirty bits and, with
+`CRISOL_DOM_TRACE` set, writes one stderr line per render with its mutation count (the tests read
+it). `crisol_host::ui::UiRenderer` is the real incremental restyle, layout and paint. A program that
+reads the document and changes nothing renders nothing.
+
+*Events.* DOM §2.9 without shadow trees. The path is the target and its ancestors up to the
+document (there is no `window`); capture runs from the top down to the target, then the target's
+capturing listeners, then its non-capturing ones (the 2021 ordering), then the bubble.
+`stopPropagation` ends propagation after the current node's listeners, including between the
+target's capturing and non-capturing invocations; `stopImmediatePropagation`; `preventDefault`
+only on a cancelable event and not from a passive listener; `once`; a listener removed during
+dispatch does not run, and one added does not run in that dispatch; duplicates (type, callback,
+capture) are ignored; `handleEvent` objects; `on…` attributes, with `return false` cancelling;
+re-dispatching an event in flight is an `InvalidStateError`. `this` is `currentTarget`. **A throwing
+listener** does not stop the dispatch (as in a browser) and is reported after it through
+`queueMicrotask`: this host's report of an uncaught error ends the program, as a timer's (D-461) or a
+frame callback's (D-465) does. A host delivers an event with `dispatch_dom_event(node, type)`
+(trusted, bubbling, cancelable; a `MouseEvent` for pointer types).
+
+*What Preact 10 touches*, read from `src/` of the 10.29.8 tarball (integrity checked against the
+registry's `sha512-ej2aVZ+…`): `document.createElementNS(ns, tag, opts)` (always the NS form),
+`createTextNode`, `documentElement`, `parentNode`, `firstChild`, `nextSibling`, `childNodes`
+(through `slice.call`), `insertBefore(node, ref | null)`, `removeChild`, `nodeType` (3, and 8 for
+comments it skips), `localName`, `namespaceURI`, `data`, `'setAttribute' in node`, `setAttribute`,
+`removeAttribute`, `attributes` (hydration only), `innerHTML` (`dangerouslySetInnerHTML`),
+`style.cssText`, `style.setProperty` (custom properties), `style[camelCase] = …`,
+`addEventListener`/`removeEventListener` with a boolean capture, **`'onclick' in node`** (how it
+learns an event's casing: without the `on…` properties a click handler listens for `Click`), and
+`name in node` then `node[name] = value` (so reflected properties must reflect, and `value` and
+`checked` must not), plus `e.type` and expandos on the event. Hooks add `requestAnimationFrame` and
+`setTimeout`, and rendering is debounced with `Promise.prototype.then.bind`. All of it is
+implemented.
+
+*Acceptance* (`cli/tests/build.rs`, `d468`, each plain and under GC stress):
+- `preact_renders_and_updates_a_component_tree_d468`: Preact's UMD builds (vendored with the MIT
+  licence in `cli/tests/fixtures/preact`) and a program using `h`, `render`, a class component and
+  hooks. It checks the initial markup; a `setState` that reorders a keyed list, moving the same three
+  `<li>` objects; a dispatched `click()` on a `useState` button that re-renders it; and that
+  `useEffect` runs. The expected markup is written from what a browser does with the same calls
+  (attribute order as set, Chrome's `style` serialisation `color: red; font-size: 12px;`), not
+  from a shim.
+- `dom_events_dispatch_with_real_phases_d468` and
+  `a_throwing_listener_is_reported_after_the_dispatch_d468`: the event rules above, each
+  expectation written from DOM §2.9.
+- `the_dom_node_tree_d468`, `the_dom_attributes_style_and_class_list_d468`: the tree API, the DOM
+  exceptions and their codes, identity and expandos across collections, `cloneNode`, `textContent`,
+  attribute order, the CSSOM subset, `DOMTokenList`, `innerHTML` both ways, SVG's namespace and
+  attribute case, form-control state against its attributes, and the selector subset.
+- `dom_mutations_render_once_per_frame_d468`: 1,001 mutations from the script and 4 from a frame
+  callback are one render; a later timer's one mutation is another; a read-only program renders none.
+- `the_dom_is_linked_on_use_d468`.
+- `runtime/abi/tests/dom.rs` drives the two halves with a fake window: a hundred appends, one frame,
+  one render; a host-dispatched click through capture and bubble. `host/tests/dom_frames.rs` does
+  the same through `UiRenderer`: fifty rows styled through `element.style` are restyled, laid out
+  and painted in one frame; a click hit-tested at (10, 70) lands on row 3, its listener doubles the
+  row's height, and the next frame restyles one element and leaves the row 40 px tall.
+
+*A finding for Track A.* That second frame lays out 104 of 154 nodes. A `style` write goes through
+`mark_selector_state_changed`, which marks the following siblings as a class change does (D-38),
+and their layout caches go with them, although restyle then recomputes only one element. Narrowing
+the mark for `style` (nothing in the dialect reads it beyond `[style]`) is an M6 follow-up.
+
+*Size.* **Not measured.** The release hello-world comparison needs two release builds of the runtime
+under the release lock, and the disk was below the 8 GB floor (7.1 GB free) when this was written,
+so none was run. What can be said from the code: nothing always-linked references the new code. The
+DOM natives, the prelude and the frames' render path are in slots a hello world never enables;
+`lib.rs`'s root walk is unchanged (the DOM's roots are reached through the frames' walk); the
+extension table grows by one `OnceLock` (`[_; 14]` → `[_; 15]`), which is static data. The
+measurement is the first thing to run before merging.
+
+*Not done.*
+- **The windowed host.** A compiled program cannot open a window yet: it links only
+  `libcrisol_abi.a`. The plan: a `staticlib` crate over `crisol-host` and `winit` whose archive the
+  build links instead when the program asks for a window, and an entry that hands the loop to
+  `winit`: `about_to_wait` → `event_loop_turn` (`Ran` → `WaitUntil(now)`, `WaitUntil(t)`, `Idle` →
+  `Wait`), `RedrawRequested` → `run_animation_frame` and then present the display list `UiRenderer`
+  painted, and a pointer press → `crisol_host::ui::hit_test` → `dispatch_dom_event`. Everything
+  after the window exists is in place and tested headless.
+- Module programs (`build_modules` does not add the prelude: the native is linked and `document` is
+  undefined); `DocumentFragment`, comments, `window`/`self`, `getBoundingClientRect` and other
+  layout reads, focus; `innerHTML` beyond well-formed markup (no tree-builder error recovery); live
+  `NodeList`/`HTMLCollection` (these are array snapshots); selectors beyond compound, descendant and
+  child; CSS value validation (any value is stored); `AbortSignal` in listener options; releasing
+  wrappers; the dev-mode interpreter's binding of the native.

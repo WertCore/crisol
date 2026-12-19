@@ -843,6 +843,12 @@ dependencies = [
 [[package]]
 name = "crisol-host"
 version = "0.0.0"
+dependencies = [
+ "crisol-abi",
+ "crisol-dom",
+ "crisol-ui",
+ "crisol-value",
+]
 
 [[package]]
 name = "crisol-html"
