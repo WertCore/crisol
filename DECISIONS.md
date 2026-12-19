@@ -15013,6 +15013,48 @@ Sizes of the release programs per variant (bytes): `hello` 2,531,704 / 2,532,232
 2,532,344 (base / m / s2 / s3); `calls` 2,617,128 / 2,617,672 / 2,617,752 / 2,634,312; `objects`
 2,634,440 / 2,651,464 / 2,651,544 / 2,651,608.
 
+### Memory is a goal of this entry, measured per stage
+
+The user's standing rule is that memory stays optimal, and CI's D-460 RSS (main `47d5d9b`, Linux,
+crisol / QuickJS MiB) shows how far off it is: arrays 59.1 / 4.6, numeric 69.5 / 10.9, alloc
+65.4 / 20.6, collections 19.7 / 5.0, json 22.8 / 6.6, objects 17.5 / 3.4, strings 32.8 / 3.2,
+hello 4.3 / 3.0. So every stage from here records **bytes per object and per element** and the
+bench programs' peak RSS beside the time, and a stage that grows them has to say why.
+
+Per object, measured (one million live `{a, b}` in an array, peak RSS ÷ 10^6): **~290 bytes before
+D-463, ~83 after** (64 of them the cell; the rest the array element and the array's doubling
+growth). A closure with up to three captures and `length`/`name` is one 64-byte cell; an array
+element is 8 bytes in a `Vec<Value>`; numbers are NaN-boxed, so there are no heap numbers.
+
+Where the bench programs' RSS actually comes from, measured on s3 (release, macOS) by lowering the
+limit with `CRISOL_MAX_MEMORY`, which also lowers the collection trigger to half of it:
+
+| program | limit 1536 (trigger 64 MiB) | limit 48 (24) | limit 24 (12) | CPU across the three |
+|---|---|---|---|---|
+| arrays | 63.2 | 46.0 | 28.2 | 2.91 / 2.91 / 2.89 s |
+| numeric | 69.0 | 45.9 | 26.7 | 2.07 / 2.11 / 2.12 s |
+| alloc | 61.4 | 47.3 | (thrashed, below) | 2.78 / 2.76 s |
+| strings | 29.2 | 29.2 | 28.9 | 7.57 / 6.82 / 6.96 s |
+| json | 18.3 | 18.3 | 18.3 | 5.93 / 6.04 / 6.06 s |
+
+- **arrays, numeric and alloc sit at D-439's 64 MiB trigger floor (`MIN_TRIGGER`)**: their live
+  data is small, and the heap simply does not collect until 64 MiB are in use. A lower trigger
+  costs them no measurable CPU. This is the largest single RSS item and the next memory change:
+  a floor of 8–16 MiB, growing from the live size as now.
+- **But the trigger's ceiling needs fixing first**: with a 24 MiB limit `alloc` did not finish —
+  1,154 s of CPU before it was stopped. The trigger is capped at seven eighths of the limit, so
+  once the live set nears it every allocation collects and frees almost nothing, rather than the
+  program failing with D-439's out-of-memory exit. A collection that recovers less than some
+  fraction should raise the trigger toward the limit and then fail, not loop. That is D-439
+  behaviour, not new in D-463, but a lower floor makes it easier to reach.
+- **strings and json do not move with the trigger** (29 and 18 MiB at any limit): their RSS is
+  data that is live or allocator-held, not uncollected garbage. Suspects, to measure next: UTF-16
+  transcoding buffers (D-459), `String` text boxes (a string's text is its own allocation beside the
+  cell), JSON's intermediate `String`s, and the allocator keeping freed pages.
+- Still per object and worth removing: a function's non-default attributes are a `HashMap` per
+  closure (`name`/`length`), and shapes carry a `HashMap` of transitions each. D-462's cached
+  closure shape and per-shape attributes (D-459 item 10's second half) are the fix for the first.
+
 ### Assumptions and limits
 
 - **A site record is per program, not per thread.** Shape numbers are per runtime, so a site filled
