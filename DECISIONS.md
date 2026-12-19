@@ -14292,3 +14292,156 @@ identical-code folding kept for the `BinaryHeap` the queue was. The loop now dra
   agent.
 - No test runs on Linux or Windows yet; the loop uses only `std::time::Instant` and
   `std::thread::sleep`, which both have.
+
+## D-463
+
+**M13's object model: cells at stable addresses with the shape and flags in a one-word header and
+property slots inline; generated code reaches a cell from a value with one table load, and named
+property loads and stores carry inline caches that compare that word and touch the slot directly.**
+
+Status: Proposed (design); stages land below as they are measured.
+
+D-459 found that generated code is 0.1–6.7% of a release program's time and the runtime the rest:
+property lookup 15–38%, heap cell access (a `RefCell` borrow of the whole cell table, a generation
+compare and an enum match per read) 7–28%, `malloc`/`free` 10–37%. Its item 15 is this entry: an
+object representation that generated code can address, inline slots, inline caches in generated
+code, then §M13's call optimisations on top. D-462 (a concurrent agent) takes D-459's items 2–10 in
+`runtime/abi`; this entry keeps out of those paths, so the two merge by file region.
+
+### Constraints that shape it
+
+- **A `Value` stays as it is**: 47 bits of payload, a handle of 31 bits of slot and 16 of
+  generation (D-53, D-248). Stack maps, rooting, weak collections hashed on value bits (D-433) and
+  every `GcRef` user keep working unchanged. A handle is not a machine address; it becomes one
+  through a table, which costs one load.
+- **The collector never moves a cell** (D-433, D-455, and D-459's warning about a compacting
+  collector). Stack maps report roots; they are never rewritten. So a cell's address is stable for
+  its life, which is what lets generated code and caches hold it.
+- **The `Heap` API stays**: about 550 call sites in `runtime/abi` go through `Heap::{get, set,
+  internal, …}` by `GcRef`. The representation changes behind it, so stage 1 touches one crate.
+- **Windows is a target** (CI), and the memory ceiling counts every byte through the global
+  allocator (D-439). So no `mmap` reservation: chunks come from the global allocator and are
+  counted like everything else.
+- **Agents are threads with their own heaps** (D-422), and generated code must not pay a TLS lookup
+  per access. So the slot space is process-wide: one static chunk directory serves every heap.
+
+### Data layout (stage 1)
+
+A **cell** is 64 bytes, aligned to 64 (one cache line), in a **chunk** of 4,096 cells (256 KiB). A
+handle's slot is `chunk << 12 | index`. The process-wide directory `crisol_cell_chunks` is a static
+array of 2^19 chunk pointers (4 MiB of zero-fill, untouched past the chunks in use; no file size).
+A heap owns its chunks; chunk numbers are handed out and returned process-wide, so an agent's heap
+and the main thread's never share one. `cell address = crisol_cell_chunks[slot >> 12] + (slot &
+4095) * 64`.
+
+```text
+word 0     shape u32 | flags u8 | layout u8 | generation u16      (the "header word")
+word 1     prototype: a packed GcRef, or all ones for none
+word 2     ext: *mut Ext, null when the cell needs nothing out of line
+word 3..7  body: five words
+```
+
+- **flags**: `LIVE`, `MARKED`, `DELETED` (some slot is a tombstone, D-386), `ACCESSOR` (some slot
+  holds an accessor pair), `READONLY` (some data slot is non-writable), `PROTO` (the cell is, or
+  was, some object's prototype), `TEXT` (a string's text is in the body), `EXOTIC` (the runtime
+  said so: a proxy). Attributes stay per object (as before); the flags summarise them so a cache
+  can tell "nothing unusual here" from one compare.
+- **layout**: the number of internals kept in the body (0–5), whether they live in `Ext` instead,
+  and how many body words hold property slots now.
+- **body**: property slots from the front (slot *s* in `body[s]` while *s* < 5 − *k*), internals
+  from the back (internal *i* in `body[4 − i]`, so internal 0 — a closure's function index, a
+  proxy's marker — is always at byte 56). A string keeps its `Box<str>` in `body[0..2]`. Slots past
+  the body's room go to `Ext::overflow` in order.
+- **Ext** (boxed, only when needed): overflow slots, internals when more than five, array
+  elements, a string's text when it could not be inline, the byte store, the attribute map and the
+  tombstone set — the fields that were `Object`'s before, minus the ones the body now holds.
+
+An object literal of up to five properties, a closure with up to three captures and its `length`
+and `name`, a cell for a captured variable, and a string are each **one 64-byte cell and no other
+allocation** (the string's text aside). Before, every object was a ~150-byte `Entry` plus a slot
+`Vec` plus an internal `Vec`.
+
+`Heap` methods read cells through the directory with no `RefCell`: one shift, one load, the
+generation compare against the header (kept — it is what makes a stale handle a caught error), and
+the field. Re-entrancy (a `with_text` body writing the same cell) was a `RefCell` panic and is now a
+debug-build assertion: an active-reader count checked by every mutating method, so the acceptance
+suite (a debug build) still catches it.
+
+### The collector
+
+Unchanged in kind: precise, non-moving mark-sweep, roots from scopes and the compiled-frame provider.
+Marking pushes children straight onto the work list (no per-object `Vec`). Sweeping walks the
+heap's chunks up to their high-water mark; a dead cell drops its `Ext` and inline text, clears its
+flags, and advances its generation or is retired at the wrap (as before). The free list is LIFO
+(a test depends on a freed slot being reused). Finalisation, weak references and weak collections
+are runtime structures over handles and `is_live`, which keep their meaning. A heap dropped (an
+agent ending) frees its chunks and returns their numbers.
+
+### Exotic objects
+
+They keep their current runtime representations; what matters is that no cache can hit on them
+wrongly.
+- **Proxies**: flagged `EXOTIC` at creation (one call where `PROXY_MARKER` is written). Every cache
+  compare includes the flags, so a proxy never hits.
+- **Arrays, typed arrays, arguments, string wrappers**: elements and `length` are not shape slots,
+  and the caches only ever fill for keys `own_data` (D-443) answers — never `length`, an index, or
+  a typed array's numeric key. That rule is the one the runtime's fast paths already pass test262
+  with.
+- **Strings, symbols, BigInts**: not object-tagged values, so generated code's tag check sends them
+  to the runtime.
+- **Functions**: ordinary cells with internals in the body. `name`/`length` are read-only, so a
+  function is `READONLY` and stores to it miss (loads still hit).
+- **Module namespaces, the global object**: whatever `own_data` refuses is never cached; global
+  name lookups are a different operation and are not part of this entry.
+
+### Inline caches
+
+Each named `PropertyLoad`/`PropertyStore` site gets a 32-byte writable record in the program's data.
+- **Own load, in generated code**: the value is object-tagged → slot → chunk (one load) → cell →
+  header word with the mark bit, the generation and the slot-count nibble masked off → compare with
+  the site's word → load the slot at the site's byte offset. A handful of instructions and two
+  dependent loads beyond the table load; no call. The runtime fills the site only when `own_data`
+  found the key in a body slot and the object was not `DELETED`/`ACCESSOR`/`EXOTIC`, so a hit
+  implies exactly what `own_data` and the accessor test checked.
+- **Own store, in generated code**: the same, with `READONLY` also required clear at fill.
+- **Misses call `crisol_property_load_ic`/`…_store_ic`**, which check the site's slower kinds without
+  touching the runtime's thread-local: an own slot in `Ext::overflow`, and a **prototype hit**
+  (receiver header word, receiver's prototype handle, holder handle, holder slot, and a process-wide
+  **prototype epoch** all equal → read the holder's slot). The epoch is bumped whenever a `PROTO`
+  cell gains a property, changes attributes, gains a tombstone, changes prototype or becomes exotic,
+  so a cached "nothing up the chain until the holder" can only go stale together with the epoch.
+  Holders are read live, so `C.prototype.m = g` needs no bump. Anything else takes the existing
+  general path and refills the site.
+- **GC safety**: a hit makes no call, so it is not a safepoint; its result joins the miss's result
+  as a block parameter declared in the stack map like any call result. A site holds handles (the
+  prototype, the holder) that are never traced: they are dereferenced only after the receiver's
+  header and prototype matched and the epoch did not move, which together say the holder is still
+  on a live receiver's chain.
+
+### Calls (the stage after the caches)
+
+`crisol_closure_code`'s answer is `table[internal 0]` for a closure in the current realm. Generated
+code reads internal 0 at byte 56 of the callee's cell when the layout says it is in the body and it
+is a non-negative number, indexes the program's function table directly, and calls; anything else
+(a built-in, a proxy, another realm, not callable) calls `crisol_closure_code` as now.
+
+### Migration order and the gate per stage
+
+1. The heap behind the unchanged API (`runtime/gc` only, plus `set_exotic` at proxy creation).
+   Gate: the acceptance suite (plain and GC stress), the differential harness, broad test262 slices,
+   then CI's whole corpus; `objects` and `calls` must not regress, and memory per object must fall.
+2. Load and store caches: codegen emits the site records and the fast paths; the runtime gains the
+   two miss entry points and the fill. Gate as above plus `language/expressions/{assignment,
+   property-accessors,…}`, `built-ins/{Object,Proxy,Reflect}`, `language/statements/class`.
+3. The closure code read at call sites. Gate as above plus `built-ins/Function` and the realm tests.
+4. Then D-459's remaining structural items on top: literal and closure creation at a final shape,
+   cell variables as direct slot loads, `length` and global caches.
+
+Each stage is measured release against release on `objects` and `calls` (and the rest of `bench/js`
+where it could matter), user+sys CPU, median of at least three interleaved runs under the release
+lock, with the spread recorded; plus the release `hello` binary size, link-on-use (an empty program
+links nothing new) and peak RSS on `alloc` and `objects`.
+
+### Measurements
+
+(Filled in per stage.)
