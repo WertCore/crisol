@@ -350,19 +350,27 @@ extern "C" fn roots(into: u64, _: u64, _: u64, _: u64, _: *const u64) -> u64 {
                 .map(GcRef::from_address),
         );
     });
+    // The pending animation frame callbacks (D-465), whose slot is linked only with this one.
+    if let Some(walk) = extensions::hook(extensions::ANIMATION_FRAMES, frames::ROOTS) {
+        walk(std::ptr::from_mut(into) as u64, 0, 0, 0, std::ptr::null());
+    }
     0
 }
 
-/// [`WAIT`]: milliseconds until the next timer is due (zero when it is), or `undefined`.
+/// [`WAIT`]: milliseconds until the next timer or frame is due (zero when it is), or `undefined`.
 extern "C" fn wait(_: u64, _: u64, _: u64, _: u64, _: *const u64) -> u64 {
-    LOOP.with(|state| {
+    let timer = LOOP.with(|state| {
         let state = state.borrow();
-        let Some((_, due)) = state.next() else {
-            return Value::UNDEFINED.to_bits();
-        };
-        let left = state.instant(due).saturating_duration_since(Instant::now());
-        Value::number(left.as_secs_f64() * 1000.0).to_bits()
-    })
+        let (_, due) = state.next()?;
+        Some(state.instant(due).saturating_duration_since(Instant::now()))
+    });
+    // A frame due sooner bounds the wait as a timer does (D-465).
+    let left = match (timer, frames::frame_wait()) {
+        (Some(timer), Some(frame)) => timer.min(frame),
+        (Some(left), None) | (None, Some(left)) => left,
+        (None, None) => return Value::UNDEFINED.to_bits(),
+    };
+    Value::number(left.as_secs_f64() * 1000.0).to_bits()
 }
 
 /// How long an `Atomics.waitAsync` wait may block before the next timer is due: `None` with no timer
@@ -377,12 +385,12 @@ pub(super) fn timer_wait() -> Option<Duration> {
 }
 
 /// `crisol_run_event_loop(result)` — the entry point's [`crate::crisol_run_microtasks`] for a program
-/// that names a timer or `queueMicrotask`: the microtasks, then every timer as it comes due, each
-/// followed by the microtasks it queued, until nothing is pending. `result` is rooted throughout and
-/// handed back — or the exception signal, with the error pending, when a callback threw.
+/// that names a timer, `queueMicrotask` or an animation frame global: [`event_loop_turn`] until
+/// nothing is pending, sleeping whenever it says to. `result` is rooted throughout and handed back —
+/// or the exception signal, with the error pending, when a callback threw.
 ///
 /// A program whose script threw (`result` is the signal) drains its microtasks, as it always has,
-/// and runs no timer: it is over.
+/// and runs no timer and no frame: it is over.
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_run_event_loop(result: u64) -> u64 {
@@ -394,31 +402,92 @@ pub extern "C" fn crisol_run_event_loop(result: u64) -> u64 {
     }
     with_rooted(&[result], || {
         loop {
-            let _ = crisol_run_microtasks(result);
-            if let Some(reason) = take_failure() {
-                return crisol_throw(reason);
-            }
-            let Some(next) = LOOP.with(|state| {
-                let mut state = state.borrow_mut();
-                let (id, due) = state.next()?;
-                if due > state.now() {
-                    return Some(Err(state.instant(due)));
+            match event_loop_turn() {
+                Turn::Ran => {}
+                Turn::WaitUntil(until) => {
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()));
                 }
-                Some(Ok(take_due(&mut state, id)))
-            }) else {
-                return result;
-            };
-            match next {
-                Err(until) => std::thread::sleep(until.saturating_duration_since(Instant::now())),
-                Ok(Some(run)) => {
-                    if Value::from_bits(run_timer(run)).is_exception() {
-                        return Value::EXCEPTION.to_bits();
-                    }
-                }
-                Ok(None) => {}
+                Turn::Idle => return result,
+                Turn::Threw => return Value::EXCEPTION.to_bits(),
             }
         }
     })
+}
+
+/// What one turn of the event loop did, and what it wants next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Turn {
+    /// It ran a timer or a frame: turn again (a windowed host lets its own events in first).
+    Ran,
+    /// Nothing is due before this instant: the next timer, or the next frame of a clock source.
+    /// Sleep until then, or until something else (a window's event) arrives.
+    WaitUntil(Instant),
+    /// Nothing is pending. A command-line program is over; a window waits for its events.
+    Idle,
+    /// A callback threw: the program's uncaught error, which is pending.
+    Threw,
+}
+
+/// One turn of the event loop, HTML's processing model (§8.1.7.3) with the timers as its one task
+/// source: the microtasks; then the oldest due timer, if one is, and the microtasks it queued; then
+/// "update the rendering", if a frame is due on a clock source (D-465). So a due timer runs before a
+/// due frame, and a frame runs between two due timers.
+///
+/// A windowed host calls this from `winit`'s `about_to_wait`: [`Turn::Ran`] is
+/// `ControlFlow::WaitUntil(now)` (its own events first, no sleep), [`Turn::WaitUntil`] is
+/// `ControlFlow::WaitUntil`, [`Turn::Idle`] is `ControlFlow::Wait`. Its frames come from its redraw,
+/// through [`crate::run_animation_frame`]. Nothing here spins: a turn with nothing due returns the
+/// time something will be.
+pub fn event_loop_turn() -> Turn {
+    let _ = crisol_run_microtasks(Value::UNDEFINED.to_bits());
+    if let Some(reason) = take_failure() {
+        let _ = crisol_throw(reason);
+        return Turn::Threw;
+    }
+    let next = LOOP.with(|state| {
+        let mut state = state.borrow_mut();
+        let (id, due) = state.next()?;
+        if due > state.now() {
+            return Some(Err(state.instant(due)));
+        }
+        Some(Ok(take_due(&mut state, id)))
+    });
+    let mut ran = false;
+    let mut timer_at = None;
+    match next {
+        Some(Err(until)) => timer_at = Some(until),
+        Some(Ok(Some(run))) => {
+            if Value::from_bits(run_timer(run)).is_exception() {
+                return Turn::Threw;
+            }
+            let _ = crisol_run_microtasks(Value::UNDEFINED.to_bits());
+            if let Some(reason) = take_failure() {
+                let _ = crisol_throw(reason);
+                return Turn::Threw;
+            }
+            ran = true;
+        }
+        // Gone while queued: nothing ran, but the queue moved.
+        Some(Ok(None)) => ran = true,
+        None => {}
+    }
+    // "Update the rendering": a frame of a clock source, when one is due (and linked).
+    if let Some(run_due) = extensions::hook(extensions::ANIMATION_FRAMES, frames::RUN_DUE) {
+        let outcome = Value::from_bits(run_due(0, 0, 0, 0, std::ptr::null()));
+        if outcome.is_exception() {
+            return Turn::Threw;
+        }
+        ran |= outcome == Value::TRUE;
+    }
+    if ran {
+        return Turn::Ran;
+    }
+    let frame_at = frames::frame_wait().map(|wait| Instant::now() + wait);
+    match (timer_at, frame_at) {
+        (Some(timer), Some(frame)) => Turn::WaitUntil(timer.min(frame)),
+        (Some(at), None) | (None, Some(at)) => Turn::WaitUntil(at),
+        (None, None) => Turn::Idle,
+    }
 }
 
 /// A due timer, taken off the queue to run.
@@ -476,6 +545,6 @@ fn run_timer(timer: DueTimer) -> u64 {
 }
 
 /// What a `queueMicrotask` callback threw, taken.
-fn take_failure() -> Option<u64> {
+pub(super) fn take_failure() -> Option<u64> {
     LOOP.with(|state| state.borrow_mut().failure.take())
 }
