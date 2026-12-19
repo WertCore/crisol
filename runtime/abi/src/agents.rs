@@ -104,6 +104,11 @@ pub(super) fn agent_roots(roots: &mut Vec<GcRef>) {
 }
 
 /// `$262.agent.start(source)` — runs `source` as a script in a new agent, on a thread of its own.
+///
+/// **Or `$262.agent.start(f)`, for a function the program compiled ahead of time that captures
+/// nothing** (D-468): the agent makes its own closure over the same compiled code and calls it. Two
+/// agents then run one function's machine code at once, each in its own runtime — the shape of a
+/// Web Worker in one binary, and what the inline caches must survive.
 pub(super) extern "C" fn host_agent_start(
     _closure: u64,
     _this_value: u64,
@@ -112,7 +117,23 @@ pub(super) extern "C" fn host_agent_start(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let source = match string_argument(unsafe { argument(argc, argv, 0) }) {
+    let first = unsafe { argument(argc, argv, 0) };
+    if is_callable(first) {
+        let Some(hooks) = AGENT_HOOKS.get() else {
+            return raise(
+                "$262.agent.start needs the run-time compiler (build with --dynamic-code)",
+                "TypeError",
+            );
+        };
+        return match shareable_function(first) {
+            Some((index, kind)) => (hooks.start_function)(index, kind),
+            None => raise(
+                "$262.agent.start takes a function compiled with the program that captures nothing",
+                "TypeError",
+            ),
+        };
+    }
+    let source = match string_argument(first) {
         Ok(source) => source,
         Err(thrown) => return thrown,
     };
@@ -133,6 +154,8 @@ pub(super) extern "C" fn host_agent_start(
 struct AgentHooks {
     /// [`start_agent`].
     start: fn(String) -> u64,
+    /// [`start_agent_function`].
+    start_function: fn(u64, u64) -> u64,
     /// [`broadcast_to_agents`].
     broadcast: fn(u64, f64) -> u64,
 }
@@ -144,6 +167,7 @@ static AGENT_HOOKS: std::sync::OnceLock<AgentHooks> = std::sync::OnceLock::new()
 pub(super) fn install_agents() {
     let _ = AGENT_HOOKS.set(AgentHooks {
         start: start_agent,
+        start_function: start_agent_function,
         broadcast: broadcast_to_agents,
     });
 }
@@ -169,6 +193,65 @@ fn start_agent(source: String) -> u64 {
     Value::UNDEFINED.to_bits()
 }
 
+/// A closure another agent can run: one over a function compiled ahead of time (not by the run-time
+/// compiler, whose code belongs to its thread) that captures nothing, as its function index and the
+/// `crisol_create_closure` flags that remake it.
+fn shareable_function(value: u64) -> Option<(u64, u64)> {
+    let handle = handle_of(value)?;
+    with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let index = heap.internal(handle, 0)?.as_number()?;
+        if !(0.0..f64::from(jit::JIT_FUNCTION_BASE)).contains(&index)
+            || heap.internal(handle, CLOSURE_CAPTURES_AT).is_some()
+        {
+            return None;
+        }
+        let kind = heap
+            .internal(handle, CLOSURE_KIND_AT)
+            .and_then(|kind| kind.as_number());
+        let flags = match kind {
+            Some(kind) if kind == 1.0 => CLOSURE_NON_CONSTRUCTOR,
+            Some(kind) if kind == 2.0 => CLOSURE_SLOPPY,
+            _ => 0,
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked non-negative and below the run-time compiler's range"
+        )]
+        let index = index as u64;
+        Some((index, flags))
+    })
+}
+
+/// `$262.agent.start(f)`'s work: a new agent that remakes `f` in its own runtime and calls it.
+fn start_agent_function(index: u64, flags: u64) -> u64 {
+    let id = LAST_AGENT.fetch_add(1, Ordering::SeqCst) + 1;
+    agents().mailboxes.push(Mailbox {
+        id,
+        pending: None,
+        alive: true,
+    });
+    STARTED.store(true, Ordering::Relaxed);
+    RUNNING.fetch_add(1, Ordering::SeqCst);
+    let spawned = std::thread::Builder::new()
+        .name(format!("agent {id}"))
+        .stack_size(AGENT_STACK)
+        .spawn(move || {
+            AGENT.with(|agent| agent.set(id));
+            let closure = crisol_create_closure(index, flags);
+            let result = with_rooted(&[closure], || {
+                call_value(closure, Value::UNDEFINED.to_bits(), &[])
+            });
+            after_script(id, result);
+        });
+    if spawned.is_err() {
+        finish_agent(id);
+        return raise("could not start an agent", "Error");
+    }
+    Value::UNDEFINED.to_bits()
+}
+
 /// An agent thread's stack — as deep as a main thread's usually is, reserved rather than committed.
 const AGENT_STACK: usize = 64 << 20;
 
@@ -176,10 +259,16 @@ const AGENT_STACK: usize = 64 << 20;
 /// and timers it queued (D-461: an agent's program can compile code, so it has the timers).
 fn run_agent(id: u64, source: &str) {
     AGENT.with(|agent| agent.set(id));
-    let outcome = dynamic_eval(source);
-    if let Ok(result) = outcome
-        && !Value::from_bits(result).is_exception()
-    {
+    match dynamic_eval(source) {
+        Ok(result) => after_script(id, result),
+        Err(_) => finish_agent(id),
+    }
+}
+
+/// What an agent does once its script has run: its jobs and timers, then the broadcast it asked
+/// for, then it is finished.
+fn after_script(id: u64, result: u64) {
+    if !Value::from_bits(result).is_exception() {
         let _ = crisol_run_event_loop(result);
         let callback = ON_BROADCAST.with(std::cell::Cell::get);
         if callback != 0

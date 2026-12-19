@@ -25860,9 +25860,15 @@ impl Runtime {
         // promise. Installing at construction rather than leaving it to the entry point means
         // there is no window in which the heap exists but cannot see compiled frames.
         unsafe { install_compiled_roots(&heap) };
+        let shapes = Shapes::new();
+        if shapes.recycled() {
+            // A dropped runtime's shape numbers are this one's now: no cache it filled may match
+            // an object made here (D-468).
+            ic::forget_all();
+        }
         let runtime = Self {
             heap,
-            shapes: RefCell::new(Shapes::new()),
+            shapes: RefCell::new(shapes),
             own_slots: RefCell::new(Vec::new()),
         };
         runtime.build_intrinsics();

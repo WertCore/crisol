@@ -114,7 +114,7 @@ impl fmt::Display for Type {
             Self::Number => f.write_str("number"),
             Self::String => f.write_str("string"),
             Self::Object(None) => f.write_str("object"),
-            Self::Object(Some(shape)) => write!(f, "object#{}", shape.index()),
+            Self::Object(Some(shape)) => write!(f, "object#{}", shape.local()),
             Self::Unknown => f.write_str("unknown"),
         }
     }

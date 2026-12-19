@@ -3508,7 +3508,7 @@ impl Lowering {
                 let fresh = self.emit(
                     Type::Object(None),
                     Op::CreateObject {
-                        shape: crisol_value::Shapes::new().root(),
+                        shape: crisol_value::ShapeId::from_index(0),
                     },
                 );
                 self.emit_effect(Op::BindGlobal {
@@ -4561,7 +4561,7 @@ impl Lowering {
     /// pattern named is never asked about — copying everything and deleting the named keys after
     /// called a proxy's `getOwnPropertyDescriptor` trap for each of them.
     fn object_rest(&mut self, value: ValueId, taken: Vec<ValueId>) -> ValueId {
-        let shape = crisol_value::Shapes::new().root();
+        let shape = crisol_value::ShapeId::from_index(0);
         let remainder = self.emit(Type::Object(None), Op::CreateObject { shape });
         let extended = if taken.is_empty() {
             self.emit(
@@ -7127,7 +7127,7 @@ impl Lowering {
         {
             return false;
         }
-        let shape = crisol_value::Shapes::new().root();
+        let shape = crisol_value::ShapeId::from_index(0);
         let object = self.emit(Type::Object(None), Op::CreateObject { shape });
         let null = self.emit(Type::Null, Op::Const(Constant::Null));
         self.emit_effect(Op::SetPrototype {
@@ -7560,7 +7560,7 @@ impl Lowering {
     /// already holds the cell the enclosing scope made, and making a second one there would
     /// give the closure a private copy — exactly the bug this exists to fix.
     fn make_cell(&mut self, slot: u32) {
-        let shape = crisol_value::Shapes::new().root();
+        let shape = crisol_value::ShapeId::from_index(0);
         let cell = self.emit(Type::Object(None), Op::CreateObject { shape });
         // A generator local lives on the generator's frame, not the raw slot — a cell kept in the slot
         // would be lost at the first suspension. Put it where the local lives so it survives and a
@@ -14443,7 +14443,7 @@ impl Lowering {
         // Elsewhere a value is held as itself, which costs nothing.
         let suspends = self.scope().generator.is_some();
         let parent = parent.map(|parent| self.hold(parent, suspends));
-        let shape = crisol_value::Shapes::new().root();
+        let shape = crisol_value::ShapeId::from_index(0);
         let prototype = self.emit(Type::Object(None), Op::CreateObject { shape });
         // An instance inherits the parent's methods through the prototype chain:
         // `B.prototype.[[Prototype]] = A.prototype`.
@@ -16544,7 +16544,7 @@ impl Lowering {
         // Recovering the precise shape needs either shape transitions modelled in the IR or
         // types attached to program points rather than to values. Both are M12's problem, and
         // both are better than guessing now.
-        let shape = crisol_value::Shapes::new().root();
+        let shape = crisol_value::ShapeId::from_index(0);
         let result = self.emit(Type::Object(None), Op::CreateObject { shape });
         // The literal is its methods' home object, so their `super` is its prototype (D-430).
         let home_slot = object

@@ -3734,13 +3734,16 @@ impl Lowering<'_> {
         self.builder.switch_to_block(found);
         let header = self.builder.ins().load(types::I64, flags, cell, 0);
         let masked = self.builder.ins().band_imm_u(header, CACHE_MASK as i64);
+        // The site's first word: the expected header in the low 48 bits, the slot's byte offset in
+        // the top 16 — one load, so it is one fill's pair even when threads share the code (D-468).
         let record = self.builder.ins().symbol_value(self.pointer, site);
-        let expected = self.builder.ins().load(types::I64, flags, record, 0);
+        let word = self.builder.ins().load(types::I64, flags, record, 0);
+        let expected = self.builder.ins().band_imm_u(word, 0xFFFF_FFFF_FFFF);
         let same = self.builder.ins().icmp(IntCC::Equal, masked, expected);
         self.builder.ins().brif(same, hit, &[], miss, &[]);
 
         self.builder.switch_to_block(hit);
-        let offset = self.builder.ins().load(types::I64, flags, record, 8);
+        let offset = self.builder.ins().ushr_imm_u(word, 48);
         let address = self.builder.ins().iadd(cell, offset);
         let hit_result = match store {
             None => self.builder.ins().load(types::I64, flags, address, 0),

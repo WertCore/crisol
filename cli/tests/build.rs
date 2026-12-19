@@ -19287,6 +19287,111 @@ fn acceptance_case_names_are_unique() {
     );
 }
 
+/// Two agents run **the same compiled function at once**, each in its own runtime (D-468): the
+/// program's inline-cache records are shared by both threads, so a site one agent filled must never
+/// be taken by the other. Both runtimes are built alike and make the same forty shapes first, so
+/// their next shape numbers line up; then one adds `P`'s properties as `a, b` and the other as
+/// `b, a` — the same shape number, two layouts. Were shape numbers per runtime, a site filled by
+/// one agent would read the other's `a` from `b`'s slot. Each agent's answer must equal what the
+/// main agent computes alone.
+#[test]
+fn two_agents_running_one_compiled_function_share_its_caches_safely() {
+    check(
+        "agents-share-code",
+        "function worker(me) { \
+           function compute(me) { \
+             for (var k = 0; k < 40; k++) { var o = {}; o['pad' + k] = k; } \
+             function P(a, b) { \
+               if (me === 1) { this.b = b; this.a = a; } else { this.a = a; this.b = b; } \
+             } \
+             var s = 0; \
+             for (var i = 0; i < 200000; i++) { \
+               var p = new P(i, me + 1); \
+               s = (s + p.a * 3 + p.b) | 0; \
+               p.a = p.b; s = (s ^ p.a) | 0; \
+               var q = { x: i, y: me }; s = (s + q.x - q.y) | 0; \
+             } \
+             return s; \
+           } \
+           if (me !== undefined) return compute(me); \
+           $262.agent.receiveBroadcast(function (sab) { \
+             var ia = new Int32Array(sab); \
+             var mine = Atomics.add(ia, 0, 1); \
+             while (Atomics.load(ia, 0) < 2) {} \
+             $262.agent.report(mine + ':' + compute(mine)); \
+             $262.agent.leaving(); \
+           }); \
+         } \
+         var expected = ['0:' + worker(0), '1:' + worker(1)]; \
+         $262.agent.start(worker); \
+         $262.agent.start(worker); \
+         $262.agent.broadcast(new SharedArrayBuffer(8)); \
+         var reports = []; \
+         while (reports.length < 2) { \
+           var r = $262.agent.getReport(); \
+           if (r === null) $262.agent.sleep(5); else reports.push(r); \
+         } \
+         reports.sort(); \
+         return reports.join() === expected.join() ? 'agree' : reports.join() + ' vs ' + expected.join();",
+        "agree",
+    );
+}
+
+/// Agents started **one after another** run the same compiled function, each with a different
+/// object layout (D-468). Each agent's runtime is dropped when it finishes and the next one reuses
+/// its shape numbers — so the caches the previous agent filled name the same numbers for other
+/// layouts, and must be forgotten before the new runtime makes an object. Six agents cycle through
+/// the six orders of three properties; each answer must equal the main agent's own, all computed
+/// first so that nothing but the agents fills the sites in between.
+#[test]
+fn agents_started_in_turn_reuse_shape_numbers_safely() {
+    check(
+        "agents-in-turn",
+        "function worker(order) { \
+           function compute(order) { \
+             for (var k = 0; k < 40; k++) { var o = {}; o['pad' + k] = k; } \
+             var names = ['a', 'b', 'c']; \
+             var perm = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]][order]; \
+             function P(i) { \
+               for (var j = 0; j < 3; j++) { \
+                 var n = names[perm[j]]; \
+                 if (n === 'a') this.a = i; else if (n === 'b') this.b = i * 2; else this.c = order; \
+               } \
+             } \
+             var s = 0; \
+             for (var i = 0; i < 20000; i++) { \
+               var p = new P(i); \
+               s = (s + p.a + p.b * 3 + p.c * 7) | 0; \
+               p.b = p.a; s = (s ^ p.b) | 0; \
+             } \
+             return s; \
+           } \
+           if (order !== undefined) return compute(order); \
+           $262.agent.receiveBroadcast(function (sab) { \
+             var ia = new Int32Array(sab); \
+             var mine = Atomics.load(ia, 0); \
+             $262.agent.report(mine + ':' + compute(mine)); \
+             $262.agent.leaving(); \
+           }); \
+         } \
+         var got = [], want = []; \
+         for (var n = 0; n < 6; n++) want.push(n + ':' + worker(n)); \
+         for (var n = 0; n < 6; n++) { \
+           $262.agent.start(worker); \
+           var ia = new Int32Array(new SharedArrayBuffer(8)); \
+           ia[0] = n; \
+           $262.agent.broadcast(ia.buffer); \
+           var r; \
+           while ((r = $262.agent.getReport()) === null) $262.agent.sleep(2); \
+           got.push(r); \
+           while ($262.agent.getReport() !== null) {} \
+           $262.agent.sleep(20); \
+         } \
+         return got.join() === want.join() ? 'agree' : got.join() + ' vs ' + want.join();",
+        "agree",
+    );
+}
+
 /// `$262.agent` starts real agents on threads of their own: a broadcast shares the buffer's memory,
 /// `Atomics` operations are atomic across them, `wait` sleeps until another agent's `notify`, and
 /// `waitAsync` in the main agent is settled by a `notify` from another (D-422).

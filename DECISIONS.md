@@ -15419,3 +15419,67 @@ collections' RSS is live data.
 
 *Not done.* The doubling factor itself (2x what survived) is the next lever for `alloc`-like
 programs, and a non-moving heap never returns a chunk to the system while any cell in it lives.
+
+## D-468
+
+**Inline caches are safe when threads share compiled code: shape numbers are unique across live
+runtimes, a site's generated-code channel is one word, the runtime channel is a sequence lock, and a
+runtime that inherits a dropped one's shape numbers first forgets every cache.**
+
+Status: Accepted.
+
+The user wants Web Workers in one binary: compiled functions running on parallel threads, each
+thread its own runtime (heap, shapes, realm). D-463's site records are per program, and a shape
+number meant different layouts in different runtimes, so a site filled by one thread could be taken
+by another and read or write the wrong slot. What makes it safe:
+
+- **Shape numbers name their table** (`crisol_value::shape`): an id is `space << 24 | n`, and every
+  live `Shapes` table has its own space (256 at once, 16 million shapes each). A cached header word
+  holds the shape, so a fill from one runtime never matches another's object. The single-runtime
+  path costs nothing: the compare is the same compare. Printouts use `ShapeId::local()`, and the
+  compiler's type annotations use the plain root number, so IR text does not depend on how many
+  tables are live.
+- **The generated-code channel is one word**: the masked header in the low 48 bits and the slot's
+  byte offset in the top 16 (the header's generation bits, which the mask drops). One load, so a
+  thread never pairs one fill's header with another's offset. It replaced the second load of
+  D-463's layout.
+- **The runtime channel is a sequence lock** over atomic fields: a writer takes `seq` from even to
+  odd with a CAS (losing writers skip — another thread is filling), fences with release, writes,
+  and stores `seq + 2` with release; a reader loads `seq` with acquire, reads, fences with acquire
+  and re-reads `seq`, discarding a fill that moved. Correct on aarch64's weak ordering.
+- **Recycled spaces (a security review's finding)**: a space returns to the pool when its table is
+  dropped (an agent ending), and a new runtime may get it — whose shape numbers then mean new
+  layouts while old fills still name them. Two answers were weighed: never recycling (spaces run
+  out — 256 agents over a process's life — unless ids widen, and a `ShapeId` is 32 bits in the
+  header) and invalidating on reuse. Invalidation costs nothing on any fast path, so: each site is
+  registered in a process-wide list the first time the runtime fills it (one lock per site, not per
+  miss), and a `Runtime` whose `Shapes::recycled()` is true clears every registered site before it
+  makes its first object. Clearing waits out a writer midway rather than skipping.
+- **Direct calls and the prototype epoch** need nothing more: a call reads the callee's own cell
+  and the program's function table, which is immutable once registered; `MULTI_REALM` and the
+  epoch are process-wide atomics, and a chain or add fill is only taken after its header —
+  runtime-specific now — matched.
+
+*A way to run shared code.* `$262.agent.start(f)` now also takes a function compiled with the
+program that captures nothing: the agent makes its own closure over the same function index (flags
+copied) and calls it, in its own runtime. That is the shape of a worker in one binary, and what the
+tests use.
+
+*Tests.*
+- `two_agents_running_one_compiled_function_share_its_caches_safely`: two agents run one function
+  at once, both making the same forty shapes first so their shape numbers would line up, then
+  building `P` as `a, b` in one and `b, a` in the other; each answer must equal the main agent's.
+  With every table forced into space 0 (a temporary experiment) it fails, as it should
+  (`0:-1328419521,1:1346094336` against `-1604578624` twice).
+- `agents_started_in_turn_reuse_shape_numbers_safely`: six agents one after another, each with one
+  of the six orders of three properties, all expected values computed first so only agents fill the
+  sites. With `forget_all` disabled (an experiment) it fails, five answers wrong.
+- Both pass, plainly and under GC stress (`check`).
+
+*Cost* (release, macOS arm64, five round-robin runs against the build just before, load average
+6–9): objects +1.4% (seven runs; spread 4.08–6.45 against 4.19–5.63), calls +0.7%, alloc −3.1%,
+arrays −2.4%, strings −0.7%, json 0.0%, numeric +1.4%, regexp −2.9%, collections +1.4% — all
+inside their spreads.
+
+*Limits.* 256 runtimes at once per process (the table assertion says so). A worker's closure must
+capture nothing and must come from ahead-of-time code. Not run on Linux or Windows locally.
