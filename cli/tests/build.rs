@@ -19389,7 +19389,7 @@ fn link_on_use_built_ins_follow_the_names_a_program_uses() {
             "crisol_enable_regexp_rewrite"
         ]
     );
-    assert_eq!(needed("return 1;", true).len(), 12);
+    assert_eq!(needed("return 1;", true).len(), 13);
     // `Date.parse`'s heuristics only where `Date` is named (D-451).
     assert_eq!(
         needed("return new Date(s);", false),
