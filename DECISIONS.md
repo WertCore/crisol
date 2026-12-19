@@ -14012,3 +14012,22 @@ assignment after the block is the parameter's. A sloppy direct eval in a default
 before the body copies it; one in a parameter's closure reads the parameter, one in the body reads
 the body's binding; and a `var` an eval among the parameters declares is still apart from the body's
 `var` of that name (D-450, `parameter_eval_vars`).
+
+*Verified.* New acceptance tests `a_body_var_is_apart_from_a_parameter_with_expressions_d458`,
+`a_parameter_expression_function_keeps_arguments_unmapped_d458`,
+`every_function_form_keeps_its_body_vars_apart_d458` (generator, async function, async generator,
+object method, class method, arrow), `a_body_function_and_annex_b_under_parameter_expressions_d458` and
+`a_direct_eval_around_the_separate_var_environment_d458`, each checked against Node first. The whole
+`cargo test -p crisol --all-features --test build`: 671/671. The differential harness, with
+`scoping-and-hoisting` off `known-divergences.txt` (now empty): the 47 corpus programs + seeds
+1..=100, 147/147 agree with Node (0 diverge, 0 known). test262, local checkout, `language/function-code`,
+`language/arguments-object`, `language/expressions/arrow-function`, `language/statements/function`,
+`language/expressions/function`, `language/statements/generators`, `language/statements/async-function`,
+`language/statements/class/definition`, `language/expressions/object/method-definition` and
+`annexB/language/function-code`: 2,405/2,406. The one failure,
+`annexB/language/function-code/block-decl-func-skip-arguments.js`, fails identically without this
+change: the local test262 checkout expects a block `function arguments() {}` *not* to replace the
+`arguments` object, where D-450 (and `annex_b_function_arguments_replaces_the_arguments_object_d450`)
+follow the version CI pins. `cargo test -p crisol-frontend -p crisol-codegen`; `cargo fmt --all
+--check`; `cargo clippy --workspace --all-targets --all-features -- -D warnings`;
+`RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features`.
