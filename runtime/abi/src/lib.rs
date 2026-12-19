@@ -29106,8 +29106,14 @@ enum Own {
 /// the shape alone, which is why those are read from the object on every hit.
 fn own_data(runtime: &Runtime, handle: GcRef, bytes: &[u8]) -> Option<Own> {
     let shape = runtime.heap.shape_of(handle)?;
-    let at = ((bytes.as_ptr() as usize >> 3) ^ (shape.index() as usize).wrapping_mul(0x9E37_79B9))
-        & (OWN_SLOTS - 1);
+    // **Every bit of the key's address counts** (D-459). The backend packs key constants byte by
+    // byte (`"a"`, `"b"`, `"c"` sit one byte apart), so the `address >> 3` this used to take gave up
+    // to eight keys of one object the same entry, and `o.a + o.b + o.c` evicted itself on every
+    // read. A multiplicative hash of address and shape, top bits taken, spreads them.
+    let mixed = ((bytes.as_ptr() as u64) ^ (u64::from(shape.index()) << 40))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    // The top bits pick the entry: fewer than `OWN_SLOTS`, so the conversion cannot fail.
+    let at = usize::try_from(mixed >> (64 - OWN_SLOTS.trailing_zeros())).unwrap_or(0);
     let found = {
         let mut cache = runtime.own_slots.try_borrow_mut().ok()?;
         if cache.is_empty() {
