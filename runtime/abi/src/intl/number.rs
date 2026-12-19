@@ -178,6 +178,36 @@ impl Numeric {
 }
 
 impl Numeric {
+    /// `ToIntlMathematicalValue`'s step 9: a string's exact value is kept only while it is
+    /// inside a Number's range.
+    ///
+    /// **The bound is the Number the value would round to** (`RoundMVResult`, here the exactly
+    /// rounded one): a value that rounds to `+∞𝔽` is `±∞`, one that rounds to `+0𝔽` is `±0`, and
+    /// anything between keeps every digit it was written with. So the 309 digits of
+    /// 2¹⁰²⁴ − 2⁹⁷⁰ — halfway between the largest double and 2¹⁰²⁴, which ties to the even
+    /// 2¹⁰²⁴ — format as `∞`, and the same digits less one do not. A BigInt is never bounded
+    /// (step 2 returns before this), and a Number already is.
+    fn bounded(self) -> Self {
+        let Self::Finite(negative, value) = &self else {
+            return self;
+        };
+        if value.is_zero() {
+            return self;
+        }
+        // Rust's `f64` parser rounds a decimal of any length correctly (ties to even), and the
+        // exponent `from_text` keeps is clamped to ±100000, far past both ends of the range.
+        let rounded: f64 = format!("{}e{}", value.digits, value.exponent)
+            .parse()
+            .unwrap_or(f64::INFINITY);
+        if rounded.is_infinite() {
+            Self::Infinity(*negative)
+        } else if rounded == 0.0 {
+            Self::Finite(*negative, Decimal::zero())
+        } else {
+            self
+        }
+    }
+
     /// The value's digits without its sign, as plain decimal text.
     pub fn plain_text(&self) -> String {
         match self {
@@ -239,7 +269,7 @@ pub(in crate::intl) fn to_intl_mathematical_value(value: u64) -> Result<Numeric,
         }
         crisol_value::Kind::String => {
             let text = string_text(primitive).unwrap_or_default();
-            Ok(Numeric::from_text(&text))
+            Ok(Numeric::from_text(&text).bounded())
         }
         _ => Ok(Numeric::from_f64(to_number_value(primitive)?)),
     }
@@ -1625,13 +1655,19 @@ pub(super) extern "C" fn plural_rules_supported(
     supported_locales(args[0], args[1])
 }
 
-/// `ResolvePlural(pluralRules, n)`: the category of `n`, with the digits it would be shown with.
-fn resolve_plural(record: &PluralRulesRecord, n: f64) -> &'static str {
-    if !n.is_finite() {
-        return "other";
-    }
-    let Numeric::Finite(negative, value) = Numeric::from_f64(n) else {
-        return "other";
+/// `ResolvePlural(pluralRules, n)`: the category of `n`, and the digits it would be shown with.
+///
+/// `n` is an Intl mathematical value (`ToIntlMathematicalValue`'s answer), not a Number, so a
+/// BigInt is chosen for by its value and a string by every digit it was written with:
+/// `"1.0000000000000001"` under `roundingMode: "ceil"` is shown, and chosen for, as `2`.
+/// `NaN` and `±∞` are `"other"`; their text only needs to tell them apart from a finite value.
+fn resolve_plural(record: &PluralRulesRecord, n: &Numeric) -> (&'static str, String) {
+    let (negative, value) = match n {
+        Numeric::Finite(negative, value) => (*negative, value),
+        Numeric::Infinity(negative) => {
+            return ("other", if *negative { "-∞" } else { "∞" }.to_owned());
+        }
+        Numeric::NaN => return ("other", "NaN".to_owned()),
     };
     // The number is formatted as `Intl.NumberFormat` with the same notation would show it, so a
     // compact `1.5 M` is chosen for as `1.5c6` (CLDR's compact exponent operand).
@@ -1641,12 +1677,15 @@ fn resolve_plural(record: &PluralRulesRecord, n: f64) -> &'static str {
     if let Some(display) = &record.compact_display {
         format.compact_display.clone_from(display);
     }
-    let (exponent, raw) = scale_and_round(&format, negative, &value);
+    let (exponent, raw) = scale_and_round(&format, negative, value);
     let text = match exponent {
         Some(exponent) if exponent != 0 => format!("{}c{exponent}", raw.text),
         _ => raw.text,
     };
-    icu::plural_category(&record.locale, record.ordinal, &text)
+    (
+        icu::plural_category(&record.locale, record.ordinal, &text),
+        text,
+    )
 }
 
 /// `Intl.PluralRules.prototype.select(value)`.
@@ -1662,7 +1701,9 @@ pub(super) extern "C" fn plural_select(
         Ok(record) => record,
         Err(thrown) => return thrown,
     };
-    done(to_number_value(value).map(|n| string(resolve_plural(&record, n))))
+    with_rooted(&[value], || {
+        done(to_intl_mathematical_value(value).map(|n| string(resolve_plural(&record, &n).0)))
+    })
 }
 
 /// `Intl.PluralRules.prototype.selectRange(start, end)`.
@@ -1683,13 +1724,17 @@ pub(super) extern "C" fn plural_select_range(
             if is_undefined(args[0]) || is_undefined(args[1]) {
                 return Err(type_error("selectRange needs a start and an end"));
             }
-            let x = to_number_value(args[0])?;
-            let y = to_number_value(args[1])?;
-            if x.is_nan() || y.is_nan() {
+            let x = to_intl_mathematical_value(args[0])?;
+            let y = to_intl_mathematical_value(args[1])?;
+            if matches!(x, Numeric::NaN) || matches!(y, Numeric::NaN) {
                 return Err(range_error("selectRange cannot select NaN"));
             }
-            let start = resolve_plural(&record, x);
-            let end = resolve_plural(&record, y);
+            let (start, start_text) = resolve_plural(&record, &x);
+            let (end, end_text) = resolve_plural(&record, &y);
+            // ResolvePluralRange step 4: a range whose two ends are shown alike is that value.
+            if start_text == end_text {
+                return Ok(string(start));
+            }
             Ok(string(icu::plural_range(
                 &record.locale,
                 record.ordinal,

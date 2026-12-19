@@ -20727,3 +20727,73 @@ fn a_direct_eval_around_the_separate_var_environment_d458() {
         "e,param/body,body/param,1/2",
     );
 }
+
+/// `Date.prototype.setYear` reads the date value before it converts the year (D-464, Annex
+/// B.2.3.2 steps 3–4), so a `valueOf` that moves the same date does not move the month, day and
+/// time of day the new year is combined with, and an invalid date still starts from +0. Node 22
+/// reads after (it prints `true,1,0,0,0,0` / `1999,0,2,12` / `947184800000`); the expectations
+/// are the specification's, as SpiderMonkey has them.
+#[test]
+fn set_year_reads_the_date_before_converting_the_year_d464() {
+    check(
+        "d464-set-year",
+        "var d = new Date(0); d.setUTCHours(1, 2, 3, 4); \
+         var r = d.setYear({ valueOf: function () { d.setTime(NaN); return 1; } }); \
+         var e = new Date(0); e.setUTCHours(12); \
+         e.setYear({ valueOf: function () { e.setTime(36 * 3600 * 1000); return 99; } }); \
+         var f = new Date(NaN); \
+         var s = f.setYear({ valueOf: function () { f.setTime(5e8); return 2000; } }); \
+         var g = new Date(0); var n = g.setYear(NaN); \
+         return [[r === d.getTime(), d.getYear(), d.getUTCHours(), d.getUTCMinutes(), \
+                  d.getUTCSeconds(), d.getUTCMilliseconds()].join(), \
+                 [e.getFullYear(), e.getUTCMonth(), e.getUTCDate(), e.getUTCHours()].join(), \
+                 s + ' ' + f.toISOString(), n + ' ' + g.getTime()].join(';');",
+        "true,1,1,2,3,4;1999,0,1,12;946684800000 2000-01-01T00:00:00.000Z;NaN NaN",
+    );
+}
+
+/// `ToIntlMathematicalValue` bounds a string by the Number it would round to (D-464, step 9): a
+/// string that rounds to ±∞ formats as `∞`, one that rounds to zero as `0`/`-0`, and anything
+/// between keeps every digit. 2¹⁰²⁴ − 2⁹⁷⁰ is the halfway point that ties to 2¹⁰²⁴. A BigInt is
+/// never bounded. Node 22 agrees on the decimal cases and the BigInt; it formats the 1,200-bit
+/// hexadecimal string as a finite number, against the specification.
+#[test]
+fn intl_strings_are_bounded_by_the_number_range_d464() {
+    check(
+        "d464-intl-bounds",
+        "var nf = new Intl.NumberFormat('en'); \
+         var half = 2n ** 1024n - 2n ** 970n; \
+         var big = String(half), less = String(half - 1n); \
+         return [nf.format(big), nf.format('-' + big), nf.format(less).length, \
+                 nf.format('-' + less).length, nf.format('1e400'), nf.format('-1e400'), \
+                 nf.format('1e-400'), nf.format('-1e-400'), nf.format('0x' + 'f'.repeat(300)), \
+                 nf.format('0b1' + '0'.repeat(1024)), nf.format('0o1' + '0'.repeat(342)), \
+                 nf.format(half).length, nf.format(-half).length, nf.format('12.50')].join('|');",
+        "∞|-∞|411|412|∞|-∞|0|-0|∞|∞|∞|411|412|12.5",
+    );
+}
+
+/// `Intl.PluralRules.prototype.select` and `selectRange` take an Intl mathematical value
+/// (D-464): a BigInt is chosen for by its value instead of throwing, a string by every digit it
+/// was written with (so `"1.0000000000000001"` under `ceil` is 2, where the Number is 1), and a
+/// `NaN` end of a range is still a `RangeError`. Node 22 throws on the BigInts and reads the
+/// strings as Numbers; the expectations are the specification's.
+#[test]
+fn plural_rules_select_an_intl_mathematical_value_d464() {
+    check(
+        "d464-plural-select",
+        "var en = new Intl.PluralRules('en'), pl = new Intl.PluralRules('pl'); \
+         var ceil = new Intl.PluralRules('en', { roundingMode: 'ceil', maximumFractionDigits: 0 }); \
+         var floor = new Intl.PluralRules('en', { roundingMode: 'floor', maximumFractionDigits: 0 }); \
+         var range; try { en.selectRange(1n, 'x'); } catch (e) { range = e.constructor.name; } \
+         return [[en.select(1n), en.select(2n), en.select(-1n), en.select(10n ** 30n)].join(), \
+                 [0n, 1n, 2n, 5n, 22n, 25n].map(function (n) { return pl.select(n); }).join(), \
+                 [ceil.select(1.0000000000000001), ceil.select('1.0000000000000001'), \
+                  floor.select(0.99999999999999999), floor.select('0.99999999999999999'), \
+                  en.select('1.0'), en.select('abc'), en.select('1e400')].join(), \
+                 [en.selectRange(1n, 2n), en.selectRange(1, 1n), pl.selectRange(1n, 5n), \
+                  pl.selectRange(2, 5n), range].join()].join(';');",
+        "one,other,one,other;many,one,few,many,few,many;one,other,one,other,one,other,other;\
+         other,one,many,many,RangeError",
+    );
+}
