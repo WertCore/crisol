@@ -30358,6 +30358,66 @@ fn give_function_prototype(closure_bits: u64) {
     });
 }
 
+thread_local! {
+    /// The shape a fresh closure has once named — the root plus `length` then `name` — with the
+    /// two slots and the width, made once per thread's runtime (D-462). A shape never changes once
+    /// made and a thread's runtime is never replaced, so the entry never goes stale.
+    static NAMED_CLOSURE_SHAPE: std::cell::Cell<Option<(crisol_value::ShapeId, crisol_value::ShapeId, u32, u32, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// [`crisol_name_closure`] for a closure still at the root shape, which is every closure the
+/// moment it is made: one transition straight to the cached named shape and two slot writes,
+/// rather than two shape lookups, two additions and two transitions. Answers whether it applied;
+/// a closure already carrying properties (a NamedEvaluation rename) takes the general loop.
+fn name_fresh_closure(runtime: &Runtime, handle: GcRef, name: u64, length: u64) -> bool {
+    let Some(current) = runtime.heap.shape_of(handle) else {
+        return false;
+    };
+    let cached = NAMED_CLOSURE_SHAPE
+        .get()
+        .filter(|(root, ..)| *root == current);
+    let (target, length_slot, name_slot, width) = match cached {
+        Some((_, target, length_slot, name_slot, width)) => (target, length_slot, name_slot, width),
+        None => {
+            let Ok(mut shapes) = runtime.shapes.try_borrow_mut() else {
+                return false;
+            };
+            let root = shapes.root();
+            if current != root {
+                return false;
+            }
+            let (length_key, name_key) = (named_key("length"), named_key("name"));
+            let with_length = shapes.add(root, &length_key);
+            let target = shapes.add(with_length, &name_key);
+            let (Some(length_slot), Some(name_slot)) = (
+                shapes.lookup(target, &length_key),
+                shapes.lookup(target, &name_key),
+            ) else {
+                return false;
+            };
+            let width = shapes.len(target) as usize;
+            let entry = (target, length_slot.index(), name_slot.index(), width);
+            NAMED_CLOSURE_SHAPE.set(Some((root, entry.0, entry.1, entry.2, entry.3)));
+            entry
+        }
+    };
+    if !runtime.heap.transition(handle, target, width) {
+        return false;
+    }
+    let attributes = crisol_value::Attributes {
+        writable: false,
+        enumerable: false,
+        configurable: true,
+        accessor: false,
+    };
+    for (slot, value) in [(length_slot, length), (name_slot, name)] {
+        runtime.heap.set(handle, slot, Value::from_bits(value));
+        runtime.heap.set_attributes(handle, slot, attributes);
+    }
+    true
+}
+
 /// Stamps a freshly made closure with its `.length` and `.name` (D-298) — each a non-enumerable,
 /// non-writable, configurable own data property, `length` defined first so it precedes `name` in the
 /// own-key order the specification fixes. `length` is a number and `name` a string, both computed by
@@ -30369,6 +30429,9 @@ pub extern "C" fn crisol_name_closure(closure: u64, name: u64, length: u64) {
     };
     with_rooted(&[closure, name, length], || {
         with_runtime(|runtime| {
+            if name_fresh_closure(runtime, handle, name, length) {
+                return;
+            }
             for (key_name, value) in [("length", length), ("name", name)] {
                 let key = named_key(key_name);
                 // Overwrite the property in place when it is already present — a NamedEvaluation
