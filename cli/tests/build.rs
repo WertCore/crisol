@@ -4067,7 +4067,10 @@ fn live_data_near_the_limit_ends_in_the_out_of_memory_exit() {
         if started.elapsed() > limit {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("still running after {}s: collecting instead of failing", limit.as_secs());
+            panic!(
+                "still running after {}s: collecting instead of failing",
+                limit.as_secs()
+            );
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     };

@@ -210,8 +210,8 @@ fn shareable_function(value: u64) -> Option<(u64, u64)> {
             .internal(handle, CLOSURE_KIND_AT)
             .and_then(|kind| kind.as_number());
         let flags = match kind {
-            Some(kind) if kind == 1.0 => CLOSURE_NON_CONSTRUCTOR,
-            Some(kind) if kind == 2.0 => CLOSURE_SLOPPY,
+            Some(1.0) => CLOSURE_NON_CONSTRUCTOR,
+            Some(2.0) => CLOSURE_SLOPPY,
             _ => 0,
         };
         #[expect(
