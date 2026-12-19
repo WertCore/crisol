@@ -2,7 +2,8 @@
 
 **Current milestone:** M13 — codegen. Its acceptance is met; what is left of it is the benchmark
 against QuickJS (and Node) that §7's kill criterion needs, which runs in CI (`bench.yml`). M14 —
-differential testing — has started beside it.
+differential testing — has started beside it, and M15 — async and the event loop — with the timers
+and `queueMicrotask` of a command-line program (D-461).
 
 **test262: 100%.** The whole corpus — every case, not a sample — passes on CI: **54,022 of 54,022**
 unique paths at `23e7ee0` with the pin at tc39/test262 `1ad4043dde` (CI run 50293822063,
@@ -1931,6 +1932,25 @@ crisol --test differential -- --nocapture` runs the hand corpus in `tests/differ
   body `var` sharing its binding with a parameter when the list has expressions.
 - **A failure reproduces from its seed.** A generated program's first line names the seed, and
   `CRISOL_DIFF_SEEDS=<seed>` runs exactly that program.
+
+---
+
+## M15 — async and the event loop, started
+
+**A compiled command-line program has `setTimeout`, `setInterval`, `clearTimeout`,
+`clearInterval` and `queueMicrotask`, and an event loop** (D-461, `runtime/abi/src/timers.rs`).
+After the script, the entry point drains the microtasks and then runs each timer as it comes due,
+draining again after each, sleeping in between, until nothing is pending. Node's semantics where the
+hosts differ (1 ms minimum delay, no 4 ms clamp, a throwing callback ends the program at once),
+browser-like numbers for handles. Linked on use: a program that names none of the five has none of
+it, and hello world's size is unchanged.
+
+- **The ordering suite** is the `event-loop-*` programs in `tests/differential/corpus/`; each
+  matches Node, also under GC stress. The runners make Node (and QuickJS) report a throwing
+  callback the way crisol does.
+- **Not done:** `requestAnimationFrame` and the `winit` loop (the windowed host), `setImmediate`,
+  string handlers (a `TypeError`, as in Node), and `this` in a timer callback is the global object
+  where Node passes its `Timeout`.
 
 ---
 

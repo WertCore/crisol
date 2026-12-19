@@ -14143,3 +14143,152 @@ command's whole process group.
 4. `ci.yml`'s Linux acceptance jobs (x86-64 and arm64) pass with the new link. The suite's
    `check` runs each program once normally and once under `CRISOL_GC_STRESS`, so it is the broader
    check that `--strip-all` costs the collector nothing.
+
+## D-461
+
+**M15 starts: a compiled command-line program has `setTimeout`, `setInterval`, `clearTimeout`,
+`clearInterval` and `queueMicrotask`, and an event loop that runs its timers after the script —
+Node's semantics where the hosts differ, numbers for handles, linked only into a program that names
+one of the five.**
+
+Status: Accepted (`requestAnimationFrame` and the `winit` loop are the windowed host's, next)
+
+Before this, a program's entry point ran the script, drained the microtask queue
+(`crisol_run_microtasks`, D-411) and exited. Promises and `async`/`await` were complete, but there
+was no macrotask of any kind, and `queueMicrotask` did not exist (D-457's generator had to avoid it).
+
+*Where it lives.* `runtime/abi/src/timers.rs`, an extension slot (`TIMERS`, D-433). Its natives are
+the five globals followed by three hooks, as `CALL_REFLECTION` (D-450) carries its hooks:
+`microtask_failed` (below), `ROOTS` (the collector's walk) and `WAIT` (how long until the next timer
+is due). The build links the slot when the program names one of the five (a global read, a property
+read or the name as a string), or compiles code at run time. Such a program's C entry calls
+`crisol_run_event_loop(result)` where every other calls `crisol_run_microtasks(result)`, so nothing
+else references the loop. Neither entry symbol is called by compiled code, so neither is in
+`SYMBOLS`, `runtime_symbols()` or the JIT table. Those list the imports of generated code, and the
+enable functions of D-433 are not in them either.
+
+*The loop.* Drain the microtasks; if a `queueMicrotask` callback failed, report it; take the
+earliest timer; if it is not due, sleep (`std::thread::sleep`) until it is; else run it and start
+again. It returns when no timer is pending. Each timer runs as its own task, so the microtasks
+drain after every callback, which is HTML's order and Node's since v11. The program's result is
+rooted throughout and printed after the loop, so a script's completion value stays the last line.
+A script that threw drains its microtasks, as it always has, and runs no timer.
+
+*Semantics.* Node is M14's reference, so where HTML and Node differ crisol follows Node, except
+where Node's answer is an object model of its own:
+- **Delay.** `ToNumber` (a symbol or BigInt is a `TypeError`, a `valueOf` runs), and anything below
+  1 ms, above 2³¹−1 ms, or `NaN` is 1 ms. That is Node's clamp: `setTimeout(f, 0)` is 1 ms, and
+  there is no nested-timer 4 ms clamp. HTML clamps a timer nested more than five deep to 4 ms, and
+  with a 0 ms base the two orders could differ.
+- **Order.** By due time, then by scheduling order. A due time is the loop's clock when the timer
+  was set, in whole milliseconds as libuv keeps it, plus the delay. A timer set by a running
+  callback is therefore never due in the same turn as the timers already due. An interval's next
+  due time is counted from when its callback started, and it is rescheduled behind the timers
+  already queued for that time. Node keeps one list per duration and a priority queue of lists;
+  for every case written here the two agree. The order of timers that compete only through how
+  long code takes is up to the clock in both.
+- **A callback that throws** is an uncaught error. The program prints `uncaught: …` and exits with
+  status 1 at once: no later microtask, no later timer. Node does this with no `uncaughtException`
+  listener (a browser reports the error and carries on). For `queueMicrotask`, the job is a promise
+  job whose derived capability is `[undefined, undefined, failed]`. A throw rejects it, which calls
+  `microtask_failed`; that records the error and empties the queue, and the loop reports it.
+  The promise machinery is unchanged: a pass-through job (`finally`'s kind) already calls its
+  handler with no arguments and an `undefined` `this`, which is what `queueMicrotask`'s callback
+  gets. Jobs of both kinds run in one FIFO queue, in the order they were queued.
+- **Handles are numbers**, browser-like: positive integers from 1, shared by both setters, so
+  `clearTimeout` and `clearInterval` are interchangeable, as in both hosts. Node returns `Timeout`
+  objects, and the differential harness never compares handles. A clear with anything but a pending
+  timer's number does nothing. A timeout clearing itself while it runs does nothing; an interval
+  clearing itself stops.
+- **`this`** in a timer callback is the global object, as HTML says (Node passes the `Timeout`).
+  Extra arguments are passed to the callback.
+- A non-callable callback is a `TypeError`, as in Node. A browser compiles a string handler as
+  code; crisol does not.
+- The functions' `length`s are WebIDL's (1, 1, 0, 0, 1; Node's setters say 5). The properties are
+  writable, enumerable and configurable, as in both hosts.
+
+*Rooting.* A pending timer's callback and arguments live in a thread-local table that the
+collector walks through the `ROOTS` hook. The root walk reaches it the way it reaches
+`CALL_REFLECTION`'s, through the extension table, so a program without timers references nothing.
+A running callback, its `this` and its arguments are rooted for the call. An interval stays in the
+table while it runs. The failure capability and a recorded failure are rooted the same way.
+
+*`Atomics.waitAsync` (D-415).* With the queue empty, the drain blocks until an asynchronous waiter
+is notified or times out. With a timer pending that wait is now bounded by the timer's due time
+(the `WAIT` hook), so a timer is not held up behind a waiter. Agents (D-422) run their timers too:
+their scripts end in the event loop, since an agent's program can compile code, which links the
+timers. test262's `atomicsHelper.js` defines its own `setTimeout` only when the global has none.
+It now finds crisol's, so `$262.agent.getReportAsync` polls every second, as it does under Node and
+d8.
+
+*Size.* Release hello world (`print("Hello, world!")`), macOS arm64, built from this worktree's
+one source path and target directory under the release lock: `1a75d60` **2,802,280 → 2,802,280
+bytes**, with the same symbols (`nm`, only a `__MergedGlobals` number differs) and `__text` +544
+bytes inside `__TEXT`'s page. The first version grew the file by 368 bytes. It added three symbols:
+`drain_microtasks`, outlined once it had a second caller; `atomics::take_settled_waiters`, outlined
+once the `WAIT` bound enlarged `settle_next_timeout`; and a `RawVec::grow_one` name that
+identical-code folding kept for the `BinaryHeap` the queue was. The loop now drains through
+`crisol_run_microtasks`, `take_settled_waiters` is `#[inline(always)]`, and the queue is a
+`BTreeMap`. A program with one `setTimeout` is 2,823,224 bytes (+20,944).
+
+*Verified.*
+- **The ordering suite**, twelve `event-loop-*` programs in `tests/differential/corpus/`:
+  - sync code against microtasks against timers;
+  - promise chains and `queueMicrotask` inside timers;
+  - timers set by microtasks and by timers' microtasks;
+  - nested `setTimeout(0)` against a sibling, and two interleaved chains;
+  - intervals with arguments, cleared after N from inside and from another interval;
+  - clearing pending, fired, unknown and self timers, across the two clear functions;
+  - `queueMicrotask` against `Promise.resolve().then` and `await`;
+  - `async` functions awaiting timers (`Promise.all`, sequential sleeps, `race`), with delay
+    coercion and arguments;
+  - caught errors and an unhandled rejection in callbacks;
+  - an uncaught throw in a timer and in a microtask, and a script that throws with timers pending.
+
+  `CRISOL_DIFFERENTIAL=1 CRISOL_DIFF_FILTER=event-loop CRISOL_DIFF_GC_STRESS=1`: 12/12 agree with
+  Node 22.15, every binary also under GC stress. Timers whose order depends on their delays are set
+  back to back or tens of milliseconds apart, so the order holds under GC stress too.
+- The runners: Node's reports an `uncaughtException` as `uncaught: …` and exits 1. It wraps
+  `setTimeout`/`setInterval` (still Node's, called as the program called them) only to cancel a
+  throwing script's timers. The QuickJS runner gains the five globals over `os.setTimeout`; it is
+  untested, as no `qjs` is installed here (D-457).
+- Acceptance tests (`d461`):
+  - `timers_are_linked_on_use_d461`: the link rule, the globals absent without it, and their
+    descriptors.
+  - `timers_and_microtasks_interleave_in_order_d461`: the order, `this`, arguments, delays, an
+    `async` sleep, and a measured wait of at least the delay.
+  - `intervals_and_clearing_d461`.
+  - `pending_timers_root_their_callbacks_and_arguments_d461`.
+  - `a_throwing_callback_is_an_uncaught_error_d461`: exit status and stderr, with and without
+    GC stress.
+  - `a_module_awaits_a_timer_at_top_level_d461`.
+
+  All pass, also under `CRISOL_GC_STRESS=1`.
+- Sleeping is a real wait. A release program with a 1 s timer and a 25 ms interval takes 1.00 s
+  wall time and 0.00 s user and system time.
+- The whole differential run (59 corpus programs and seeds 1..=50, every binary also under GC
+  stress) agrees with Node on 108 of 109. The other is the listed `scoping-and-hoisting` (D-457).
+  The event-loop slice was also run five more times on four jobs while a test262 run loaded the
+  machine, and agreed every time.
+- test262, local checkout, `CRISOL_TEST262_SCOPE=all` over `built-ins/Promise`, `built-ins/Atomics`,
+  `language/expressions/await`, `language/statements/async-function` and
+  `built-ins/AsyncGeneratorPrototype`: **1,265/1,265**. The three `waitAsync` cases that use
+  `setTimeout`, and the fifty that poll with `getReportAsync`, now run on crisol's timers. The 101
+  `Atomics/waitAsync` cases average 1.2 s, against a 10 s case limit.
+- The full acceptance suite (`CRISOL_REQUIRE_BUILD=1 cargo test -p crisol --all-features --test
+  build`) passes, 676/676.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  and `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features` are clean.
+
+*Not done.*
+- **`requestAnimationFrame` and the `winit` integration**, M15's other half. They belong to the
+  windowed host. Their loop is the same one driven from `winit`'s `about_to_wait`: run due timers,
+  drain, run the frame callbacks before paint, and sleep with `ControlFlow::WaitUntil(next due)`
+  rather than `thread::sleep`. The rAF ordering cases join this suite then, against a browser
+  rather than Node.
+- `setImmediate`, `process.nextTick` and the `Timeout` object's methods (`ref`, `unref`,
+  `refresh`, `hasRef`), which are Node's own, and `AbortSignal.timeout`.
+- Agents' timers are wired (their scripts end in the event loop) but no test sets a timer inside an
+  agent.
+- No test runs on Linux or Windows yet; the loop uses only `std::time::Instant` and
+  `std::thread::sleep`, which both have.
