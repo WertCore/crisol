@@ -14799,7 +14799,7 @@ the areas above), and QuickJS side by side (none on this machine).
 property slots inline; generated code reaches a cell from a value with one table load, and named
 property loads and stores carry inline caches that compare that word and touch the slot directly.**
 
-Status: Proposed (design); stages land below as they are measured.
+Status: Accepted for stages 1–3 (the heap, the property caches, the closure code read), measured below; stage 4 is next.
 
 D-459 found that generated code is 0.1–6.7% of a release program's time and the runtime the rest:
 property lookup 15–38%, heap cell access (a `RefCell` borrow of the whole cell table, a generation
@@ -14944,4 +14944,83 @@ links nothing new) and peak RSS on `alloc` and `objects`.
 
 ### Measurements
 
-(Filled in per stage.)
+macOS arm64, release (`lto = "thin"`, `codegen-units = 1`), user+sys CPU seconds, median of three
+round-robin runs (min–max in brackets), each variant built under the release lock; the machine ran
+another agent's builds and this branch's own acceptance suite throughout, so read absolute times as
+±10% and the ratios as the result. Every variant printed the same output on every program.
+
+- **base**: `7e9fb5c`, before D-463 and D-462.
+- **s1**: stage 1 alone (the heap) on base.
+- **m**: s1 merged with D-462 (D-459's items 2–10 in `runtime/abi`).
+- **s2**: m plus stage 2 (the inline caches).
+
+| program | base | s1 | m | s2 | s2 vs m |
+|---|---|---|---|---|---|
+| objects | 12.72 [12.34–13.34] | 12.32 [12.22–12.71] (−3.1%) | 6.05 [5.98–7.07] | **4.47** [4.27–5.36] | **−26%** |
+| calls | 13.43 [13.37–14.04] | 12.55 [12.40–12.69] (−6.6%) | 8.08 [8.02–8.13] | **3.69** [3.67–3.71] | **−54%** |
+| alloc | 11.43 [11.21–11.44] | 10.89 [10.73–11.01] (−4.7%) | 4.10 [3.96–4.10] | **3.06** [2.96–3.10] | **−25%** |
+| arrays | 6.79 | | 3.31 | 3.05 | −8% |
+| strings | 14.15 | | 7.46 | 7.10 | −5% |
+| json | 6.74 | | 6.30 | 6.24 | −1% (noise) |
+| numeric | 5.80 | | 2.43 | 2.23 | −8% |
+| regexp | 19.73 | | 15.49 | 15.85 | +2% (inside the spread, 15.45–16.64 for m) |
+| collections | 12.43 | | 8.33 | 6.00 | −28% |
+
+(The s1 and m/s2 columns come from two sessions: base was re-measured in the second, 12.14 objects,
+12.88 calls, 10.99 alloc, and the percentages are against the base of the same session.)
+
+Base to s2: objects **2.7x**, calls **3.5x**, alloc **3.6x**, collections 2.1x, arrays 2.2x,
+numeric 2.6x, strings 2.0x, regexp 1.25x, json 1.08x. Stage 1 alone pays little (−3 to −7%), which
+is what D-459 predicted for removing the borrows while the lookups around them stay; its point is
+that it makes stage 2 possible, and stage 2 is the large step on top of D-462.
+
+Memory and size (release):
+
+| | base | m | s2 |
+|---|---|---|---|
+| `hello` binary, bytes | 2,531,704 | 2,532,232 | 2,532,280 (+576 over base) |
+| `hello` peak RSS | 3.1 MiB | 3.2 MiB | 3.2 MiB |
+| one million live `{a, b}` in an array, peak RSS | 277.1 MiB | 79.0 MiB | 79.1 MiB |
+| `objects` peak RSS | 16.7 MiB | 8.2 MiB | 8.2 MiB |
+| `calls` peak RSS | 18.7 MiB | 13.5 MiB | 13.5 MiB |
+| `alloc` peak RSS | 62.5 MiB | 61.4 MiB | 61.4 MiB |
+
+A plain object is now one 64-byte cell (about 83 bytes per object in the million-object test,
+counting its array element and the array's growth), against about 290 before. `alloc` sits at the
+collection trigger's 64 MiB floor (D-439) either way. The chunk directory is 4 MiB of zero-fill
+(`__common`, no file bytes); a program touches the one page naming its chunks. Link-on-use: the
+three cache entry points are referenced only by programs with named property accesses, and the
+size above is the whole cost for `hello`.
+
+**Stage 3 (calls)**, s3 against s2, five round-robin runs, the machine quieter than above (load
+average 8–16 from other work):
+
+| program | s2 | s3 | change |
+|---|---|---|---|
+| calls | 4.19 [4.02–4.44] | 3.94 [3.88–4.09] | **−6.0%** |
+| objects | 5.05 [4.94–5.28] | 4.96 [4.67–5.17] | −1.9% (inside the spread) |
+
+A first, noisier pass (a differential run alongside) gave calls −7.0%, objects −1.4%, alloc +2.8%
+(its spread was 3.9–5.9 s, so no signal). This is the size D-459 predicted for removing
+`crisol_closure_code` (≤ a few percent): small, but it pays, and it is the base for direct calls.
+Size: the call fast path is about 25 instructions per call site; `calls` grows by 16,560 bytes
+(one more 16 KiB text page: 2,228,224 → 2,244,608 bytes of `__TEXT`), `objects` by 64 bytes,
+`hello` by 64 bytes.
+
+Sizes of the release programs per variant (bytes): `hello` 2,531,704 / 2,532,232 / 2,532,280 /
+2,532,344 (base / m / s2 / s3); `calls` 2,617,128 / 2,617,672 / 2,617,752 / 2,634,312; `objects`
+2,634,440 / 2,651,464 / 2,651,544 / 2,651,608.
+
+### Assumptions and limits
+
+- **A site record is per program, not per thread.** Shape numbers are per runtime, so a site filled
+  on one thread could describe a different layout on another. That is safe only because no
+  compiled function runs on two threads: an agent compiles its own source with the JIT, whose
+  sites are its own. A program that ever ran one compiled function on two threads would need the
+  site to carry a runtime identity too.
+- **The JIT keeps calls through `crisol_closure_code`**, since its closures index another table;
+  its property sites are as ahead of time.
+- **No add-transition fast path in generated code**: `this.x = x` on a fresh object misses inline
+  and hits the runtime's `ADD` channel (one TLS lookup, a transition and a write, no lookup).
+- Not measured on Linux or Windows. The layout uses nothing platform-specific (the directory is a
+  static, chunks come from the global allocator).
