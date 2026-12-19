@@ -271,7 +271,8 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
     (HAS_INSTANCE, &["hasInstance"]),
     // `Date.parse`'s browser heuristics (D-451): a date is built from a string through `Date`.
     ("crisol_enable_date_heuristics", &["Date"]),
-    // The timers and `queueMicrotask` (D-461); with them the entry point runs the event loop.
+    // The timers and `queueMicrotask` (D-461); with them the entry point runs the event loop. The
+    // animation frame globals run in that loop, so naming one links it too (D-465).
     (
         TIMERS,
         &[
@@ -280,7 +281,15 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
             "clearTimeout",
             "clearInterval",
             "queueMicrotask",
+            "requestAnimationFrame",
+            "cancelAnimationFrame",
         ],
+    ),
+    // `requestAnimationFrame` and `cancelAnimationFrame` (D-465), on the 60 Hz clock of a program
+    // with no window. Its own slot, so a program with only timers links none of it.
+    (
+        "crisol_enable_animation_frames",
+        &["requestAnimationFrame", "cancelAnimationFrame"],
     ),
 ];
 

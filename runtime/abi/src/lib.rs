@@ -94,6 +94,7 @@ mod atomics;
 mod base64;
 mod disposable;
 mod extensions;
+mod frames;
 mod global_lexical;
 #[cfg(feature = "intl")]
 mod intl;
@@ -115,9 +116,13 @@ pub use extensions::{
     crisol_enable_host_gc, crisol_enable_json, crisol_enable_legacy_regexp,
     crisol_enable_regexp_rewrite, crisol_enable_sum_precise, crisol_enable_weak_collections,
 };
+pub use frames::{
+    FixedRate, FrameSource, HostFrames, animation_frame_clock, crisol_enable_animation_frames,
+    run_animation_frame, set_frame_source,
+};
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
 pub use stack::{STACK_LIMIT, crisol_stack_overflow};
-pub use timers::{crisol_enable_timers, crisol_run_event_loop};
+pub use timers::{Turn, crisol_enable_timers, crisol_run_event_loop, event_loop_turn};
 
 /// Every byte the program allocates is counted against its memory limit (D-439): see
 /// [`crisol_gc::memory`].
