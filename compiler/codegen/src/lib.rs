@@ -208,6 +208,8 @@ const PROPERTY_LOAD_IC_SYMBOL: &str = "crisol_property_load_ic";
 const PROPERTY_STORE_IC_SYMBOL: &str = "crisol_property_store_ic";
 const PROPERTY_STORE_IC_STRICT_SYMBOL: &str = "crisol_property_store_ic_strict";
 const CELL_CHUNKS_SYMBOL: &str = "crisol_cell_chunks";
+/// Set once a second realm exists, when a call must go through `crisol_closure_code` (D-463).
+const MULTI_REALM_SYMBOL: &str = "crisol_multi_realm";
 const CLOSURE_CAPTURE_SYMBOL: &str = "crisol_closure_capture";
 const CREATE_CLOSURE_SYMBOL: &str = "crisol_create_closure";
 const SET_CAPTURE_SYMBOL: &str = "crisol_closure_set_capture";
@@ -1387,6 +1389,8 @@ pub struct Cranelift {
     caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
     /// Inline-cache site records made so far, which names the next.
     sites: u64,
+    /// The program's function table and the multi-realm flag, which calls read directly (D-463).
+    direct: (cranelift_module::DataId, cranelift_module::DataId),
     /// Each compiled function against the `FunctionId` it answers to.
     ///
     /// Kept by id rather than by compile order: `finish` writes them into a table the runtime
@@ -1486,10 +1490,22 @@ impl Cranelift {
         let objects = declare_object_helpers(&mut module)?;
         let stack_limit = declare_stack_limit(&mut module)?;
         let caches = declare_caches(&mut module)?;
+        let backend = |error: cranelift_module::ModuleError| CodegenError::Backend {
+            message: error.to_string(),
+        };
+        let direct = (
+            module
+                .declare_data(FUNCTION_TABLE_SYMBOL, Linkage::Export, false, false)
+                .map_err(backend)?,
+            module
+                .declare_data(MULTI_REALM_SYMBOL, Linkage::Import, true, false)
+                .map_err(backend)?,
+        );
 
         Ok(Self {
             caches,
             sites: 0,
+            direct,
             triple: triple.to_owned(),
             rows: Vec::new(),
             module,
@@ -1709,6 +1725,12 @@ impl Backend for Cranelift {
             &mut self.sites,
             &mut context.func,
         )?;
+        let direct = Some((
+            self.module
+                .declare_data_in_func(self.direct.0, &mut context.func),
+            self.module
+                .declare_data_in_func(self.direct.1, &mut context.func),
+        ));
         let objects = ObjectHelpers {
             create: self
                 .module
@@ -1954,6 +1976,7 @@ impl Backend for Cranelift {
             keys,
             stack_limit,
             caches,
+            direct,
             pointer,
             uniform,
             // Ahead of time a closure names its function by its own id: the table the program
@@ -2051,6 +2074,12 @@ struct Lowering<'a> {
     stack_limit: cranelift_codegen::ir::GlobalValue,
     /// The inline caches' imports and site records (D-463).
     caches: CachesInFunc,
+    /// The function table and the multi-realm flag, when calls read a closure's code directly
+    /// (ahead of time only: code compiled at run time calls `crisol_closure_code`).
+    direct: Option<(
+        cranelift_codegen::ir::GlobalValue,
+        cranelift_codegen::ir::GlobalValue,
+    )>,
     /// The target's pointer type, for materialising those addresses.
     pointer: cranelift_codegen::ir::Type,
     /// The signature every indirect call goes through.
@@ -3507,14 +3536,140 @@ impl Lowering<'_> {
         argc: ClifValue,
         argv: ClifValue,
     ) -> ClifValue {
-        let code = self.builder.ins().call(self.objects.code, &[callee]);
-        let code = self.builder.inst_results(code)[0];
+        let code = match self.direct {
+            Some((table, realms)) => self.closure_code(callee, table, realms),
+            None => {
+                let code = self.builder.ins().call(self.objects.code, &[callee]);
+                self.builder.inst_results(code)[0]
+            }
+        };
         let call = self.builder.ins().call_indirect(
             self.uniform,
             code,
             &[callee, this_value, new_target, argc, argv],
         );
         self.builder.inst_results(call)[0]
+    }
+
+    /// The machine code `callee` runs, read from its cell where that is safe (D-463): an object
+    /// whose internal 0 is in the body and is a non-negative number names one of this program's
+    /// functions, whose address is that row of the function table. Anything else — a built-in, a
+    /// proxy, a closure over code compiled at run time, a table hole, or any call once a second
+    /// realm exists — asks `crisol_closure_code`, which is what every call did before. Neither
+    /// arm allocates.
+    fn closure_code(
+        &mut self,
+        callee: ClifValue,
+        table: cranelift_codegen::ir::GlobalValue,
+        realms: cranelift_codegen::ir::GlobalValue,
+    ) -> ClifValue {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        use crisol_gc::cell::{CELL_BYTES, CHUNK_BITS, CHUNK_CELLS, INTERNAL_ZERO_OFFSET};
+        const OBJECT_TAG: u64 = 0x7FFC_8000_0000_0000;
+        /// The first boxed pattern that is not a finite non-negative number: `+Infinity`.
+        const NOT_A_FINITE_INDEX: u64 = 0x7FF0_0000_0000_0000;
+        let flags = MemFlagsData::trusted();
+
+        let tagged = self.builder.create_block();
+        let found = self.builder.create_block();
+        let function = self.builder.create_block();
+        let indexed = self.builder.create_block();
+        let entry_block = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, self.pointer);
+        self.builder.set_cold_block(slow);
+
+        let tag = self.builder.ins().ushr_imm_u(callee, 47);
+        let is_object = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag, (OBJECT_TAG >> 47) as i64);
+        self.builder.ins().brif(is_object, tagged, &[], slow, &[]);
+
+        self.builder.switch_to_block(tagged);
+        let slot = self.builder.ins().band_imm_u(callee, 0x7FFF_FFFF);
+        let chunk_number = self.builder.ins().ushr_imm_u(slot, i64::from(CHUNK_BITS));
+        let entry_offset = self.builder.ins().ishl_imm_u(chunk_number, 3);
+        let directory = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.chunks);
+        let directory_entry = self.builder.ins().iadd(directory, entry_offset);
+        let chunk = self
+            .builder
+            .ins()
+            .load(types::I64, flags, directory_entry, 0);
+        let index = self
+            .builder
+            .ins()
+            .band_imm_u(slot, (CHUNK_CELLS - 1) as i64);
+        let cell_offset = self
+            .builder
+            .ins()
+            .ishl_imm_u(index, i64::from(CELL_BYTES.trailing_zeros()));
+        let cell = self.builder.ins().iadd(chunk, cell_offset);
+        self.builder.ins().brif(chunk, found, &[], slow, &[]);
+
+        // Internals in the body: the layout's low nibble is 1 to 5 (bit 3 would say "in `Ext`").
+        self.builder.switch_to_block(found);
+        let header = self.builder.ins().load(types::I64, flags, cell, 0);
+        let layout = self.builder.ins().ushr_imm_u(header, 40);
+        let layout = self.builder.ins().band_imm_u(layout, 0xF);
+        let less = self.builder.ins().iadd_imm_s(layout, -1);
+        let inline = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, less, 5);
+        let realm_flag = self.builder.ins().symbol_value(self.pointer, realms);
+        let realm_flag = self.builder.ins().uload8(types::I64, flags, realm_flag, 0);
+        let one_realm = self.builder.ins().icmp_imm_u(IntCC::Equal, realm_flag, 0);
+        let both = self.builder.ins().band(inline, one_realm);
+        self.builder.ins().brif(both, function, &[], slow, &[]);
+
+        self.builder.switch_to_block(function);
+        let word = self
+            .builder
+            .ins()
+            .load(types::I64, flags, cell, INTERNAL_ZERO_OFFSET as i32);
+        let is_index =
+            self.builder
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, word, NOT_A_FINITE_INDEX as i64);
+        self.builder.ins().brif(is_index, indexed, &[], slow, &[]);
+
+        self.builder.switch_to_block(indexed);
+        let number = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlagsData::new(), word);
+        let row = self.builder.ins().fcvt_to_uint_sat(types::I64, number);
+        let rows = self.builder.ins().symbol_value(self.pointer, table);
+        let count = self.builder.ins().load(types::I64, flags, rows, 0);
+        let within = self.builder.ins().icmp(IntCC::UnsignedLessThan, row, count);
+        self.builder.ins().brif(within, entry_block, &[], slow, &[]);
+
+        self.builder.switch_to_block(entry_block);
+        let row_offset = self.builder.ins().ishl_imm_u(row, 3);
+        let row_address = self.builder.ins().iadd(rows, row_offset);
+        let code = self.builder.ins().load(self.pointer, flags, row_address, 8);
+        self.builder.ins().brif(
+            code,
+            join,
+            &[cranelift_codegen::ir::BlockArg::Value(code)],
+            slow,
+            &[],
+        );
+
+        self.builder.switch_to_block(slow);
+        let call = self.builder.ins().call(self.objects.code, &[callee]);
+        let code = self.builder.inst_results(call)[0];
+        self.builder
+            .ins()
+            .jump(join, &[cranelift_codegen::ir::BlockArg::Value(code)]);
+
+        self.builder.switch_to_block(join);
+        self.builder.block_params(join)[0]
     }
 
     /// A named property load (`store` is `None`) or store through an inline cache (D-463).
@@ -4205,6 +4360,7 @@ impl Jit {
             keys,
             stack_limit,
             caches,
+            direct: None,
             pointer,
             uniform,
             function_base,

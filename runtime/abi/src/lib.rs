@@ -183,6 +183,7 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_store_ic",
     "crisol_property_store_ic_strict",
     "crisol_cell_chunks",
+    "crisol_multi_realm",
     "crisol_closure_capture",
     "crisol_create_closure",
     "crisol_closure_set_capture",
@@ -2125,6 +2126,8 @@ pub extern "C" fn crisol_enable_shadow_realm() {
 /// branch that is never taken. A process-wide atomic rather than a thread-local because a plain
 /// load of a global is cheaper than a thread-local access on every target; a realm made on one
 /// thread only makes the others take the slow path, which answers the same thing for them.
+// Exported: generated code reads it before taking a closure's code from its cell (D-463).
+#[unsafe(export_name = "crisol_multi_realm")]
 static MULTI_REALM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
