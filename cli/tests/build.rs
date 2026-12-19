@@ -20396,3 +20396,100 @@ fn a_rest_parameter_function_keeps_its_captures_across_its_prologue_d453() {
         "7,42,kbcd,1",
     );
 }
+
+/// **A body `var` named like a parameter is a binding of its own when the parameters have
+/// expressions** (D-458, FunctionDeclarationInstantiation step 28, found by the differential
+/// suite): it starts with the parameter's value, and what the body does to it a closure made among
+/// the parameters never sees. One binding for both made `(a, b = () => a) { var a = "body"; }`
+/// answer `"body"` from `b()`.
+#[test]
+fn a_body_var_is_apart_from_a_parameter_with_expressions_d458() {
+    check(
+        "d458-body-var-environment",
+        "function f(a, b = () => a) { var a = 'body'; return b(); } \
+         function g(a, b = () => a) { var a; return [a, b()].join('/'); } \
+         function h(a, b = () => a, c = v => { a = v; }) { var a; a = 'x'; c('y'); return [a, b()].join('/'); } \
+         function n(a = 1, b = () => a) { a = 3; var a; return [a, b()].join('/'); } \
+         function q(a, b = () => a) { var c = () => a; var a = 'body'; a = 'b2'; return [c(), b()].join('/'); } \
+         function d({ a }, b = () => a) { var a = 'body'; return b() + '/' + a; } \
+         function r(a, ...[b = () => a]) { for (var a = 0; a < 3; a++) {} return b() + '/' + a; } \
+         function s(a) { var a; var c = () => a; a = 2; return c(); } \
+         return [f('param'), g('p'), h('p'), n(), q('param'), d({ a: 'param' }), r('param'), s(1)].join();",
+        "param,p/p,x/y,3/1,b2/param,param/body,param/3,2",
+    );
+}
+
+/// **With parameter expressions `arguments` is unmapped** (D-458), so neither the body's `var` of a
+/// parameter's name nor a write to it reaches `arguments[0]`, and a body `var arguments` is apart
+/// from the object a parameter's closure sees.
+#[test]
+fn a_parameter_expression_function_keeps_arguments_unmapped_d458() {
+    check(
+        "d458-arguments-unmapped",
+        "function m(a, b = () => arguments[0]) { var a = 2; return [a, b(), arguments[0]].join('/'); } \
+         function v(x, b = () => arguments) { var arguments = 5; return typeof b() + '/' + arguments; } \
+         function w(x, b = () => arguments) { var arguments; return typeof b() + '/' + typeof arguments; } \
+         return [m(1), v(1), w(1)].join();",
+        "2/1/1,object/5,object/object",
+    );
+}
+
+/// **The separate variable environment in every function form** (D-458): a generator, an async
+/// function, an async generator, a method, a class method and an arrow, whose stubs and bodies
+/// (D-457) hold the parameter and the body's `var` apart in the same way.
+#[test]
+fn every_function_form_keeps_its_body_vars_apart_d458() {
+    check(
+        "d458-function-forms",
+        "var r = []; \
+         function* gen(a, b = () => a) { var a = 'body'; yield b(); yield a; } \
+         var it = gen('param'); r.push(it.next().value + '/' + it.next().value); \
+         function* g2(a, b = () => a) { var a; yield a; a = 'x'; yield b() + '/' + a; } \
+         var i2 = g2('p'); r.push(i2.next().value + '/' + i2.next().value); \
+         var o = { meth(a, b = () => a) { var a = 'body'; return b() + '/' + a; } }; r.push(o.meth('param')); \
+         var ar = (a, b = () => a) => { var a = 'body'; return b() + '/' + a; }; r.push(ar('param')); \
+         class C { m(a, b = () => a) { var a = 'body'; return b() + '/' + a; } } r.push(new C().m('param')); \
+         async function af(a, b = () => a) { var a = 'body'; await null; return b() + '/' + a; } \
+         async function* ag(a, b = () => a) { var a = 'body'; yield b() + '/' + a; } \
+         af('param').then(x => { r.push(x); return ag('param').next(); }) \
+           .then(x => { r.push(x.value); print(r.join()); }); \
+         return 0;",
+        "param/body,p/p/x,param/body,param/body,param/body,param/body,param/body\n0",
+    );
+}
+
+/// **A body function declaration named like a parameter, and Annex B, under parameter
+/// expressions** (D-458): the declaration is a new binding of the body's environment, so a
+/// parameter's closure keeps the parameter; a block function of a parameter's name is not hoisted
+/// at all (B.3.3 consults the parameter names), so an assignment after the block is the
+/// parameter's.
+#[test]
+fn a_body_function_and_annex_b_under_parameter_expressions_d458() {
+    check(
+        "d458-functions-annexb",
+        "function fd(a, b = () => a) { function a() {} a = 1; return typeof b() + '/' + a; } \
+         function fv(a, b = () => a) { var a; function a() {} return typeof b() + '/' + typeof a; } \
+         function an(a, b = () => a) { { function a() {} } a = 1; return typeof b() + '/' + a; } \
+         function nb(x, b = () => typeof c) { { function c() {} } return b() + '/' + typeof c; } \
+         function* g3(a, b = () => a) { function a() {} yield typeof b() + '/' + typeof a; } \
+         return [fd('p'), fv('p'), an('p'), nb(1), g3('p').next().value].join();",
+        "string/1,string/function,number/1,undefined/function,string/function",
+    );
+}
+
+/// **A sloppy direct eval among the parameters, and in the body, under D-458**: an eval in a default
+/// writes the parameter before the body's `var` copies it; one in a parameter's closure reads the
+/// parameter; one in the body reads the body's binding; and a `var` the parameter eval declares is
+/// apart from the body's `var` of that name (D-450).
+#[test]
+fn a_direct_eval_around_the_separate_var_environment_d458() {
+    check(
+        "d458-direct-eval",
+        "function e1(a, b = eval(\"a = 'e'\")) { var a; return a; } \
+         function e2(a, b = () => eval('a')) { var a = 'body'; return b() + '/' + a; } \
+         function e3(a, b = () => a) { var a = 'body'; return eval('a') + '/' + b(); } \
+         function e4(a, b = eval('var z = 1; () => z')) { var z = 2; return b() + '/' + z; } \
+         return [e1('p'), e2('param'), e3('param'), e4(0)].join();",
+        "e,param/body,body/param,1/2",
+    );
+}

@@ -13963,3 +13963,52 @@ compile time, and no change to the collector's contract. It is one constant to s
 - Not measured on Linux or Windows; CI's acceptance job (which runs GC stress on every target)
   covers correctness there, and the stack-map argument above does not depend on the target.
 - The whole test262 corpus was not run locally (it is CI's); only the slices above.
+
+## D-458
+
+**A function whose parameter list has expressions gives its body's `var`s a binding of their own
+(FunctionDeclarationInstantiation step 28): a body `var` or function declaration that reuses a
+parameter's name is a second binding, a `var` starting with the parameter's value, so a closure made
+among the parameters keeps seeing the parameter.**
+
+Status: Accepted
+
+*The bug.* Found by D-457's differential harness and listed there as `scoping-and-hoisting`.
+`function f(a, b = () => a) { var a = "body"; return b(); }` returned `"body"`; Node returns
+`"param"`. crisol gave the parameter and the body's `var a` one slot, so the closure in the default,
+holding the parameter's cell (D-457), saw every write the body made. The specification makes a
+separate variable environment whenever `hasParameterExpressions`, and step 28.f.i.4 initialises each
+of its `var`s from the parameter binding of the same name (or `undefined` for a name that is also a
+body function declaration, which step 36 then sets).
+
+*The fix.* `Lowering::separate_body_variables`, called once the parameters are bound and before
+`hoist`, in both function paths: `lower_function_inner` and the generator/async body
+(`lower_generator_body`, which runs on the frame the D-457 stub filled). For each name the body's
+`var`s redeclare from the parameter list it reads the parameter's value (through its cell, or off the
+generator's frame), drops the name's slot, declares it afresh (a cell when the name is shared) and
+writes the value in. A parameter name that a top-level body function declares is only dropped;
+`hoist` declares it again and stores the function. `hoist` skips a name that already has a slot, so
+it neither resets the copied value nor makes a second cell. The parameters' closures were lowered
+first and captured the old slot, which is what keeps them on the parameter; everything lowered in
+the body, nested functions and inline direct evals included, resolves the name to the new one.
+
+In a generator body the new slot reuses the frame key `$g_<name>`: the stub's closures capture the
+parameter's cell or a copy of its value, never the frame, so overwriting the key is invisible to them,
+and the parameter's value has been read before it is.
+
+*Which functions.* "Has parameter expressions" is the existing D-457 test, moved into
+`has_parameter_expressions`: a default, or a pattern parameter (rest included). A pattern with no
+initialiser or computed key is not a parameter expression in the specification, but nothing among
+such parameters can close over the parameter, so a separate binding holding the same value is
+unobservable. The work is done only for names that clash, so a function with simple parameters, or
+with expressions but no body `var` of a parameter's name, lowers exactly as before; the IR corpus is
+unchanged.
+
+*What already held and is now tested.* With parameter expressions `arguments` is unmapped (D-399 maps
+only a simple list), so `arguments[0]` keeps the argument whatever the body does to its `var`; a body
+`var arguments` is already apart from the object a parameter's closure sees (D-446). Annex B consults
+the parameter names (D-450), so a block function named like a parameter is not hoisted and an
+assignment after the block is the parameter's. A sloppy direct eval in a default writes the parameter
+before the body copies it; one in a parameter's closure reads the parameter, one in the body reads
+the body's binding; and a `var` an eval among the parameters declares is still apart from the body's
+`var` of that name (D-450, `parameter_eval_vars`).
