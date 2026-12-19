@@ -203,6 +203,11 @@ const PROPERTY_STORE_SYMBOL: &str = "crisol_property_store";
 const DEFINE_ACCESSOR_SYMBOL: &str = "crisol_define_accessor";
 const COMPUTED_DEFINE_ACCESSOR_SYMBOL: &str = "crisol_computed_define_accessor";
 const PROPERTY_LOAD_SYMBOL: &str = "crisol_property_load";
+/// The inline-cache entry points and the chunk directory (D-463).
+const PROPERTY_LOAD_IC_SYMBOL: &str = "crisol_property_load_ic";
+const PROPERTY_STORE_IC_SYMBOL: &str = "crisol_property_store_ic";
+const PROPERTY_STORE_IC_STRICT_SYMBOL: &str = "crisol_property_store_ic_strict";
+const CELL_CHUNKS_SYMBOL: &str = "crisol_cell_chunks";
 const CLOSURE_CAPTURE_SYMBOL: &str = "crisol_closure_capture";
 const CREATE_CLOSURE_SYMBOL: &str = "crisol_create_closure";
 const SET_CAPTURE_SYMBOL: &str = "crisol_closure_set_capture";
@@ -882,6 +887,113 @@ fn declare_object_helpers<M: cranelift_module::Module>(
     })
 }
 
+/// What a named property access's inline cache needs (D-463): the runtime's miss entry points and
+/// the cell chunk directory.
+#[derive(Clone, Copy, Debug)]
+struct Caches<F, D> {
+    /// `crisol_property_load_ic(object, key, length, site) -> value`
+    load: F,
+    /// `crisol_property_store_ic(object, key, length, value, site) -> undefined or the signal`
+    store: F,
+    /// The same, in strict code.
+    store_strict: F,
+    /// `crisol_cell_chunks`, the directory of cell chunks.
+    chunks: D,
+}
+
+/// Declares the inline-cache imports in `module`.
+fn declare_caches<M: cranelift_module::Module>(
+    module: &mut M,
+) -> Result<Caches<cranelift_module::FuncId, cranelift_module::DataId>, CodegenError> {
+    let pointer = module.target_config().pointer_type();
+    let mut load = module.make_signature();
+    load.params.push(AbiParam::new(types::I64));
+    load.params.push(AbiParam::new(pointer));
+    load.params.push(AbiParam::new(types::I64));
+    load.params.push(AbiParam::new(pointer));
+    load.returns.push(AbiParam::new(types::I64));
+    let mut store = module.make_signature();
+    store.params.push(AbiParam::new(types::I64));
+    store.params.push(AbiParam::new(pointer));
+    store.params.push(AbiParam::new(types::I64));
+    store.params.push(AbiParam::new(types::I64));
+    store.params.push(AbiParam::new(pointer));
+    store.returns.push(AbiParam::new(types::I64));
+    let backend = |error: cranelift_module::ModuleError| CodegenError::Backend {
+        message: error.to_string(),
+    };
+    Ok(Caches {
+        load: module
+            .declare_function(PROPERTY_LOAD_IC_SYMBOL, Linkage::Import, &load)
+            .map_err(backend)?,
+        store: module
+            .declare_function(PROPERTY_STORE_IC_SYMBOL, Linkage::Import, &store)
+            .map_err(backend)?,
+        store_strict: module
+            .declare_function(PROPERTY_STORE_IC_STRICT_SYMBOL, Linkage::Import, &store)
+            .map_err(backend)?,
+        chunks: module
+            .declare_data(CELL_CHUNKS_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+    })
+}
+
+/// [`declare_caches`]'s imports, resolved into `func`, and a site record for every named
+/// property load and store `function` makes, keyed by the instruction (D-463).
+fn caches_in_func<M: cranelift_module::Module>(
+    module: &mut M,
+    caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
+    function: &Function,
+    made: &mut u64,
+    func: &mut cranelift_codegen::ir::Function,
+) -> Result<CachesInFunc, CodegenError> {
+    let mut sites = HashMap::new();
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            if !matches!(
+                instruction.op,
+                Op::PropertyLoad { .. } | Op::PropertyStore { .. }
+            ) {
+                continue;
+            }
+            let mut description = cranelift_module::DataDescription::new();
+            description.set_align(8);
+            description.define_zeroinit(crisol_gc::cell::IC_SITE_BYTES);
+            let id = module
+                .declare_data(&format!("crisol_ic_{made}"), Linkage::Local, true, false)
+                .map_err(|error| CodegenError::Backend {
+                    message: error.to_string(),
+                })?;
+            *made += 1;
+            module
+                .define_data(id, &description)
+                .map_err(|error| CodegenError::Backend {
+                    message: error.to_string(),
+                })?;
+            sites.insert(
+                std::ptr::from_ref(instruction) as usize,
+                module.declare_data_in_func(id, func),
+            );
+        }
+    }
+    Ok(CachesInFunc {
+        helpers: Caches {
+            load: module.declare_func_in_func(caches.load, func),
+            store: module.declare_func_in_func(caches.store, func),
+            store_strict: module.declare_func_in_func(caches.store_strict, func),
+            chunks: module.declare_data_in_func(caches.chunks, func),
+        },
+        sites,
+    })
+}
+
+/// The inline caches of one function being lowered (D-463).
+struct CachesInFunc {
+    helpers: Caches<cranelift_codegen::ir::FuncRef, cranelift_codegen::ir::GlobalValue>,
+    /// Each named load's and store's site record, by the instruction's address.
+    sites: HashMap<usize, cranelift_codegen::ir::GlobalValue>,
+}
+
 /// Declares the stack limit (D-435) as an imported data symbol in `module`.
 fn declare_stack_limit<M: cranelift_module::Module>(
     module: &mut M,
@@ -1238,6 +1350,10 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         SUPER_STORE_STRICT_SYMBOL,
         STACK_LIMIT_SYMBOL,
         STACK_OVERFLOW_SYMBOL,
+        PROPERTY_LOAD_IC_SYMBOL,
+        PROPERTY_STORE_IC_SYMBOL,
+        PROPERTY_STORE_IC_STRICT_SYMBOL,
+        CELL_CHUNKS_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -1267,6 +1383,10 @@ pub struct Cranelift {
     keys: HashMap<String, cranelift_module::DataId>,
     /// The stack limit every prologue compares against (D-435).
     stack_limit: cranelift_module::DataId,
+    /// The inline-cache imports (D-463).
+    caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
+    /// Inline-cache site records made so far, which names the next.
+    sites: u64,
     /// Each compiled function against the `FunctionId` it answers to.
     ///
     /// Kept by id rather than by compile order: `finish` writes them into a table the runtime
@@ -1365,8 +1485,11 @@ impl Cranelift {
         }
         let objects = declare_object_helpers(&mut module)?;
         let stack_limit = declare_stack_limit(&mut module)?;
+        let caches = declare_caches(&mut module)?;
 
         Ok(Self {
+            caches,
+            sites: 0,
             triple: triple.to_owned(),
             rows: Vec::new(),
             module,
@@ -1579,6 +1702,13 @@ impl Backend for Cranelift {
         let stack_limit = self
             .module
             .declare_data_in_func(self.stack_limit, &mut context.func);
+        let caches = caches_in_func(
+            &mut self.module,
+            self.caches,
+            function,
+            &mut self.sites,
+            &mut context.func,
+        )?;
         let objects = ObjectHelpers {
             create: self
                 .module
@@ -1823,6 +1953,7 @@ impl Backend for Cranelift {
             objects,
             keys,
             stack_limit,
+            caches,
             pointer,
             uniform,
             // Ahead of time a closure names its function by its own id: the table the program
@@ -1918,6 +2049,8 @@ struct Lowering<'a> {
     keys: HashMap<String, cranelift_codegen::ir::GlobalValue>,
     /// The address of the stack limit the prologue compares the stack pointer against (D-435).
     stack_limit: cranelift_codegen::ir::GlobalValue,
+    /// The inline caches' imports and site records (D-463).
+    caches: CachesInFunc,
     /// The target's pointer type, for materialising those addresses.
     pointer: cranelift_codegen::ir::Type,
     /// The signature every indirect call goes through.
@@ -3199,6 +3332,21 @@ impl Lowering<'_> {
                 key,
                 value,
                 strict,
+            } if self
+                .caches
+                .sites
+                .contains_key(&(std::ptr::from_ref(instruction) as usize)) =>
+            {
+                let object = self.value(*object);
+                let value = self.value(*value);
+                let site = self.caches.sites[&(std::ptr::from_ref(instruction) as usize)];
+                Some(self.cached_access(object, key, site, Some((value, *strict)))?)
+            }
+            Op::PropertyStore {
+                object,
+                key,
+                value,
+                strict,
             } => {
                 let object = self.value(*object);
                 let value = self.value(*value);
@@ -3249,6 +3397,16 @@ impl Lowering<'_> {
                     &[object, key, getter, setter],
                 );
                 Some(self.builder.inst_results(call)[0])
+            }
+            Op::PropertyLoad { object, key }
+                if self
+                    .caches
+                    .sites
+                    .contains_key(&(std::ptr::from_ref(instruction) as usize)) =>
+            {
+                let object = self.value(*object);
+                let site = self.caches.sites[&(std::ptr::from_ref(instruction) as usize)];
+                Some(self.cached_access(object, key, site, None)?)
             }
             Op::PropertyLoad { object, key } => {
                 let object = self.value(*object);
@@ -3357,6 +3515,113 @@ impl Lowering<'_> {
             &[callee, this_value, new_target, argc, argv],
         );
         self.builder.inst_results(call)[0]
+    }
+
+    /// A named property load (`store` is `None`) or store through an inline cache (D-463).
+    ///
+    /// Inline: an object-tagged receiver's cell is found through the chunk directory, its header
+    /// (masked as `crisol_gc::cell::CACHE_MASK`) compared with the site's first word, and on a
+    /// match the slot at the site's second word is read or written — no call, so no safepoint.
+    /// Anything else calls the runtime's entry point with the site, which checks its own channel,
+    /// takes the general path and fills the site. Both arms meet in a block whose parameter is the
+    /// result, which the caller declares to the stack map like any call result.
+    fn cached_access(
+        &mut self,
+        object: ClifValue,
+        key: &crisol_value::PropertyKey,
+        site: cranelift_codegen::ir::GlobalValue,
+        store: Option<(ClifValue, bool)>,
+    ) -> Result<ClifValue, CodegenError> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        use crisol_gc::cell::{CACHE_MASK, CELL_BYTES, CHUNK_BITS, CHUNK_CELLS};
+        const OBJECT_TAG: u64 = 0x7FFC_8000_0000_0000;
+        const SLOT_MASK: i64 = 0x7FFF_FFFF;
+        let flags = MemFlagsData::trusted();
+
+        let tagged = self.builder.create_block();
+        let found = self.builder.create_block();
+        let hit = self.builder.create_block();
+        let miss = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        self.builder.set_cold_block(miss);
+
+        let tag = self.builder.ins().ushr_imm_u(object, 47);
+        let is_object = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag, (OBJECT_TAG >> 47) as i64);
+        self.builder.ins().brif(is_object, tagged, &[], miss, &[]);
+
+        self.builder.switch_to_block(tagged);
+        let slot = self.builder.ins().band_imm_u(object, SLOT_MASK);
+        let chunk_number = self.builder.ins().ushr_imm_u(slot, i64::from(CHUNK_BITS));
+        let entry_offset = self.builder.ins().ishl_imm_u(chunk_number, 3);
+        let directory = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.chunks);
+        let entry = self.builder.ins().iadd(directory, entry_offset);
+        let chunk = self.builder.ins().load(types::I64, flags, entry, 0);
+        let index = self
+            .builder
+            .ins()
+            .band_imm_u(slot, (CHUNK_CELLS - 1) as i64);
+        let cell_offset = self
+            .builder
+            .ins()
+            .ishl_imm_u(index, i64::from(CELL_BYTES.trailing_zeros()));
+        let cell = self.builder.ins().iadd(chunk, cell_offset);
+        self.builder.ins().brif(chunk, found, &[], miss, &[]);
+
+        self.builder.switch_to_block(found);
+        let header = self.builder.ins().load(types::I64, flags, cell, 0);
+        let masked = self.builder.ins().band_imm_u(header, CACHE_MASK as i64);
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let expected = self.builder.ins().load(types::I64, flags, record, 0);
+        let same = self.builder.ins().icmp(IntCC::Equal, masked, expected);
+        self.builder.ins().brif(same, hit, &[], miss, &[]);
+
+        self.builder.switch_to_block(hit);
+        let offset = self.builder.ins().load(types::I64, flags, record, 8);
+        let address = self.builder.ins().iadd(cell, offset);
+        let hit_result = match store {
+            None => self.builder.ins().load(types::I64, flags, address, 0),
+            Some((value, _)) => {
+                self.builder.ins().store(flags, value, address, 0);
+                self.undefined()
+            }
+        };
+        self.builder
+            .ins()
+            .jump(join, &[cranelift_codegen::ir::BlockArg::Value(hit_result)]);
+
+        self.builder.switch_to_block(miss);
+        let (pointer, length) = self.key_operands(key)?;
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let call = match store {
+            None => self
+                .builder
+                .ins()
+                .call(self.caches.helpers.load, &[object, pointer, length, record]),
+            Some((value, strict)) => {
+                let helper = if strict {
+                    self.caches.helpers.store_strict
+                } else {
+                    self.caches.helpers.store
+                };
+                self.builder
+                    .ins()
+                    .call(helper, &[object, pointer, length, value, record])
+            }
+        };
+        let miss_result = self.builder.inst_results(call)[0];
+        self.builder
+            .ins()
+            .jump(join, &[cranelift_codegen::ir::BlockArg::Value(miss_result)]);
+
+        self.builder.switch_to_block(join);
+        Ok(self.builder.block_params(join)[0])
     }
 
     /// A property key as the pair the runtime takes: where the constant is, and how long.
@@ -3479,6 +3744,10 @@ pub struct Jit {
     keys: HashMap<String, cranelift_module::DataId>,
     /// The stack limit every prologue compares against (D-435).
     stack_limit: cranelift_module::DataId,
+    /// The inline-cache imports (D-463).
+    caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
+    /// Inline-cache site records made so far, which names the next.
+    sites: u64,
     compiled: HashMap<String, *const u8>,
     /// How many units [`Jit::compile_unit`] has compiled, which keeps their symbols distinct: every
     /// unit has a function 0, and the module outlives all of them.
@@ -3556,8 +3825,11 @@ impl Jit {
         }
         let objects = declare_object_helpers(&mut module)?;
         let stack_limit = declare_stack_limit(&mut module)?;
+        let caches = declare_caches(&mut module)?;
 
         Ok(Self {
+            caches,
+            sites: 0,
             module,
             context: FunctionBuilderContext::new(),
             helpers,
@@ -3681,6 +3953,13 @@ impl Jit {
         let stack_limit = self
             .module
             .declare_data_in_func(self.stack_limit, &mut context.func);
+        let caches = caches_in_func(
+            &mut self.module,
+            self.caches,
+            function,
+            &mut self.sites,
+            &mut context.func,
+        )?;
         let objects = ObjectHelpers {
             create: self
                 .module
@@ -3925,6 +4204,7 @@ impl Jit {
             objects,
             keys,
             stack_limit,
+            caches,
             pointer,
             uniform,
             function_base,

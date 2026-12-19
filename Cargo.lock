@@ -765,6 +765,7 @@ dependencies = [
  "cranelift-native",
  "cranelift-object",
  "crisol-abi",
+ "crisol-gc",
  "crisol-ir",
  "crisol-value",
  "target-lexicon",

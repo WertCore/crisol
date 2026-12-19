@@ -87,6 +87,9 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_define_accessor,
         crisol_computed_define_accessor,
         crisol_property_load,
+        crisol_property_load_ic,
+        crisol_property_store_ic,
+        crisol_property_store_ic_strict,
         crisol_closure_capture,
         crisol_create_closure,
         crisol_closure_set_capture,
@@ -189,6 +192,11 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
     ];
     // Data, not a function: this thread's stack limit, which the code it compiles runs on (D-435).
     table.push(("crisol_stack_limit", super::stack::thread_limit_address()));
+    // Data too: the cell chunk directory inline caches read (D-463).
+    table.push((
+        "crisol_cell_chunks",
+        crisol_gc::cell::CELL_CHUNKS.as_ptr().cast::<u8>(),
+    ));
     table
 }
 

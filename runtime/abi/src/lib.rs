@@ -95,6 +95,7 @@ mod base64;
 mod disposable;
 mod extensions;
 mod global_lexical;
+mod ic;
 #[cfg(feature = "intl")]
 mod intl;
 mod legacy_regexp;
@@ -115,6 +116,7 @@ pub use extensions::{
     crisol_enable_host_gc, crisol_enable_json, crisol_enable_legacy_regexp,
     crisol_enable_regexp_rewrite, crisol_enable_sum_precise, crisol_enable_weak_collections,
 };
+pub use ic::{crisol_property_load_ic, crisol_property_store_ic, crisol_property_store_ic_strict};
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
 pub use stack::{STACK_LIMIT, crisol_stack_overflow};
 pub use timers::{crisol_enable_timers, crisol_run_event_loop};
@@ -176,6 +178,11 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_store",
     "crisol_define_accessor",
     "crisol_property_load",
+    // The inline caches' miss paths and the chunk directory generated code reads (D-463).
+    "crisol_property_load_ic",
+    "crisol_property_store_ic",
+    "crisol_property_store_ic_strict",
+    "crisol_cell_chunks",
     "crisol_closure_capture",
     "crisol_create_closure",
     "crisol_closure_set_capture",

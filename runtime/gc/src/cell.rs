@@ -420,7 +420,7 @@ impl Cell {
 /// The bytes of one inline-cache site record in a program's data (D-463): the first word is the
 /// masked header an own body-slot hit compares, the second that slot's byte offset. The rest
 /// belong to the runtime.
-pub const IC_SITE_BYTES: usize = 72;
+pub const IC_SITE_BYTES: usize = 64;
 
 /// Reads and writes through a packed handle without a `Heap` — the runtime's inline-cache paths,
 /// which run before anything has looked up the thread's runtime (D-463).
