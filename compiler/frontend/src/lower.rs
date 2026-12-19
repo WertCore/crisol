@@ -10995,12 +10995,10 @@ impl Lowering {
             self.type_of(left) == Type::Number && self.type_of(right) == Type::Number;
         let ty = if op.is_always_boolean() {
             Type::Bool
-        } else if matches!(op, BinaryOp::Add) {
-            // `+` stays `unknown` even for two numbers: codegen never inlines it, and typing it a
-            // Number could let a *consumer* inline a string concatenation as a float add. It may
-            // also concatenate or add BigInts.
-            Type::Unknown
         } else if both_numbers {
+            // `+` included (D-462): on two proven Numbers it can neither concatenate nor meet a
+            // BigInt, so its result is a Number too, and codegen makes it one `fadd`. With any
+            // other operand it may concatenate or add BigInts, and stays `Unknown` below.
             Type::Number
         } else {
             Type::Unknown

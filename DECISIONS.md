@@ -14293,6 +14293,506 @@ identical-code folding kept for the `BinaryHeap` the queue was. The loop now dra
 - No test runs on Linux or Windows yet; the loop uses only `std::time::Instant` and
   `std::thread::sleep`, which both have.
 
+## D-459
+
+**M13's performance analysis: where a release crisol binary spends its time on the D-453 benchmark,
+why, and an ordered plan. The finding that decides the plan is that generated code is 0.1–6.7% of
+self time on every program. The other 93–99.9% is the runtime. §M13's three call optimisations
+together can win at most a few percent. The gap to QuickJS (3–11x) is in how the runtime reads and
+writes properties, allocates, and does arithmetic on values the IR could not type.**
+
+Status: Accepted (analysis and plan). One fix in it is applied (the `own_data` cache index, item 1).
+The rest are proposals, each with its evidence.
+
+*Method.* A release build at `f0375e2` (thin LTO, `codegen-units = 1`, `panic = "abort"`, Cranelift
+`opt_level` unset, so `none`), built with `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` so runtime
+frames keep their names. The profiled code is the same code CI runs. Each program ran to completion
+under macOS `sample` (1 ms interval, Apple M-series, macOS 26.6), with the committed `SCALE`.
+`bench/profile.py` does this and is committed with this entry. It reads the call graph of the
+program's own thread (the main thread is parked in `pthread_join`), so a sample counts once:
+- **self** is the time with that symbol at the top of the stack;
+- **incl** is the time with it anywhere on the stack, counted once per sample even when recursive.
+
+The categories group self time by what a symbol is for (`CATEGORIES` in the script). `--report`
+re-reads saved reports without running anything. Linux was not profiled. Its CI ratios are within
+20% of macOS's, so the attribution is assumed to carry over, but that is an assumption.
+
+The machine was shared with two other agents' builds the whole time. Wall times were inflated (real
+time was often 2–4x user time), so every timing below is **user+sys CPU time**, the median of
+alternating runs. Sample *shares* are unaffected by that load. Absolute nanoseconds are not, so read
+them as ±30%.
+
+The CI baseline the plan is measured against (Linux x86-64, seconds, crisol / QuickJS / Node):
+regexp 19.8/1.8/0.22, strings 13.5/1.8/0.18, calls 14.0/2.5/0.16, objects 11.6/2.2/0.13,
+arrays 6.7/1.2/0.31, json 7.4/1.4/0.55, alloc 11.1/2.4/0.16, numeric 6.0/1.9/0.18. The geometric
+mean is 0.18x QuickJS. §7 asks for 2x, which is about **11x faster than today**. `collections` is
+left out: Map/Set lookup is O(n) here and is fixed separately.
+
+### Where the time goes, per program
+
+Self time by category (% of the program thread's samples), then the top symbols as self% / incl%.
+"Property lookup" is the named and keyed access machinery: `own_data`, the shape walk and its
+memo, `PropertyKey` construction, the proxy check, key validation, and the define/store paths.
+"Heap cell access" is `Heap::{internal,get,set,shape_of,attributes_of,is_deleted,allocate,…}`. Each
+of those is a `RefCell` borrow of the whole cell table, a generation check and an enum match.
+
+| program | samples | generated | property lookup | heap cell access | malloc/free (+memcpy) | numeric helpers | other notable |
+|---|---|---|---|---|---|---|---|
+| calls | 12,295 | 5.5 | 30.3 | 27.9 | 10.0 (+2.2) | 12.8 | call machinery 2.9, TLS 2.8, GC 1.6 |
+| objects | 11,920 | 3.0 | 37.7 | 16.8 | 22.0 (+5.6) | 6.6 | TLS 1.7, GC 0.3 |
+| arrays | 7,142 | 2.1 | 21.6 | 10.2 | 27.3 (+8.2) | 11.2 | number→string 4.6 |
+| strings | 15,060 | 2.1 | 16.7 | 11.3 | 29.8 (+6.9) | 5.7 | UTF-16 transcoding 11.6 |
+| numeric | 5,735 | 6.7 | 22.1 | 12.8 | 9.8 (+3.0) | **35.4** | TLS 2.4 |
+| regexp | 21,072 | 0.1 | 22.7 | 11.8 | **33.4** (+6.8) | 0.2 | regex engine (regress) 12.6 |
+| json | 6,651 | 0.1 | 14.8 | 7.4 | **36.7** (+10.0) | 0.3 | JSON code 10.5, `fmt` 6.0 |
+| alloc | 10,388 | 2.2 | 30.3 | 16.5 | 27.0 (+5.8) | 5.4 | GC 2.8 |
+
+Top symbols (self / incl %):
+- **calls**: `own_data` 8.1/22.5, `Heap::internal` 7.4/7.4, `proxy_parts` 5.0/8.5,
+  `Heap::shape_of` 4.9, `memcmp` 3.9, `free` 3.8/5.1, `to_number` 3.7, `crisol_property_load`
+  3.5/25.8, `Heap::attributes_of` 3.0. Entry points (incl): property access 26.0,
+  `crisol_name_closure`+`crisol_create_closure` **13.0**, untyped arithmetic helpers 10.3,
+  `Heap::allocate` 8.1, `crisol_closure_code` **2.3**, `crisol_sloppy_this` 1.2,
+  `crisol_closure_capture` 0.8.
+- **objects**: `free` 6.7/9.0, `own_data` 6.5/38.9, `Shapes::walk` 6.0/7.2, `Heap::internal` 5.3,
+  `crisol_property_load` 5.0/**72.3**, `memcmp` 3.7, `attributes_of` 3.2. `PropertyKey::new` and
+  `::internal` (an `Arc<str>` allocated per lookup) are 19.9 incl.
+- **arrays**: `free` 8.6/11.4, `PropertyKey::internal` 4.8/**15.1**, `memmove` 4.6, `malloc` 6.7,
+  `crisol_property_load` 2.4/22.6, `sort_indexed_properties` 2.1/7.0. `create_index_or_throw`
+  formats each appended index as a string (`number_text`) to look for an own property of that name:
+  **10.7% incl**, in `map`/`filter`/`slice`/`concat`. `plain_array` checks four hidden
+  internal-key properties per call, each building a `PropertyKey`.
+- **strings**: `free` 8.3/10.8, `Vec<u16>::extend` (UTF-16 transcoding) 8.1/**20.2**,
+  `attributes_of` 4.2, `memmove` 4.2, `crisol_property_load` 3.4/27.2. `String.prototype.charCodeAt`
+  copies the **whole receiver** to a `Vec<u16>` on every call (`code_units`): **24.5% incl**.
+  `crisol_global_load` (`String`, `Math`, looked up by name every time) is 10.0 incl, and
+  `crisol_add` 13.6 incl.
+- **numeric**: `to_number` 8.3, `crisol_relational` 5.4/11.4, `bigint_numeric` 4.8,
+  `numeric_operands` 4.4, `coerce_primitive_hinted` 4.4, the generated code itself 6.8.
+  `crisol_global_load` (`Math.imul` in the hash loop) is **16.8 incl**, `crisol_computed_store`
+  (the sieve) 20.6 incl, and the untyped arithmetic helpers **29.4 incl**.
+- **regexp**: `free` 11.4/14.5, `regress` `try_at_pos` 6.6/9.0, `malloc` 8.9, `attributes_of` 3.3,
+  `PropertyKey::internal` 3.2/9.0, `Shapes::walk` 3.2. Inside `regexp_exec` (59% incl) the match
+  itself (`exec_ascii`) is 2,219 samples of 14,811. The protocol around it costs more: property
+  loads of `lastIndex` and the flags 4,068, `set_honoring` 1,828, internal-key lookups 1,238, a
+  `HashMap<(String, String), JsRegExp>` keyed by pattern text and SipHashed on every exec ~600, and
+  `text_of` copying the subject 475.
+- **json**: `free` 12.1/15.4, `memmove` 5.9, `malloc` 8.7, `Shapes::walk` 3.3,
+  `JsonSerializer::property` 3.3/77.4. `stringify` is 77% and `parse` 17%. Inside stringify:
+  `crisol_property_load` (the `toJSON` probe, which walks the chain) 22.4 incl,
+  `crisol_computed_load` (each value read back through a string key) 19.8, and `fmt::format`
+  12.7, from formatting numbers and keys through `format!`.
+- **alloc**: `free` 8.7/11.6, `Shapes::walk` 5.5/7.2, `malloc` 7.4, `Shapes::lookup` 3.1/9.0,
+  `define_literal_property` 3.0/**45.2**. One property of an object literal (`{l, r}`, `{i, pair,
+  next}`) costs a `PropertyKey` allocation, two `own_property_keyed` shape walks, an
+  `is_extensible` probe (another `PropertyKey` plus a walk), the proxy check, a transition that
+  reallocates the slot `Vec`, and `set_attributes`/`set_deleted`. `Heap::collect` is only 7.4 incl.
+
+Who calls the allocator (self samples of `malloc`/`free`/`realloc`/`Arc` drops, credited to the
+nearest runtime frame): objects: `own_data` 840, `PropertyKey::new` 649, `property_load` 557,
+`PropertyKey::internal` 392 (of 2,792). alloc: `define_literal_property` 861,
+`crisol_property_define` 443, `PropertyKey::internal` 420, `PropertyKey::new` 401, sweep's
+`drop(State)` 213 (of 3,009). strings: `code_units` 1,779 (of 5,003). calls: sweep's `drop(State)`
+480, `crisol_name_closure` 249, `Heap::transition` 197 (of 1,346). The allocator cost is mostly the
+runtime's own bookkeeping allocations, not JavaScript objects.
+
+### Per-operation cost
+
+Microbenchmarks with 20M iterations each, user CPU, on the loaded machine (±30%):
+
+| loop body | ns per iteration | over the bare loop |
+|---|---|---|
+| `s = (s + i) \| 0` (the bare loop: `<`, `+`, `\|`, `++`) | 30 | — |
+| plus `o.x`, a monomorphic own data property | 54 | **+23** |
+| plus `id(i)`, a call through a plain slot | 45 | **+15** |
+| plus `const f = (a) => a; f(i)`, a closure made per iteration | 463 | **+430** |
+| plus `const o = {a: i, b: 1}; o.b`, a two-property literal | 464 | **+430** |
+| `fib(30)` | 60 ns per activation | — |
+
+Calls are not the outlier. Making a closure or an object literal is about 20x the cost of a call
+or a property read, because both go through the general define path (items 4 and 5).
+
+### Anatomy of one JavaScript call and its neighbours (aarch64, `opt_level` none)
+
+`crisol_fn1_fib`, disassembled from `crisol-program.o` with relocations
+(`objdump -dr --no-show-raw-insn`):
+- **Prologue**: the frame record plus seven callee-saved registers (four `stp` and a `str`), and a
+  48-byte frame. The stack guard is five instructions (`adrp`, two `ldr`, `cmp`, `b.lo`). Then
+  **`crisol_sloppy_this`**, a runtime call, made even though `fib` never reads `this`. The parameter
+  unpack is 11 instructions: two selects, a `mul` by 8 and a load. Then **`crisol_closure_capture`**,
+  which reads `fib`'s own cell out of the closure.
+- **`fib(n - 1)` at the call site**: `crisol_property_load(cell, "value")` to read the binding `fib`.
+  It is a cell because `escape.rs` counts a function declaration's own name as assigned, so every
+  self-referencing or later-referenced function is boxed. Then `crisol_subtract`, because `n` is
+  untyped. Then an exception check, a store of the argument into the frame, **`crisol_closure_code`**,
+  the `blr`, and an exception check on the result.
+- **Each exception check is 11 instructions**: three constants built with `mov`/`movk` pairs,
+  `cmp`, `csel` (box the condition), another constant, `cmp`, `b.eq`. A folding pass would make it
+  `cmp` + `b.eq`. Six of these sit on the recursive path.
+- **Totals per activation**: the recursive path is 194 straight-line instructions with 11 runtime
+  calls (`sloppy_this`, `closure_capture`, `relational`, `property_load` ×2, `subtract` ×2,
+  `closure_code` ×2, `add`) plus 2 JS calls. The base case is about 64 instructions and 3 runtime
+  calls. Spills and reloads for the stack maps are about 5 `stur` and 8 `ldur`.
+- **What each runtime call costs inside**: `crisol_closure_code` does a TLS lookup (`_tlv_get_addr`),
+  a `RefCell` borrow of the cell table, a generation check, an internal-slot read, an `f64` to index
+  conversion and a table index. `crisol_property_load` on a cache hit does, in order:
+  - `proxy_parts`: TLS, a borrow and an internal-slot read;
+  - a kind check;
+  - `own_data`: TLS, a borrow in `shape_of`, a `borrow_mut` of the cache, and a `memcmp` of the key
+    text;
+  - `attributes_of`: a borrow;
+  - `Heap::get`: a borrow.
+
+  That is five `RefCell` borrows, two TLS lookups and a `memcmp` for one `o.x`. It measured about
+  23 ns above the bare loop.
+- **`a + b` on values the IR did not type** (every parameter, every array element, every cell read,
+  every slot load): `crisol_add` → kind checks → `numeric_operands` → `bigint_numeric` →
+  `to_number` ×2 → box. `x | 0` takes the same route through `crisol_bit_or`. Neither helper checks
+  "both operands are numbers" first. Only `-`, `*`, `/`, unary minus, `++`/`--` and comparisons on
+  *proven* numbers are inline. **`+` is a call even when both operands are proven numbers**: the
+  codegen fast path in `instruction` admits only `Subtract | Multiply | Divide`. So are `|`, `&`,
+  `^`, the shifts and `%`, which need `ToInt32` or `fmod`.
+
+So the three §M13 optimisations cost, per call: `crisol_closure_code` (2.3% incl on calls, 0–2.7%
+elsewhere), the stack-map spills (part of the 5.5% that is generated code), and the indirect call.
+Together that is at most ~5–8% on `calls` and under 3% on the rest. A fully direct call still makes
+the runtime calls around it, and those are the cost.
+
+Removing the `crisol_closure_code` call needs more than §M13 assumed. Generated code cannot "read
+slot zero" of a closure today: a heap object is an `Entry` in a `RefCell<Vec<Entry>>`, reachable
+only through `Heap` methods. Inlining it needs either an addressable object layout (item 9) or a
+second table indexed by the handle's slot.
+
+### Cross-cutting causes, ranked by expected gain × effort
+
+Gains are per-program reductions in CPU time. Measured ones are marked; the rest are estimated from
+the inclusive share each removes, shrunk for what survives the change.
+
+1. **The own-property cache collided on neighbouring keys. FIXED in this entry, measured.**
+   `own_data` indexed its 1,024 entries by `key address >> 3`. The backend packs key constants one
+   byte apart (`_crisol_key_16`–`22` sit at `0x4f`–`0x55`), so up to eight keys of one object
+   shared an entry. `o.a + o.b + o.c` evicted itself on every read, and each miss built two
+   `PropertyKey`s and walked the shape. The index is now a multiplicative hash of the full address
+   and the shape (`runtime/abi/src/lib.rs`, `own_data`). Correctness cannot change: an entry is
+   still checked against shape and key text on every hit. CPU time, median of 3 alternating runs,
+   outputs identical:
+
+   | program | before | after | change |
+   |---|---|---|---|
+   | objects | 13.54 s | 10.46 s | **−22.7%** (a repeat: 11.73 → 9.24 s, −21.2%) |
+   | alloc | 12.46 s | 11.37 s | **−8.8%** (a repeat: 11.41 → 10.49 s, −8.1%) |
+   | regexp | 25.15 s | 22.98 s | −8.6%, **not reproducible**: repeats gave +11% and −3%, and two builds of identical code differed by 14%, so this machine's noise on a 25 s run swamps it |
+   | json | 8.30 s | 8.06 s | −2.9%, within noise |
+   | calls, arrays, numeric, strings | | | within ±2% |
+
+   Geometric mean about −4% from objects and alloc alone. No size effect. No GC or test262 risk:
+   the cache holds shapes and keys, never heap references. The acceptance suite
+   (`cargo test --release -p crisol --test build`, every program run plain and under
+   `CRISOL_GC_STRESS=1`) passes: 666 of 666.
+
+2. **A `PropertyKey` (an `Arc<str>` allocation and a hash) is built for every runtime lookup that
+   misses a cache**: every hidden-slot probe (`Slot::key()` → `PropertyKey::internal` in
+   `plain_array`, `is_extensible`, `element_rule`, `regexp_exec`, `define_literal_property`) and
+   every named access that takes the general path (`key_text` → `PropertyKey::new` in
+   `crisol_property_define`, `crisol_global_load`, the chain walk in `crisol_property_load`). Incl
+   share of `PropertyKey::new`+`::internal`: objects 19.9, arrays 20.0, regexp 17.7, alloc 15.3,
+   numeric 11.9, json 9.5, strings 9.0, calls 2.8.
+   - *Fix, step 1 (S)*: hidden slots get keys made once, in a `thread_local` per `Slot`, cloned as
+     an `Arc` increment or borrowed.
+   - *Fix, step 2 (M)*: named keys get the same `address → PropertyKey` cache `own_data` uses, so
+     `crisol_property_define`/`global_load`/the chain walk stop allocating.
+
+   *Expected*: −8 to −15% on objects/arrays/regexp/alloc, −5% on numeric/json/strings. *Risk*:
+   none to GC (keys are not heap cells). Low to test262, since key identity semantics are unchanged.
+
+3. **Untyped arithmetic is always a runtime call with no fast path.** Numeric helpers self: numeric
+   35.4, calls 12.8, arrays 11.2.
+   - *Fix, step 1 (XS)*: each of `crisol_add`/`subtract`/`multiply`/`bit_*`/shifts/`relational`/
+     `strict_equal` starts with "both operands are numbers → compute and return". Codegen lowers
+     `+` on two proven numbers to `fadd`, as it already does for `-`.
+   - *Fix, step 2 (M)*: codegen emits that test inline (a NaN-box tag test is 2–3 instructions per
+     operand) and calls only on the slow side. The int32 operators need an inline `ToInt32` for the
+     in-range case (`fcvtzs`, then a range check, then the call when out of range).
+   - *Fix, step 3 (M–L)*: a slot type pass in the frontend, so `let i = 0; i++` counters and float
+     accumulators are `Type::Number`.
+
+   *Expected*: numeric −25 to −35%, calls −10%, arrays −8%. *Risk*: correctness of −0, NaN and
+   int32 wrap. test262's `language/expressions` covers them well. No GC risk: the results are
+   numbers.
+
+4. **Object literals go through the general define path** (`define_literal_property`: 45.2% of
+   alloc, 62% of the literal microbenchmark). *Fix (S)*: a fast path in `crisol_property_define`
+   for a fresh ordinary object (no proxy, extensible, key absent): a cached transition by
+   `(shape, key address)`, then one slot write. No `PropertyKey`, no attribute map, since defaults
+   need none. Later (M): codegen allocates a literal with static keys straight at its final shape and
+   width. *Expected*: alloc −30 to −40%, json parse −20%. *Risk*: low with the guard. `__proto__`
+   and computed/duplicate keys keep the general path.
+
+5. **Making a closure costs about 430 ns**, 55% of it in `crisol_name_closure`. It builds two
+   `PropertyKey`s, does two shape lookups and two `Shapes::add`, two transitions that each
+   reallocate the slot `Vec`, and two `set_attributes`, which allocate a per-object
+   `HashMap<u32, Attributes>` because `name`/`length` are non-writable and non-enumerable.
+   *Fix (S–M)*: cache the `root → length → name` shape once per runtime and write both slots
+   directly. Then record non-default attributes **per shape** for the slots that every function
+   shares, so no closure allocates an attribute map. *Expected*: calls −10%, closure-heavy code 2x.
+   *Risk*: function `name`/`length` attribute semantics. test262's `built-ins/Function` and
+   `language/*/fn-name-*` cover them.
+
+6. **Every property access asks "is this a proxy?" through the heap** (`proxy_parts`: TLS, a
+   borrow, an internal read). Incl: calls 8.5, objects 5.3, alloc 3.7, arrays 2.7. *Fix (XS)*: a
+   process-wide "a proxy has been created" flag, as `multi_realm()` already does for realms, so a
+   program with no proxies skips the probe. *Expected*: −3 to −8%. *Risk*: every proxy-creating path
+   must set the flag (`Proxy`, `Proxy.revocable`, a realm's). Low, and test262's `built-ins/Proxy`
+   would catch a miss.
+
+7. **Globals are looked up by name every time** (`crisol_global_load` builds a `PropertyKey` and
+   walks the global object's memoised shape for `Math`, `String`, …): numeric 16.8 incl, strings
+   10.0. *Fix (S)*: the `own_data` scheme applied to the global object, keyed on its shape, so a
+   global that is added or redefined still misses correctly. *Expected*: numeric −12%, strings −8%.
+   *Risk*: low. Cells for script bindings (D-406) keep their path.
+
+8. **Quadratic or wasteful builtins.**
+   - `String.prototype.charCodeAt` (and `slice`, `indexOf` through `coercible_units`) transcodes the
+     whole receiver to UTF-16 per call. *Fix (S)*: an ASCII/BMP fast path indexing the stored WTF-8,
+     or a cached UTF-16 form per string. Strings −20%.
+   - `create_index_or_throw` formats each appended index as text to probe for an own property
+     named like it. *Fix (XS)*: skip the probe when the shape has no index-named keys
+     (`chain_free_of_indices` already knows). Arrays −8 to −10%.
+   - `plain_array`'s four hidden-key probes become one flags word. Arrays −5%.
+   - `JSON.stringify`: walk an ordinary object's shape slots directly, cache "no `toJSON` on this
+     chain" per shape, and write numbers with a shortest-float formatter into the output buffer
+     rather than `format!`. Json −30 to −40%.
+   - `regexp_exec`: keep the compiled `JsRegExp` in the RegExp object's internal slot instead of a
+     text-keyed `HashMap`, and skip the observable `lastIndex`/`flags`/`exec` lookups while
+     `RegExp.prototype` and the instance are unmodified (checked by shape, as V8 does). Regexp −30
+     to −45%.
+   - *Risk*: low for the first three. The RegExp fast path must fall back the moment anything
+     observable is touched, and test262's `built-ins/RegExp` (the `Symbol.replace`/`split`
+     protocol tests) will check it.
+
+9. **The object model itself** costs every access whatever is cached:
+   - each read is a `RefCell` borrow of the whole cell table, a generation compare and an enum
+     match. Heap cell access is 7–28% self;
+   - each `with_runtime` is a TLS lookup. `_tlv_get_addr` is 1–3% self, more than all the stack-map
+     work;
+   - each object is an `Entry` plus a `Vec` of slots plus a `Vec` of internals, plus a boxed
+     `HashMap` once any attribute is non-default. That is two to four `malloc`/`free` pairs per JS
+     object, and a reallocation per added property.
+
+   *Fix, step 1 (M)*: fuse the borrows. One `Heap::with_object(handle, |&Object| …)` per runtime
+   entry point, so `own_data` + `attributes_of` + `is_deleted` + `get` is one borrow, not four. Pass
+   `&Runtime` down instead of re-entering `with_runtime`. *Expected*: −10 to −15% on calls/objects/
+   alloc.
+
+   *Fix, step 2 (L, the real one)*: objects in GC-managed memory with inline slots and the shape
+   pointer in a header, handles as addresses, and a size-class or bump allocator for cells. That
+   makes **inline caches in generated code** possible: a shape compare plus a load, about 4
+   instructions, for `o.x`, and the same for a closure's code pointer (§M13's optimisation 1). This
+   is what QuickJS and every engine that beats it have. *Expected*: this, together with item 3, is
+   the only item on the list whose size matches the 11x gap. Estimated 3–5x on
+   calls/objects/alloc/arrays. It is not measured, and it is the item with the most uncertainty.
+   *Risk*: high. It is a rewrite of `crisol-gc` and of every `Heap` call site in a 44k-line
+   `crisol-abi`. Stack maps stay as they are, since roots are still NaN-boxed values in frames, but
+   a moving or compacting collector would need the frames' values *updated*, not just read. Keep it
+   non-moving. GC stress mode and the whole test262 corpus are the gate.
+
+10. **Cells are general objects.** A captured-and-assigned variable, and every self-referencing
+    function name (`escape.rs` counts a declaration's own name as assigned, and matches by name, so
+    a parameter `i` in any function boxes a top-level `i`), is read and written through the full
+    named-property protocol. In `calls`, `sum`, the loop counters and `fib` are all cells. *Fix
+    (M)*:
+    - `Op::CellLoad`/`Op::CellStore` with a dedicated runtime call (one borrow, internal slot 0), and
+      a load once item 9 lands;
+    - a function declaration that is never reassigned is initialised before anything can read it
+      (hoisting), so it need not be boxed: its closure can capture itself after creation;
+    - scope-correct escape analysis, so `function (x, i)` no longer boxes an outer `i`.
+
+    *Expected*: calls −10 to −20%, and wider wins because a cell read is typed `Unknown` and so
+    defeats item 3. *Risk*: TDZ and hoisting semantics (D-406/D-423 cases). test262's
+    `language/statements/{let,class,function}` cover them.
+
+11. **§M13's call optimisations, in their written order**, now ranked last:
+    - remove `crisol_closure_code`: ≤2.7% on any program, and possible only after item 9 or with a
+      side table;
+    - narrow stack maps: a share of the 0.1–6.7% that is generated code, estimated ≤3%;
+    - direct calls: ≤5% on calls.
+
+    `crisol_sloppy_this` on entry to every sloppy function that never reads `this` (`fib`, `add`) is
+    an XS frontend fix worth ~1% on calls. Bind `this_slot` only when the body or an arrow in it
+    reads `this`.
+
+12. **Cranelift `opt_level = "speed"`**, which another agent is evaluating. It is bounded above by
+    the generated code's self share (0.1–6.7%). It would collapse the 11-instruction exception
+    checks and the constant rebuilding, so expect ≤3–5% on numeric and calls, nothing measurable on
+    regexp/json. It was not rebuilt and measured here.
+
+GC proper (`Heap::collect`, mark, sweep, the stack walk) is 0.3–2.8% self and ≤7.4% incl even on
+`alloc`. The collector is not the problem. The allocation done *beside* the collector is.
+
+### The ordered work plan
+
+Small, safe and measured first; then the arithmetic and cells; then the redesign the kill criterion
+actually turns on. Each step re-runs `bench/profile.py` and the A/B to confirm before the next.
+
+| # | change | where | expected (CPU) | effort | GC / test262 risk | size |
+|---|---|---|---|---|---|---|
+| 1 | own-cache index hash (**done**) | `abi::own_data` | objects −21 to −23%, alloc −8 to −9% (measured twice) | XS | none | 0 |
+| 2 | number fast path at the top of each arithmetic helper | `abi::crisol_add` & co. | numeric −10%, calls −5% | XS | none / low | ~0 |
+| 3 | "any proxy exists" flag in `proxy_parts` | `abi::proxy_parts`, proxy constructors | −3 to −8% (calls, objects, alloc) | XS | none / low | 0 |
+| 4 | skip the index-name probe on append | `abi::create_index_or_throw` | arrays −8 to −10% | XS | none / low | 0 |
+| 5 | bind `this` only when read | frontend `this_slot` | calls −1% | XS | none / low | − |
+| 6 | cached `PropertyKey`s for hidden slots, then for named keys | `abi::Slot::key`, `key_text` users | −5 to −15% on 6 of 8 | S → M | none / low | ~0 |
+| 7 | `charCodeAt`/`slice`/`indexOf` without whole-string UTF-16 | `abi::code_units` users | strings −20% | S | none / low | ~0 |
+| 8 | global lookups cached by key address and shape | `abi::crisol_global_load` | numeric −12%, strings −8% | S | none / low | 0 |
+| 9 | literal-define fast path | `abi::crisol_property_define` | alloc −30 to −40% | S | low / low | 0 |
+| 10 | closure naming at a cached shape; per-shape default attributes | `abi::crisol_name_closure`, `crisol_value::shape` | calls −10%, closures 2x | S–M | low / medium | 0 |
+| 11 | fused heap borrows, `&Runtime` passed down | `gc::Heap`, `abi` hot paths | −10 to −15% | M | low / low | 0 |
+| 12 | inline number test in codegen; inline `ToInt32` fast path | `codegen::instruction` | numeric −25 to −35% | M | none / medium | +~10% code |
+| 13 | cell ops; unboxed function declarations; scoped escape analysis | `frontend::escape`, `lower` | calls −10 to −20% | M | medium / medium | − |
+| 14 | RegExp and JSON fast paths | `abi::regexp_exec`, `JsonSerializer` | regexp −30 to −45%, json −30 to −40% | M | low / medium | small |
+| 15 | object model with inline slots and addressable handles; ICs in generated code; then §M13's call optimisations on top | `gc`, `abi`, `codegen` | 3–5x on calls/objects/alloc/arrays (unmeasured) | L | **high** / high | + |
+
+*What the plan buys, honestly.* Items 1–14, compounded with the shrinkage above, plausibly reach
+**2–3x geometric mean**, which is about 0.4–0.5x QuickJS. That is not 2x. Reaching §7's bar needs
+item 15 as well, and its gain is an estimate from how other engines are built, not a measurement
+here. It should be timeboxed with a prototype on `objects` and `calls` first. If the prototype does
+not show ≥3x on those two, §7's "re-evaluate" branch is the honest outcome, and this entry is the
+evidence for it.
+
+### Not verified
+
+- Linux was not profiled. The categories are assumed to transfer from macOS arm64.
+- Timings were taken on a shared, loaded machine: user CPU time, ±30% absolute; the A/B ratios in
+  item 1 alternate runs to cancel drift.
+- No QuickJS on this machine, so the per-operation costs are not paired with QuickJS's.
+- `opt_level = "speed"` and every gain marked "expected" are not measured.
+- `<deduplicated_symbol>` (linker-folded functions, 1–5% self) is unattributed and counted under
+  "other".
+
+## D-462
+
+**D-459's plan items 2–10, the small ones, each applied and measured on its own. Together they
+make the eight M13 programs 1.64x faster (geometric mean of CPU time on this machine), from 5%
+(`json`) to 2.3x (`numeric`). Every change keeps the observable behaviour; one half-item, default
+attributes per shape, is not done, for the reason given under item 10.**
+
+Status: Accepted. One commit per item (`D-462 (item N): …`), each message carrying its own A/B.
+
+*Method.* A release build (the CI profile: thin LTO, `codegen-units = 1`, `panic = "abort"`) of
+the commit before and after each item, every bench program built by each, and run alternately
+(A B, B A, A B) three times. The figure is **user+sys CPU time** of the program process (from
+`wait4`), the median of three. The machine was shared with two other agents' builds and test runs
+throughout, so absolute times drift by up to 2x between sessions (`calls` at the base measured
+16.6 s in one session and 11.3 s in another); only each A/B pair, measured together, is compared.
+Within a pair the three runs mostly agree within 2%; `regexp` is the noisy one (single runs 10–15%
+apart). Every after-binary printed exactly what its before-binary printed.
+
+| # | change | where | program: before → after (CPU s, median of 3), change |
+|---|---|---|---|
+| 2 | number fast path at the top of every arithmetic helper (`+ - * / %`, bitwise, shifts, `++`/`--`, `<` & co.); `ToInt32` of an in-range value is a cast; `+` of two proven Numbers typed `Number` and lowered to `fadd` | `abi::crisol_add` & co., `to_int32`; `frontend::arithmetic`; `codegen` | numeric 8.78 → 5.56 (**−36.7%**), calls 16.61 → 14.40 (−13.3%), arrays 8.51 → 7.36 (−13.5%), strings −2.5% (noise) |
+| 3 | process-wide `ANY_PROXY` flag, set by `new_proxy_object` before the proxy exists | `abi::proxy_parts`, `own_data` | calls 10.19 → 9.22 (−9.5%), objects 7.48 → 6.72 (−10.1%), alloc 8.76 → 8.24 (−5.9%), arrays −3.5% |
+| 4 | appending an index skips the "own property named like it" probe when the shape has no index-named key (cached per shape) | `abi::create_index_or_throw`, `shape_free_of_indices` | arrays 6.17 → 5.12 (**−17.0%**); strings −2.8%, regexp −3.9% (with item 3) |
+| 5 | `crisol_sloppy_this` only when the function's IR loads its `this` slot | `codegen` prologue | calls 9.23 → 9.12 (−1.1%), as estimated |
+| 6 | property keys cached: hidden-slot keys by the slot name's address, named keys by the text's address checked against the text | `abi::Slot::key`, `named_key` | alloc 7.88 → 6.20 (−21.3%), arrays 4.56 → 3.03 (**−33.6%**), numeric 3.24 → 2.43 (−24.9%), objects 6.71 → 5.39 (−19.7%), strings 11.65 → 10.25 (−12.1%), regexp 17.03 → 15.20 (−10.7%), json 5.79 → 5.49 (−5.2%), calls −3.7% |
+| 7 | `charCodeAt` of a string at a number position reads one code unit from the WTF-8 | `abi::string_char_code_at` | strings 10.14 → 7.37 (**−27.4%**) |
+| 8 | global reads through `own_data` (name address + global object's shape) before the shape walk | `abi::crisol_global_load` | numeric 2.42 → 2.23 (−7.6%), strings 7.35 → 6.50 (−11.6%) |
+| 9 | literal define: absent key on an extensible ordinary object → memoised transition + one slot write; present default data property → overwrite | `abi::crisol_property_define` | alloc 6.19 → 4.09 (**−33.9%**); json, objects within noise |
+| 10 | a fresh closure (root shape) goes straight to a cached root → `length` → `name` shape | `abi::name_fresh_closure` | calls 8.35 → 7.91 (−5.3%) |
+
+All of it, base (`72cb221`, D-459's own commit) against item 10, measured together in one session:
+
+| program | before | after | change | speed-up |
+|---|---|---|---|---|
+| alloc | 8.63 | 4.10 | −52.5% | 2.10x |
+| arrays | 6.07 | 3.01 | −50.4% | 2.02x |
+| calls | 11.35 | 8.03 | −29.2% | 1.41x |
+| json | 5.95 | 5.65 | −5.0% | 1.05x |
+| numeric | 5.16 | 2.24 | −56.5% | 2.30x |
+| objects | 8.08 | 5.58 | −31.0% | 1.45x |
+| regexp | 19.27 | 15.01 | −22.1% | 1.28x |
+| strings | 12.57 | 6.59 | −47.6% | 1.91x |
+
+Geometric mean speed-up **1.64x**. Applied to D-459's CI baseline (Linux x86-64), and assuming the
+macOS arm64 ratios carry over (not measured on Linux), the geometric mean against QuickJS moves from
+**0.18x to about 0.29x**. §7's bar is 2x; D-459's estimate that items 1–14 reach 0.4–0.5x and that
+item 15 (the object model) is what remains still stands.
+
+Size: release `hello` 2,802,488 → 2,803,768 bytes (+1,280, +0.05%). Link-on-use is unchanged: no
+item adds a symbol a program must link.
+
+### Why each is safe
+
+- **2.** A number operand needs no `ToPrimitive`/`ToNumeric` and cannot be a BigInt or a string,
+  so the fast path computes exactly what the general path computed for two numbers (`fmod` for
+  `%`, IEEE comparison, so `NaN` stays false for all four relational operators). `ToInt32`'s cast
+  is taken only in `(-2^31-1, 2^31)`, where truncation toward zero *is* the conversion; `NaN`
+  fails both comparisons and `-0` casts to `0`. Typing `+` as `Number` needs both operands proven
+  Numbers, so a string or BigInt operand keeps `Unknown`, the call and the exception check. The
+  IR snapshot changes in exactly the two `+` of constants it holds.
+- **3.** One place makes a proxy cell, and it sets the flag before the cell exists; nothing clears
+  it. Before it is set no object can carry the marker. Process-wide like `MULTI_REALM`, so an agent
+  thread's proxy is seen by every thread.
+- **4.** The probe asked whether the target's shape names the index; a shape with no index-named
+  key cannot. Deleted slots count as present, which only errs towards the old probe.
+- **5.** The coercion's only observable effect is the `this` value, and every way of reading it
+  (the body, an arrow's capture, a generator frame, a direct eval's `this` element) is an
+  `Op::Load` of `this_slot`. No load, no reader.
+- **6.** A cached key is a clone of a key equal in text, hash and symbol field to a fresh one, so
+  equality, hashing and shapes cannot tell. A named entry is checked against the text (a temporary
+  can reuse an address). Run-time names (computed keys, `JSON.parse` names, own-key lists,
+  `arguments` indices, `Runtime::define`) keep `PropertyKey::new`: caching them too made `json` 5%
+  *slower*, the temporaries evicting the constants.
+- **7.** Only for a string receiver and a number or absent position, where neither conversion
+  runs user code; `unit_at` is the reader `"s"[i]` already uses, lone surrogates included.
+- **8.** `own_data` checks shape and key text on every hit and honours tombstones; an accessor
+  (a script binding's cell, D-406) is still detected and read as before.
+- **9.** `own_data` has excluded proxies, exotic shapes, special keys (`length`, digit-leading,
+  typed-array numeric) and deleted slots. A define ignores the prototype chain, so an absent key on
+  an extensible object is just an addition with default attributes; a present key with default
+  attributes keeps them. Anything else takes `define_literal_property` as before.
+- **10.** The shape a fresh closure reaches is the one the general loop reaches (`Shapes::add`
+  memoises transitions), with the same values, attributes and own-key order; a rename keeps the
+  loop. The cache is per thread, as the runtime is.
+
+### Not done
+
+- **Default attributes per shape** (the second half of item 10). Every closure still allocates an
+  attribute map for its non-writable `name`/`length`. `Heap::attributes_of` reads a per-object
+  map and does not see the shape table, and the attributes would have to survive the transition
+  the next property (`prototype`, at once for every constructor) makes. That belongs with the
+  fused borrows and the object model (D-459 items 11 and 15).
+- Item 6's step 1 and 2 are both done; `plain_array`'s four probes are not folded into one flags
+  word (D-459 item 8's third bullet), since with cached keys they no longer allocate.
+
+### Verification
+
+On the final tree (item 10 plus the clippy type alias), debug build, this machine:
+
+- Acceptance suite, `CRISOL_REQUIRE_BUILD=1 cargo test -p crisol --all-features --test build`
+  (every program plain and again under GC stress): **670 of 670**.
+- Differential harness, `CRISOL_DIFFERENTIAL=1 CRISOL_DIFF_GENERATED=200`: 247 programs (47 corpus,
+  200 generated), **0 divergences**, 1 known (`known-divergences.txt`); no `qjs` here, so the
+  interpreter leg was absent.
+- test262, filtered (`CRISOL_TEST262_SCOPE=all`), 4,428 tests over `built-ins/{Proxy, Reflect,
+  Math, String/prototype/charCodeAt, Array/prototype/{push,map,slice,concat,filter},
+  Function/prototype/bind}`, `language/types`, `language/function-code` (and, by substring,
+  `annexB/language/function-code`), and `language/expressions/{addition, subtraction,
+  multiplication, division, modulus, bitwise-*, left-shift, right-shift, unsigned-right-shift,
+  less-than*, greater-than*, postfix-*, prefix-*, compound-assignment, object, this}`: **4,427
+  pass**. The one failure is `annexB/language/function-code/block-decl-func-skip-arguments.js`, the
+  known local-only one (the checkout here is older than CI's). A first run after items 2–5 also had
+  `built-ins/Math/clz32/int32bit.js` killed by signal 9 under machine load; it passes in the final
+  run and its values match Node.
+- Each item was also checked against Node on a targeted program (int32 wrap, `-0`, `NaN`, mixed
+  `+`; `charCodeAt` with surrogates and odd positions; replaced, deleted and accessor globals;
+  literal duplicate keys, inherited read-only and setter keys, `__proto__`; function
+  `name`/`length` attributes and key order).
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  and `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features`: clean.
+
+Not verified: Linux (timings and the speed-up are macOS arm64 only), the full test262 corpus (only
+the areas above), and QuickJS side by side (none on this machine).
+
 ## D-463
 
 **M13's object model: cells at stable addresses with the shape and flags in a one-word header and
