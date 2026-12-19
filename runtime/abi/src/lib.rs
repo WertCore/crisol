@@ -19945,6 +19945,39 @@ extern "C" fn string_char_code_at(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // **A string receiver and a number (or absent) position read one code unit where the string
+    // lies** (D-462), instead of transcoding the whole receiver to UTF-16 on every call. Neither
+    // `ToString` of a string nor `ToIntegerOrInfinity` of a number runs user code, so the order of
+    // the steps is unobservable here; any other receiver or position takes the general path.
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let position = Value::from_bits(unsafe { argument(argc, argv, 0) });
+    if Value::from_bits(this_value).kind() == crisol_value::Kind::String
+        && (position.is_number() || position.is_undefined())
+    {
+        // `ToIntegerOrInfinity`: `NaN` and `undefined` are 0, anything else truncates.
+        let index =
+            position.as_number().map_or(
+                0.0,
+                |number| {
+                    if number.is_nan() { 0.0 } else { number.trunc() }
+                },
+            );
+        if index < 0.0 || !index.is_finite() {
+            return from_number(f64::NAN);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "checked non-negative and finite"
+        )]
+        let at = index as usize;
+        return with_string_bytes(this_value, |bytes, _| unit_at(bytes, at))
+            .flatten()
+            .map_or_else(
+                || from_number(f64::NAN),
+                |unit| from_number(f64::from(unit)),
+            );
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
