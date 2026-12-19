@@ -69,7 +69,12 @@ const INTERNALS_MASK: u64 = 0b111 << INTERNALS_SHIFT;
 pub const INTERNALS_OUT: u64 = 1 << 43;
 /// The layout's count of property slots in the body now, 0 to 5.
 const INLINE_SHIFT: u32 = 44;
-const INLINE_MASK: u64 = 0b1111 << INLINE_SHIFT;
+const INLINE_MASK: u64 = 0b111 << INLINE_SHIFT;
+/// A compiled closure, made by `crisol_create_closure` and nothing else: the one kind of object
+/// whose internal 0 is an index into the program's function table. A call reads the code straight
+/// from the table only for a cell carrying this bit (D-463), so the shortcut rests on a positive
+/// mark rather than on no other object happening to keep a non-negative number there.
+pub const CLOSURE: u64 = 1 << 47;
 /// Where the generation starts.
 pub(crate) const GENERATION_SHIFT: u32 = 48;
 
@@ -81,7 +86,7 @@ pub(crate) const GENERATION_SHIFT: u32 = 48;
 /// offset is always inside the slots the collector traces: a store through a cache can never
 /// write a body word the object does not count as a slot, whatever produced the object.
 pub const CACHE_MASK: u64 =
-    (SHAPE_MASK | 0xFF << 32 | INTERNALS_MASK | INTERNALS_OUT | INLINE_MASK) & !MARKED;
+    (SHAPE_MASK | 0xFF << 32 | INTERNALS_MASK | INTERNALS_OUT | INLINE_MASK | CLOSURE) & !MARKED;
 
 /// Moves every time a cell flagged [`PROTO`] changes in a way that could change a lookup that
 /// walks past it: a property added, an attribute or a tombstone changed, its prototype replaced,

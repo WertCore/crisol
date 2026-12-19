@@ -30295,6 +30295,8 @@ pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
             reason = "a function index is far below 2^53"
         )]
         let index = Value::number(function as f64);
+        // The mark a call checks before taking the code from the function table (D-463).
+        runtime.heap.set_closure(closure.handle());
         runtime.heap.set_internal(closure.handle(), 0, index);
         if !constructor {
             runtime

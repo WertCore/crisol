@@ -6,9 +6,9 @@ use std::marker::PhantomData;
 use crisol_value::{Attributes, ShapeId, Value};
 
 use crate::cell::{
-    ACCESSOR, BODY_OFFSET, BODY_WORDS, CHUNK_BITS, CHUNK_CELLS, Cell as CellData, DELETED, EXOTIC,
-    GENERATION_SHIFT, INTERNALS_OUT, INTERNALS_SHIFT, LIVE, MARKED, NO_PROTOTYPE, PROTO, READONLY,
-    TEXT, bump_epoch, cell_address, free_chunk, new_chunk,
+    ACCESSOR, BODY_OFFSET, BODY_WORDS, CHUNK_BITS, CHUNK_CELLS, CLOSURE, Cell as CellData, DELETED,
+    EXOTIC, GENERATION_SHIFT, INTERNALS_OUT, INTERNALS_SHIFT, LIVE, MARKED, NO_PROTOTYPE, PROTO,
+    READONLY, TEXT, bump_epoch, cell_address, free_chunk, new_chunk,
 };
 use crate::handle::GcRef;
 use crate::shared::SharedBytes;
@@ -932,9 +932,22 @@ impl Heap {
 
     /// Writes engine-private state, returning whether the index existed.
     pub fn set_internal(&self, handle: GcRef, index: u32, value: Value) -> bool {
-        with_cell_mut!(self, handle, |cell| cell
-            .set_internal(index as usize, value))
+        with_cell_mut!(self, handle, |cell| {
+            // Internal 0 holds a non-negative number only in a compiled closure, which calls trust
+            // to find their code (D-463); every other number there is a built-in's negative index.
+            debug_assert!(
+                index != 0 || cell.has(CLOSURE) || value.as_number().is_none_or(|n| n < 0.0),
+                "a non-negative number in internal 0 of a cell not marked as a compiled closure"
+            );
+            cell.set_internal(index as usize, value)
+        })
         .unwrap_or(false)
+    }
+
+    /// Marks `handle` a compiled closure (D-463): the bit a call checks before it reads the code
+    /// from the function table. Only `crisol_create_closure` sets it, before writing internal 0.
+    pub fn set_closure(&self, handle: GcRef) -> bool {
+        with_cell_mut!(self, handle, |cell| cell.set_flag(CLOSURE, true)).is_some()
     }
 
     /// What `handle` inherits from, if anything.

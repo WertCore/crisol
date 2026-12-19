@@ -3612,12 +3612,13 @@ impl Lowering<'_> {
         let cell = self.builder.ins().iadd(chunk, cell_offset);
         self.builder.ins().brif(chunk, found, &[], slow, &[]);
 
-        // Internals in the body: the layout's low nibble is 1 to 5 (bit 3 would say "in `Ext`").
+        // A compiled closure (the `CLOSURE` bit, bit 7 of the layout byte) with its internals in
+        // the body (the low nibble 1 to 5; bit 3 would say "in `Ext`"): the byte is 0x81 to 0x85.
         self.builder.switch_to_block(found);
         let header = self.builder.ins().load(types::I64, flags, cell, 0);
         let layout = self.builder.ins().ushr_imm_u(header, 40);
-        let layout = self.builder.ins().band_imm_u(layout, 0xF);
-        let less = self.builder.ins().iadd_imm_s(layout, -1);
+        let layout = self.builder.ins().band_imm_u(layout, 0x8F);
+        let less = self.builder.ins().iadd_imm_s(layout, -0x81);
         let inline = self
             .builder
             .ins()

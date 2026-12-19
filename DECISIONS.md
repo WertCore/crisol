@@ -15077,6 +15077,26 @@ limit with `CRISOL_MAX_MEMORY`, which also lowers the collection trigger to half
 - `cargo clippy -p crisol-gc -p crisol-value -p crisol-abi -p crisol-codegen --all-targets
   --all-features -- -D warnings` and `cargo fmt --all --check` are clean.
 
+### The direct call rests on a positive mark (stage 4, first)
+
+A security review of stage 3 noted that the call fast path trusted *any* cell whose internal 0 was
+a non-negative number below the table's row count. That was safe — the row is bounds-checked, a
+hole falls back, every other numeric internal 0 is a built-in's negative index (D-101), markers are
+not numbers and JavaScript cannot write internals — but only by convention. Now a compiled closure
+carries a **`CLOSURE` bit** (bit 47 of the header, the layout byte's top bit, which the 0–5 body
+slot count never needed), set by `crisol_create_closure` before it writes internal 0 and by nothing
+else. The call checks the layout byte as one value: `CLOSURE` plus one to five internals in the
+body is 0x81–0x85, one subtract and one compare, as before. Anything else calls
+`crisol_closure_code`. `Heap::set_internal` asserts in debug builds (the acceptance suite) that a
+non-negative number reaches internal 0 only of a `CLOSURE` cell. The bit is part of the cache mask.
+
+`calling_a_non_callable_of_every_kind_is_a_type_error` calls Date, Number, Boolean, BigInt, String
+and Symbol wrappers, Map, Set, an array, an `ArrayBuffer`, a typed array, a RegExp, an Error, a
+proxy of a plain object, a generator object, a promise, an arguments object, two iterators, a plain
+object, a WeakMap, `Math` and `JSON` — each plainly and as a method — and two class constructors
+without `new`: all 48 are `TypeError`, as in Node, plainly and under GC stress. `calls` 3.64 →
+3.67 s (+0.9%, five runs, spread 3.53–3.96), `objects` +0.2%: no cost.
+
 ### Assumptions and limits
 
 - **A site record is per program, not per thread.** Shape numbers are per runtime, so a site filled
@@ -15347,3 +15367,55 @@ timer against a frame, which a browser does not order either.
   when a callback is pending).
 - `performance.now()`, which would share the time origin's clock with the timestamps.
 - Linux and Windows were not run locally; the code uses only `Instant` and `thread::sleep`.
+
+## D-467
+
+**The collector's trigger: a collection that leaves less than an eighth of the limit free is
+ineffective, and three in a row are the out-of-memory exit; and the trigger's floor is 8 MiB, not
+64.**
+
+Status: Accepted.
+
+*The thrash.* D-439's trigger was "twice what survived, at least 64 MiB, at most seven eighths of
+the limit". A program whose live data sat between seven eighths of the limit and the limit had a
+trigger below what it already used, so **every allocation collected** and freed almost nothing, and
+the allocator's hard limit — the out-of-memory exit — was reached only after minutes of that. The
+D-463 measurements found it: `alloc` under a 24 MiB limit spent 1,154 s of CPU before it was
+stopped. Now, after each collection (`crisol_gc::memory::collected`):
+- if less than an eighth of the limit is free, the collection was **ineffective**; the third
+  ineffective collection in a row ends the program with `OUT_OF_MEMORY_EXIT` (75) and D-439's
+  message. Any effective collection resets the count;
+- the next trigger is twice what survived, at least the floor, at most seven eighths of the limit —
+  unless what survived is already past that, when it is **half the remaining headroom** above what
+  survived. So between two collections at least that much is allocated, and collecting can never be
+  the whole of a program's run.
+
+The acceptance test `live_data_near_the_limit_ends_in_the_out_of_memory_exit` grows live data with
+garbage beside it under a 32 MiB limit and requires exit 75 within 120 s: it exits in 1.5 s, and
+with the old rule it was still collecting when the test killed it at 120 s (run both ways).
+
+*The floor.* D-460's RSS showed crisol far above QuickJS, and D-463 traced arrays, numeric and alloc
+to the trigger: `arrays` and `numeric` collect once or twice in a whole run with about 1 MiB live,
+so their peak RSS was the 64 MiB floor. Release, macOS arm64, user+sys CPU median of 3 round-robin
+runs (5 for the last three rows' re-run), floors chosen by a temporary environment knob in one
+build (removed again):
+
+| program | 64 MiB: CPU / RSS | 16 MiB | 8 MiB |
+|---|---|---|---|
+| arrays | 3.09 s / 62.9 MiB | 3.03 / 20.0 | 3.03 / **11.8** |
+| numeric | 2.15 / 69.0 | 2.12 / 19.0 | 2.10 / **11.3** |
+| strings | 7.18 / 29.2 | 7.07 / 23.8 | 7.04 / **16.3** |
+| json | 6.11 / 18.3 | 6.17 / 17.2 | 6.16 / 17.3 |
+| collections | 5.92 / 14.0 | 5.91 / 14.2 | 5.90 / 14.2 |
+| calls | 3.08 / 13.5 | 3.06 / 13.5 | 3.09 / 13.3 |
+| alloc (5 runs) | 3.10 / 61.3 | 3.14 / 50.2 | 3.12 / **50.2** |
+| regexp (5 runs) | 16.33 / 15.4 | 16.30 / 15.4 | 16.34 / 15.5 |
+| objects (5 runs) | 4.62 / 8.1 | 4.66 / 8.2 | 4.64 / 8.2 |
+
+No program's CPU moved beyond its spread (the 3-run pass showed alloc +9.6% and regexp +5% at 8 MiB
+under load; the 5-run re-run gave +0.7% and +0.1%), so the floor is 8 MiB. `alloc` keeps 50 MiB
+because its live set really grows to about 22 MiB and the trigger doubles from it; json's and
+collections' RSS is live data.
+
+*Not done.* The doubling factor itself (2x what survived) is the next lever for `alloc`-like
+programs, and a non-moving heap never returns a chunk to the system while any cell in it lives.

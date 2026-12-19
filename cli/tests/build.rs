@@ -3995,6 +3995,89 @@ fn objects_survive_a_collection_at_every_allocation() {
     );
 }
 
+/// Calling anything that is not a function is a `TypeError`, through a plain call and a method
+/// call alike (D-463). A call reads a compiled closure's code straight from the function table
+/// only for a cell marked `CLOSURE`; every other kind of object — whatever it keeps in internal 0 —
+/// must reach `crisol_closure_code` and be refused there. Run plain and under GC stress by `check`.
+#[test]
+fn calling_a_non_callable_of_every_kind_is_a_type_error() {
+    let source = r#"
+        const kinds = [
+          () => new Date(0), () => new Number(1), () => new Boolean(true), () => Object(1n),
+          () => new String("s"), () => Object(Symbol("s")), () => new Map(), () => new Set(),
+          () => [1, 2], () => new ArrayBuffer(8), () => new Uint8Array(4), () => /x/,
+          () => new Error("e"), () => new Proxy({}, {}), () => (function* () {})(),
+          () => Promise.resolve(1), () => (function () { return arguments; })(1, 2),
+          () => [1][Symbol.iterator](), () => new Map().entries(), () => ({}),
+          () => new WeakMap(), () => Math, () => JSON,
+        ];
+        const out = [];
+        const verdict = (call) => {
+          try { call(); return "called"; }
+          catch (e) { return e instanceof TypeError ? "T" : "other"; }
+        };
+        for (const make of kinds) {
+          const value = make();
+          out.push(verdict(() => value()));
+          const holder = { method: value };
+          out.push(verdict(() => holder.method()));
+        }
+        class Base {}
+        class Derived extends Base {}
+        out.push(verdict(() => Base()), verdict(() => Derived()));
+        return out.join("") === "T".repeat(kinds.length * 2 + 2) ? "all TypeError" : out.join(",");
+    "#;
+    check("non-callables", source, "all TypeError");
+}
+
+/// A program whose live data nears its memory limit stops with the out-of-memory exit rather than
+/// collecting on every allocation for ever (D-467). Live data grows by a few objects per iteration
+/// while garbage is made beside it; under a 32 MiB limit that used to reach the band where each
+/// collection freed nothing and the next allocation collected again — minutes of CPU, a stuck job —
+/// before the allocator's hard limit was ever reached.
+#[test]
+fn live_data_near_the_limit_ends_in_the_out_of_memory_exit() {
+    let source = "const keep = []; \
+                  for (let i = 0; i < 1e9; i++) { \
+                    keep.push({a: i, b: {c: i}}); \
+                    for (let j = 0; j < 4; j++) ({x: j, y: [j]}); \
+                  } \
+                  return keep.length;";
+    let Some(runtime) = runtime() else { return };
+    let directory = std::env::temp_dir().join("crisol-acceptance-oom-not-thrash");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a working directory");
+    let file = directory.join("main.js");
+    std::fs::write(&file, source).expect("write the source");
+    let binary = directory.join("main");
+    crisol::build::build(&file, &binary, &runtime).expect("it should build");
+
+    let started = std::time::Instant::now();
+    let mut child = Command::new(&binary)
+        .env("CRISOL_MAX_MEMORY", "32")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run the binary");
+    let limit = std::time::Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for the binary") {
+            break status;
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("still running after {}s: collecting instead of failing", limit.as_secs());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(
+        status.code(),
+        Some(75), // `crisol_gc::memory::OUT_OF_MEMORY_EXIT`
+        "the out-of-memory exit, not {status:?}"
+    );
+}
+
 #[test]
 fn this_at_the_top_level_is_the_global_object() {
     // **This asserted `undefined`, and its reason named the right rule about the wrong thing.**
