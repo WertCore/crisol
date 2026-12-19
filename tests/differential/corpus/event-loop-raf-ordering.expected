@@ -1,0 +1,13 @@
+sync 1
+sync 2
+promise
+microtask
+raf 1
+raf 1 promise
+raf 1 microtask
+raf 1 promise 2
+raf 2
+raf 2 after await
+raf 3, from a microtask
+raf 4, next frame
+[end] completed
