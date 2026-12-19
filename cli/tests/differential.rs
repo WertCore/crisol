@@ -28,6 +28,9 @@
 //!   description's leading kind is compared** — the text before the first `": "`, which for an
 //!   error is its `name`. Engine error messages are implementation-defined and differ between
 //!   every pair of engines; a program that cares about a message catches it and prints it.
+//! - Timers and `queueMicrotask` are each leg's own (D-461). A throw from one of their callbacks is
+//!   uncaught at once, and a script that throws runs none of its timers; the runners make Node and
+//!   QuickJS behave so.
 //! - A program crisol refuses to parse counts as `uncaught SyntaxError`, which is what the other
 //!   legs report for it. Any other build failure is a divergence of its own (`refused`).
 //!

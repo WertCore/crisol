@@ -67,6 +67,75 @@ Object.defineProperty(globalThis, 'print', {
 
 let threw = false;
 let error;
+
+function fail(thrown) {
+  std.out.flush();
+  std.err.puts('uncaught: ' + describe(thrown) + '\n');
+  std.err.flush();
+  std.exit(1);
+}
+
+// The timer globals and `queueMicrotask` (D-461), which `qjs` lacks, over `os`'s one-shot timers:
+// Node's delay clamp, numeric handles, arguments, intervals, and a throwing callback ending the
+// program. A script that throws runs none of its timers. Untested locally (no `qjs` here).
+const timers = new Map();
+let lastTimer = 0;
+function delayOf(delay) {
+  const number = +delay;
+  return number >= 1 && number <= 2147483647 ? number : 1;
+}
+function arm(id, callback, delay, args, repeat) {
+  timers.set(
+    id,
+    os.setTimeout(() => {
+      if (repeat) arm(id, callback, delay, args, repeat);
+      else timers.delete(id);
+      try {
+        callback.apply(globalThis, args);
+      } catch (thrown) {
+        fail(thrown);
+      }
+    }, delay),
+  );
+}
+function setter(name, repeat) {
+  return {
+    [name](callback, delay, ...args) {
+      if (typeof callback !== 'function') throw new TypeError('callback is not a function');
+      const ms = delayOf(delay);
+      if (threw) return undefined;
+      const id = ++lastTimer;
+      arm(id, callback, ms, args, repeat);
+      return id;
+    },
+  }[name];
+}
+function clearer(name) {
+  return {
+    [name](id) {
+      const handle = timers.get(id);
+      if (handle !== undefined) {
+        os.clearTimeout(handle);
+        timers.delete(id);
+      }
+    },
+  }[name];
+}
+globalThis.setTimeout = setter('setTimeout', false);
+globalThis.setInterval = setter('setInterval', true);
+globalThis.clearTimeout = clearer('clearTimeout');
+globalThis.clearInterval = clearer('clearInterval');
+globalThis.queueMicrotask = function queueMicrotask(callback) {
+  if (typeof callback !== 'function') throw new TypeError('callback is not a function');
+  Promise.resolve().then(() => {
+    try {
+      callback();
+    } catch (thrown) {
+      fail(thrown);
+    }
+  });
+};
+
 if (source === null) {
   threw = true;
   error = new Error('cannot read ' + path);
@@ -76,6 +145,8 @@ if (source === null) {
   } catch (thrown) {
     threw = true;
     error = thrown;
+    for (const handle of timers.values()) os.clearTimeout(handle);
+    timers.clear();
   }
 }
 

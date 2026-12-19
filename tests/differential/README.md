@@ -47,7 +47,7 @@ Every leg runs the program as an ECMAScript **Script** and implements crisol's e
   and anything else as `[unprintable]`. `console` is not ECMAScript and crisol has none, so programs
   do not use it.
 - An uncaught throw is `uncaught: <description>` on stderr and exit status 1, reported after the
-  microtask queue has drained. Only the description's leading kind is compared (the text before
+  microtask queue has drained (a script's), or at once (a timer's or `queueMicrotask` callback's). Only the description's leading kind is compared (the text before
   the first `": "`, an error's `name`). Engine error messages differ between every pair of engines,
   so a program that cares about a message catches the error and prints it.
 - The script's completion value is not compared. crisol prints its program's result after the
@@ -62,7 +62,13 @@ The output must be the same from any conforming engine, so a program avoids anyt
 specification leaves to the implementation or the host:
 
 - No clock, no randomness, no host API: `Date.now`, local-time `Date` methods, `Math.random`,
-  `console`, `queueMicrotask`, timers.
+  `console`.
+- Timers and `queueMicrotask` (D-461) are compared, with care. A timer handle is a number in crisol
+  and a `Timeout` in Node, and a timer callback's `this` is the global object in crisol and the
+  `Timeout` in Node, so a program never prints either. Its output must not depend on how long code
+  takes: timers whose relative order depends on their delays are set in the same turn, or tens of
+  milliseconds apart. A throw from a timer or `queueMicrotask` callback is an uncaught error
+  reported at once, and a script that throws runs none of its timers.
 - No approximated maths: `Math.sin`, `exp`, `log`, `pow`/`**` with non-integer or negative exponents.
   V8 gives `10 ** -5` as `0.000009999999999999999`.
 - No implementation-defined text: error messages, `stack`, `Function.prototype.toString`,

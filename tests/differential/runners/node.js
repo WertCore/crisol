@@ -13,6 +13,9 @@
 //   - A throw that reaches the top is reported on stderr as `uncaught: <description>` and the
 //     exit status is 1 — after the microtasks have drained, as crisol's entry drains them before
 //     checking for the exception.
+//   - Timers and `queueMicrotask` are Node's own (D-461). A callback that throws is reported the
+//     same way, at once, as Node ends the process there. A script that throws runs none of its
+//     timers in crisol, so here every timer it set is cancelled before the loop reaches one.
 'use strict';
 
 const fs = require('fs');
@@ -76,14 +79,40 @@ Object.defineProperty(globalThis, 'print', {
 // A rejection nobody handled is not an error in crisol's entry; Node would end the process.
 process.on('unhandledRejection', () => {});
 
+// A timer or `queueMicrotask` callback that throws ends the program with that error (D-461).
+process.on('uncaughtException', (thrown) => {
+  fs.writeSync(2, 'uncaught: ' + describe(thrown) + '\n');
+  process.exit(1);
+});
+
 let threw = false;
 let error;
+
+// The timers the script sets, so a script that throws can cancel them; once it has thrown, nothing
+// more is scheduled. Each setter is still Node's, called exactly as the program called it.
+const scheduled = [];
+let recording = true;
+for (const name of ['setTimeout', 'setInterval']) {
+  const set = globalThis[name];
+  globalThis[name] = {
+    [name](...args) {
+      if (threw) return undefined;
+      const timer = set(...args);
+      if (recording) scheduled.push(timer);
+      return timer;
+    },
+  }[name];
+}
+
 try {
   vm.runInThisContext(source, { filename: path });
 } catch (thrown) {
   threw = true;
   error = thrown;
+  for (const timer of scheduled) clearTimeout(timer);
 }
+recording = false;
+scheduled.length = 0;
 
 // Every microtask runs before a macrotask, so this sees the program after its jobs have drained.
 setImmediate(() => {
