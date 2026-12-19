@@ -3,8 +3,9 @@
 
 Per program: build it with crisol (timed), run it once on every engine and require the three
 outputs to be identical, then run each engine --runs times, round-robin so drift on the machine
-lands on all three alike. Each run records wall time and peak RSS, both taken from the child's own
-rusage through wait4 (the figure /usr/bin/time prints), so there is no output format to parse.
+lands on all three alike. Each run goes through a small C helper (rusage.c) that forks the command,
+times it and reads its rusage through wait4: the figure /usr/bin/time prints, with no output format
+to parse, and without this Python process's own RSS, which Linux carries across exec (D-460).
 
 Writes results.json and results.tsv to --out, and a markdown table to --summary (default
 $GITHUB_STEP_SUMMARY). Exits non-zero if any program failed to build, failed to run, or printed
@@ -18,17 +19,19 @@ import json
 import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROGRAMS = os.path.join(HERE, "js")
 ENGINES = ("crisol", "qjs", "node")
 SCALE_LINE = re.compile(r"^const SCALE = \d+;$", re.MULTILINE)
+# The measuring helper (rusage.c), compiled into the work directory by main().
+RUSAGE = None
 
 
 def parse_args():
@@ -52,24 +55,54 @@ def parse_args():
     return p.parse_args()
 
 
+def build_rusage(work):
+    """Compiles bench/rusage.c, the helper every measured command runs under, into the work directory.
+
+    Why a helper at all: on Linux ru_maxrss survives execve, so a child forked from this Python
+    process reports at least Python's own peak RSS (about 15 MiB) whatever it exec'd. The helper's
+    child is forked from a process of a few hundred KiB instead. See rusage.c and D-460.
+    """
+    helper = os.path.join(work, "rusage")
+    compiler = os.environ.get("CC", "cc")
+    subprocess.run([compiler, "-O2", "-o", helper, os.path.join(HERE, "rusage.c")], check=True)
+    return helper
+
+
 def run(argv, stdout_path, timeout):
-    """Runs argv to completion. Returns (exit status, wall seconds, peak RSS bytes, timed out)."""
+    """Runs argv to completion under the rusage helper.
+
+    Returns (exit status, wall seconds, peak RSS bytes, timed out). Wall time and RSS are the
+    helper's measurement of its own child, so neither includes this process or the helper.
+    """
+    result_path = stdout_path + ".rusage"
+    if os.path.exists(result_path):
+        os.remove(result_path)
     with open(stdout_path, "wb") as out:
-        start = time.perf_counter()
-        proc = subprocess.Popen(argv, stdout=out, stderr=subprocess.STDOUT)
+        # A session of its own, so a timeout kills the measured command along with the helper.
+        proc = subprocess.Popen(
+            [RUSAGE, result_path] + list(argv), stdout=out, stderr=subprocess.STDOUT, start_new_session=True
+        )
         killed = []
-        timer = threading.Timer(timeout, lambda: (killed.append(True), proc.kill()))
+
+        def kill():
+            killed.append(True)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        timer = threading.Timer(timeout, kill)
         timer.start()
         try:
-            _, status, usage = os.wait4(proc.pid, 0)
+            proc.wait()
         finally:
             timer.cancel()
-        wall = time.perf_counter() - start
-    # Popen did not reap the child, so tell it what happened rather than let it try again.
-    proc.returncode = os.waitstatus_to_exitcode(status)
-    # ru_maxrss is bytes on macOS and kilobytes on Linux.
-    rss = usage.ru_maxrss if sys.platform == "darwin" else usage.ru_maxrss * 1024
-    return proc.returncode, wall, rss, bool(killed)
+    if killed or proc.returncode != 0 or not os.path.exists(result_path):
+        return (proc.returncode or -1), 0.0, 0, bool(killed)
+    with open(result_path, encoding="ascii") as f:
+        status, wall_ns, rss = (int(x) for x in f.read().split())
+    os.remove(result_path)
+    return os.waitstatus_to_exitcode(status), wall_ns / 1e9, rss, False
 
 
 def version(argv):
@@ -117,9 +150,8 @@ def bench_one(name, args, work):
     record = {"program": name, "status": "ok", "detail": "", "engines": {}}
     log = os.path.join(work, name + ".build.log")
 
-    start = time.perf_counter()
-    status, _, build_rss, timed_out = run([args.crisol, "build", source], log, args.timeout)
-    record["compile_s"] = time.perf_counter() - start
+    status, compile_s, build_rss, timed_out = run([args.crisol, "build", source], log, args.timeout)
+    record["compile_s"] = compile_s
     record["compile_rss"] = build_rss
     if status != 0 or timed_out or not os.path.isfile(binary):
         record["status"] = "build-failed"
@@ -302,7 +334,9 @@ def main():
 
     os.makedirs(args.out, exist_ok=True)
     records = []
+    global RUSAGE
     with tempfile.TemporaryDirectory(prefix="crisol-bench-") as work:
+        RUSAGE = build_rusage(work)
         for name in program_names(args.only):
             print(f"== {name}", flush=True)
             record = bench_one(name, args, work)

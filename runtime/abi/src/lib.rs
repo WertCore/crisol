@@ -103,6 +103,7 @@ mod shadow_realm;
 mod stack;
 #[cfg(feature = "temporal")]
 mod temporal;
+mod timers;
 mod typed;
 use agents::*;
 pub use async_from_sync::crisol_async_from_sync_iterator;
@@ -116,6 +117,7 @@ pub use extensions::{
 };
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
 pub use stack::{STACK_LIMIT, crisol_stack_overflow};
+pub use timers::{crisol_enable_timers, crisol_run_event_loop};
 
 /// Every byte the program allocates is counted against its memory limit (D-439): see
 /// [`crisol_gc::memory`].
@@ -1571,6 +1573,16 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
         // The closures and arguments of active calls, when `f.caller`/`f.arguments` are linked
         // (D-450).
         if let Some(walk) = reflection::hook(reflection::ROOTS) {
+            walk(
+                std::ptr::addr_of_mut!(roots) as u64,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            );
+        }
+        // The pending timers' callbacks and arguments, when the timers are linked (D-461).
+        if let Some(walk) = extensions::hook(extensions::TIMERS, timers::ROOTS) {
             walk(
                 std::ptr::addr_of_mut!(roots) as u64,
                 0,

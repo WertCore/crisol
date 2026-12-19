@@ -40,10 +40,21 @@ pub(super) const HAS_INSTANCE: usize = 9;
 pub(super) const CALL_REFLECTION: usize = 10;
 /// `Date.parse`'s implementation-defined fallback (D-451).
 pub(super) const DATE_HEURISTICS: usize = 11;
+/// The timers, `queueMicrotask` and the event loop (D-461): five globals, then hooks.
+pub(super) const TIMERS: usize = 12;
 
 /// Every extension, by slot; empty until its enable function runs.
-pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 12] =
-    [const { std::sync::OnceLock::new() }; 12];
+pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 13] =
+    [const { std::sync::OnceLock::new() }; 13];
+
+/// Native `index` of extension `slot`, when that extension is installed: how always-linked code
+/// reaches an extension's hooks without referencing them (D-461).
+#[inline(always)]
+pub(super) fn hook(slot: usize, index: usize) -> Option<Native> {
+    EXTENSIONS[slot]
+        .get()
+        .and_then(|hooks| hooks.natives.get(index).copied())
+}
 
 /// Where the extensions' natives begin: past `Temporal`'s range.
 pub(super) const EXTENSIONS_BASE: usize = 1 << 22;

@@ -13872,3 +13872,423 @@ and `expressions/async-arrow-function`: 612/612. `statements/generators/`, `expr
 - The generator does not yet write programs that use `eval`, `with`, getters on the global object,
   labelled `continue` across `finally`, `Proxy`, typed arrays or regular expressions. The hand corpus
   covers the last three.
+
+## D-456
+
+**Cranelift compiles at `opt_level = "speed"`, ahead of time and at run time; it shrinks generated
+code by a quarter and does not change run time.**
+
+Status: Accepted
+
+Both ISAs crisol builds — the object module's (`Codegen::new`) and the run-time compiler's
+(`Jit::new`, D-381) — set `is_pic`/`preserve_frame_pointers` and nothing else, so every function
+was compiled at Cranelift's default, `none`. Both now set `opt_level` from one constant,
+`OPT_LEVEL` in `compiler/codegen/src/lib.rs`. In Cranelift 0.135 the level gates exactly one thing,
+the e-graph pass in `Context::optimize` (GVN, constant folding and algebraic rewrites, LICM, and
+alias analysis: redundant-load and dead-store elimination, store-to-load forwarding). `speed` and
+`speed_and_size` run the same pipeline, so there is no third option to measure.
+
+*Why it cannot move a root.* The collector's roots are the user stack maps (D-93, D-371), and by
+the time the e-graph pass runs they are explicit CLIF: `FunctionBuilder::finalize` has already
+stored every value marked `declare_value_needs_stack_map` to a stack slot before each safepoint and
+reloaded it after, and the call carries the slots. The alias analysis treats every call as
+observing and fencing all memory, so a spill before a call is never a dead store and a reload after
+it is never forwarded from before it. Frame layout is the ABI's, not the optimiser's: the frame
+record still sits at the top of the frame and `active_size` is still what the row carries
+(D-371). And the collector never moves a cell, so a value the optimiser keeps in a register across
+a call — a reused address computation, say — is still the same object afterwards. Nothing in the
+stack-map path changed.
+
+*Verified.*
+- **Acceptance, `cargo test -p crisol --all-features --test build` with `CRISOL_REQUIRE_BUILD=1`
+  and a fresh `crisol-abi`: 663/663** (every program run twice, the second under
+  `CRISOL_GC_STRESS=1`). The run passed 627 before the shell's one-hour limit stopped it, none
+  failing; the other 36 were run by name afterwards and passed.
+- **test262**, local checkout, `CRISOL_TEST262_SCOPE=all`, debug runtime:
+  - `language/statements/{try,generators,class/subclass}`, `language/expressions/async-generator`,
+    `built-ins/Promise` and `built-ins/Array/prototype/sort` (the filter also takes in their
+    `annexB` counterparts): **2,028/2,028**. 67 of them first came back REFUSED with a linker
+    error, in one contiguous run while the disk was nearly full; all 67, run again by path, pass.
+  - A wider first run (`language/expressions/class` and all of `built-ins/Array/prototype` as well)
+    was stopped for time after 378 cases (`annexB` and `Array.prototype.at` through `fill`): 378/378.
+  - **Under `CRISOL_GC_STRESS=1`**: `language/statements/generators`, `built-ins/Promise/all` and
+    `built-ins/Array/prototype/sort`, 417/418. The one CRASH,
+    `sort/comparefn-resizable-buffer.js`, passes alone through the same runner and setting three
+    times out of three and five times out of five run directly. It takes 2.3 s alone under stress on
+    the debug runtime and took 5.6 s once with the machine loaded, against the runner's 10 s limit,
+    which reports a timeout as a crash. So this is read as a timeout, not a miscompile. The release
+    binary of the case passes under stress at both levels.
+- `cargo fmt --all --check`; `cargo clippy -p crisol-codegen --all-targets --all-features -D
+  warnings`.
+
+*Size and speed.* Release builds under the release lock, macOS arm64 (Apple M2), f7f87e6 with
+`none` against the same tree with `speed`, each its own `crisol` and `libcrisol_abi.a`. The
+programs are the M13 benchmark's (D-453, `bench/js`) without `collections.js`, run directly
+rather than through `bench/run.py`; three interleaved runs each, median shown, while two other
+agents were compiling — so a few per cent either way is noise. Every output matched Node.js under
+both.
+
+| program | run `none` s | run `speed` s | ratio | compile `none` s | compile `speed` s | generated code `none` → `speed` bytes | binary `none` → `speed` bytes |
+|---|---|---|---|---|---|---|---|
+| hello | 0.006 | 0.005 | 1.07 | 0.151 | 0.198 | 668 → 468 | 2,801,784 → 2,801,800 |
+| alloc | 12.703 | 12.602 | 1.01 | 0.188 | 0.143 | 6,748 → 5,000 | 2,855,800 → 2,855,816 |
+| arrays | 8.142 | 8.215 | 0.99 | 0.141 | 0.142 | 16,452 → 11,932 | 2,873,560 → 2,873,560 |
+| calls | 15.704 | 15.814 | 0.99 | 0.147 | 0.170 | 14,712 → 11,268 | 2,889,432 → 2,889,448 |
+| json | 8.222 | 8.195 | 1.00 | 0.139 | 0.142 | 9,244 → 6,552 | 2,931,416 → 2,914,904 |
+| numeric | 6.924 | 6.870 | 1.01 | 0.142 | 0.146 | 12,068 → 8,124 | 2,855,544 → 2,855,560 |
+| objects | 18.281 | 18.782 | 0.97 | 0.141 | 0.150 | 24,664 → 18,256 | 2,923,960 → 2,907,448 |
+| regexp | 23.633 | 22.492 | 1.05 | 0.238 | 0.204 | 11,016 → 7,844 | 2,891,288 → 2,891,288 |
+| strings | 15.032 | 15.169 | 0.99 | 0.145 | 0.209 | 10,696 → 7,760 | 2,855,720 → 2,855,720 |
+
+"Generated code" is `_crisol_program` through the last `_crisol_fn*` in the linked binary.
+- **Run time: unchanged** (geometric mean of the ratios 1.00 without hello world). The benchmark's
+  time is in the runtime's helpers, which `rustc` already optimises: generated code is mostly
+  calls into them (ROADMAP §M13's three call optimisations are about exactly that), and the
+  e-graph pass has little to fold between calls. It should start to matter once those land and
+  more work stays in generated code.
+- **Generated code: 26–33% smaller** in every program (hello world 30%). Binaries are page-rounded
+  and the generated code is under 1% of them, so most do not move; `json` and `objects` drop one
+  16 KB page. A larger program — every benchmark program four times over, each wrapped in an
+  uncalled function, 46 KB of source — is 5,275,296 → 5,159,600 bytes (−2.2%).
+- **Compile time: about +5% where it is measurable.** The single programs are 0.14–0.24 s and
+  within noise; the 46 KB program, seven interleaved builds, median 0.293 → 0.307 s, and
+  `objects.js` 0.110 → 0.112 s. Run-time compilation (`eval`, `new Function`) pays the same
+  proportion on what it compiles.
+
+Taken because it is free where it is not a gain: smaller code, the same speed, a few per cent of
+compile time, and no change to the collector's contract. It is one constant to set back to
+`"none"` if a miscompile is ever suspected, which is the first thing to try.
+
+*Not done.*
+- Not measured on Linux or Windows; CI's acceptance job (which runs GC stress on every target)
+  covers correctness there, and the stack-map argument above does not depend on the target.
+- The whole test262 corpus was not run locally (it is CI's); only the slices above.
+
+## D-458
+
+**A function whose parameter list has expressions gives its body's `var`s a binding of their own
+(FunctionDeclarationInstantiation step 28): a body `var` or function declaration that reuses a
+parameter's name is a second binding, a `var` starting with the parameter's value, so a closure made
+among the parameters keeps seeing the parameter.**
+
+Status: Accepted
+
+*The bug.* Found by D-457's differential harness and listed there as `scoping-and-hoisting`.
+`function f(a, b = () => a) { var a = "body"; return b(); }` returned `"body"`; Node returns
+`"param"`. crisol gave the parameter and the body's `var a` one slot, so the closure in the default,
+holding the parameter's cell (D-457), saw every write the body made. The specification makes a
+separate variable environment whenever `hasParameterExpressions`, and step 28.f.i.4 initialises each
+of its `var`s from the parameter binding of the same name (or `undefined` for a name that is also a
+body function declaration, which step 36 then sets).
+
+*The fix.* `Lowering::separate_body_variables`, called once the parameters are bound and before
+`hoist`, in both function paths: `lower_function_inner` and the generator/async body
+(`lower_generator_body`, which runs on the frame the D-457 stub filled). For each name the body's
+`var`s redeclare from the parameter list it reads the parameter's value (through its cell, or off the
+generator's frame), drops the name's slot, declares it afresh (a cell when the name is shared) and
+writes the value in. A parameter name that a top-level body function declares is only dropped;
+`hoist` declares it again and stores the function. `hoist` skips a name that already has a slot, so
+it neither resets the copied value nor makes a second cell. The parameters' closures were lowered
+first and captured the old slot, which is what keeps them on the parameter; everything lowered in
+the body, nested functions and inline direct evals included, resolves the name to the new one.
+
+In a generator body the new slot reuses the frame key `$g_<name>`: the stub's closures capture the
+parameter's cell or a copy of its value, never the frame, so overwriting the key is invisible to them,
+and the parameter's value has been read before it is.
+
+*Which functions.* "Has parameter expressions" is the existing D-457 test, moved into
+`has_parameter_expressions`: a default, or a pattern parameter (rest included). A pattern with no
+initialiser or computed key is not a parameter expression in the specification, but nothing among
+such parameters can close over the parameter, so a separate binding holding the same value is
+unobservable. The work is done only for names that clash, so a function with simple parameters, or
+with expressions but no body `var` of a parameter's name, lowers exactly as before; the IR corpus is
+unchanged.
+
+*What already held and is now tested.* With parameter expressions `arguments` is unmapped (D-399 maps
+only a simple list), so `arguments[0]` keeps the argument whatever the body does to its `var`; a body
+`var arguments` is already apart from the object a parameter's closure sees (D-446). Annex B consults
+the parameter names (D-450), so a block function named like a parameter is not hoisted and an
+assignment after the block is the parameter's. A sloppy direct eval in a default writes the parameter
+before the body copies it; one in a parameter's closure reads the parameter, one in the body reads
+the body's binding; and a `var` an eval among the parameters declares is still apart from the body's
+`var` of that name (D-450, `parameter_eval_vars`).
+
+*Verified.* New acceptance tests `a_body_var_is_apart_from_a_parameter_with_expressions_d458`,
+`a_parameter_expression_function_keeps_arguments_unmapped_d458`,
+`every_function_form_keeps_its_body_vars_apart_d458` (generator, async function, async generator,
+object method, class method, arrow), `a_body_function_and_annex_b_under_parameter_expressions_d458` and
+`a_direct_eval_around_the_separate_var_environment_d458`, each checked against Node first. The whole
+`cargo test -p crisol --all-features --test build`: 671/671. The differential harness, with
+`scoping-and-hoisting` off `known-divergences.txt` (now empty): the 47 corpus programs + seeds
+1..=100, 147/147 agree with Node (0 diverge, 0 known). test262, local checkout, `language/function-code`,
+`language/arguments-object`, `language/expressions/arrow-function`, `language/statements/function`,
+`language/expressions/function`, `language/statements/generators`, `language/statements/async-function`,
+`language/statements/class/definition`, `language/expressions/object/method-definition` and
+`annexB/language/function-code`: 2,405/2,406. The one failure,
+`annexB/language/function-code/block-decl-func-skip-arguments.js`, fails identically without this
+change: the local test262 checkout expects a block `function arguments() {}` *not* to replace the
+`arguments` object, where D-450 (and `annex_b_function_arguments_replaces_the_arguments_object_d450`)
+follow the version CI pins. `cargo test -p crisol-frontend -p crisol-codegen`; `cargo fmt --all
+--check`; `cargo clippy --workspace --all-targets --all-features -- -D warnings`;
+`RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features`.
+
+## D-460
+
+**The benchmark reads each program's peak RSS through a small C helper that forks it, because on
+Linux `ru_maxrss` carries the Python driver's own size across `execve`. And a compiled program is
+linked without debug info or a symbol table (`-Wl,--strip-all` on Linux, `-Wl,-S -Wl,-x` on
+macOS), which takes a Linux hello world from about 7 MB to about 2.7 MB.**
+
+Status: Accepted. The Linux halves are measured by emulation here and confirmed only by the next
+`bench.yml` run (see the end).
+
+The first `bench.yml` run (D-453; run 50409699828, commit `4c560f1`) had two numbers that were
+wrong for reasons that had nothing to do with crisol's code.
+
+*Peak RSS on Linux.* Every engine read at least 14.7 MiB, and QuickJS read exactly 14.7 for all
+nine programs, where macOS gave it 1.8–2.7 MiB on most of them. The driver forked each command
+from Python and read the child's `rusage` through `wait4` (D-453). On Linux that figure is not
+the program's own. When `execve` replaces a process's address space, the kernel folds the old
+space's high-water RSS into the process's `signal->maxrss` (`setmax_mm_hiwater_rss`, now in
+`exec_mm_put_old()` in `fs/exec.c`), and `wait4` reports the larger of that and the new image's.
+The child of a Python process has Python's pages mapped until exec, so 14.7 MiB, Python's size,
+was the floor for everything. `posix_spawn` does not avoid it: a `vfork`-style child exec's from
+the parent's address space and gets the parent's high-water mark the same way. macOS starts the
+count again at exec, which is why its column looked right.
+
+`bench/rusage.c` forks the command from a process of a few hundred KiB instead, times it with
+`CLOCK_MONOTONIC`, reads its `rusage` through `wait4`, and writes `status wall-ns rss-bytes` to a
+file. `run.py` compiles it with `cc` (which every runner has, since `crisol build` links with it)
+and runs every measured command under it, including `crisol build`, in a session of its own so a
+timeout kills the command and not just the helper. Rejected:
+- `/usr/bin/time -f %M` is the same mechanism, but GNU and BSD `time` differ in flags and output
+  and GNU `time` is not guaranteed on the image.
+- Polling `VmHWM` in `/proc/<pid>/status` races the exit: a zombie has no `Vm*` lines, so a
+  short program's last reading is lost.
+- `/proc/<pid>/clear_refs` with `5` resets the high-water mark only to the current RSS, which is
+  still Python's.
+
+Wall time now comes from the helper's monotonic clock around fork and wait, so the fork and exec
+of the helper itself are not counted. That is the same small constant for every engine.
+
+Checked on macOS against the old method, three runs each: a crisol hello world 3.06–3.09 MiB
+(was 3.08–3.11), Node.js 37.6 MiB (37.5–37.6), `/bin/echo` 1.11 (1.12), and a Python that
+allocates 50 MB 64.4 (64.5). So the macOS column does not move. Not run on Linux here. It is
+correct by construction: the helper's pre-exec image is tiny, so its child's floor is too.
+
+*Binary size on Linux.* Hello world was 7,068 KiB on Linux x86-64 against 2,736 KiB on macOS
+arm64. The runtime archive holds Rust's prebuilt `std`, `core` and `alloc` objects as they are,
+and those are compiled with DWARF even when crisol's own crates are not. In the x86-64 release
+archive (cross-built here), `crisol_abi`, Cranelift, oxc and ICU carry no `.debug_*` sections at
+all. `std` carries 3.1 MB of them, `core` 0.6 MB, `alloc` 0.24 MB, and the
+`compiler_builtins` units a little each. GNU ld copies the debug sections of every object it
+keeps into the executable, and `--gc-sections` collects only loaded sections, so all of that
+landed in every program. ld64 never copies DWARF into an executable, which is the whole
+platform difference. It does write a debug map (`N_OSO` stabs) and every local symbol.
+
+Linking that archive with `ld.lld --gc-sections -no-pie` here, rooted at the 133 runtime symbols
+a hello world references, reproduces the CI size and shows where it goes:
+
+| Linux x86-64 hello world (emulated link) | bytes |
+|---|---:|
+| as linked today (CI measured 7,068 KiB = 7,237,632) | 7,225,520 |
+| of which `.debug_str` + `.debug_info` + `.debug_ranges` + `.debug_line` | 4,110,703 |
+| `--strip-debug` | 3,072,168 |
+| `--strip-all` | 2,746,040 |
+
+So `cli/src/build.rs` now passes `-Wl,--strip-all` on Linux and `-Wl,-S -Wl,-x` on macOS
+(no debug map, no local symbols). macOS release, this Mac, commit `5e0eda4`'s runtime:
+
+| program (`SCALE = 1`) | before | after |
+|---|---:|---:|
+| hello | 2,924,264 | 2,531,992 |
+| alloc | 2,980,680 | 2,584,376 |
+| json | 3,060,040 | 2,653,080 |
+| objects | 3,049,688 | 2,651,224 |
+
+All ten programs print the same with and without, so −13% everywhere and link-on-use is
+unchanged (each program still links only what it reaches). `strip` on the binary afterwards
+would save another 70 KB (the global symbols), which ld64 has no flag for. Not worth a second
+tool.
+
+Nothing reads symbols or DWARF at run time, so dropping them is safe:
+- The stack map and function tables are bound through absolute relocations at static link time
+  (D-371). The symbol table is not consulted after the link.
+- The run-time compiler resolves runtime functions through a table of addresses
+  (`runtime_symbols` in `runtime/abi/src/jit.rs`), not `dlsym`.
+- No `dladdr`, `backtrace` or symbolisation call exists in `runtime/`, `compiler/` or `cli/`.
+- `dlsym`/`dladdr` would read `.dynsym`, which `--strip-all` keeps.
+- With `panic = "abort"` the only loss is names in a `RUST_BACKTRACE` dump and in a debugger.
+  `CRISOL_KEEP_SYMBOLS=1` at build time links as before, for that case.
+
+`calls` built stripped runs correctly under `CRISOL_GC_STRESS=1`, which collects at every
+allocation and so walks every compiled frame through the stack map.
+
+Rejected:
+- Turning debug info off for `std` itself (`-Z build-std`) needs nightly.
+- `--icf=all` is gold/lld only, and the CI link is GNU ld.
+
+*Verified here (macOS arm64).* The full acceptance suite (`CRISOL_REQUIRE_BUILD=1`, every program
+stripped, each run normally and under GC stress) passes 667/667. `cargo fmt --all --check` and
+`cargo clippy --workspace --all-targets --all-features -- -D warnings` are clean. `bench/run.py`
+smoke-ran `hello`, `calls` and `objects` at `--scale 1`, and its timeout path killed the
+command's whole process group.
+
+*What the next `bench.yml` run must confirm (Linux, not run here).*
+1. The QuickJS RSS column drops well below 14.7 MiB. Expect 1–3 MiB for most programs, as on
+   macOS.
+2. hello's binary is about 2,700 KiB, not 7,068. It must still print `hello`.
+3. Every program still matches Node.js byte for byte. A stripped binary that broke the stack map
+   would show up as a mismatch or crash under allocation (`alloc`, `json`).
+4. `ci.yml`'s Linux acceptance jobs (x86-64 and arm64) pass with the new link. The suite's
+   `check` runs each program once normally and once under `CRISOL_GC_STRESS`, so it is the broader
+   check that `--strip-all` costs the collector nothing.
+
+## D-461
+
+**M15 starts: a compiled command-line program has `setTimeout`, `setInterval`, `clearTimeout`,
+`clearInterval` and `queueMicrotask`, and an event loop that runs its timers after the script —
+Node's semantics where the hosts differ, numbers for handles, linked only into a program that names
+one of the five.**
+
+Status: Accepted (`requestAnimationFrame` and the `winit` loop are the windowed host's, next)
+
+Before this, a program's entry point ran the script, drained the microtask queue
+(`crisol_run_microtasks`, D-411) and exited. Promises and `async`/`await` were complete, but there
+was no macrotask of any kind, and `queueMicrotask` did not exist (D-457's generator had to avoid it).
+
+*Where it lives.* `runtime/abi/src/timers.rs`, an extension slot (`TIMERS`, D-433). Its natives are
+the five globals followed by three hooks, as `CALL_REFLECTION` (D-450) carries its hooks:
+`microtask_failed` (below), `ROOTS` (the collector's walk) and `WAIT` (how long until the next timer
+is due). The build links the slot when the program names one of the five (a global read, a property
+read or the name as a string), or compiles code at run time. Such a program's C entry calls
+`crisol_run_event_loop(result)` where every other calls `crisol_run_microtasks(result)`, so nothing
+else references the loop. Neither entry symbol is called by compiled code, so neither is in
+`SYMBOLS`, `runtime_symbols()` or the JIT table. Those list the imports of generated code, and the
+enable functions of D-433 are not in them either.
+
+*The loop.* Drain the microtasks; if a `queueMicrotask` callback failed, report it; take the
+earliest timer; if it is not due, sleep (`std::thread::sleep`) until it is; else run it and start
+again. It returns when no timer is pending. Each timer runs as its own task, so the microtasks
+drain after every callback, which is HTML's order and Node's since v11. The program's result is
+rooted throughout and printed after the loop, so a script's completion value stays the last line.
+A script that threw drains its microtasks, as it always has, and runs no timer.
+
+*Semantics.* Node is M14's reference, so where HTML and Node differ crisol follows Node, except
+where Node's answer is an object model of its own:
+- **Delay.** `ToNumber` (a symbol or BigInt is a `TypeError`, a `valueOf` runs), and anything below
+  1 ms, above 2³¹−1 ms, or `NaN` is 1 ms. That is Node's clamp: `setTimeout(f, 0)` is 1 ms, and
+  there is no nested-timer 4 ms clamp. HTML clamps a timer nested more than five deep to 4 ms, and
+  with a 0 ms base the two orders could differ.
+- **Order.** By due time, then by scheduling order. A due time is the loop's clock when the timer
+  was set, in whole milliseconds as libuv keeps it, plus the delay. A timer set by a running
+  callback is therefore never due in the same turn as the timers already due. An interval's next
+  due time is counted from when its callback started, and it is rescheduled behind the timers
+  already queued for that time. Node keeps one list per duration and a priority queue of lists;
+  for every case written here the two agree. The order of timers that compete only through how
+  long code takes is up to the clock in both.
+- **A callback that throws** is an uncaught error. The program prints `uncaught: …` and exits with
+  status 1 at once: no later microtask, no later timer. Node does this with no `uncaughtException`
+  listener (a browser reports the error and carries on). For `queueMicrotask`, the job is a promise
+  job whose derived capability is `[undefined, undefined, failed]`. A throw rejects it, which calls
+  `microtask_failed`; that records the error and empties the queue, and the loop reports it.
+  The promise machinery is unchanged: a pass-through job (`finally`'s kind) already calls its
+  handler with no arguments and an `undefined` `this`, which is what `queueMicrotask`'s callback
+  gets. Jobs of both kinds run in one FIFO queue, in the order they were queued.
+- **Handles are numbers**, browser-like: positive integers from 1, shared by both setters, so
+  `clearTimeout` and `clearInterval` are interchangeable, as in both hosts. Node returns `Timeout`
+  objects, and the differential harness never compares handles. A clear with anything but a pending
+  timer's number does nothing. A timeout clearing itself while it runs does nothing; an interval
+  clearing itself stops.
+- **`this`** in a timer callback is the global object, as HTML says (Node passes the `Timeout`).
+  Extra arguments are passed to the callback.
+- A non-callable callback is a `TypeError`, as in Node. A browser compiles a string handler as
+  code; crisol does not.
+- The functions' `length`s are WebIDL's (1, 1, 0, 0, 1; Node's setters say 5). The properties are
+  writable, enumerable and configurable, as in both hosts.
+
+*Rooting.* A pending timer's callback and arguments live in a thread-local table that the
+collector walks through the `ROOTS` hook. The root walk reaches it the way it reaches
+`CALL_REFLECTION`'s, through the extension table, so a program without timers references nothing.
+A running callback, its `this` and its arguments are rooted for the call. An interval stays in the
+table while it runs. The failure capability and a recorded failure are rooted the same way.
+
+*`Atomics.waitAsync` (D-415).* With the queue empty, the drain blocks until an asynchronous waiter
+is notified or times out. With a timer pending that wait is now bounded by the timer's due time
+(the `WAIT` hook), so a timer is not held up behind a waiter. Agents (D-422) run their timers too:
+their scripts end in the event loop, since an agent's program can compile code, which links the
+timers. test262's `atomicsHelper.js` defines its own `setTimeout` only when the global has none.
+It now finds crisol's, so `$262.agent.getReportAsync` polls every second, as it does under Node and
+d8.
+
+*Size.* Release hello world (`print("Hello, world!")`), macOS arm64, built from this worktree's
+one source path and target directory under the release lock: `1a75d60` **2,802,280 → 2,802,280
+bytes**, with the same symbols (`nm`, only a `__MergedGlobals` number differs) and `__text` +544
+bytes inside `__TEXT`'s page. The first version grew the file by 368 bytes. It added three symbols:
+`drain_microtasks`, outlined once it had a second caller; `atomics::take_settled_waiters`, outlined
+once the `WAIT` bound enlarged `settle_next_timeout`; and a `RawVec::grow_one` name that
+identical-code folding kept for the `BinaryHeap` the queue was. The loop now drains through
+`crisol_run_microtasks`, `take_settled_waiters` is `#[inline(always)]`, and the queue is a
+`BTreeMap`. A program with one `setTimeout` is 2,823,224 bytes (+20,944).
+
+*Verified.*
+- **The ordering suite**, twelve `event-loop-*` programs in `tests/differential/corpus/`:
+  - sync code against microtasks against timers;
+  - promise chains and `queueMicrotask` inside timers;
+  - timers set by microtasks and by timers' microtasks;
+  - nested `setTimeout(0)` against a sibling, and two interleaved chains;
+  - intervals with arguments, cleared after N from inside and from another interval;
+  - clearing pending, fired, unknown and self timers, across the two clear functions;
+  - `queueMicrotask` against `Promise.resolve().then` and `await`;
+  - `async` functions awaiting timers (`Promise.all`, sequential sleeps, `race`), with delay
+    coercion and arguments;
+  - caught errors and an unhandled rejection in callbacks;
+  - an uncaught throw in a timer and in a microtask, and a script that throws with timers pending.
+
+  `CRISOL_DIFFERENTIAL=1 CRISOL_DIFF_FILTER=event-loop CRISOL_DIFF_GC_STRESS=1`: 12/12 agree with
+  Node 22.15, every binary also under GC stress. Timers whose order depends on their delays are set
+  back to back or tens of milliseconds apart, so the order holds under GC stress too.
+- The runners: Node's reports an `uncaughtException` as `uncaught: …` and exits 1. It wraps
+  `setTimeout`/`setInterval` (still Node's, called as the program called them) only to cancel a
+  throwing script's timers. The QuickJS runner gains the five globals over `os.setTimeout`; it is
+  untested, as no `qjs` is installed here (D-457).
+- Acceptance tests (`d461`):
+  - `timers_are_linked_on_use_d461`: the link rule, the globals absent without it, and their
+    descriptors.
+  - `timers_and_microtasks_interleave_in_order_d461`: the order, `this`, arguments, delays, an
+    `async` sleep, and a measured wait of at least the delay.
+  - `intervals_and_clearing_d461`.
+  - `pending_timers_root_their_callbacks_and_arguments_d461`.
+  - `a_throwing_callback_is_an_uncaught_error_d461`: exit status and stderr, with and without
+    GC stress.
+  - `a_module_awaits_a_timer_at_top_level_d461`.
+
+  All pass, also under `CRISOL_GC_STRESS=1`.
+- Sleeping is a real wait. A release program with a 1 s timer and a 25 ms interval takes 1.00 s
+  wall time and 0.00 s user and system time.
+- The whole differential run (59 corpus programs and seeds 1..=50, every binary also under GC
+  stress) agrees with Node on 108 of 109. The other is the listed `scoping-and-hoisting` (D-457).
+  The event-loop slice was also run five more times on four jobs while a test262 run loaded the
+  machine, and agreed every time.
+- test262, local checkout, `CRISOL_TEST262_SCOPE=all` over `built-ins/Promise`, `built-ins/Atomics`,
+  `language/expressions/await`, `language/statements/async-function` and
+  `built-ins/AsyncGeneratorPrototype`: **1,265/1,265**. The three `waitAsync` cases that use
+  `setTimeout`, and the fifty that poll with `getReportAsync`, now run on crisol's timers. The 101
+  `Atomics/waitAsync` cases average 1.2 s, against a 10 s case limit.
+- The full acceptance suite (`CRISOL_REQUIRE_BUILD=1 cargo test -p crisol --all-features --test
+  build`) passes, 676/676.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  and `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features` are clean.
+
+*Not done.*
+- **`requestAnimationFrame` and the `winit` integration**, M15's other half. They belong to the
+  windowed host. Their loop is the same one driven from `winit`'s `about_to_wait`: run due timers,
+  drain, run the frame callbacks before paint, and sleep with `ControlFlow::WaitUntil(next due)`
+  rather than `thread::sleep`. The rAF ordering cases join this suite then, against a browser
+  rather than Node.
+- `setImmediate`, `process.nextTick` and the `Timeout` object's methods (`ref`, `unref`,
+  `refresh`, `hasRef`), which are Node's own, and `AbortSignal.timeout`.
+- Agents' timers are wired (their scripts end in the event loop) but no test sets a timer inside an
+  agent.
+- No test runs on Linux or Windows yet; the loop uses only `std::time::Instant` and
+  `std::thread::sleep`, which both have.

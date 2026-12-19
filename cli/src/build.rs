@@ -271,7 +271,21 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
     (HAS_INSTANCE, &["hasInstance"]),
     // `Date.parse`'s browser heuristics (D-451): a date is built from a string through `Date`.
     ("crisol_enable_date_heuristics", &["Date"]),
+    // The timers and `queueMicrotask` (D-461); with them the entry point runs the event loop.
+    (
+        TIMERS,
+        &[
+            "setTimeout",
+            "setInterval",
+            "clearTimeout",
+            "clearInterval",
+            "queueMicrotask",
+        ],
+    ),
 ];
+
+/// The enable function of the timers and `queueMicrotask` (D-461).
+const TIMERS: &str = "crisol_enable_timers";
 
 /// The enable function of `JSON`'s methods (D-439).
 const JSON_METHODS: &str = "crisol_enable_json";
@@ -834,6 +848,7 @@ fn compile_and_link(
         temporal,
         // Only a program that can reach `ShadowRealm` registers its source directory (D-438).
         module_base: base.filter(|_| extensions.contains(&"crisol_enable_shadow_realm")),
+        event_loop: extensions.contains(&TIMERS),
         extensions,
         async_entry: lowered.async_entry,
     };
@@ -858,6 +873,8 @@ struct Entry {
     extensions: Vec<&'static str>,
     /// The program's source directory, for `ShadowRealm.prototype.importValue` (D-438).
     module_base: Option<String>,
+    /// Run the event loop rather than only the microtasks: the program can set a timer (D-461).
+    event_loop: bool,
     /// The result may be the promise of an entry module that awaits at top level (D-411): once the
     /// microtask queue is drained, a rejection of it is an uncaught error.
     async_entry: bool,
@@ -891,6 +908,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
         temporal,
         ref extensions,
         ref module_base,
+        event_loop,
         async_entry,
     } = *entry;
     let directory = output.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -938,7 +956,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
              extern void crisol_print(unsigned long long);\n\
              extern void crisol_report_uncaught(void);\n\
              extern unsigned long long crisol_global_object(void);\n\
-             extern unsigned long long crisol_run_microtasks(unsigned long long keep);\n\
+             extern unsigned long long {drain}(unsigned long long keep);\n\
              {dynamic_decl}\
              {sources_decl}\
              {settle_decl}\
@@ -958,7 +976,7 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
                  {realms_call}\
                  unsigned long long result =\n\
                      crisol_program(0ULL, crisol_global_object(), {undefined}ULL, 0ULL, argv);\n\
-                 result = crisol_run_microtasks(result);\n\
+                 result = {drain}(result);\n\
                  {settle_call}\
                  if (result == {exception}ULL) {{\n\
                      crisol_report_uncaught();\n\
@@ -1092,6 +1110,13 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
                 ""
             },
             exception = crisol_value::Value::EXCEPTION.to_bits(),
+            // **A program that can set a timer runs the event loop** (D-461): the microtasks, then
+            // every timer as it comes due. Every other one only drains, and links none of the loop.
+            drain = if event_loop {
+                "crisol_run_event_loop"
+            } else {
+                "crisol_run_microtasks"
+            },
             // A script prints its completion value; a module has none (its driver returns `undefined`),
             // so it only drains and checks for an uncaught throw (D-294).
             print = if print_result {
@@ -1142,6 +1167,22 @@ fn link(object: &[u8], output: &Path, runtime: &Path, entry: &Entry) -> Result<(
         command.arg("-Wl,-dead_strip");
     } else if cfg!(target_os = "linux") {
         command.arg("-Wl,--gc-sections");
+    }
+    // **No debug info and no symbol table in the program** (D-460). The runtime archive carries
+    // DWARF even from a release build: Rust's prebuilt `std`, `core` and `alloc` are compiled with
+    // it, and the archive holds their objects as they are. GNU ld copies the `.debug_*` sections of
+    // every object it keeps into the executable — `--gc-sections` collects only loaded sections —
+    // and that was 4 MB of a 7 MB hello world on Linux. ld64 leaves DWARF out but still writes a
+    // debug map and every local symbol. Nothing reads either at run time: the
+    // stack map and function tables are bound through relocations at link time (D-371), and the
+    // run-time compiler finds runtime functions through a table of addresses, not by name
+    // (`runtime/abi/src/jit.rs`). `CRISOL_KEEP_SYMBOLS` keeps both, for a debugger.
+    if std::env::var_os("CRISOL_KEEP_SYMBOLS").is_none() {
+        if cfg!(target_os = "macos") {
+            command.args(["-Wl,-S", "-Wl,-x"]);
+        } else if cfg!(target_os = "linux") {
+            command.arg("-Wl,--strip-all");
+        }
     }
     let result = command.output().map_err(|error| BuildError::Link {
         message: format!("cannot run {compiler}: {error}"),

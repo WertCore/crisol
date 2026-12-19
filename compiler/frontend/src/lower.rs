@@ -1458,6 +1458,26 @@ fn declared_function<'s, 'a>(
     }
 }
 
+/// Whether any parameter runs code before the body — a default, or a pattern, whose own defaults
+/// and computed keys can close over an earlier parameter. A pattern without either has no
+/// expression in the specification's sense (`ContainsExpression`), but counting it costs nothing a
+/// program can see: what is decided on this is a parameter's cell and a body `var`'s separate
+/// binding (D-457, D-458), which only a closure among the parameters could tell apart.
+fn has_parameter_expressions(params: &oxc_ast::ast::FormalParameters<'_>) -> bool {
+    params.rest.as_ref().is_some_and(|rest| {
+        !matches!(
+            rest.rest.argument,
+            oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+        )
+    }) || params.items.iter().any(|param| {
+        param.initializer.is_some()
+            || !matches!(
+                param.pattern,
+                oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+            )
+    })
+}
+
 fn annexb_functions(
     statements: &[Statement<'_>],
     excluded: &std::collections::HashSet<String>,
@@ -6809,6 +6829,54 @@ impl Lowering {
             self.scope_mut().labels.pop();
         }
         self.switch_to(end);
+    }
+
+    /// **A body whose parameter list has expressions gets a variable environment of its own**
+    /// (FunctionDeclarationInstantiation step 28, D-458): a body `var` or function declaration
+    /// that reuses a parameter's name is a second binding, not the parameter's, so a closure made
+    /// among the parameters keeps seeing the parameter whatever the body does to its namesake. A
+    /// `var` starts with the parameter's value (step 28.f.i.4); a function declaration's binding
+    /// starts `undefined` and is given the function by `hoist`, which declares it afresh. Runs
+    /// before `hoist`, on the parameter names `statements` redeclare — none, in the common case,
+    /// which therefore lowers exactly as before.
+    fn separate_body_variables(
+        &mut self,
+        statements: &[Statement<'_>],
+        parameters: &std::collections::HashSet<String>,
+    ) {
+        let mut functions = std::collections::HashSet::new();
+        for statement in statements {
+            if let Some(declaration) = declared_function(statement)
+                && let Some(id) = &declaration.id
+                && parameters.contains(id.name.as_str())
+            {
+                functions.insert(id.name.to_string());
+            }
+        }
+        let mut vars = Vec::new();
+        collect_var_names(statements, &mut vars);
+        let mut done = std::collections::HashSet::new();
+        for name in vars {
+            if !parameters.contains(&name)
+                || functions.contains(&name)
+                || !done.insert(name.clone())
+            {
+                continue;
+            }
+            // The parameter's value now, before the name is rebound: read through its cell, or off
+            // the generator's frame, as the parameter is held.
+            let parameter = self.slot(&name);
+            let value = self.read(parameter);
+            self.scope_mut().slots.remove(&name);
+            let slot = self.declare(&name);
+            if self.shared.contains(&name) {
+                self.make_cell(slot);
+            }
+            self.write(slot, value);
+        }
+        for name in functions {
+            self.scope_mut().slots.remove(&name);
+        }
     }
 
     /// Binds every function declared in `statements`, before any of them runs.
@@ -12378,6 +12446,7 @@ impl Lowering {
         // Annex B consults the parameter names only, not the implicit `arguments` (D-450): a block
         // `function arguments() {}` replaces the `arguments` object when it is evaluated.
         let parameters: std::collections::HashSet<String> = parameters.into_iter().collect();
+        let parameter_expressions = has_parameter_expressions(params);
         self.lower_generator_body_with(
             name,
             Some(params),
@@ -12400,6 +12469,12 @@ impl Lowering {
                 if let Some(body) = body {
                     if maps {
                         lowering.map_generator_parameters(params);
+                    }
+                    // Its `var`s an environment apart from the parameters', as an ordinary
+                    // function's are (D-458): the stub's closures hold the parameter's cell, never
+                    // the frame key the body rebinds.
+                    if parameter_expressions {
+                        lowering.separate_body_variables(&body.statements, &parameters);
                     }
                     let variables = lowering.enter_eval_variables(&body.statements);
                     lowering.hoist_annexb(&body.statements, &parameters);
@@ -13972,20 +14047,7 @@ impl Lowering {
 
         let mut parameter_slots = Vec::with_capacity(params.items.len());
         let mut shared_parameters = Vec::new();
-        // Whether any parameter runs code — a default, or a pattern (whose own defaults can close
-        // over an earlier parameter) — before the body.
-        let parameter_expressions = params.rest.as_ref().is_some_and(|rest| {
-            !matches!(
-                rest.rest.argument,
-                oxc_ast::ast::BindingPattern::BindingIdentifier(_)
-            )
-        }) || params.items.iter().any(|param| {
-            param.initializer.is_some()
-                || !matches!(
-                    param.pattern,
-                    oxc_ast::ast::BindingPattern::BindingIdentifier(_)
-                )
-        });
+        let parameter_expressions = has_parameter_expressions(params);
         let pending = self.enter_parameter_tdz(params);
         let outer_parameters =
             self.in_parameters
@@ -14106,6 +14168,11 @@ impl Lowering {
                 {
                     self.scope_mut().slots.remove(&name);
                 }
+            }
+            // And a parameter's own name, when the parameters have expressions: then the body's
+            // `var`s are an environment apart from the parameters' (D-458).
+            if parameter_expressions {
+                self.separate_body_variables(&body.statements, &parameters);
             }
             let variables = self.enter_eval_variables(&body.statements);
             // **Annex B asks for the parameter names only** (FunctionDeclarationInstantiation step

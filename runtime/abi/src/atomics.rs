@@ -698,6 +698,11 @@ fn settle_waiters(promises: &[u64], outcome: &str) {
 /// Takes out of this agent's waiters each one that `notify` woke or whose timeout has passed, and
 /// answers their promises: `(woken, timed_out)`. The list is consulted only when this agent has an
 /// asynchronous waiter at all.
+///
+/// Inlined into both callers, as it always was: the timers' bound in [`settle_next_timeout`]
+/// (D-461) grew that caller past the point where it would be otherwise, and an outlined copy is a
+/// symbol in every binary.
+#[inline(always)]
 fn take_settled_waiters(list: &mut Vec<Registered>) -> (Vec<u64>, Vec<u64>) {
     let now = std::time::Instant::now();
     let mut woken = Vec::new();
@@ -766,6 +771,12 @@ pub(super) fn settle_next_timeout() -> bool {
             // Another agent may still `notify`; look again now and then in case it never does.
             None if others => std::time::Duration::from_millis(50),
             None => return false,
+        };
+        // A timer due sooner ends the wait (D-461): the event loop runs it, then drains again.
+        let pause = match timers::timer_wait() {
+            Some(left) if left.is_zero() => return false,
+            Some(left) => pause.min(left),
+            None => pause,
         };
         list = WAKE
             .wait_timeout(list, pause)

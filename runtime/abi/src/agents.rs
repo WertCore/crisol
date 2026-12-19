@@ -173,14 +173,14 @@ fn start_agent(source: String) -> u64 {
 const AGENT_STACK: usize = 64 << 20;
 
 /// An agent's whole life: the script, then the broadcast it asked for, each followed by the jobs
-/// it queued.
+/// and timers it queued (D-461: an agent's program can compile code, so it has the timers).
 fn run_agent(id: u64, source: &str) {
     AGENT.with(|agent| agent.set(id));
     let outcome = dynamic_eval(source);
     if let Ok(result) = outcome
         && !Value::from_bits(result).is_exception()
     {
-        let _ = crisol_run_microtasks(result);
+        let _ = crisol_run_event_loop(result);
         let callback = ON_BROADCAST.with(std::cell::Cell::get);
         if callback != 0
             && let Some(message) = take_broadcast(id)
@@ -227,7 +227,7 @@ fn deliver(callback: u64, message: &Message) {
         let number = Value::number(message.number).to_bits();
         let result = call_value(callback, Value::UNDEFINED.to_bits(), &[buffer, number]);
         if !Value::from_bits(result).is_exception() {
-            let _ = crisol_run_microtasks(result);
+            let _ = crisol_run_event_loop(result);
         }
     });
 }
