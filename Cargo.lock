@@ -688,6 +688,7 @@ version = "0.0.0"
 dependencies = [
  "clap",
  "crisol-codegen",
+ "crisol-dom",
  "crisol-frontend",
  "crisol-ir",
  "crisol-render-wgpu",
@@ -715,9 +716,11 @@ version = "0.0.0"
 dependencies = [
  "crisol-builtins",
  "crisol-codegen",
+ "crisol-dom",
  "crisol-frontend",
  "crisol-gc",
  "crisol-ir",
+ "crisol-tree",
  "crisol-value",
  "fixed_decimal",
  "icu_calendar",
