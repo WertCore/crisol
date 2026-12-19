@@ -30358,11 +30358,20 @@ fn give_function_prototype(closure_bits: u64) {
     });
 }
 
+/// The root shape, the shape a closure at it has once named (the root plus `length` then `name`),
+/// the `length` and `name` slots, and the width — see [`NAMED_CLOSURE_SHAPE`].
+type NamedClosureShape = (
+    crisol_value::ShapeId,
+    crisol_value::ShapeId,
+    u32,
+    u32,
+    usize,
+);
+
 thread_local! {
-    /// The shape a fresh closure has once named — the root plus `length` then `name` — with the
-    /// two slots and the width, made once per thread's runtime (D-462). A shape never changes once
+    /// [`NamedClosureShape`], made once per thread's runtime (D-462). A shape never changes once
     /// made and a thread's runtime is never replaced, so the entry never goes stale.
-    static NAMED_CLOSURE_SHAPE: std::cell::Cell<Option<(crisol_value::ShapeId, crisol_value::ShapeId, u32, u32, usize)>> =
+    static NAMED_CLOSURE_SHAPE: std::cell::Cell<Option<NamedClosureShape>> =
         const { std::cell::Cell::new(None) };
 }
 

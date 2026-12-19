@@ -14248,3 +14248,127 @@ evidence for it.
 - `opt_level = "speed"` and every gain marked "expected" are not measured.
 - `<deduplicated_symbol>` (linker-folded functions, 1–5% self) is unattributed and counted under
   "other".
+
+## D-462
+
+**D-459's plan items 2–10, the small ones, each applied and measured on its own. Together they
+make the eight M13 programs 1.64x faster (geometric mean of CPU time on this machine), from 5%
+(`json`) to 2.3x (`numeric`). Every change keeps the observable behaviour; one half-item, default
+attributes per shape, is not done, for the reason given under item 10.**
+
+Status: Accepted. One commit per item (`D-462 (item N): …`), each message carrying its own A/B.
+
+*Method.* A release build (the CI profile: thin LTO, `codegen-units = 1`, `panic = "abort"`) of
+the commit before and after each item, every bench program built by each, and run alternately
+(A B, B A, A B) three times. The figure is **user+sys CPU time** of the program process (from
+`wait4`), the median of three. The machine was shared with two other agents' builds and test runs
+throughout, so absolute times drift by up to 2x between sessions (`calls` at the base measured
+16.6 s in one session and 11.3 s in another); only each A/B pair, measured together, is compared.
+Within a pair the three runs mostly agree within 2%; `regexp` is the noisy one (single runs 10–15%
+apart). Every after-binary printed exactly what its before-binary printed.
+
+| # | change | where | program: before → after (CPU s, median of 3), change |
+|---|---|---|---|
+| 2 | number fast path at the top of every arithmetic helper (`+ - * / %`, bitwise, shifts, `++`/`--`, `<` & co.); `ToInt32` of an in-range value is a cast; `+` of two proven Numbers typed `Number` and lowered to `fadd` | `abi::crisol_add` & co., `to_int32`; `frontend::arithmetic`; `codegen` | numeric 8.78 → 5.56 (**−36.7%**), calls 16.61 → 14.40 (−13.3%), arrays 8.51 → 7.36 (−13.5%), strings −2.5% (noise) |
+| 3 | process-wide `ANY_PROXY` flag, set by `new_proxy_object` before the proxy exists | `abi::proxy_parts`, `own_data` | calls 10.19 → 9.22 (−9.5%), objects 7.48 → 6.72 (−10.1%), alloc 8.76 → 8.24 (−5.9%), arrays −3.5% |
+| 4 | appending an index skips the "own property named like it" probe when the shape has no index-named key (cached per shape) | `abi::create_index_or_throw`, `shape_free_of_indices` | arrays 6.17 → 5.12 (**−17.0%**); strings −2.8%, regexp −3.9% (with item 3) |
+| 5 | `crisol_sloppy_this` only when the function's IR loads its `this` slot | `codegen` prologue | calls 9.23 → 9.12 (−1.1%), as estimated |
+| 6 | property keys cached: hidden-slot keys by the slot name's address, named keys by the text's address checked against the text | `abi::Slot::key`, `named_key` | alloc 7.88 → 6.20 (−21.3%), arrays 4.56 → 3.03 (**−33.6%**), numeric 3.24 → 2.43 (−24.9%), objects 6.71 → 5.39 (−19.7%), strings 11.65 → 10.25 (−12.1%), regexp 17.03 → 15.20 (−10.7%), json 5.79 → 5.49 (−5.2%), calls −3.7% |
+| 7 | `charCodeAt` of a string at a number position reads one code unit from the WTF-8 | `abi::string_char_code_at` | strings 10.14 → 7.37 (**−27.4%**) |
+| 8 | global reads through `own_data` (name address + global object's shape) before the shape walk | `abi::crisol_global_load` | numeric 2.42 → 2.23 (−7.6%), strings 7.35 → 6.50 (−11.6%) |
+| 9 | literal define: absent key on an extensible ordinary object → memoised transition + one slot write; present default data property → overwrite | `abi::crisol_property_define` | alloc 6.19 → 4.09 (**−33.9%**); json, objects within noise |
+| 10 | a fresh closure (root shape) goes straight to a cached root → `length` → `name` shape | `abi::name_fresh_closure` | calls 8.35 → 7.91 (−5.3%) |
+
+All of it, base (`72cb221`, D-459's own commit) against item 10, measured together in one session:
+
+| program | before | after | change | speed-up |
+|---|---|---|---|---|
+| alloc | 8.63 | 4.10 | −52.5% | 2.10x |
+| arrays | 6.07 | 3.01 | −50.4% | 2.02x |
+| calls | 11.35 | 8.03 | −29.2% | 1.41x |
+| json | 5.95 | 5.65 | −5.0% | 1.05x |
+| numeric | 5.16 | 2.24 | −56.5% | 2.30x |
+| objects | 8.08 | 5.58 | −31.0% | 1.45x |
+| regexp | 19.27 | 15.01 | −22.1% | 1.28x |
+| strings | 12.57 | 6.59 | −47.6% | 1.91x |
+
+Geometric mean speed-up **1.64x**. Applied to D-459's CI baseline (Linux x86-64), and assuming the
+macOS arm64 ratios carry over (not measured on Linux), the geometric mean against QuickJS moves from
+**0.18x to about 0.29x**. §7's bar is 2x; D-459's estimate that items 1–14 reach 0.4–0.5x and that
+item 15 (the object model) is what remains still stands.
+
+Size: release `hello` 2,802,488 → 2,803,768 bytes (+1,280, +0.05%). Link-on-use is unchanged: no
+item adds a symbol a program must link.
+
+### Why each is safe
+
+- **2.** A number operand needs no `ToPrimitive`/`ToNumeric` and cannot be a BigInt or a string,
+  so the fast path computes exactly what the general path computed for two numbers (`fmod` for
+  `%`, IEEE comparison, so `NaN` stays false for all four relational operators). `ToInt32`'s cast
+  is taken only in `(-2^31-1, 2^31)`, where truncation toward zero *is* the conversion; `NaN`
+  fails both comparisons and `-0` casts to `0`. Typing `+` as `Number` needs both operands proven
+  Numbers, so a string or BigInt operand keeps `Unknown`, the call and the exception check. The
+  IR snapshot changes in exactly the two `+` of constants it holds.
+- **3.** One place makes a proxy cell, and it sets the flag before the cell exists; nothing clears
+  it. Before it is set no object can carry the marker. Process-wide like `MULTI_REALM`, so an agent
+  thread's proxy is seen by every thread.
+- **4.** The probe asked whether the target's shape names the index; a shape with no index-named
+  key cannot. Deleted slots count as present, which only errs towards the old probe.
+- **5.** The coercion's only observable effect is the `this` value, and every way of reading it
+  (the body, an arrow's capture, a generator frame, a direct eval's `this` element) is an
+  `Op::Load` of `this_slot`. No load, no reader.
+- **6.** A cached key is a clone of a key equal in text, hash and symbol field to a fresh one, so
+  equality, hashing and shapes cannot tell. A named entry is checked against the text (a temporary
+  can reuse an address). Run-time names (computed keys, `JSON.parse` names, own-key lists,
+  `arguments` indices, `Runtime::define`) keep `PropertyKey::new`: caching them too made `json` 5%
+  *slower*, the temporaries evicting the constants.
+- **7.** Only for a string receiver and a number or absent position, where neither conversion
+  runs user code; `unit_at` is the reader `"s"[i]` already uses, lone surrogates included.
+- **8.** `own_data` checks shape and key text on every hit and honours tombstones; an accessor
+  (a script binding's cell, D-406) is still detected and read as before.
+- **9.** `own_data` has excluded proxies, exotic shapes, special keys (`length`, digit-leading,
+  typed-array numeric) and deleted slots. A define ignores the prototype chain, so an absent key on
+  an extensible object is just an addition with default attributes; a present key with default
+  attributes keeps them. Anything else takes `define_literal_property` as before.
+- **10.** The shape a fresh closure reaches is the one the general loop reaches (`Shapes::add`
+  memoises transitions), with the same values, attributes and own-key order; a rename keeps the
+  loop. The cache is per thread, as the runtime is.
+
+### Not done
+
+- **Default attributes per shape** (the second half of item 10). Every closure still allocates an
+  attribute map for its non-writable `name`/`length`. `Heap::attributes_of` reads a per-object
+  map and does not see the shape table, and the attributes would have to survive the transition
+  the next property (`prototype`, at once for every constructor) makes. That belongs with the
+  fused borrows and the object model (D-459 items 11 and 15).
+- Item 6's step 1 and 2 are both done; `plain_array`'s four probes are not folded into one flags
+  word (D-459 item 8's third bullet), since with cached keys they no longer allocate.
+
+### Verification
+
+On the final tree (item 10 plus the clippy type alias), debug build, this machine:
+
+- Acceptance suite, `CRISOL_REQUIRE_BUILD=1 cargo test -p crisol --all-features --test build`
+  (every program plain and again under GC stress): **670 of 670**.
+- Differential harness, `CRISOL_DIFFERENTIAL=1 CRISOL_DIFF_GENERATED=200`: 247 programs (47 corpus,
+  200 generated), **0 divergences**, 1 known (`known-divergences.txt`); no `qjs` here, so the
+  interpreter leg was absent.
+- test262, filtered (`CRISOL_TEST262_SCOPE=all`), 4,428 tests over `built-ins/{Proxy, Reflect,
+  Math, String/prototype/charCodeAt, Array/prototype/{push,map,slice,concat,filter},
+  Function/prototype/bind}`, `language/types`, `language/function-code` (and, by substring,
+  `annexB/language/function-code`), and `language/expressions/{addition, subtraction,
+  multiplication, division, modulus, bitwise-*, left-shift, right-shift, unsigned-right-shift,
+  less-than*, greater-than*, postfix-*, prefix-*, compound-assignment, object, this}`: **4,427
+  pass**. The one failure is `annexB/language/function-code/block-decl-func-skip-arguments.js`, the
+  known local-only one (the checkout here is older than CI's). A first run after items 2–5 also had
+  `built-ins/Math/clz32/int32bit.js` killed by signal 9 under machine load; it passes in the final
+  run and its values match Node.
+- Each item was also checked against Node on a targeted program (int32 wrap, `-0`, `NaN`, mixed
+  `+`; `charCodeAt` with surrogates and odd positions; replaced, deleted and accessor globals;
+  literal duplicate keys, inherited read-only and setter keys, `__proto__`; function
+  `name`/`length` attributes and key order).
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`
+  and `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features`: clean.
+
+Not verified: Linux (timings and the speed-up are macOS arm64 only), the full test262 corpus (only
+the areas above), and QuickJS side by side (none on this machine).
