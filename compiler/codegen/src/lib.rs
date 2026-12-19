@@ -2314,24 +2314,26 @@ impl Lowering<'_> {
             Op::Binary { op, left, right }
                 if matches!(
                     op,
-                    BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide
+                    BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide
                 ) && self.is_number(*left)
                     && self.is_number(*right) =>
             {
                 // **Only when both operands are proven numbers.** A bitcast of a BigInt or a
                 // string to `f64` is a nonsense number rather than a coercion, so anything the IR
                 // cannot type falls through to the runtime helper below (which handles BigInt and
-                // `ToNumber`) exactly as `+` always does.
+                // `ToNumber`). `+` on two proven numbers cannot concatenate, so it is a float add
+                // too (D-462).
                 let left = self.value(*left);
                 let right = self.value(*right);
                 let left = self.as_f64(left);
                 let right = self.as_f64(right);
                 let result = match op {
+                    BinaryOp::Add => self.builder.ins().fadd(left, right),
                     BinaryOp::Subtract => self.builder.ins().fsub(left, right),
                     BinaryOp::Multiply => self.builder.ins().fmul(left, right),
                     BinaryOp::Divide => self.builder.ins().fdiv(left, right),
-                    // Unreachable: the guard above admits exactly these three.
-                    _ => unreachable!("guarded to the three with native instructions"),
+                    // Unreachable: the guard above admits exactly these four.
+                    _ => unreachable!("guarded to the four with native instructions"),
                 };
                 Some(self.box_f64(result))
             }

@@ -772,6 +772,23 @@ fn from_number(number: f64) -> u64 {
     Value::number(number).to_bits()
 }
 
+/// Both operands as numbers when both are numbers — the arithmetic helpers' fast path (D-462).
+///
+/// A number operand needs no `ToPrimitive`, no `ToNumeric` and no rooting, and two numbers can be
+/// neither a string concatenation nor a BigInt operation, so each helper computes straight away.
+/// Anything else (a string, a BigInt, an object, a symbol) takes the general path unchanged.
+#[inline(always)]
+fn both_numbers(left: u64, right: u64) -> Option<(f64, f64)> {
+    let (left, right) = (Value::from_bits(left), Value::from_bits(right));
+    if left.is_number() && right.is_number() {
+        return Some((
+            f64::from_bits(left.to_bits()),
+            f64::from_bits(right.to_bits()),
+        ));
+    }
+    None
+}
+
 /// The specification's `ToInt32`.
 ///
 /// Not a cast. `NaN`, the infinities and `±0` all give `0`; everything else truncates toward
@@ -781,6 +798,17 @@ fn from_number(number: f64) -> u64 {
 /// wrong in a way that still produces a number.
 #[must_use]
 pub fn to_int32(number: f64) -> i32 {
+    // **Already in range**: truncation toward zero is the whole conversion, and a cast does exactly
+    // that (D-462). `NaN` fails both comparisons and `-0` casts to `0`; everything else takes the
+    // modular path below.
+    if number > -2_147_483_649.0 && number < 2_147_483_648.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "checked to truncate into i32's range just above"
+        )]
+        let truncated = number as i32;
+        return truncated;
+    }
     if !number.is_finite() || number == 0.0 {
         return 0;
     }
@@ -821,6 +849,10 @@ pub fn to_uint32(number: f64) -> u32 {
 /// the body; the `extern "C"` surface is what the backend emits calls to.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
+    // Two numbers add, and nothing else needs asking (D-462).
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(a + b);
+    }
     // **`+` concatenates when either operand is a string**, and adds otherwise. The test is on
     // the operands rather than on both being numbers, because `1 + "2"` is `"12"` and not `3`.
     let (left_kind, right_kind) = (
@@ -966,6 +998,9 @@ fn numeric_operands(left: u64, right: u64) -> Result<(u64, u64), u64> {
 /// `left - right`, for callers that could not prove both operands numeric.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_subtract(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(a - b);
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -979,6 +1014,9 @@ pub extern "C" fn crisol_subtract(left: u64, right: u64) -> u64 {
 /// `left * right`.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_multiply(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(a * b);
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -992,6 +1030,9 @@ pub extern "C" fn crisol_multiply(left: u64, right: u64) -> u64 {
 /// `left / right`.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_divide(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(a / b);
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1009,6 +1050,9 @@ pub extern "C" fn crisol_divide(left: u64, right: u64) -> u64 {
 /// this is a one-liner and not a correction.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_remainder(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(a % b);
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1035,6 +1079,9 @@ pub extern "C" fn crisol_exponent(left: u64, right: u64) -> u64 {
 /// `left & right`, on int32 — or on the full BigInts when either is one.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_bit_and(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_int32(a) & to_int32(b)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1050,6 +1097,9 @@ pub extern "C" fn crisol_bit_and(left: u64, right: u64) -> u64 {
 /// `left | right`, on int32.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_bit_or(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_int32(a) | to_int32(b)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1065,6 +1115,9 @@ pub extern "C" fn crisol_bit_or(left: u64, right: u64) -> u64 {
 /// `left ^ right`, on int32.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_bit_xor(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_int32(a) ^ to_int32(b)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1084,6 +1137,9 @@ pub extern "C" fn crisol_bit_xor(left: u64, right: u64) -> u64 {
 /// matching what the hardware happens to do.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_shift_left(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_int32(a) << (to_uint32(b) & 31)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1098,6 +1154,9 @@ pub extern "C" fn crisol_shift_left(left: u64, right: u64) -> u64 {
 /// `left >> right`, sign-propagating.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_shift_right(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_int32(a) >> (to_uint32(b) & 31)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -1115,6 +1174,9 @@ pub extern "C" fn crisol_shift_right(left: u64, right: u64) -> u64 {
 /// than `-1`. That is also the reason it cannot be folded in with the other two.
 #[unsafe(no_mangle)]
 pub extern "C" fn crisol_unsigned_shift_right(left: u64, right: u64) -> u64 {
+    if let Some((a, b)) = both_numbers(left, right) {
+        return from_number(f64::from(to_uint32(a) >> (to_uint32(b) & 31)));
+    }
     let (left, right) = match numeric_operands(left, right) {
         Ok(operands) => operands,
         Err(thrown) => return thrown,
@@ -34260,6 +34322,9 @@ pub extern "C" fn crisol_to_numeric(value: u64) -> u64 {
 /// One step of `++`/`--`: `ToNumeric`, then `Number::add` or `BigInt::add` with the matching
 /// one — so a BigInt counter stays a BigInt rather than throwing on a mixed `+ 1` (D-427).
 fn numeric_step(value: u64, delta: i8) -> u64 {
+    if let Some(number) = Value::from_bits(value).as_number() {
+        return from_number(number + f64::from(delta));
+    }
     let value = match numeric_operand(value) {
         Ok(value) => value,
         Err(thrown) => return thrown,
@@ -43995,6 +44060,17 @@ pub unsafe extern "C" fn crisol_global_load_optional(name: *const u8, length: u6
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_relational(left: u64, right: u64, which: u64) -> u64 {
+    // Two numbers compare as IEEE does — `NaN` makes all four false — with nothing to convert or
+    // root (D-462).
+    if let Some((a, b)) = both_numbers(left, right) {
+        let outcome = match which {
+            0 => a < b,
+            1 => a <= b,
+            2 => a > b,
+            _ => a >= b,
+        };
+        return boolean(outcome).to_bits();
+    }
     with_rooted(&[left, right], || {
         // `ToPrimitive(…, number)`, left then right, and a throw from either is the answer (the call
         // site checks for it). A primitive comes straight back without a call.
