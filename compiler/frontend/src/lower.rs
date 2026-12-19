@@ -7477,6 +7477,15 @@ impl Lowering {
         self.write(slot, value);
     }
 
+    /// Moves a shared plain parameter's incoming argument into a fresh cell in its own slot. The
+    /// caller passes a plain value — it has no cell to pass — so the argument is read first and
+    /// then written through the cell `make_cell` puts where it was.
+    fn wrap_parameter_in_cell(&mut self, slot: u32) {
+        let arrived = self.emit(Type::Unknown, Op::Load { slot });
+        self.make_cell(slot);
+        self.write(slot, arrived);
+    }
+
     /// Gives `slot` a fresh cell, for a variable closures must share rather than copy.
     ///
     /// Called where the variable is *declared*, not where it is resolved: a captured name
@@ -12182,7 +12191,17 @@ impl Lowering {
         for param in &params.items {
             match (&param.pattern, &param.initializer) {
                 (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) => {
-                    parameter_slots.push(self.declare(identifier.name.as_str()));
+                    let slot = self.declare(identifier.name.as_str());
+                    // **A shared parameter gets its cell here, in the stub** (D-457), before any
+                    // default can capture it, and the stub hands the body that cell rather than
+                    // the value in it — so a closure in a default and a closure in the body share
+                    // one binding. The body treats the parameter as the cell it is
+                    // (`lower_generator_body`); before, it captured the bare argument where a cell
+                    // belongs, and read `undefined`. A mapped parameter never shares (D-450).
+                    if self.shared.contains(identifier.name.as_str()) && !maps {
+                        self.wrap_parameter_in_cell(slot);
+                    }
+                    parameter_slots.push(slot);
                     parameter_names.push(identifier.name.to_string());
                 }
                 (pattern, initializer) => {
@@ -12211,6 +12230,8 @@ impl Lowering {
         if reject_block.is_some() {
             self.scope_mut().handlers.pop();
         }
+        // The names the parameter list itself binds, ahead of an implicit `arguments`.
+        let bound_by_parameters = parameter_names.len();
         if wants_arguments {
             // Bound now if a default did not already (`slot` binds it lazily), and passed on.
             let _ = self.slot("arguments");
@@ -12244,10 +12265,16 @@ impl Lowering {
                 },
             )
         });
-        for name in &parameter_names {
+        for (position, name) in parameter_names.iter().enumerate() {
             let Some(frame) = frame else { break };
             let slot = self.slot(name);
-            let value = self.read(slot);
+            // A shared parameter's **cell** goes on the frame, not the value in it (D-457): the body
+            // reads and writes it as a cell, and a closure in a default holds the same one.
+            let value = if position < bound_by_parameters && self.scope().cells.contains(&slot) {
+                self.emit(Type::Unknown, Op::Load { slot })
+            } else {
+                self.read(slot)
+            };
             self.emit_effect(Op::PropertyStore {
                 object: frame,
                 key: PropertyKey::new(&format!("$g_{name}")),
@@ -12358,6 +12385,18 @@ impl Lowering {
             is_async_generator,
             wants_arguments,
             |lowering| {
+                // **A shared parameter arrives as its cell** (D-457): the stub made it and put it on
+                // the frame, so the body reads and writes it through the cell rather than making a
+                // second one. Exactly the names the stub gave cells — the parameter list's own, when
+                // shared and not mapped (D-450) — so the two agree without looking at each other.
+                if !maps {
+                    for name in &parameters {
+                        if lowering.shared.contains(name) {
+                            let slot = lowering.slot(name);
+                            lowering.scope_mut().cells.insert(slot);
+                        }
+                    }
+                }
                 if let Some(body) = body {
                     if maps {
                         lowering.map_generator_parameters(params);
@@ -13933,6 +13972,20 @@ impl Lowering {
 
         let mut parameter_slots = Vec::with_capacity(params.items.len());
         let mut shared_parameters = Vec::new();
+        // Whether any parameter runs code — a default, or a pattern (whose own defaults can close
+        // over an earlier parameter) — before the body.
+        let parameter_expressions = params.rest.as_ref().is_some_and(|rest| {
+            !matches!(
+                rest.rest.argument,
+                oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+            )
+        }) || params.items.iter().any(|param| {
+            param.initializer.is_some()
+                || !matches!(
+                    param.pattern,
+                    oxc_ast::ast::BindingPattern::BindingIdentifier(_)
+                )
+        });
         let pending = self.enter_parameter_tdz(params);
         let outer_parameters =
             self.in_parameters
@@ -13947,7 +14000,15 @@ impl Lowering {
                 (oxc_ast::ast::BindingPattern::BindingIdentifier(identifier), None) => {
                     let slot = self.declare(identifier.name.as_str());
                     if self.shared.contains(identifier.name.as_str()) && !maps {
-                        shared_parameters.push(slot);
+                        // **Into its cell now, before a later parameter's code runs** (D-457): a
+                        // closure in a default — `(a, b = () => a)` — captures `a` as the cell it
+                        // is, and wrapping it only after every default ran left that closure
+                        // holding the bare argument where a cell belongs, so it read `undefined`.
+                        if parameter_expressions {
+                            self.wrap_parameter_in_cell(slot);
+                        } else {
+                            shared_parameters.push(slot);
+                        }
                     }
                     parameter_slots.push(slot);
                 }
@@ -13986,9 +14047,7 @@ impl Lowering {
         // is wrapped here, before any of the body can read it. Read first, then make the cell:
         // `make_cell` overwrites the slot, and the incoming argument is what goes inside.
         for slot in shared_parameters {
-            let arrived = self.emit(Type::Unknown, Op::Load { slot });
-            self.make_cell(slot);
-            self.write(slot, arrived);
+            self.wrap_parameter_in_cell(slot);
         }
 
         // A sloppy plain function with simple parameters whose body names `arguments` gets the

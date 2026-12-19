@@ -1,0 +1,14 @@
+const log = [];
+Promise.resolve().then(() => log.push("p1")).then(() => log.push("p1.2"));
+new Promise(res => { log.push("executor"); res("v"); }).then(v => log.push("then " + v));
+Promise.reject(new Error("bad")).catch(e => log.push("catch " + e.message)).finally(() => log.push("finally"));
+const thenable = { then(res) { log.push("thenable.then"); res("tv"); } };
+Promise.resolve(thenable).then(v => log.push("resolved " + v));
+Promise.all([1, Promise.resolve(2)]).then(v => log.push("all " + v));
+Promise.race([new Promise(() => {}), Promise.resolve("r")]).then(v => log.push("race " + v));
+Promise.any([Promise.reject(1), Promise.resolve(2)]).then(v => log.push("any " + v));
+Promise.any([Promise.reject(1)]).catch(e => log.push(e.name + e.errors.join()));
+Promise.allSettled([Promise.reject("x"), 1]).then(r => log.push(r.map(o => o.status).join()));
+log.push("sync end");
+let chain = Promise.resolve(); for (let i = 0; i < 10; i++) chain = chain.then(() => {});
+chain.then(() => { for (const entry of log) print(entry); });

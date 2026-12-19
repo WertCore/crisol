@@ -20231,3 +20231,64 @@ fn regexp_last_index_mid_pair_and_short_sort_d452() {
         "2,true,4,0,2,0-2,0-2,1,true,true,0",
     );
 }
+
+/// **A closure in a parameter's default sees an earlier parameter** (D-457, found by the
+/// differential suite). A plain parameter that closures share is a cell, and it was only wrapped in
+/// one after every default had run — so `(a, b = () => a)` built `b` over the bare argument where
+/// the cell belongs, and `b()` read `undefined`. `a = 9` anywhere is what makes `a` shared; a
+/// pattern's own default captures the same way.
+#[test]
+fn a_default_closure_sees_an_earlier_shared_parameter_d453() {
+    check(
+        "d453-default-closure-parameter",
+        "function f1(a, b = () => a) { return b(); } \
+         function f2(a, b = function () { return a; }) { return b(); } \
+         function f3(a, b = () => a) { a = 9; return b(); } \
+         var f4 = (a, b = () => a) => b(); \
+         function f5(a, { x = () => a }) { return x(); } \
+         function f6(a, b = () => a, c = () => b) { a = 'c'; return c()(); } \
+         return [f1(1), f2(2), f3(3), f4(4), f5(5, {}), f6(6)].join();",
+        "1,2,9,4,5,c",
+    );
+}
+
+/// **A generator's or async function's shared parameter is one cell** (D-457, found by the
+/// differential suite). The stub bound the argument and copied its *value* onto the generator's
+/// frame, while a closure in the body read the parameter as the cell a shared name is — and read
+/// `undefined`, with or without a default. The stub now makes the cell, before any default runs,
+/// and hands the body the cell itself, so a closure in a default and one in the body see the same
+/// binding.
+#[test]
+fn a_generator_parameter_closures_share_is_one_cell_d453() {
+    check(
+        "d453-generator-parameter-cell",
+        "var r = []; \
+         function* g(a) { const f = () => a; a = 2; yield f(); } r.push(g(1).next().value); \
+         function* d(a, b = () => a) { a = 4; yield b(); } r.push(d(0).next().value); \
+         function* p({ x }, y = () => x) { x = 5; yield y(); } r.push(p({ x: 1 }).next().value); \
+         function* m(a) { yield a; a = 7; yield (() => a)(); } var it = m(1); r.push(it.next().value, it.next().value); \
+         async function h(a, b = () => a) { await null; a = a + 1; return b(); } \
+         var ar = async (a, b = () => a) => b(); \
+         h(2).then(v => { r.push(v); return ar(9); }).then(v => { r.push(v); print(r.join()); }); \
+         return 0;",
+        "2,4,5,1,7,3,9\n0",
+    );
+}
+
+/// **A function with a rest parameter keeps its captures under GC stress** (D-457, found by the
+/// differential suite). Its prologue allocates the rest array before reading the captures out of
+/// its closure, and nothing rooted the closure across that allocation — a caller need not keep it
+/// alive past the call, and `mk(5)(1, 2)` holds it nowhere — so the captures read `undefined`.
+/// `check` runs the program a second time collecting on every allocation, which is the run that
+/// failed.
+#[test]
+fn a_rest_parameter_function_keeps_its_captures_across_its_prologue_d453() {
+    check(
+        "d453-rest-captures",
+        "function mk(k) { return function (...a) { return k + a.length; }; } \
+         function once(f) { return (...a) => f(...a); } \
+         function tail(k) { return function (b, ...a) { return k + b + a.join(''); }; } \
+         return [mk(5)(1, 2), once(x => x * 2)(21), tail('k')('b', 'c', 'd'), mk(1)()].join();",
+        "7,42,kbcd,1",
+    );
+}

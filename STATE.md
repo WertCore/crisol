@@ -1913,6 +1913,27 @@ Both mutation-tested.
 
 ---
 
+## M14 — differential testing, started
+
+**The harness runs; the acceptance does not yet hold** (D-457). `CRISOL_DIFFERENTIAL=1 cargo test -p
+crisol --test differential -- --nocapture` runs the hand corpus in `tests/differential/corpus/` and
+50 generated programs through crisol's AOT path and Node, and through a standalone QuickJS when
+`qjs` is on `PATH`. `tests/differential/README.md` says what is compared and how.
+
+- **The dev-mode leg is a stand-in.** `crisol dev` is unimplemented and `runtime/interp` is a stub,
+  so that leg is `qjs`, the engine `rquickjs` embeds. Its divergences are reported, not failed on.
+  When `crisol dev` can run a file, it replaces `qjs` and its divergences become P0s (D-03).
+- **CI is `.github/workflows/differential.yml`**: the corpus plus seeds 1..=300 on every push and
+  pull request, 1,000 fresh seeds nightly, every binary also under GC stress.
+- **It found three crisol bugs in its first few hundred programs, all fixed**: closures in a
+  parameter default, a generator's shared parameters, and a rest-parameter function's captures
+  under GC stress. A fourth is open and listed in `tests/differential/known-divergences.txt`: a
+  body `var` sharing its binding with a parameter when the list has expressions.
+- **A failure reproduces from its seed.** A generated program's first line names the seed, and
+  `CRISOL_DIFF_SEEDS=<seed>` runs exactly that program.
+
+---
+
 ## Where the corpus stood (September 2026 — historical)
 
 > Superseded: the whole corpus passes (see the top of this file). Kept for the reasoning.
