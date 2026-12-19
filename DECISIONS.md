@@ -13466,7 +13466,7 @@ Node.js by `bench/run.py`, in a dispatch-only workflow (`bench.yml`) on Linux x8
 arm64. It only measures. The numbers decide §7's M13 kill criterion and which of §M13's three call
 optimisations comes first.**
 
-Status: Accepted (method). Results pending: see the placeholder below.
+Status: Accepted. Results below (two CI runs).
 
 §M13 makes a QuickJS comparison unconditional *inside* the milestone, because §7's second kill
 criterion fires right after it: "if AOT output is not at least 2x QuickJS on representative
@@ -13559,10 +13559,42 @@ it are worth checking against the release numbers:
 
 *Results.*
 
-> **PLACEHOLDER: to be filled from the first CI run of `bench.yml`.** Record the run URL, the commit,
-> both platforms' tables (median/min wall, peak RSS, compile time, binary size), the two geometric
-> means, and the verdict against §7's 2x. Then name the call optimisation, or the other bottleneck,
-> that the numbers point to.
+*Results.* Two CI runs, release builds, 5 timed runs per engine, median wall time (QuickJS
+2026-06-04, Node.js 22.15.0). Speed-up = the other engine's median ÷ crisol's, so above 1 means
+crisol is faster.
+
+- **First run** — crisol `4c560f1`, run 50409699828: geometric mean over 8 programs (hello and the
+  then-timing-out `collections` excluded) **0.18x QuickJS / 0.02x Node on Linux x86-64, 0.22x /
+  0.02x on macOS arm64.** `collections` timed out: Map/Set lookup was a linear scan (fixed, D-455).
+  Linux binaries were ~7 MB against ~2.7 MB on macOS and Linux peak RSS was floored at the Python
+  driver's (both fixed, D-460).
+- **After D-455, D-456, D-460 and D-462** — crisol `47d5d9b`, run 50465012138: **0.27x QuickJS /
+  0.03x Node on Linux, 0.35x / 0.04x on macOS** (9 programs). Linux:
+
+| program | crisol s | qjs s | node s | vs qjs | crisol RSS MiB | qjs RSS MiB | binary KiB |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| hello | 0.002 | 0.001 | 0.014 | 0.45x | 4.3 | 3.0 | 2,746 |
+| alloc | 5.617 | 2.430 | 0.152 | 0.43x | 65.4 | 20.6 | 2,798 |
+| arrays | 3.502 | 1.243 | 0.303 | 0.35x | 59.1 | 4.6 | 2,830 |
+| calls | 10.543 | 2.472 | 0.157 | 0.23x | 19.4 | 3.0 | 2,830 |
+| collections | 10.783 | 1.754 | 0.699 | 0.16x | 19.7 | 5.0 | 2,834 |
+| json | 7.150 | 1.443 | 0.550 | 0.20x | 22.8 | 6.6 | 2,878 |
+| numeric | 2.638 | 1.875 | 0.177 | 0.71x | 69.5 | 10.9 | 2,810 |
+| objects | 6.456 | 2.179 | 0.128 | 0.34x | 17.5 | 3.4 | 2,862 |
+| regexp | 16.814 | 1.798 | 0.224 | 0.11x | 18.7 | 3.2 | 2,834 |
+| strings | 7.940 | 1.820 | 0.175 | 0.23x | 32.8 | 3.2 | 2,806 |
+
+  macOS arm64 per program vs QuickJS: alloc 0.50x, arrays 0.45x, calls 0.33x, collections 0.24x,
+  json 0.21x, **numeric 1.36x**, objects 0.43x, regexp 0.11x, strings 0.31x. Compile time is
+  0.13–0.45 s per program; startup (`hello`) is 2–8 ms, 5–8x faster than Node.
+
+*Verdict against §7.* **Not met.** crisol is ~3–4x slower than QuickJS where §7 asks for 2x
+faster. Peak memory is also several times QuickJS's on most programs (arrays 59 vs 4.6 MiB). The
+numbers do **not** point at the calls: profiling (D-459) puts 93–99.9% of the time in the runtime
+— property lookup, heap cell access, allocation — not in generated code, so §M13's three call
+optimisations are worth ≤ 5–8%. What they point to is the object model; its redesign (inline
+slots, addressable handles, inline caches in generated code) is D-463, with per-object memory as
+an explicit goal. regexp (0.11x), json and collections are the worst remaining programs.
 
 ## D-454
 
