@@ -14292,3 +14292,87 @@ identical-code folding kept for the `BinaryHeap` the queue was. The loop now dra
   agent.
 - No test runs on Linux or Windows yet; the loop uses only `std::time::Instant` and
   `std::thread::sleep`, which both have.
+
+## D-464
+
+**`Date.prototype.setYear` reads the date before it converts the year; `ToIntlMathematicalValue`
+bounds a string by the Number it would round to; and `Intl.PluralRules` `select` and `selectRange`
+take an Intl mathematical value, so a BigInt is chosen for and a string keeps its digits.**
+
+Status: Accepted
+
+The whole corpus passed at test262 `1ad4043dde`. At `2d7b22ad52` six new cases failed, none of them
+a regression:
+- two `annexB/…/setYear/date-value-read-before-tonumber-time-part-correct-*`;
+- `intl402/NumberFormat/prototype/format/intl-mathematical-bounds`;
+- `intl402/PluralRules/prototype/select/bigint`, `select/string-rounding-mode` and
+  `selectRange/bigint`.
+
+*`setYear` (Annex B.2.3.2).* Step 3 reads `[[DateValue]]` and step 4 runs `ToNumber(year)`, so the
+month, day and time of day the new year is combined with are the ones from before the `valueOf`
+ran. `date_set_year` converted the year, then called `date_set` with the year as a Number, and
+`date_set` read the date again. A `valueOf` that called `setTime(NaN)` made the date start from +0
+(hours 0), and one that called `setTime(36 h)` moved it a day and twelve hours. `date_set` is now
+two halves:
+- the receiver check, the date read and the argument conversions;
+- `date_set_fields`, the arithmetic and the store, from a date value it is handed.
+
+`setYear` reads the date first, converts the year, applies MakeFullYear (`NaN` stays `NaN`, a
+truncated 0–99 is 19xx) and calls `date_set_fields` with `DATE_YEAR`. It also starts from +0 for an
+invalid date, as `setFullYear` does. The other setters are unchanged. They already read first.
+
+*`ToIntlMathematicalValue`, step 9.* A string's exact value was kept however large it was, so
+2¹⁰²⁴ − 2⁹⁷⁰ written out in 309 digits formatted as those digits. The specification bounds a
+string's value by `RoundMVResult(abs(intlMV))`, the Number it would round to:
+- if that is `+∞𝔽`, the value is `±∞`;
+- if it is `+0𝔽`, the value is `0`, or negative zero for a negative value;
+- otherwise the exact value stays, every digit of it.
+
+`Numeric::bounded` decides this by parsing the decimal (`digits` `e` `exponent`, which `from_text`
+has already read from decimal, hexadecimal, octal or binary) as an `f64`. Rust's parser rounds a
+decimal of any length correctly, ties to even, so 2¹⁰²⁴ − 2⁹⁷⁰, halfway between the largest double
+and 2¹⁰²⁴, is `∞`, and one less is finite. The specification lets `RoundMVResult` look at only 20
+significant digits and choose either neighbour, but exact rounding is one of the choices it allows,
+and the test needs it to tell the two numbers apart. A BigInt returns at step 2, before the bound,
+and a Number is already a Number.
+
+*`select` and `selectRange`.* Both converted with `ToNumber`, so a BigInt threw a `TypeError`, and
+`"1.0000000000000001"` became the Number 1. Under `roundingMode: "ceil"` that is shown as `1` where
+the string's value is shown as `2`. Both now convert with `ToIntlMathematicalValue`, as
+`Intl.NumberFormat` does. `resolve_plural` takes the resulting `Numeric`: `NaN` and `±∞` are
+`"other"`, and a finite value is rounded and formatted from its exact digits. It also returns the
+formatted text, and `selectRange` follows ResolvePluralRange's step 4: a range whose two ends format
+alike is that one value's category. With the ICU4X range data still not linked (`plural_range`
+answers the end's category), that changes no answer today, but it keeps the shape the
+specification has once range data is linked.
+
+*Size.* Release hello world (`print("Hello, world!")`), macOS arm64, this worktree's one source path
+and target directory, under the release lock: **2,531,592 → 2,531,592 bytes**, with the same symbols (`nm`) and
+`__text` +552 bytes inside `__TEXT`'s page. The Date setters are linked into every program, so
+theirs is the only change hello world carries. The Intl changes are all
+under `crisol_enable_intl`, which a program that does not name `Intl` does not link.
+
+*Verified.*
+- The six cases pass.
+- test262 at `2d7b22ad52` (`CRISOL_TEST262_SCOPE=all`) over `annexB/built-ins/Date`,
+  `built-ins/Date`, `intl402/NumberFormat`, `intl402/PluralRules` and `intl402/Intl`: 1,011/1,017
+  before (the six), 1,017/1,017 after, and no case changed but those six.
+- New acceptance tests:
+  - `set_year_reads_the_date_before_converting_the_year_d464`;
+  - `intl_strings_are_bounded_by_the_number_range_d464`;
+  - `plural_rules_select_an_intl_mathematical_value_d464`.
+
+  Node 22.15 (with `TZ=UTC`) has not caught up with most of these, so the expectations are the
+  specification's:
+  - it reads the date after the `valueOf` in `setYear`;
+  - it throws on a BigInt in `select`, and reads a string there as a Number;
+  - it formats a 1,200-bit hexadecimal string as a finite number.
+
+  Where it does implement the behaviour, it agrees: the decimal strings at the bound, `"1e±400"`,
+  `-0`, the BigInt that is not bounded, and the Number cases.
+- The full acceptance suite (`CRISOL_REQUIRE_BUILD=1`, `--all-features`) passes, 684/684.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -D warnings`
+  and `cargo doc --workspace --no-deps --all-features` with `-D warnings` are clean.
+
+*Not done.* `RoundMVResult` is applied to strings only, as the specification says; a Number argument
+needs none. Plural range data is still not linked (above).
