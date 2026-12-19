@@ -29218,7 +29218,7 @@ fn own_data(runtime: &Runtime, handle: GcRef, bytes: &[u8]) -> Option<Own> {
             }
         }
     };
-    if runtime.heap.internal(handle, 0) == Some(PROXY_MARKER) {
+    if any_proxy() && runtime.heap.internal(handle, 0) == Some(PROXY_MARKER) {
         return None;
     }
     if let Own::Slot(slot) = found
@@ -35636,11 +35636,30 @@ const PROXY_TARGET_SLOT: u32 = 1;
 /// Internal slot holding a proxy's handler, or `null` once revoked.
 const PROXY_HANDLER_SLOT: u32 = 2;
 
+/// Whether any proxy has been made, by any agent, since the process started (D-462).
+///
+/// Set by [`new_proxy_object`] — the one place a proxy cell is made, `Proxy`, `Proxy.revocable`
+/// and every realm's constructor included — before the proxy exists, and never cleared. Until it
+/// is set no object can carry [`PROXY_MARKER`], so [`proxy_parts`] answers `None` without reaching
+/// the heap: the per-access probe (a TLS lookup, a borrow and an internal-slot read) is gone from
+/// every program that never makes a proxy. Process-wide like [`MULTI_REALM`], so an agent thread
+/// that makes one is seen by all.
+static ANY_PROXY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// See [`ANY_PROXY`].
+#[inline]
+fn any_proxy() -> bool {
+    ANY_PROXY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A proxy's target and handler, or `None` if this is not a proxy.
 ///
 /// The one integer compare every property access pays. Ordered so the common answer costs a
 /// single slot read.
 fn proxy_parts(object: u64) -> Option<(u64, u64)> {
+    if !any_proxy() {
+        return None;
+    }
     let handle = handle_of(object)?;
     with_runtime(|runtime| {
         if runtime.heap.internal(handle, 0)? != PROXY_MARKER {
@@ -36487,6 +36506,8 @@ extern "C" fn make_proxy(
 
 /// Allocates the proxy cell: the marker, the target and the handler, in internal slots.
 fn new_proxy_object(target: u64, handler: u64) -> u64 {
+    // Before the cell exists, so no access can see a proxy while the flag still says none.
+    ANY_PROXY.store(true, std::sync::atomic::Ordering::Relaxed);
     with_rooted(&[target, handler], || {
         with_runtime(|runtime| {
             let shape = runtime.shapes.borrow().root();
