@@ -4893,9 +4893,11 @@ const SYMBOL_NATIVES: &[(&str, Native)] =
 /// contents of *dead* maps alive too, because nothing tells it when a wrapper is collected.
 /// A backing array inside the heap is traced already, for free and without a leak.
 ///
-/// The cost is lookup: this is a scan, where a `HashMap` is not. Correct and linear beats fast
-/// and leaking, and the day it matters the fix is a real hash table in the heap rather than a
-/// Rust one beside it.
+/// **Lookup goes through a hash index in the same cell** (D-455): once the array holds
+/// [`INDEX_MIN_ENTRIES`] entries it carries, in its otherwise unused byte store, an open-addressed
+/// table of `u32` entry ordinals keyed by [`key_hash`]. The table holds numbers, not references,
+/// so the collector traces nothing new and a key is kept alive only by the entry itself; the
+/// collector never moves a cell, so an object's bits stay its hash. Smaller arrays are scanned.
 ///
 /// **Deletion leaves a tombstone** (D-386): the entry's key (and a map's value) becomes
 /// `Value::EMPTY`, the hole marker no program value can be, and nothing shifts. An index into the
@@ -5061,8 +5063,18 @@ fn next_live_entry(array: GcRef, from: usize, stride: usize) -> Option<(usize, u
     .flatten()
 }
 
-/// Appends a `stride`-wide entry to a collection's current backing array and counts it.
-fn append_entry(collection: u64, array: GcRef, length: usize, key: u64, value: u64, stride: usize) {
+/// Appends a `stride`-wide entry to a collection's current backing array, indexes it (D-455)
+/// and counts it. `hash` is the key's hash when the lookup that found it absent computed one, so
+/// a string key is not hashed twice.
+fn append_entry(
+    collection: u64,
+    array: GcRef,
+    length: usize,
+    key: u64,
+    value: u64,
+    stride: usize,
+    hash: Option<u64>,
+) {
     with_runtime(|runtime| {
         runtime
             .heap
@@ -5073,6 +5085,7 @@ fn append_entry(collection: u64, array: GcRef, length: usize, key: u64, value: u
                 .set_element(array, length + 1, Value::from_bits(value));
         }
     });
+    index_appended(array, stride, length / stride, hash);
     set_collection_size(collection, collection_count(collection) + 1);
 }
 
@@ -5147,8 +5160,15 @@ fn compact_entries(collection: u64, old: GcRef, stride: usize) {
     with_rooted(&[collection], || {
         let fresh = new_backing_array(survivors);
         install_backing_array(collection, old, fresh);
+        // Compaction renumbers the entries, so the fresh array gets an index of its own (D-455).
+        if let Some(fresh) = Value::from_bits(fresh).as_address() {
+            reindex_entries(GcRef::from_address(fresh), stride);
+        }
     });
-    with_runtime(|runtime| runtime.heap.replace_elements(old, positions));
+    with_runtime(|runtime| {
+        runtime.heap.replace_elements(old, positions);
+        runtime.heap.set_bytes(old, None);
+    });
 }
 
 /// Points `collection` at `fresh` and forwards `old` to it. Allocates nothing, so `fresh` needs
@@ -13748,60 +13768,310 @@ extern "C" fn set_size_getter(
     collection_size(this_value)
 }
 
-/// Where `key` sits in the backing array, stepping by `stride` — never at a tombstone (D-386).
-///
-/// **One heap borrow for the whole scan.** SameValueZero needs the heap only to read a string's
-/// text, so a non-string key compares bits (or numbers) straight off the element slice, and a
-/// string key reads each candidate string's text in place rather than copying both sides out per
-/// element. An `EMPTY` tombstone is never a number, a string, or any key a program can pass.
-fn find_entry(array: GcRef, length: usize, stride: usize, key: u64) -> Option<usize> {
-    let wanted = Value::from_bits(key);
-    if wanted.is_empty() {
+/// How many entries (live or tombstoned) a backing array holds before it carries a hash index
+/// (D-455). Below this a lookup scans, which for a handful of entries is as fast as hashing the
+/// key and costs no memory.
+const INDEX_MIN_ENTRIES: usize = 8;
+
+/// Bytes per bucket of a backing array's hash index: a little-endian `u32`, `0` for an empty
+/// bucket, otherwise the entry's ordinal (its element index ÷ stride) plus one.
+const INDEX_BUCKET: usize = 4;
+
+/// The murmur3 finalizer: spreads every input bit over every output bit, so a bucket taken from
+/// the low bits of a handle, whose low bits are a slot number, still lands uniformly.
+const fn mix_hash(mut bits: u64) -> u64 {
+    bits ^= bits >> 33;
+    bits = bits.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
+    bits ^= bits >> 33;
+    bits = bits.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
+    bits ^ (bits >> 33)
+}
+
+/// A content hash of a byte run — a string's WTF-8, a BigInt's digits — eight bytes a step.
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = bytes.len() as u64;
+    let (words, rest) = bytes.as_chunks::<8>();
+    for word in words {
+        hash =
+            (hash.rotate_left(5) ^ u64::from_le_bytes(*word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    let tail = rest
+        .iter()
+        .rev()
+        .fold(0u64, |tail, byte| (tail << 8) | u64::from(*byte));
+    mix_hash(hash.rotate_left(5) ^ tail)
+}
+
+/// A BigInt's two's-complement little-endian digits with redundant sign-extension bytes dropped,
+/// and zero as the empty run — one spelling per value, so equal BigInts compare and hash alike
+/// however their cells were filled.
+fn bigint_digits(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    while end > 1 {
+        let (last, before) = (bytes[end - 1], bytes[end - 2]);
+        if (last == 0 && before & 0x80 == 0) || (last == 0xFF && before & 0x80 != 0) {
+            end -= 1;
+        } else {
+            break;
+        }
+    }
+    if end == 1 && bytes[0] == 0 {
+        end = 0;
+    }
+    &bytes[..end]
+}
+
+/// The hash of a collection key, consistent with SameValueZero (D-455): a number by its value
+/// (both zeros alike, every NaN alike), a string by its stored WTF-8 (D-395), a BigInt by its
+/// digits, and anything else — an object, a symbol, a boolean, `undefined`, `null` — by its bits,
+/// which are its identity because the collector never moves a cell (D-433).
+fn key_hash(heap: &Heap, key: Value) -> u64 {
+    if let Some(number) = key.as_number() {
+        let bits = if number == 0.0 {
+            0
+        } else if number.is_nan() {
+            f64::NAN.to_bits()
+        } else {
+            number.to_bits()
+        };
+        return mix_hash(bits);
+    }
+    let handle = key.as_address().map(GcRef::from_address);
+    match (key.kind(), handle) {
+        (crisol_value::Kind::String, Some(handle)) => heap
+            .with_wtf8(handle, |bytes, _| hash_bytes(bytes))
+            .unwrap_or(0),
+        (crisol_value::Kind::BigInt, Some(handle)) => heap
+            .with_bytes(handle, |bytes| hash_bytes(bigint_digits(bytes)))
+            .unwrap_or(0),
+        _ => mix_hash(key.to_bits()),
+    }
+}
+
+/// A key being looked up, with what SameValueZero needs of it worked out once per lookup.
+struct KeyProbe {
+    wanted: Value,
+    number: Option<f64>,
+    /// The cell of a string or BigInt key, compared by content.
+    cell: Option<GcRef>,
+}
+
+impl KeyProbe {
+    fn new(wanted: Value) -> Self {
+        let cell = matches!(
+            wanted.kind(),
+            crisol_value::Kind::String | crisol_value::Kind::BigInt
+        )
+        .then(|| wanted.as_address().map(GcRef::from_address))
+        .flatten();
+        Self {
+            wanted,
+            number: wanted.as_number(),
+            cell,
+        }
+    }
+
+    /// Whether `held`, an element of a backing array, is this key by SameValueZero. A tombstone
+    /// (`EMPTY`) is never a number, a string, a BigInt, or any key a program can pass.
+    fn matches(&self, heap: &Heap, held: Value) -> bool {
+        if let Some(wanted) = self.number {
+            return held
+                .as_number()
+                .is_some_and(|held| held == wanted || (held.is_nan() && wanted.is_nan()));
+        }
+        if held == self.wanted {
+            return true;
+        }
+        let Some(cell) = self.cell else {
+            return false;
+        };
+        if held.kind() != self.wanted.kind() {
+            return false;
+        }
+        let Some(other) = held.as_address().map(GcRef::from_address) else {
+            return false;
+        };
+        if held.kind() == crisol_value::Kind::String {
+            // Compared as stored — WTF-8 and whether it is well-formed — so a lone surrogate is a
+            // key of its own rather than the U+FFFD a `String` copy would make of it (D-395).
+            return heap.same_string(other, cell) == Some(true);
+        }
+        heap.with_bytes(other, |held| {
+            heap.with_bytes(cell, |wanted| bigint_digits(held) == bigint_digits(wanted))
+        })
+        .flatten()
+            == Some(true)
+    }
+}
+
+/// The bucket count of a hash index's bytes, `0` for none.
+const fn index_buckets(index: Option<&[u8]>) -> usize {
+    match index {
+        Some(bytes) => bytes.len() / INDEX_BUCKET,
+        None => 0,
+    }
+}
+
+/// The contents of bucket `bucket` of a hash index: `0` empty, else an entry ordinal plus one.
+fn index_slot(index: &[u8], bucket: usize) -> usize {
+    let at = bucket * INDEX_BUCKET;
+    index
+        .get(at..at + INDEX_BUCKET)
+        .and_then(|bytes| <[u8; INDEX_BUCKET]>::try_from(bytes).ok())
+        .map_or(0, |bytes| u32::from_le_bytes(bytes) as usize)
+}
+
+/// The first bucket `hash` probes in an index of `buckets` buckets (a power of two).
+const fn first_bucket(hash: u64, buckets: usize) -> usize {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "only the low bits are wanted, and the mask keeps fewer than a usize holds"
+    )]
+    let low = hash as usize;
+    low & (buckets - 1)
+}
+
+/// A fresh hash index over the first `entries` entries of a backing array's `elements`, sized
+/// for growth — at most half full — or `None` when there are too few entries to want one or too
+/// many for a `u32` ordinal. Tombstones are left out: no lookup can match them.
+fn build_index(
+    heap: &Heap,
+    elements: &[Value],
+    stride: usize,
+    entries: usize,
+) -> Option<Box<[u8]>> {
+    if entries < INDEX_MIN_ENTRIES || u32::try_from(entries).is_err() {
         return None;
     }
-    let number = wanted.as_number();
-    // Compared as stored — WTF-8 and whether it is well-formed — so a lone surrogate is a key of
-    // its own rather than the U+FFFD a `String` copy would make of it (D-395).
-    let text = contents_of(key).map(|contents| {
-        let well_formed = contents.as_text().is_some();
-        (contents.into_bytes(), well_formed)
-    });
+    let buckets = (entries * 2).next_power_of_two().max(16);
+    let mut index = vec![0u8; buckets * INDEX_BUCKET].into_boxed_slice();
+    for (ordinal, entry) in elements.chunks(stride).take(entries).enumerate() {
+        if entry[0].is_empty() {
+            continue;
+        }
+        let mut bucket = first_bucket(key_hash(heap, entry[0]), buckets);
+        while index_slot(&index, bucket) != 0 {
+            bucket = (bucket + 1) & (buckets - 1);
+        }
+        let slot = u32::try_from(ordinal + 1).unwrap_or(0).to_le_bytes();
+        index[bucket * INDEX_BUCKET..(bucket + 1) * INDEX_BUCKET].copy_from_slice(&slot);
+    }
+    Some(index)
+}
+
+/// Gives a backing array a hash index over all its entries if it is large enough to want one —
+/// after compaction, which renumbers them. Allocates nothing on the collector's heap.
+fn reindex_entries(array: GcRef, stride: usize) {
     with_runtime(|runtime| {
-        runtime.heap.with_elements(array, |elements| {
-            let elements = &elements[..length.min(elements.len())];
-            elements
-                .iter()
-                .step_by(stride)
-                .position(|element| {
-                    if let Some(wanted) = number {
-                        return element.as_number().is_some_and(|held| {
-                            held == wanted || (held.is_nan() && wanted.is_nan())
-                        });
-                    }
-                    if *element == wanted {
-                        return true;
-                    }
-                    match &text {
-                        Some((text, well_formed))
-                            if element.kind() == crisol_value::Kind::String =>
-                        {
-                            element
-                                .as_address()
-                                .map(GcRef::from_address)
-                                .and_then(|handle| {
-                                    runtime.heap.with_wtf8(handle, |held, held_well_formed| {
-                                        held_well_formed == *well_formed && held == text.as_slice()
-                                    })
-                                })
-                                .unwrap_or(false)
-                        }
-                        _ => false,
-                    }
-                })
-                .map(|position| position * stride)
+        let heap = &runtime.heap;
+        let index = heap
+            .with_elements(array, |elements| {
+                build_index(heap, elements, stride, elements.len() / stride)
+            })
+            .flatten();
+        heap.set_bytes(array, index);
+    });
+}
+
+/// Records a just-appended entry, ordinal `ordinal`, in its backing array's hash index (D-455):
+/// in a free bucket, or — when the array has just reached [`INDEX_MIN_ENTRIES`], or the index
+/// would pass three-quarters full — by building the index afresh at twice the entries. `hash`
+/// is the key's hash when the lookup before the append already computed it.
+///
+/// The fullness counted is the array's whole entry count, tombstones included: every entry that
+/// was ever indexed may still occupy a bucket, so this bounds the occupied buckets from above and
+/// a probe always reaches an empty one.
+fn index_appended(array: GcRef, stride: usize, ordinal: usize, hash: Option<u64>) {
+    enum Step {
+        Keep,
+        Write(usize),
+        Replace(Option<Box<[u8]>>),
+    }
+    with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let entries = ordinal + 1;
+        let step = heap.with_elements_and_bytes(array, |elements, index| {
+            let buckets = index_buckets(index);
+            if buckets == 0 && entries < INDEX_MIN_ENTRIES {
+                return Step::Keep;
+            }
+            let Some(index) = index.filter(|_| buckets > 0 && entries * 4 <= buckets * 3) else {
+                return Step::Replace(build_index(heap, elements, stride, entries));
+            };
+            let hash = hash.unwrap_or_else(|| {
+                elements
+                    .get(ordinal * stride)
+                    .map_or(0, |key| key_hash(heap, *key))
+            });
+            let mut bucket = first_bucket(hash, buckets);
+            while index_slot(index, bucket) != 0 {
+                bucket = (bucket + 1) & (buckets - 1);
+            }
+            Step::Write(bucket)
+        });
+        match step {
+            Some(Step::Write(bucket)) => {
+                let slot = u32::try_from(entries).unwrap_or(0).to_le_bytes();
+                heap.write_bytes(array, bucket * INDEX_BUCKET, &slot);
+            }
+            Some(Step::Replace(index)) => {
+                heap.set_bytes(array, index);
+            }
+            Some(Step::Keep) | None => {}
+        }
+    });
+}
+
+/// Where `key` sits in the backing array, stepping by `stride` — never at a tombstone (D-386) —
+/// and, when the array has a hash index, the key's hash, for an append that follows.
+///
+/// **Through the hash index when the array has one** (D-455): the key's bucket, then linear
+/// probing past entries whose key differs — including tombstones, which keep their bucket until
+/// the next rebuild — to the match or an empty bucket. A small array has no index and is scanned.
+/// One heap borrow either way; a string or BigInt key is compared in place against each candidate.
+fn locate_entry(array: GcRef, stride: usize, key: u64) -> (Option<usize>, Option<u64>) {
+    let wanted = Value::from_bits(key);
+    if wanted.is_empty() {
+        return (None, None);
+    }
+    let probe = KeyProbe::new(wanted);
+    with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        heap.with_elements_and_bytes(array, |elements, index| {
+            let buckets = index_buckets(index);
+            let Some(index) = index.filter(|_| buckets > 0) else {
+                let found = elements
+                    .iter()
+                    .step_by(stride)
+                    .position(|element| probe.matches(heap, *element))
+                    .map(|position| position * stride);
+                return (found, None);
+            };
+            let hash = key_hash(heap, wanted);
+            let mut bucket = first_bucket(hash, buckets);
+            for _ in 0..buckets {
+                let slot = index_slot(index, bucket);
+                if slot == 0 {
+                    break;
+                }
+                let at = (slot - 1) * stride;
+                if elements
+                    .get(at)
+                    .is_some_and(|held| probe.matches(heap, *held))
+                {
+                    return (Some(at), Some(hash));
+                }
+                bucket = (bucket + 1) & (buckets - 1);
+            }
+            (None, Some(hash))
         })
     })
-    .flatten()
+    .unwrap_or((None, None))
+}
+
+/// Where `key` sits in the backing array (see [`locate_entry`]).
+fn find_entry(array: GcRef, stride: usize, key: u64) -> Option<usize> {
+    locate_entry(array, stride, key).0
 }
 
 /// `Map.prototype.get`.
@@ -13815,14 +14085,14 @@ extern "C" fn map_get(
     if let Some(thrown) = require_map(this_value) {
         return thrown;
     }
-    let Some((array, length)) = entries_of(this_value) else {
+    let Some((array, _)) = entries_of(this_value) else {
         return Value::UNDEFINED.to_bits();
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let key = unsafe { argument(argc, argv, 0) };
     // **`undefined` for a missing key**, which is indistinguishable from a key whose value is
     // `undefined` — that is what `has` is for, and why both exist.
-    find_entry(array, length, 2, key).map_or_else(
+    find_entry(array, 2, key).map_or_else(
         || Value::UNDEFINED.to_bits(),
         |at| element_at(array, at + 1),
     )
@@ -13847,15 +14117,15 @@ extern "C" fn map_set(
     // SAFETY: as above.
     let value = unsafe { argument(argc, argv, 1) };
 
-    match find_entry(array, length, 2, key) {
+    match locate_entry(array, 2, key) {
         // **An existing key keeps its position.** Insertion order is observable through
         // `forEach`, and re-setting a key does not move it to the end.
-        Some(at) => with_runtime(|runtime| {
+        (Some(at), _) => with_runtime(|runtime| {
             runtime
                 .heap
                 .set_element(array, at + 1, Value::from_bits(value));
         }),
-        None => append_entry(this_value, array, length, key, value, 2),
+        (None, hash) => append_entry(this_value, array, length, key, value, 2, hash),
     }
     // Answers the map, so `m.set(a, 1).set(b, 2)` chains.
     this_value
@@ -13872,12 +14142,12 @@ extern "C" fn map_has(
     if let Some(thrown) = require_map(this_value) {
         return thrown;
     }
-    let Some((array, length)) = entries_of(this_value) else {
+    let Some((array, _)) = entries_of(this_value) else {
         return Value::FALSE.to_bits();
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let key = unsafe { argument(argc, argv, 0) };
-    boolean(find_entry(array, length, 2, key).is_some()).to_bits()
+    boolean(find_entry(array, 2, key).is_some()).to_bits()
 }
 
 /// Writes `value` under `key` in a map: in place when the key is present, appended otherwise.
@@ -13885,13 +14155,13 @@ fn map_store(map: u64, key: u64, value: u64) {
     let Some((array, length)) = entries_of(map) else {
         return;
     };
-    match find_entry(array, length, 2, key) {
-        Some(at) => with_runtime(|runtime| {
+    match locate_entry(array, 2, key) {
+        (Some(at), _) => with_runtime(|runtime| {
             runtime
                 .heap
                 .set_element(array, at + 1, Value::from_bits(value));
         }),
-        None => append_entry(map, array, length, key, value, 2),
+        (None, hash) => append_entry(map, array, length, key, value, 2, hash),
     }
 }
 
@@ -13911,8 +14181,8 @@ extern "C" fn map_get_or_insert(
     let key = canonical_key(unsafe { argument(argc, argv, 0) });
     // SAFETY: as above.
     let value = unsafe { argument(argc, argv, 1) };
-    if let Some((array, length)) = entries_of(this_value)
-        && let Some(at) = find_entry(array, length, 2, key)
+    if let Some((array, _)) = entries_of(this_value)
+        && let Some(at) = find_entry(array, 2, key)
     {
         return element_at(array, at + 1);
     }
@@ -13940,8 +14210,8 @@ extern "C" fn map_get_or_insert_computed(
     }
     // SAFETY: as above.
     let key = canonical_key(unsafe { argument(argc, argv, 0) });
-    if let Some((array, length)) = entries_of(this_value)
-        && let Some(at) = find_entry(array, length, 2, key)
+    if let Some((array, _)) = entries_of(this_value)
+        && let Some(at) = find_entry(array, 2, key)
     {
         return element_at(array, at + 1);
     }
@@ -13966,12 +14236,12 @@ extern "C" fn map_delete(
     if let Some(thrown) = require_map(this_value) {
         return thrown;
     }
-    let Some((array, length)) = entries_of(this_value) else {
+    let Some((array, _)) = entries_of(this_value) else {
         return Value::FALSE.to_bits();
     };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let key = unsafe { argument(argc, argv, 0) };
-    let Some(at) = find_entry(array, length, 2, key) else {
+    let Some(at) = find_entry(array, 2, key) else {
         // **`false` for a key that was not there**, where `delete` on an object answers `true`.
         // The two operators are asking different questions.
         return Value::FALSE.to_bits();
@@ -14020,7 +14290,10 @@ fn clear_collection(this_value: u64) -> u64 {
         if length > 0 {
             with_rooted(&[this_value], || {
                 let fresh = new_backing_array(Vec::new());
-                with_runtime(|runtime| runtime.heap.truncate_elements(array, 0));
+                with_runtime(|runtime| {
+                    runtime.heap.truncate_elements(array, 0);
+                    runtime.heap.set_bytes(array, None);
+                });
                 install_backing_array(this_value, array, fresh);
             });
         }
@@ -14081,14 +14354,9 @@ extern "C" fn set_add(
     if let Some(thrown) = require_set(this_value) {
         return thrown;
     }
-    let Some((array, length)) = entries_of(this_value) else {
-        return this_value;
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = canonical_key(unsafe { argument(argc, argv, 0) });
-    if find_entry(array, length, 1, value).is_none() {
-        append_entry(this_value, array, length, value, value, 1);
-    }
+    set_store(this_value, value);
     this_value
 }
 
@@ -14103,12 +14371,9 @@ extern "C" fn set_has(
     if let Some(thrown) = require_set(this_value) {
         return thrown;
     }
-    let Some((array, length)) = entries_of(this_value) else {
-        return Value::FALSE.to_bits();
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    boolean(find_entry(array, length, 1, value).is_some()).to_bits()
+    boolean(set_data_has(this_value, value)).to_bits()
 }
 
 /// `Set.prototype.delete`.
@@ -14122,16 +14387,9 @@ extern "C" fn set_delete(
     if let Some(thrown) = require_set(this_value) {
         return thrown;
     }
-    let Some((array, length)) = entries_of(this_value) else {
-        return Value::FALSE.to_bits();
-    };
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
     let value = unsafe { argument(argc, argv, 0) };
-    let Some(at) = find_entry(array, length, 1, value) else {
-        return Value::FALSE.to_bits();
-    };
-    remove_entry(this_value, array, at, 1);
-    Value::TRUE.to_bits()
+    boolean(set_remove(this_value, value)).to_bits()
 }
 
 /// A set-like argument to one of the ES2025 set methods, read once up front (`GetSetRecord`).
@@ -14264,7 +14522,30 @@ fn set_elements(set: u64) -> Vec<u64> {
 
 /// Whether a set currently holds `value` (`SetDataHas`).
 fn set_data_has(set: u64, value: u64) -> bool {
-    entries_of(set).is_some_and(|(array, length)| find_entry(array, length, 1, value).is_some())
+    entries_of(set).is_some_and(|(array, _)| find_entry(array, 1, value).is_some())
+}
+
+/// Adds `value` (already canonical) to a set unless it holds it (D-455). Allocates nothing on the
+/// collector's heap.
+fn set_store(set: u64, value: u64) {
+    let Some((array, length)) = entries_of(set) else {
+        return;
+    };
+    if let (None, hash) = locate_entry(array, 1, value) {
+        append_entry(set, array, length, value, value, 1, hash);
+    }
+}
+
+/// Removes `value` from a set; whether it was there.
+fn set_remove(set: u64, value: u64) -> bool {
+    let Some((array, _)) = entries_of(set) else {
+        return false;
+    };
+    let Some(at) = find_entry(array, 1, value) else {
+        return false;
+    };
+    remove_entry(set, array, at, 1);
+    true
 }
 
 /// The current number of elements of a set — its `[[Size]]`, not its backing array's length,
@@ -14331,32 +14612,26 @@ fn with_set_record(
 /// Builds a `Set` from `values`, dropping any a `SameValueZero` match already admitted.
 fn build_set(values: &[u64]) -> u64 {
     // The values may be heap references, rooted across the collection's allocation; the additions
-    // below only grow a Rust `Vec`, so nothing collects once the set exists.
+    // below allocate nothing on the collector's heap, so nothing collects once the set exists.
     with_rooted(values, || {
         let result = new_collection(SET_PROTOTYPE.with(std::cell::Cell::get), true);
-        with_rooted(&[result], || {
-            if let Some((array, _)) = entries_of(result) {
-                let mut length = 0;
-                for &value in values {
-                    if find_entry(array, length, 1, value).is_none() {
-                        with_runtime(|runtime| {
-                            runtime
-                                .heap
-                                .set_element(array, length, Value::from_bits(value));
-                        });
-                        length += 1;
-                    }
-                }
-                set_collection_size(result, length);
-            }
-        });
+        for &value in values {
+            set_store(result, value);
+        }
         result
     })
 }
 
-/// Whether `values` holds `value` by `SameValueZero`.
-fn list_has(values: &[u64], value: u64) -> bool {
-    values.iter().any(|&held| same_value_zero(held, value))
+/// A new `Set` holding this set's elements now, in order, for a set method to build its result
+/// in (D-455).
+///
+/// **The result is a real set from the start**, not a list turned into one at the end: its
+/// membership test is the hash index, and it holds — so roots — every element it keeps. A list
+/// answered membership by scanning and had to be re-rooted whole around every call into the
+/// set-like, which made `union` and its siblings quadratic. Nothing observes the set before the
+/// method returns it.
+fn copy_set(set: u64) -> u64 {
+    build_set(&set_elements(set))
 }
 
 /// `Set.prototype.union` — a new set with every element of either.
@@ -14371,15 +14646,13 @@ extern "C" fn set_union(
         let (iterator, next) = set_record_keys(record)?;
         with_rooted(&[iterator, next], || {
             // Copied after `keys()` ran, so whatever it did to this set is in the result.
-            let mut values = set_elements(this_value);
-            loop {
-                let step = with_rooted(&values, || set_keys_step(iterator, next))?;
-                let Some(value) = step else { break };
-                if !list_has(&values, value) {
-                    values.push(value);
+            let result = copy_set(this_value);
+            with_rooted(&[result], || {
+                while let Some(value) = set_keys_step(iterator, next)? {
+                    set_store(result, value);
                 }
-            }
-            Ok(build_set(&values))
+                Ok(result)
+            })
         })
     })
 }
@@ -14393,29 +14666,28 @@ extern "C" fn set_intersection(
     argv: *const u64,
 ) -> u64 {
     with_set_record(this_value, argc, argv, |record| {
-        let mut values: Vec<u64> = Vec::new();
-        if set_data_count(this_value) <= record.size {
-            walk_set_live(this_value, |element| {
-                let present = with_rooted(&values, || set_record_has(record, element))?;
-                if present && !list_has(&values, element) {
-                    values.push(element);
-                }
-                Ok(false)
-            })?;
-        } else {
-            let (iterator, next) = set_record_keys(record)?;
-            with_rooted(&[iterator, next], || {
-                loop {
-                    let step = with_rooted(&values, || set_keys_step(iterator, next))?;
-                    let Some(value) = step else { break };
-                    if set_data_has(this_value, value) && !list_has(&values, value) {
-                        values.push(value);
+        let result = build_set(&[]);
+        with_rooted(&[result], || {
+            if set_data_count(this_value) <= record.size {
+                walk_set_live(this_value, |element| {
+                    if set_record_has(record, element)? {
+                        set_store(result, element);
                     }
-                }
-                Ok::<(), u64>(())
-            })?;
-        }
-        Ok(build_set(&values))
+                    Ok(false)
+                })?;
+            } else {
+                let (iterator, next) = set_record_keys(record)?;
+                with_rooted(&[iterator, next], || {
+                    while let Some(value) = set_keys_step(iterator, next)? {
+                        if set_data_has(this_value, value) {
+                            set_store(result, value);
+                        }
+                    }
+                    Ok::<(), u64>(())
+                })?;
+            }
+            Ok(result)
+        })
     })
 }
 
@@ -14428,37 +14700,29 @@ extern "C" fn set_difference(
     argv: *const u64,
 ) -> u64 {
     with_set_record(this_value, argc, argv, |record| {
-        // The result starts as a copy and loses members; `None` is the specification's `empty`.
-        let mut values: Vec<Option<u64>> = set_elements(this_value).into_iter().map(Some).collect();
-        let held = |values: &[Option<u64>]| values.iter().flatten().copied().collect::<Vec<u64>>();
-        if set_data_count(this_value) <= record.size {
-            for index in 0..values.len() {
-                let Some(element) = values[index] else {
-                    continue;
-                };
-                let roots = held(&values);
-                if with_rooted(&roots, || set_record_has(record, element))? {
-                    values[index] = None;
-                }
-            }
-        } else {
-            let (iterator, next) = set_record_keys(record)?;
-            with_rooted(&[iterator, next], || {
-                loop {
-                    let roots = held(&values);
-                    let step = with_rooted(&roots, || set_keys_step(iterator, next))?;
-                    let Some(value) = step else { break };
-                    if let Some(slot) = values
-                        .iter_mut()
-                        .find(|slot| slot.is_some_and(|held| same_value_zero(held, value)))
-                    {
-                        *slot = None;
+        // The result starts as a copy and loses members.
+        let elements = set_elements(this_value);
+        let result = build_set(&elements);
+        with_rooted(&[result], || {
+            if set_data_count(this_value) <= record.size {
+                // Over the copy as it was, each element once: only this loop removes from the
+                // result, so an element not yet reached is still in it, and so still rooted.
+                for &element in &elements {
+                    if set_record_has(record, element)? {
+                        set_remove(result, element);
                     }
                 }
-                Ok::<(), u64>(())
-            })?;
-        }
-        Ok(build_set(&held(&values)))
+            } else {
+                let (iterator, next) = set_record_keys(record)?;
+                with_rooted(&[iterator, next], || {
+                    while let Some(value) = set_keys_step(iterator, next)? {
+                        set_remove(result, value);
+                    }
+                    Ok::<(), u64>(())
+                })?;
+            }
+            Ok(result)
+        })
     })
 }
 
@@ -14473,26 +14737,19 @@ extern "C" fn set_symmetric_difference(
     with_set_record(this_value, argc, argv, |record| {
         let (iterator, next) = set_record_keys(record)?;
         with_rooted(&[iterator, next], || {
-            let mut values: Vec<Option<u64>> =
-                set_elements(this_value).into_iter().map(Some).collect();
-            let held =
-                |values: &[Option<u64>]| values.iter().flatten().copied().collect::<Vec<u64>>();
-            loop {
-                let roots = held(&values);
-                let step = with_rooted(&roots, || set_keys_step(iterator, next))?;
-                let Some(value) = step else { break };
-                let at = values
-                    .iter()
-                    .position(|slot| slot.is_some_and(|held| same_value_zero(held, value)));
-                if set_data_has(this_value, value) {
-                    if let Some(at) = at {
-                        values[at] = None;
+            let result = copy_set(this_value);
+            with_rooted(&[result], || {
+                while let Some(value) = set_keys_step(iterator, next)? {
+                    // A value this set holds leaves the result; one it does not joins it, at the
+                    // end — after a removal too, as the specification's append does.
+                    if set_data_has(this_value, value) {
+                        set_remove(result, value);
+                    } else {
+                        set_store(result, value);
                     }
-                } else if at.is_none() {
-                    values.push(Some(value));
                 }
-            }
-            Ok(build_set(&held(&values)))
+                Ok(result)
+            })
         })
     })
 }

@@ -13610,6 +13610,126 @@ assertion (`throw`, whole message), a negative parse case that parsed (`parse`),
 infinite loop (`timeout`, killed after 3 s) and a syntax error (`parse`, the parser's message).
 `actionlint` on `ci.yml`: nothing new.
 
+## D-455
+
+**`Map` and `Set` find a key through a hash index kept in the backing array's own byte store, so
+`get`, `set`, `has` and `delete` take constant time on average instead of scanning every entry;
+BigInt keys compare by value; and the set methods build their result in a real set.**
+
+Status: Accepted
+
+`find_entry` scanned the backing array (D-386) on every access, so n insertions cost O(n²), and the
+specification asks for access that is sublinear on average. The `collections` benchmark (M13's
+`bench/js/collections.js` at `SCALE = 1`) took about 30 s here, where QuickJS takes 0.08 s.
+`runtime/builtins`' `JsMap`, which has a `HashMap` index, is used only by its own tests. Nothing
+compiled reaches it.
+
+*Where the index lives.* A backing array is an array cell, and its `bytes` field, which
+`ArrayBuffer`s, BigInts and lone-surrogate strings use, is otherwise empty. Once the array holds
+`INDEX_MIN_ENTRIES` (8) entries, live or tombstoned, that field holds an open-addressed table of
+little-endian `u32`s. A bucket holds 0 when empty, or an entry's ordinal (element index ÷ stride)
+plus one. Three things follow:
+- **No new heap object and no collector allocation.** The table is a Rust allocation that
+  `Heap::set_bytes` swaps in and `write_bytes` updates, so `set`/`add` still never collect, and no
+  argument needs rooting that did not before.
+- **Nothing new to trace.** The table holds numbers, not references, so a key is kept alive only by
+  its entry, as before. Nothing in the table can dangle: the collector never moves a cell (D-433),
+  and an entry's key stays in the array until the entry is deleted.
+- **Smaller collections are unchanged.** They have no table and are still scanned, which is as fast
+  for a handful of keys.
+
+Two heap methods were added: `with_elements_and_bytes`, which reads the entries and the table in
+one borrow, and `set_bytes`.
+
+*The hash (`key_hash`) follows SameValueZero.* Numbers hash by value: both zeros hash as `+0`,
+every NaN hashes alike, and the integer 1 and the double `1.0` hash alike (all numbers are doubles
+here anyway). Strings hash by their stored WTF-8. A lone surrogate is therefore its own key, as
+D-395 made it, and equality is still `same_string`. BigInts hash by their two's-complement digits
+with redundant sign bytes trimmed. Objects, symbols, booleans, `undefined` and `null` hash by their
+bits. The bytes are mixed eight at a time and finished with murmur3's `fmix64`, so a bucket taken
+from the low bits of a handle, which are its slot number, still spreads.
+
+*Keeping the table right.*
+- **Append** (`index_appended`) writes the new ordinal into the first free bucket along the probe.
+  The table is rebuilt at 2× the entry count (a power of two, at least 16 buckets) when the array
+  first reaches 8 entries, or when the entry count (tombstones included) would pass three-quarters
+  of the buckets. That count is an upper bound on occupied buckets, so a probe always ends at an
+  empty one.
+- **Delete** writes nothing to the table. The tombstoned entry's bucket stays, a probe steps past
+  it because `EMPTY` matches no key, and the next rebuild drops it.
+- **Compaction** renumbers the entries, so the fresh array gets a table of its own
+  (`reindex_entries`).
+- **`clear`** installs an empty array, which has no table.
+- In both of those cases the forwarded old array's table is dropped with its entries, so a cursor
+  still on it costs what it did before.
+
+Iteration never reads the table, so liveness, forwarding, deletions, additions and `clear` during
+iteration are exactly as D-386 had them.
+
+*The lookup before an insert returns the key's hash* (`locate_entry`), and `append_entry` takes it,
+so a string key is hashed once per `set`.
+
+*BigInt keys compare by value.* The scan compared a BigInt by handle, so
+`new Map([[1n, "a"]]).get(BigInt(1))` was `undefined`, against SameValueZero. `KeyProbe` compares
+trimmed digits, which matches the hash.
+
+*The set methods* (`union`, `intersection`, `difference`, `symmetricDifference`) collected their
+result in a `Vec`. They tested membership with a linear `list_has`, and re-rooted the whole list
+around every call into the set-like. Both were quadratic. They now build the result in a real
+`Set`, rooted once, through `set_store` and `set_remove`. The result's order is unchanged: a removal
+followed by an addition appends, as the specification's list does. The branch taken by `size`, and
+each call made to `has`, `keys` and `next`, are unchanged too. `build_set` uses the same insert.
+`WeakMap`/`WeakSet` already had their own hash table (D-433) and are untouched. `Map.groupBy` goes
+through `Map.prototype.set` and gets the index for free.
+
+*Memory.* Four bytes per bucket, with between 2× and 2.67× as many buckets as entries (tombstones
+included) between rebuilds. That is 8 to about 11 bytes per entry, against the 16 bytes (Map) or 8
+bytes (Set) the entries themselves take before `Vec` slack. Collections under 8 entries pay
+nothing. For example, 200,000 map entries add a 2 MiB table (524,288 buckets) to about 3.2 MB of
+entries.
+
+*Size and speed.* Release builds under the release lock, macOS arm64. Both trees were built from one
+source path and one target directory (`/tmp/d455-base`, `/tmp/d455-rel`):
+- **Hello world: f7f87e6 2,801,624 → 2,801,608 bytes.** Every new function is reached only from the
+  `Map`/`Set` natives, so a program that does not name them does not grow.
+- **`collections.js` at `SCALE = 1`:**
+  - Release: 28.45/29.01/32.87 s → 0.61/0.64 s, plus a first, cold 2.59 s.
+  - Debug (the dev profile is optimised): 30.1 s user → 0.83–0.87 s.
+  - Output identical (`collections 222754260`).
+- **`SCALE = 20`, release:** 14.97 s (not run before, which would have taken about ten minutes).
+
+*Verified.*
+- New acceptance tests:
+  - `collection_keys_hash_on_same_value_zero_d455` covers `−0`/`+0`, NaN, equal strings built
+    separately, lone surrogates against U+FFFD and the pair, BigInts, identity keys, and a small
+    collection that still scans.
+  - `collection_iteration_is_live_over_the_hash_index_d455` covers deleting and adding during
+    `forEach`, `clear` during `for…of`, an iterator held across compaction, and lookups after
+    churn, compaction and `clear`.
+  - `set_methods_and_group_by_over_the_hash_index_d455` covers every set method in both `size`
+    branches, a set-like that yields `-0`, and both `groupBy`s.
+  - `collections_with_many_entries_stay_fast_d455` covers 200,000 inserts, 600,000 lookups and
+    100,000 deletes, 200,000 string adds, set methods on 50,000 elements, and a 1,000-group
+    `groupBy`. It runs without GC stress (`check_once`).
+  - The expected outputs come from Node 22. Every test except the last also passes under
+    `CRISOL_GC_STRESS=1`.
+- The acceptance slices `d455`, `map`, `set`, `collection`, `group` and `weak` pass: 58/58.
+- test262 with `CRISOL_TEST262_SCOPE=all` over `built-ins/{Map,Set,WeakMap,WeakSet}`,
+  `built-ins/Object/groupBy` and `built-ins/Map/groupBy` passes 849/849, including the
+  Map/Set iterator prototypes.
+- The full acceptance suite (`CRISOL_REQUIRE_BUILD=1`) passes, 667/667. 624 passed in one run.
+  The other 43 failed only to link, when another job filled the disk (`errno=28`), and passed
+  when re-run with the same test binary.
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -D warnings`
+  and `cargo doc --workspace --no-deps --all-features` with `-D warnings` are clean.
+
+*Not done.*
+- `collections.js` at `SCALE = 20` is still about 10× QuickJS. What remains is no longer the
+  lookup: it is the per-call native dispatch, the `[k, v]` pair each `for…of` step allocates, and
+  the string concatenation that builds keys.
+- The table is rebuilt by rehashing every live key, which for long string keys means rereading
+  them. Storing each hash beside its ordinal would avoid that at twice the table's memory.
+
 ## D-457
 
 **M14 starts: a differential harness that runs each program through crisol's AOT path, the dev-mode

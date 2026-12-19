@@ -20232,6 +20232,110 @@ fn regexp_last_index_mid_pair_and_short_sort_d452() {
     );
 }
 
+/// D-455: `Map` and `Set` key on SameValueZero through the hash index exactly as the scan did —
+/// both zeros one key (stored as `+0`), every NaN one key, strings by content however they were
+/// built, a lone surrogate a key of its own (D-395) distinct from U+FFFD and from the pair it can
+/// be half of, BigInts by value (which the scan compared by handle), and everything else by
+/// identity. Small collections still scan.
+#[test]
+fn collection_keys_hash_on_same_value_zero_d455() {
+    check(
+        "d455-same-value-zero-keys",
+        "var r = []; var m = new Map(); for (var i = 0; i < 20; i++) m.set('f' + i, i); \
+         m.set(-0, 'zero'); r.push(m.get(0), m.has(-0), Object.is([...m.keys()][20], 0)); \
+         m.set(0 / 0, 'nan'); r.push(m.get(NaN), m.get(Number('x')), m.size); \
+         var k1 = 'key' + 1, k2 = ['k', 'e', 'y', '1'].join(''); m.set(k1, 'a'); m.set(k2, 'b'); \
+         r.push(m.get('key1'), m.size, m.delete('ke' + 'y1'), m.has(k1)); \
+         var lead = String.fromCharCode(0xD800), trail = '\\uDC00'; \
+         m.set('\\uD800', 'lead'); m.set(trail, 'trail'); m.set('\\uFFFD', 'replacement'); m.set('\\uD800\\uDC00', 'pair'); \
+         r.push(m.get(lead), m.get(String.fromCharCode(0xDC00)), m.get('\\uFFFD'), m.get(lead + trail), m.get('\\u{10000}')); \
+         m.set(1n, 'big'); m.set(10n ** 20n, 'huge'); m.set(-1n, 'neg'); \
+         r.push(m.get(BigInt(1)), m.get(BigInt('100000000000000000000')), m.get(-BigInt(1)), m.get(0n), m.get(1), m.get('1')); \
+         var o = {}, sym = Symbol('s'); m.set(o, 'o'); m.set(sym, 'sym'); m.set(true, 't'); m.set(null, 'null'); m.set(undefined, 'u'); \
+         r.push(m.get(o), m.get({}), m.get(sym), m.get(Symbol('s')), m.get(true), m.get(1), m.get(null), m.get(undefined), m.has(void 0)); \
+         var s = new Set(); for (var j = 0; j < 12; j++) s.add(j); s.add(-0); s.add(NaN); s.add(0 / 0); s.add('x' + 1); s.add('x1'); s.add(2n); s.add(BigInt(2)); \
+         r.push(s.size, s.has(-0), s.has(NaN), s.has('x1'), s.has(2n), s.delete(BigInt(2)), s.has(2n)); \
+         var small = new Map([[NaN, 1], [-0, 2], ['a' + 'b', 3]]); r.push(small.get(NaN), small.get(0), small.get('ab')); \
+         return r.join();",
+        "zero,true,true,nan,nan,22,b,23,true,false,lead,trail,replacement,pair,pair,big,huge,neg,,,,o,,sym,,t,,null,u,true,15,true,true,true,true,true,false,1,2,3",
+    );
+}
+
+/// D-455: the hash index changes nothing iteration sees — entries deleted before a walk reaches them
+/// are skipped, ones added are visited, a `clear` mid-loop restarts at the new entries, and an
+/// iterator held across deletions that compact the backing array resumes in place. Lookups after
+/// compaction, churn and `clear` go through the rebuilt index.
+#[test]
+fn collection_iteration_is_live_over_the_hash_index_d455() {
+    check(
+        "d455-live-iteration-over-an-index",
+        "var r = []; var m = new Map(); for (var i = 0; i < 30; i++) m.set('k' + i, i); \
+         var seen = []; m.forEach(function (v, k) { seen.push(v); if (v === 2) { m.delete('k3'); m.delete('k10'); m.set('k3', 'back'); } \
+           if (v === 5) for (var j = 30; j < 33; j++) m.set('k' + j, j); }); \
+         r.push(seen.join(' ')); \
+         var s = new Set(); for (var i = 0; i < 20; i++) s.add(i); var out = []; \
+         for (var v of s) { out.push(v); if (v === 1 && !out.cleared) { out.cleared = true; s.clear(); s.add(100); s.add(101); } if (v === 100) s.add(1); } \
+         r.push(out.join(' '), s.size, s.has(1), s.has(5)); \
+         var big = new Map(); for (var i = 0; i < 200; i++) big.set(i, 'v' + i); var it = big.entries(); it.next(); it.next(); \
+         for (var i = 0; i < 190; i++) big.delete(i); for (var i = 500; i < 505; i++) big.set(i, 'w' + i); \
+         var rest = []; for (var e = it.next(); !e.done; e = it.next()) rest.push(e.value[0]); \
+         var hits = 0; for (var i = 0; i < 600; i++) if (big.has(i)) hits++; \
+         r.push(rest.join(' '), big.size, hits, big.get(195), big.get(5), big.get(503)); \
+         for (var i = 0; i < 1000; i++) { big.set('t' + i, i); big.delete('t' + i); } \
+         r.push(big.size, big.has('t5'), big.get(199), [...big.keys()].slice(-2).join(' ')); \
+         big.clear(); r.push(big.size, big.has(199)); for (var i = 0; i < 20; i++) big.set(i, i); r.push(big.get(19), big.size); \
+         return r.join('|');",
+        "0 1 2 4 5 6 7 8 9 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 back 30 31 32|0 1 100 101 1|3|true|false|190 191 192 193 194 195 196 197 198 199 500 501 502 503 504|15|15|v195||w503|15|false|v199|503 504|0|false|19|20",
+    );
+}
+
+/// D-455: the set methods build their result in a real set, keyed through the index; their
+/// results, order and branch choice (by `size`) are unchanged, a set-like's `-0` is stored as `+0`,
+/// and `Map.groupBy` and `Object.groupBy` group as before.
+#[test]
+fn set_methods_and_group_by_over_the_hash_index_d455() {
+    check(
+        "d455-set-methods-and-group-by",
+        "var a = new Set(); for (var i = 0; i < 20; i++) a.add(i); a.add(NaN); a.add('s' + 1); \
+         var b = new Set([NaN, 's1', 5, 25, 15, 30, 0]); var huge = new Set(); for (var i = -10; i < 50; i++) huge.add(i); \
+         var like = { size: 3, has: function (v) { return v === 3 || v === 0; }, keys: function () { return [-0, 3, 99, 3][Symbol.iterator](); } }; \
+         var r = []; \
+         r.push([...a.union(b)].join(), [...a.intersection(b)].join(), [...b.intersection(a)].join(), \
+           [...a.difference(b)].join(), [...b.difference(a)].join(), [...a.symmetricDifference(b)].join(), \
+           [...a.intersection(like)].join(), [...a.difference(like)].length, [...a.union(like)].slice(-1).join(), \
+           [...a.symmetricDifference(like)].slice(-1).join(), Object.is([...new Set([1]).union(like)][1], 0)); \
+         r.push(a.isSubsetOf(huge), new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]).isSubsetOf(huge), huge.isSupersetOf(new Set([0, 49, -10])), \
+           huge.isSupersetOf(new Set([50])), a.isDisjointFrom(new Set([100, 200])), a.isDisjointFrom(b), huge.isDisjointFrom(like)); \
+         var g = Map.groupBy(Array.from({ length: 30 }, function (_, i) { return i; }), function (n) { return n % 3 === 0 ? 'three' : n % 2 ? 'odd' : 'even' + ''; }); \
+         r.push(g.size, g.get('three').join(' '), g.get('ev' + 'en').length, g.get('odd').length); \
+         var o = Object.groupBy([1, 2, 3, 4], function (n) { return n % 2 ? 'odd' : 'even'; }); r.push(o.odd.join(' ')); \
+         return r.join('|');",
+        "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,NaN,s1,25,30|NaN,s1,5,15,0|NaN,s1,5,15,0|1,2,3,4,6,7,8,9,10,11,12,13,14,16,17,18,19|25,30|1,2,3,4,6,7,8,9,10,11,12,13,14,16,17,18,19,25,30|0,3|20|99|99|true|false|true|true|false|true|false|false|3|0 3 6 9 12 15 18 21 24 27|10|10|1 3",
+    );
+}
+
+/// D-455: `Map`/`Set` access is constant time on average — 200,000 inserts, 600,000 lookups,
+/// 100,000 deletions, string keys and set methods on 50,000 elements, and a 1,000-group `groupBy`
+/// finish well inside the harness's timeout (a linear scan per access took minutes). Without the
+/// GC-stress run, which would collect a 200,000-entry heap at every allocation.
+#[test]
+fn collections_with_many_entries_stay_fast_d455() {
+    check_once(
+        "d455-many-entries",
+        "var m = new Map(); var n = 200000; \
+         for (var i = 0; i < n; i++) m.set(i * 3, i); \
+         var found = 0; for (var i = 0; i < 3 * n; i++) if (m.has(i)) found++; \
+         var sum = 0; for (var i = 0; i < n; i++) sum += m.get(i * 3); \
+         for (var i = 0; i < n; i += 2) m.delete(i * 3); \
+         var s = new Set(); for (var i = 0; i < n; i++) s.add('k' + (i % 50000)); \
+         var hits = 0; for (var i = 0; i < 100000; i++) if (s.has('k' + i)) hits++; \
+         var u = s.union(new Set(['k1', 'z'])), x = s.intersection(new Set(['k1', 'k2', 'z'])); \
+         var g = Map.groupBy(Array.from({ length: 50000 }, function (_, i) { return i; }), function (i) { return i % 1000; }); \
+         return [found, sum, m.size, m.get(3), m.get(0), s.size, hits, u.size, x.size, g.size, g.get(999).length].join();",
+        "200000,19999900000,100000,1,,50000,50000,50001,2,1000,50",
+    );
+}
+
 /// **A closure in a parameter's default sees an earlier parameter** (D-457, found by the
 /// differential suite). A plain parameter that closures share is a cell, and it was only wrapped in
 /// one after every default had run — so `(a, b = () => a)` built `b` over the bare argument where

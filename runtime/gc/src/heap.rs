@@ -713,6 +713,53 @@ impl Heap {
         }
     }
 
+    /// [`Heap::with_elements`] that also hands `body` the cell's own byte store, if it has one —
+    /// never a shared one.
+    ///
+    /// For an array that keeps a side table of plain numbers next to its elements: a `Map` or
+    /// `Set` backing array's hash index (D-455), which a lookup reads in the same borrow as the
+    /// entries it points at. The same rules as `with_elements`: `body` must not allocate or write
+    /// the heap.
+    pub fn with_elements_and_bytes<R>(
+        &self,
+        handle: GcRef,
+        body: impl FnOnce(&[Value], Option<&[u8]>) -> R,
+    ) -> Option<R> {
+        let cells = self.cells.borrow();
+        let cell = cells.get(handle.slot() as usize)?;
+        if cell.generation != handle.generation() {
+            return None;
+        }
+        match &cell.state {
+            State::Live { object, .. } => object
+                .elements
+                .as_deref()
+                .map(|elements| body(elements, object.bytes.as_deref())),
+            State::Free => None,
+        }
+    }
+
+    /// Replaces `handle`'s own byte store with `bytes`, or removes it with `None` — without the
+    /// zeroed copy [`Heap::attach_bytes`] makes first. Returns whether the cell is live.
+    ///
+    /// Allocates nothing on the collector's heap, so it never collects.
+    pub fn set_bytes(&self, handle: GcRef, bytes: Option<Box<[u8]>>) -> bool {
+        let mut cells = self.cells.borrow_mut();
+        let Some(cell) = cells.get_mut(handle.slot() as usize) else {
+            return false;
+        };
+        if cell.generation != handle.generation() {
+            return false;
+        }
+        match &mut cell.state {
+            State::Live { object, .. } => {
+                object.bytes = bytes;
+                true
+            }
+            State::Free => false,
+        }
+    }
+
     /// Makes `handle` an array holding exactly `elements`, replacing any it had.
     ///
     /// The bulk form of [`Heap::set_element`], for building a whole run at once without a borrow
