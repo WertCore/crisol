@@ -3,8 +3,8 @@ raf 1 promise
 raf 2
 awaited the frame number
 timeout from raf 1
-timer at 200 ms
+timer at 2 s
 timer promise
 raf from the timer number
-timer at 400 ms
+timer at 4 s
 [end] completed
