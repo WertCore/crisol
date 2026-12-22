@@ -35842,6 +35842,16 @@ pub extern "C" fn crisol_iterate_step(record: u64, index: u64) -> u64 {
         }
         return crisol_computed_load(record, index);
     };
+    // A Map or Set iterator whose cached `next` is the built-in one is stepped in place (D-474), as
+    // `step_cached_iterator` does (D-386): the `{ value, done }` that call would make is fresh and
+    // ordinary, read back only here, so skipping it (a native call, an object, two defines and two
+    // lookups per turn) is unobservable. The `[key, value]` pair of an entries iterator is still
+    // made — the loop body sees it.
+    if let Some((handle, kind)) = native_collection_next(iterator, next) {
+        return with_rooted(&[record], || {
+            collection_iterator_item(handle, kind).unwrap_or(Value::EMPTY.to_bits())
+        });
+    }
     with_rooted(&[record, iterator, next], || {
         if !is_callable(next) {
             return raise("an iterator needs a `next` method", "TypeError");
