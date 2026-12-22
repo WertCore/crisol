@@ -42859,6 +42859,10 @@ fn create_data_property(object: u64, key: u64, value: u64) -> Result<(), u64> {
 }
 
 /// The state `JSON.stringify` threads through its walk (`JSON Serialization Record`).
+///
+/// **The text goes into one buffer** (D-474): every value, key, separator and indent is appended to
+/// the `out` each step is handed, where each object and array used to build a `String` per member,
+/// join them, and hand the result up to be copied again.
 struct JsonSerializer {
     /// A callable replacer, or `undefined`.
     replacer: u64,
@@ -42870,10 +42874,56 @@ struct JsonSerializer {
     indent: String,
     /// The objects being serialized, for the cycle `TypeError`.
     stack: Vec<u64>,
+    /// Per shape met in this walk, its string-keyed properties in order when they are all an
+    /// object of that shape can enumerate — `None` when the shape cannot say (an index-like key,
+    /// which enumerates first, or an exotic shape). See [`JsonSerializer::plain_members`].
+    members: std::collections::HashMap<crisol_value::ShapeId, Option<std::rc::Rc<[(PropertyKey, u32)]>>>,
 }
 
 /// How deeply `JSON.stringify` nests before it is a `RangeError` (D-435).
 const JSON_DEPTH_LIMIT: usize = 4096;
+
+/// A property key as `JSON.stringify`'s walk meets it (D-474): an object's name or an array's
+/// index, made into a string value only when something needs one — `toJSON`, a replacer, or the
+/// general `[[Get]]`.
+#[derive(Clone, Copy)]
+enum JsonKey<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+
+impl JsonKey<'_> {
+    /// The key as a string value. Allocates, so the caller roots what it holds.
+    fn value(self) -> u64 {
+        match self {
+            Self::Name(name) => name_value(name),
+            Self::Index(index) => new_string_owned(index.to_string()),
+        }
+    }
+}
+
+/// `toJSON`'s name, at one address, so [`own_data`]'s cache recognises it.
+static TO_JSON: &[u8] = b"toJSON";
+
+/// Whether `value` is an ordinary object and neither it nor anything up its chain has `toJSON`
+/// (D-474) — answered from shapes, through the same [`own_data`] and [`chain_lacks`] the named
+/// load's fast path trusts. Then `GetV(value, "toJSON")` is `undefined` without running anything,
+/// so skipping it is unobservable. A proxy, an exotic object or a `toJSON` anywhere (a getter
+/// included) answers `false`, and the walk asks the general way.
+fn lacks_to_json(value: u64) -> bool {
+    if Value::from_bits(value).kind() != crisol_value::Kind::Object {
+        return false;
+    }
+    let Some(handle) = handle_of(value) else {
+        return false;
+    };
+    with_runtime(|runtime| {
+        matches!(
+            own_data(runtime, handle, TO_JSON),
+            Some(Own::Absent { .. })
+        ) && chain_lacks(runtime, handle, TO_JSON)
+    })
+}
 
 impl JsonSerializer {
     /// Everything this walk holds that the collector must see across a call into user code.
@@ -42885,25 +42935,56 @@ impl JsonSerializer {
         live
     }
 
-    /// `SerializeJSONProperty(state, key, holder)` — `None` is `undefined` (nothing to write).
-    fn property(&mut self, holder: u64, key: &str) -> Result<Option<String>, u64> {
-        // One level per nesting of the value, which the program decides (D-435) — bounded by the
-        // stack, and by a depth of its own: each level roots everything the levels above it hold
-        // ([`JsonSerializer::live`]), so the roots grow with the square of the depth, and a 64 MiB
-        // stack let a 300,000-deep array grow them past memory before the stack ran out.
+    /// One level per nesting of the value, which the program decides (D-435) — bounded by the
+    /// stack, and by a depth of its own: each level roots everything the levels above it hold
+    /// ([`JsonSerializer::live`]), so the roots grow with the square of the depth, and a 64 MiB
+    /// stack let a 300,000-deep array grow them past memory before the stack ran out.
+    fn guard(&self) -> Result<(), u64> {
         if stack::exhausted() || self.stack.len() >= JSON_DEPTH_LIMIT {
             return Err(stack::overflow());
         }
-        let key_value = with_rooted(&self.live(&[holder]), || name_value(key));
+        Ok(())
+    }
+
+    /// `key` as a string value, made the first time it is needed and kept in `made`.
+    fn key_value(&self, made: &mut Option<u64>, key: JsonKey<'_>, held: &[u64]) -> u64 {
+        if let Some(value) = *made {
+            return value;
+        }
+        let value = with_rooted(&self.live(held), || key.value());
+        *made = Some(value);
+        value
+    }
+
+    /// `SerializeJSONProperty(state, key, holder)`, appended to `out`; `false` is `undefined`
+    /// (nothing written).
+    fn property(&mut self, holder: u64, key: JsonKey<'_>, out: &mut String) -> Result<bool, u64> {
+        self.guard()?;
+        let key_value = with_rooted(&self.live(&[holder]), || key.value());
         let live = self.live(&[holder, key_value]);
-        let mut value = with_rooted(&live, || crisol_computed_load(holder, key_value));
+        let value = with_rooted(&live, || crisol_computed_load(holder, key_value));
         if Value::from_bits(value).is_exception() {
             return Err(value);
         }
+        self.serialize(holder, key, Some(key_value), value, out)
+    }
+
+    /// `SerializeJSONProperty` from step 2 on, for the `value` that `Get(holder, key)` answered.
+    fn serialize(
+        &mut self,
+        holder: u64,
+        key: JsonKey<'_>,
+        mut key_value: Option<u64>,
+        mut value: u64,
+        out: &mut String,
+    ) -> Result<bool, u64> {
         // `toJSON`, asked of an object or a BigInt (`GetV`, so a primitive BigInt reaches
-        // `BigInt.prototype.toJSON` with itself as the receiver).
+        // `BigInt.prototype.toJSON` with itself as the receiver) — unless the shapes already say
+        // there is none.
         let held = Value::from_bits(value);
-        if held.kind() == crisol_value::Kind::Object || held.is_bigint() {
+        if (held.kind() == crisol_value::Kind::Object || held.is_bigint()) && !lacks_to_json(value)
+        {
+            let key_value = self.key_value(&mut key_value, key, &[holder, value]);
             let live = self.live(&[holder, key_value, value]);
             let method = with_rooted(&live, || property_of(value, "toJSON"));
             if Value::from_bits(method).is_exception() {
@@ -42918,6 +42999,7 @@ impl JsonSerializer {
             }
         }
         if is_callable(self.replacer) {
+            let key_value = self.key_value(&mut key_value, key, &[holder, value]);
             let live = self.live(&[holder, key_value, value]);
             let replacer = self.replacer;
             value = with_rooted(&live, || call_value(replacer, holder, &[key_value, value]));
@@ -42929,7 +43011,8 @@ impl JsonSerializer {
         // through `ToNumber`/`ToString`, which run a program's `valueOf`/`toString`.
         if Value::from_bits(value).kind() == crisol_value::Kind::Object {
             if let Some(raw) = raw_json_text(value) {
-                return Ok(Some(raw));
+                out.push_str(&raw);
+                return Ok(true);
             }
             if let Some((_, primitive)) = own_slot(value, STRING_PRIMITIVE) {
                 let live = self.live(&[value]);
@@ -42940,7 +43023,8 @@ impl JsonSerializer {
                     }
                     crisol_value::Kind::String => {
                         let text = with_rooted(&live, || argument_contents(value))?;
-                        return Ok(Some(crisol_builtins::quote_json_wtf8(text.bytes())));
+                        crisol_builtins::write_json_wtf8(out, text.bytes());
+                        return Ok(true);
                     }
                     crisol_value::Kind::Boolean => primitive.to_bits(),
                     _ if primitive.is_bigint() => primitive.to_bits(),
@@ -42950,18 +43034,23 @@ impl JsonSerializer {
         }
         let held = Value::from_bits(value);
         match held.kind() {
-            crisol_value::Kind::Null => return Ok(Some("null".to_owned())),
+            crisol_value::Kind::Null => {
+                out.push_str("null");
+                return Ok(true);
+            }
             crisol_value::Kind::Boolean => {
-                return Ok(Some(
-                    if is_truthy(held) { "true" } else { "false" }.to_owned(),
-                ));
+                out.push_str(if is_truthy(held) { "true" } else { "false" });
+                return Ok(true);
             }
             crisol_value::Kind::String => {
                 // Read as stored, so a lone surrogate is escaped as `\uXXXX` rather than turned into
                 // U+FFFD first (D-395).
-                let quoted =
-                    with_string_bytes(value, |bytes, _| crisol_builtins::quote_json_wtf8(bytes));
-                return Ok(Some(quoted.unwrap_or_else(|| "\"\"".to_owned())));
+                if with_string_bytes(value, |bytes, _| crisol_builtins::write_json_wtf8(out, bytes))
+                    .is_none()
+                {
+                    out.push_str("\"\"");
+                }
+                return Ok(true);
             }
             _ => {}
         }
@@ -42969,89 +43058,217 @@ impl JsonSerializer {
             return Err(raise("a BigInt cannot be serialized in JSON", "TypeError"));
         }
         if let Some(number) = held.as_number() {
-            return Ok(Some(if number.is_finite() {
-                number_text(number)
+            if number.is_finite() {
+                push_number_text(out, number);
             } else {
-                "null".to_owned()
-            }));
+                out.push_str("null");
+            }
+            return Ok(true);
         }
         if held.kind() == crisol_value::Kind::Object && !is_callable(value) {
-            return if is_array_checked(value)? {
-                self.array(value).map(Some)
+            if is_array_checked(value)? {
+                self.array(value, out)?;
             } else {
-                self.object(value).map(Some)
-            };
+                self.object(value, out)?;
+            }
+            return Ok(true);
         }
-        Ok(None)
+        Ok(false)
     }
 
-    /// Enters `value` for the cycle check.
-    fn enter(&mut self, value: u64) -> Result<String, u64> {
+    /// Enters `value` for the cycle check; answers the indentation to step back to.
+    fn enter(&mut self, value: u64) -> Result<usize, u64> {
         if self.stack.contains(&value) {
             return Err(raise("cannot serialize a cyclic structure", "TypeError"));
         }
         self.stack.push(value);
-        let stepback = self.indent.clone();
+        let stepback = self.indent.len();
         self.indent.push_str(&self.gap);
         Ok(stepback)
     }
 
-    /// Joins the members of an object or array the way the specification lays them out.
-    fn wrap(&self, open: char, close: char, parts: &[String], stepback: &str) -> String {
-        if parts.is_empty() {
-            return format!("{open}{close}");
-        }
-        if self.gap.is_empty() {
-            return format!("{open}{}{close}", parts.join(","));
-        }
-        let separator = format!(",\n{}", self.indent);
-        format!(
-            "{open}\n{}{}\n{stepback}{close}",
-            self.indent,
-            parts.join(&separator)
-        )
+    /// Leaves the object or array [`JsonSerializer::enter`] entered.
+    fn leave(&mut self, stepback: usize) {
+        self.stack.pop();
+        self.indent.truncate(stepback);
     }
 
-    /// `SerializeJSONObject(state, value)`.
-    fn object(&mut self, value: u64) -> Result<String, u64> {
-        let stepback = self.enter(value)?;
-        let keys = match &self.property_list {
-            Some(list) => list.clone(),
+    /// What comes before a member: a comma after the first, then a new line and the indentation
+    /// when there is a gap.
+    fn separate(&self, out: &mut String, written: usize) {
+        if written > 0 {
+            out.push(',');
+        }
+        if !self.gap.is_empty() {
+            out.push('\n');
+            out.push_str(&self.indent);
+        }
+    }
+
+    /// The closing bracket, on a line of its own at the outer indentation when there is a gap and
+    /// something was written.
+    fn close(&self, out: &mut String, written: usize, stepback: usize, bracket: char) {
+        if written > 0 && !self.gap.is_empty() {
+            out.push('\n');
+            out.push_str(&self.indent[..stepback]);
+        }
+        out.push(bracket);
+    }
+
+    /// An ordinary object's own enumerable string keys and their slots, when its shape gives them
+    /// in `EnumerableOwnProperties` order (D-474), with the cache word they were read under.
+    ///
+    /// That holds for an object with no proxy, no element store, no typed-array buffer, no exotic
+    /// shape, no deleted slot and no accessor (header flags), whose shape has no index-like key
+    /// (an index enumerates first, in numeric order) and whose every listed property is
+    /// enumerable. Symbol keys — and internal slots, which are keyed like symbols — are not
+    /// enumerated. Anything else is `None`, and the caller lists the keys the general way.
+    fn plain_members(
+        &mut self,
+        value: u64,
+    ) -> Option<(GcRef, u64, std::rc::Rc<[(PropertyKey, u32)]>)> {
+        let handle = handle_of(value)?;
+        if proxy_parts(value).is_some() || is_typed_array(value) {
+            return None;
+        }
+        let (word, shape) = with_runtime(|runtime| {
+            let heap = &runtime.heap;
+            let word = heap.cache_word(handle)?;
+            if word & (crisol_gc::cell::DELETED | crisol_gc::cell::ACCESSOR | crisol_gc::cell::EXOTIC) != 0
+                || heap.element_count(handle).is_some()
+            {
+                return None;
+            }
+            Some((word, heap.shape_of(handle)?))
+        })?;
+        let members = match self.members.get(&shape) {
+            Some(known) => known.clone()?,
             None => {
-                let live = self.live(&[]);
-                with_rooted(&live, || enumerable_keys(value))
+                let listed = with_runtime(|runtime| {
+                    let shapes = runtime.shapes.borrow();
+                    if shapes.is_exotic(shape) {
+                        return None;
+                    }
+                    let mut members = Vec::new();
+                    for (key, slot) in shapes.properties(shape) {
+                        if key.is_symbol() {
+                            continue;
+                        }
+                        if key.as_str().as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                            return None;
+                        }
+                        members.push((key, slot.index()));
+                    }
+                    Some(std::rc::Rc::<[(PropertyKey, u32)]>::from(members))
+                });
+                self.members.insert(shape, listed.clone());
+                listed?
             }
         };
-        let mut parts = Vec::new();
-        for key in keys {
-            if let Some(text) = self.property(value, &key)? {
-                let colon = if self.gap.is_empty() { ":" } else { ": " };
-                parts.push(format!(
-                    "{}{colon}{text}",
-                    crisol_builtins::quote_json_wtf8(&name_wtf8(&key))
-                ));
-            }
-        }
-        let out = self.wrap('{', '}', &parts, &stepback);
-        self.stack.pop();
-        self.indent = stepback;
-        Ok(out)
+        let enumerable = with_runtime(|runtime| {
+            members
+                .iter()
+                .all(|(_, slot)| runtime.heap.attributes_of(handle, *slot).enumerable)
+        });
+        enumerable.then_some((handle, word, members))
     }
 
-    /// `SerializeJSONArray(state, value)`.
-    fn array(&mut self, value: u64) -> Result<String, u64> {
+    /// `SerializeJSONObject(state, value)`, appended to `out`.
+    fn object(&mut self, value: u64, out: &mut String) -> Result<(), u64> {
+        let stepback = self.enter(value)?;
+        out.push('{');
+        let colon = if self.gap.is_empty() { ":" } else { ": " };
+        let mut written = 0;
+        // **The keys are listed once, up front**, as `EnumerableOwnProperties` is; each is then read
+        // with `Get` in its turn. A plain object's are read from its shape, and each value straight
+        // from its slot while the object's cache word is the one they were listed under — same
+        // shape, still no deletion and no accessor — so `toJSON`, a getter or a replacer that
+        // changed the object meanwhile sends the next read the general way.
+        let plain = if self.property_list.is_none() {
+            self.plain_members(value)
+        } else {
+            None
+        };
+        if let Some((handle, word, members)) = plain {
+            for (key, slot) in members.iter() {
+                let mark = out.len();
+                self.separate(out, written);
+                let name = key.as_str();
+                crisol_builtins::write_json_wtf8(out, &name_wtf8(name));
+                out.push_str(colon);
+                let current = with_runtime(|runtime| {
+                    (runtime.heap.cache_word(handle) == Some(word))
+                        .then(|| runtime.heap.get(handle, *slot))
+                        .flatten()
+                });
+                let wrote = match current {
+                    Some(member) => {
+                        self.guard()?;
+                        self.serialize(value, JsonKey::Name(name), None, member.to_bits(), out)?
+                    }
+                    None => self.property(value, JsonKey::Name(name), out)?,
+                };
+                if wrote {
+                    written += 1;
+                } else {
+                    out.truncate(mark);
+                }
+            }
+        } else {
+            let keys = match &self.property_list {
+                Some(list) => list.clone(),
+                None => {
+                    let live = self.live(&[]);
+                    with_rooted(&live, || enumerable_keys(value))
+                }
+            };
+            for key in &keys {
+                let mark = out.len();
+                self.separate(out, written);
+                crisol_builtins::write_json_wtf8(out, &name_wtf8(key));
+                out.push_str(colon);
+                if self.property(value, JsonKey::Name(key), out)? {
+                    written += 1;
+                } else {
+                    out.truncate(mark);
+                }
+            }
+        }
+        self.close(out, written, stepback, '}');
+        self.leave(stepback);
+        Ok(())
+    }
+
+    /// `SerializeJSONArray(state, value)`, appended to `out`. An element that is present is its
+    /// own data property, so it is read where it lies; a hole, or anything past the elements now
+    /// (a `toJSON` may have shortened the array), is read with the general `Get`, which walks the
+    /// chain as the specification's does.
+    fn array(&mut self, value: u64, out: &mut String) -> Result<(), u64> {
         let stepback = self.enter(value)?;
         let live = self.live(&[]);
         let length = with_rooted(&live, || indexed_length(value))?;
-        let mut parts = Vec::with_capacity(length);
+        out.push('[');
+        let handle = handle_of(value).filter(|_| proxy_parts(value).is_none());
         for index in 0..length {
-            let text = self.property(value, &index.to_string())?;
-            parts.push(text.unwrap_or_else(|| "null".to_owned()));
+            self.separate(out, index);
+            let element = handle.and_then(|handle| {
+                with_runtime(|runtime| runtime.heap.element(handle, index))
+                    .filter(|element| !element.is_empty())
+            });
+            let wrote = match element {
+                Some(element) => {
+                    self.guard()?;
+                    self.serialize(value, JsonKey::Index(index), None, element.to_bits(), out)?
+                }
+                None => self.property(value, JsonKey::Index(index), out)?,
+            };
+            if !wrote {
+                out.push_str("null");
+            }
         }
-        let out = self.wrap('[', ']', &parts, &stepback);
-        self.stack.pop();
-        self.indent = stepback;
-        Ok(out)
+        self.close(out, length, stepback, ']');
+        self.leave(stepback);
+        Ok(())
     }
 }
 
@@ -43141,7 +43358,7 @@ extern "C" fn json_stringify(
         // SAFETY: as above.
         let space_arg = unsafe { argument(argc, argv, 2) };
         match json_stringify_inner(value, replacer_arg, space_arg) {
-            Ok(Some(text)) => new_string(&text),
+            Ok(Some(text)) => new_string_owned(text),
             Ok(None) => Value::UNDEFINED.to_bits(),
             Err(thrown) => thrown,
         }
@@ -43238,8 +43455,13 @@ fn json_stringify_inner(
         gap,
         indent: String::new(),
         stack: Vec::new(),
+        members: std::collections::HashMap::new(),
     };
-    with_rooted(&[wrapper, replacer], || serializer.property(wrapper, ""))
+    let mut out = String::new();
+    let wrote = with_rooted(&[wrapper, replacer], || {
+        serializer.property(wrapper, JsonKey::Name(""), &mut out)
+    })?;
+    Ok(wrote.then_some(out))
 }
 
 /// `left == right` — equality after coercion.
