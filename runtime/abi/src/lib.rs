@@ -16777,7 +16777,7 @@ fn find_all_privately(
         let flags = pattern.flags();
         if !flags.sticky && (flags.unicode || flags.unicode_sets) == unicode {
             let (ascii, units) = text.parts();
-            pattern.for_each_match(ascii, units, 0, |next| {
+            pattern.for_each_match(ascii, units, 0, &mut |next| {
                 found.push(next);
                 true
             });
@@ -19295,7 +19295,7 @@ fn split_privately(text: &Contents, splitter: u64, cap: usize, unicode: bool) ->
         // starts at `e`, which is the loop's `q = p = e`, and after an empty one a character on,
         // which is its `AdvanceStringIndex`. An empty match at `q > p` cuts a piece and would be found again
         // at `q`, now with `e = p`, only to step on; skipping that second find changes nothing.
-        pattern.for_each_match(ascii, units, 0, |found| {
+        pattern.for_each_match(ascii, units, 0, &mut |found| {
             if found.start >= size {
                 return false;
             }

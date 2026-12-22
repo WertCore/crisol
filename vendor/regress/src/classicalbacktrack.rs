@@ -1106,7 +1106,16 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
         // crisol: the start predicate is used with the `utf16` feature too. Its bytes are the
         // first UTF-8 bytes of the code points a match can start with, and the prefix search only
         // runs over an input whose code units are bytes (`CODE_UNITS_ARE_BYTES`); a UTF-16 or UCS-2
-        // input tries every position, as before (D-473).
+        // input tries every position, as before (D-473) — and is not instantiated with the byte
+        // searchers it would never run, which kept every program's binary larger for nothing.
+        if !Input::CODE_UNITS_ARE_BYTES {
+            return match &self.matcher.re.start_pred {
+                StartPredicate::StartAnchored => self.next_match_anchored(pos, next_start),
+                _ => {
+                    self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {})
+                }
+            };
+        }
         match &self.matcher.re.start_pred {
             StartPredicate::Arbitrary => {
                 self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {})

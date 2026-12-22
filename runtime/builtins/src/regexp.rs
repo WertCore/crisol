@@ -372,13 +372,14 @@ impl JsRegExp {
     /// `false` — one search that carries on where the last match ended, stepping past an empty match
     /// by one character (a code point in a Unicode mode, a code unit otherwise), which is
     /// `AdvanceStringIndex` (D-473). It ignores `lastIndex` and the sticky flag, and reads `text` —
-    /// ASCII, when `units` is `None` — or `units` as [`JsRegExp::exec_units`] does.
+    /// ASCII, when `units` is `None` — or `units` as [`JsRegExp::exec_units`] does. `visit` is a
+    /// trait object so the engine is instantiated here, once, and not again in every caller's crate.
     pub fn for_each_match(
         &self,
         text: &str,
         units: Option<&[u16]>,
         start: usize,
-        mut visit: impl FnMut(Captured) -> bool,
+        visit: &mut dyn FnMut(Captured) -> bool,
     ) {
         match units {
             None => {

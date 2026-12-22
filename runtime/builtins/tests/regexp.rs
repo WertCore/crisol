@@ -366,7 +366,7 @@ fn for_each_match_walks_as_a_global_exec_loop_does() {
             let expected = by_exec(pattern, flags, &units);
             let regex = re(pattern, flags);
             let mut walked = Vec::new();
-            regex.for_each_match(text, Some(&units), 0, |found| {
+            regex.for_each_match(text, Some(&units), 0, &mut |found| {
                 walked.push((found.start, found.end));
                 true
             });
@@ -376,7 +376,7 @@ fn for_each_match_walks_as_a_global_exec_loop_does() {
             );
             if text.is_ascii() {
                 let mut walked = Vec::new();
-                regex.for_each_match(text, None, 0, |found| {
+                regex.for_each_match(text, None, 0, &mut |found| {
                     walked.push((found.start, found.end));
                     true
                 });
