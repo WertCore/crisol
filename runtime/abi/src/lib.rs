@@ -902,31 +902,21 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
     if left_kind == crisol_value::Kind::Symbol || right_kind == crisol_value::Kind::Symbol {
         return raise("a symbol cannot be converted", "TypeError");
     }
-    // **Two well-formed strings are joined where they lie** (D-443): one buffer, nothing to root —
-    // nothing allocates on the heap until the result does, and by then the operands are read.
-    if left_kind == crisol_value::Kind::String
-        && right_kind == crisol_value::Kind::String
-        && let (Some(a), Some(b)) = (
-            Value::from_bits(left).as_address(),
-            Value::from_bits(right).as_address(),
-        )
-    {
+    // **A well-formed string and a string or a number are joined where they lie** (D-443, D-474):
+    // one buffer, which becomes the result's text — nothing to root, since nothing allocates on
+    // the heap until the result does, and by then the operands are read. A number is spelled
+    // straight into the buffer (`"k" + i`), not through a string of its own.
+    if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
         let joined = with_runtime(|runtime| {
             let heap = &runtime.heap;
-            heap.with_wtf8(GcRef::from_address(a), |first, first_ok| {
-                heap.with_wtf8(GcRef::from_address(b), |second, second_ok| {
-                    (first_ok && second_ok).then(|| {
-                        let mut text = Vec::with_capacity(first.len() + second.len());
-                        text.extend_from_slice(first);
-                        text.extend_from_slice(second);
-                        text
-                    })
-                })
-            })
+            let mut text = String::with_capacity(
+                plain_text_hint(heap, left).saturating_add(plain_text_hint(heap, right)),
+            );
+            (push_plain_text(heap, &mut text, left) && push_plain_text(heap, &mut text, right))
+                .then_some(text)
         });
-        if let Some(Some(Some(bytes))) = joined {
-            // SAFETY: two well-formed strings' bytes are UTF-8, and so is the two joined.
-            return new_string(unsafe { std::str::from_utf8_unchecked(&bytes) });
+        if let Some(text) = joined {
+            return new_string_owned(text);
         }
     }
     if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
@@ -955,6 +945,41 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
         return bits;
     }
     from_number(to_number(left) + to_number(right))
+}
+
+/// Appends what `ToString(value)` is when that needs no heap allocation and runs no code: a
+/// well-formed string's text, or a number's spelling (D-474). `false`, with `out` unspecified,
+/// for anything else — the caller then takes the general path.
+fn push_plain_text(heap: &Heap, out: &mut String, value: u64) -> bool {
+    let held = Value::from_bits(value);
+    if let Some(number) = held.as_number() {
+        push_number_text(out, number);
+        return true;
+    }
+    if held.kind() != crisol_value::Kind::String {
+        return false;
+    }
+    held.as_address().is_some_and(|address| {
+        heap.with_wtf8(GcRef::from_address(address), |bytes, well_formed| {
+            if well_formed {
+                // SAFETY: a well-formed string's bytes are UTF-8 (D-395).
+                out.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
+            }
+            well_formed
+        })
+        .unwrap_or(false)
+    })
+}
+
+/// How many bytes [`push_plain_text`] is likely to append for `value`, to size the buffer once.
+fn plain_text_hint(heap: &Heap, value: u64) -> usize {
+    let held = Value::from_bits(value);
+    match held.as_address() {
+        Some(address) if held.kind() == crisol_value::Kind::String => heap
+            .with_wtf8(GcRef::from_address(address), |bytes, _| bytes.len())
+            .unwrap_or(0),
+        _ => 24,
+    }
 }
 
 /// A template literal's substitution: the string `left` followed by `ToString(right)` (D-398).
@@ -33308,6 +33333,75 @@ fn number_text(number: f64) -> String {
     if number == 0.0 {
         return "0".to_owned();
     }
+    let mut text = String::new();
+    push_number_text(&mut text, number);
+    text
+}
+
+/// [`number_text`], appended to `out` (D-474): what string concatenation and `JSON.stringify`
+/// write, without a `String` per number.
+///
+/// - **A whole number below 2^53 in magnitude** is its decimal digits. Every such number is
+///   exactly an integer and its neighbours are at most 1 apart, so the shortest digits that round
+///   trip are the integer's own, and with `k ≤ n ≤ 21` the specification writes them followed by
+///   `n - k` zeros, which is the integer.
+/// - **Anything else with `1e-6 ≤ |x| < 1e21`** is Rust's `{}`: the same shortest round-trip
+///   digits [`number_text_exponent`] reads from `{:e}`, laid out without an exponent, which is the
+///   specification's layout in exactly that range (`-6 < n ≤ 21`).
+/// - The rest — the exponent forms, `NaN`, the infinities, the zeroes — is [`number_text_exponent`].
+fn push_number_text(out: &mut String, number: f64) {
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    let magnitude = number.abs();
+    if magnitude < EXACT && number.fract() == 0.0 && number != 0.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a whole number below 2^53 in magnitude fits an i64 exactly"
+        )]
+        let mut whole = (number as i64).unsigned_abs();
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            #[expect(clippy::cast_possible_truncation, reason = "a single decimal digit")]
+            let digit = (whole % 10) as u8;
+            digits[at] = b'0' + digit;
+            whole /= 10;
+            if whole == 0 {
+                break;
+            }
+        }
+        if number < 0.0 {
+            out.push('-');
+        }
+        // SAFETY: ASCII digits.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&digits[at..]) });
+        return;
+    }
+    if (1e-6..1e21).contains(&magnitude) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{number}");
+        return;
+    }
+    out.push_str(&number_text_exponent(number));
+}
+
+/// [`number_text`] for what [`push_number_text`] does not lay out itself: `NaN`, the infinities,
+/// the zeroes and the exponent forms.
+fn number_text_exponent(number: f64) -> String {
+    if number.is_nan() {
+        return "NaN".to_owned();
+    }
+    if number.is_infinite() {
+        return if number > 0.0 {
+            "Infinity"
+        } else {
+            "-Infinity"
+        }
+        .to_owned();
+    }
+    if number == 0.0 {
+        return "0".to_owned();
+    }
     let sign = if number < 0.0 { "-" } else { "" };
     let scientific = format!("{:e}", number.abs());
     let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
@@ -34301,11 +34395,22 @@ fn bigint_cmp_number(a: &BigInt, n: f64) -> Option<std::cmp::Ordering> {
 
 /// Allocates a string cell holding `text`.
 fn new_string(text: &str) -> u64 {
+    new_string_owned_or_copied(text.into())
+}
+
+/// Allocates a string cell whose text is `text`'s own buffer (D-474): a builder's result becomes
+/// the string without being copied again.
+fn new_string_owned(text: String) -> u64 {
+    new_string_owned_or_copied(text.into_boxed_str())
+}
+
+/// What [`new_string`] and [`new_string_owned`] share.
+fn new_string_owned_or_copied(text: Box<str>) -> u64 {
     with_runtime(|runtime| {
         let shape = runtime.shapes.borrow().root();
         let scope = runtime.heap.scope();
         let cell = scope.alloc(shape, 0);
-        runtime.heap.make_string(cell.handle(), text);
+        runtime.heap.make_string_owned(cell.handle(), text);
         if let Some(prototype) = STRING_PROTOTYPE.with(std::cell::Cell::get) {
             runtime.heap.set_prototype(cell.handle(), Some(prototype));
         }
