@@ -16766,6 +16766,18 @@ fn find_all_privately(
     // Nothing allocates on the heap while the matcher is borrowed: the matches are found first.
     let Some(found) = with_matcher(index, |pattern| {
         let mut found: Vec<crisol_builtins::Captured> = Vec::new();
+        // One search carried from match to match (D-473), when it steps over an empty match as the
+        // loop below would: not sticky (each `exec` would be anchored), and `fullUnicode` — read from
+        // the observable `flags` — the matcher's own mode.
+        let flags = pattern.flags();
+        if !flags.sticky && (flags.unicode || flags.unicode_sets) == unicode {
+            let (ascii, units) = text.parts();
+            pattern.for_each_match(ascii, units, 0, |next| {
+                found.push(next);
+                true
+            });
+            return found;
+        }
         let mut at = 0;
         loop {
             pattern.set_last_index(at);
@@ -16961,7 +16973,7 @@ impl MatchSubject {
         }
     }
 
-    /// What [`crisol_builtins::JsRegExp::search_from`] searches: the ASCII text, or the code units.
+    /// What [`crisol_builtins::JsRegExp::for_each_match`] searches: the ASCII text, or the code units.
     fn parts(&self) -> (&str, Option<&[u16]>) {
         (
             self.contents.as_text().unwrap_or_default(),
@@ -19263,29 +19275,35 @@ fn split_privately(text: &Contents, splitter: u64, cap: usize, unicode: bool) ->
     let index = matcher_of(splitter)?;
     // The matches are found first, with nothing allocated on the heap while the matcher is borrowed.
     let (pieces, last) = with_matcher(index, |pattern| {
+        // The splitter's flags are `flags` plus `y`, so its Unicode mode is `unicode`; anything
+        // else is left to the specification's loop.
+        let flags = pattern.flags();
+        if (flags.unicode || flags.unicode_sets) != unicode {
+            return None;
+        }
         let (ascii, units) = subject.parts();
         let mut pieces: Vec<SplitPiece> = Vec::new();
         let mut last: Option<crisol_builtins::Captured> = None;
         let mut p = 0usize;
-        let mut q = 0usize;
-        while q < size {
-            let Some(found) = pattern.search_from(ascii, units, q) else {
-                break;
-            };
+        let mut capped = false;
+        // One search carried from match to match: after a match ending at `e` the next search
+        // starts at `e`, which is the loop's `q = p = e`, and after an empty one a character on,
+        // which is its `AdvanceStringIndex`. An empty match at `q > p` cuts a piece and would be found again
+        // at `q`, now with `e = p`, only to step on; skipping that second find changes nothing.
+        pattern.for_each_match(ascii, units, 0, |found| {
             if found.start >= size {
-                break;
+                return false;
             }
             let end = found.end.min(size);
-            q = found.start;
             if end == p {
-                q = subject.advance(q, unicode);
                 last = Some(found);
-                continue;
+                return true;
             }
-            pieces.push(SplitPiece::Range(p, q));
+            pieces.push(SplitPiece::Range(p, found.start));
             if pieces.len() >= cap {
+                capped = true;
                 last = Some(found);
-                return (pieces, last);
+                return false;
             }
             for group in &found.groups {
                 pieces.push(match group {
@@ -19293,17 +19311,20 @@ fn split_privately(text: &Contents, splitter: u64, cap: usize, unicode: bool) ->
                     None => SplitPiece::Undefined,
                 });
                 if pieces.len() >= cap {
+                    capped = true;
                     last = Some(found);
-                    return (pieces, last);
+                    return false;
                 }
             }
             last = Some(found);
             p = end;
-            q = p;
+            true
+        });
+        if !capped {
+            pieces.push(SplitPiece::Range(p, size));
         }
-        pieces.push(SplitPiece::Range(p, size));
-        (pieces, last)
-    })?;
+        Some((pieces, last))
+    })??;
     if let (Some(last), Some(hooks)) = (last, extensions::LEGACY_REGEXP_HOOKS.get()) {
         (hooks.record)(splitter, std::rc::Rc::clone(&subject), last);
     }

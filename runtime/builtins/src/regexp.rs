@@ -368,31 +368,53 @@ impl JsRegExp {
         self.settle(found, start)
     }
 
-    /// The leftmost match starting at or after code-unit index `start`, ignoring `lastIndex` and
-    /// the sticky flag and leaving both alone — what a sticky match tried at `start`, then at each
-    /// later position in turn, finds first (D-473). `units` is `None` for ASCII `text`, whose bytes
-    /// are its code units; otherwise the search runs over `units`, as [`JsRegExp::exec_units`]
-    /// does. Every offset in the result is a code-unit index.
-    pub fn search_from(&self, text: &str, units: Option<&[u16]>, start: usize) -> Option<Captured> {
-        let found = match units {
+    /// Every match from code-unit index `start` on, in order, handed to `visit` until it answers
+    /// `false` — one search that carries on where the last match ended, stepping past an empty match
+    /// by one character (a code point in a Unicode mode, a code unit otherwise), which is
+    /// `AdvanceStringIndex` (D-473). It ignores `lastIndex` and the sticky flag, and reads `text` —
+    /// ASCII, when `units` is `None` — or `units` as [`JsRegExp::exec_units`] does.
+    pub fn for_each_match(
+        &self,
+        text: &str,
+        units: Option<&[u16]>,
+        start: usize,
+        mut visit: impl FnMut(Captured) -> bool,
+    ) {
+        match units {
             None => {
                 if start > text.len() {
-                    return None;
+                    return;
                 }
-                self.regex.find_from(text, start).next()
+                for found in self.regex.find_from(text, start) {
+                    if !visit(self.captured(&found)) {
+                        return;
+                    }
+                }
             }
             Some(units) => {
                 if start > units.len() {
-                    return None;
+                    return;
                 }
                 if self.flags.unicode || self.flags.unicode_sets {
-                    self.regex.find_from_utf16(units, start).next()
+                    for found in self.regex.find_from_utf16(units, start) {
+                        if !visit(self.captured(&found)) {
+                            return;
+                        }
+                    }
                 } else {
-                    self.regex.find_from_ucs2(units, start).next()
+                    for found in self.regex.find_from_ucs2(units, start) {
+                        if !visit(self.captured(&found)) {
+                            return;
+                        }
+                    }
                 }
             }
-        }?;
-        Some(Captured {
+        }
+    }
+
+    /// The [`Captured`] of an engine match.
+    fn captured(&self, found: &regress::Match) -> Captured {
+        Captured {
             start: found.range.start,
             end: found.range.end,
             groups: found
@@ -400,8 +422,8 @@ impl JsRegExp {
                 .iter()
                 .map(|capture| capture.as_ref().map(|range| (range.start, range.end)))
                 .collect(),
-            named: self.named_of(&found),
-        })
+            named: self.named_of(found),
+        }
     }
 
     /// The common tail of [`JsRegExp::exec_units`] and [`JsRegExp::exec_ascii`], whose offsets are
