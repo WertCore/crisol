@@ -902,31 +902,21 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
     if left_kind == crisol_value::Kind::Symbol || right_kind == crisol_value::Kind::Symbol {
         return raise("a symbol cannot be converted", "TypeError");
     }
-    // **Two well-formed strings are joined where they lie** (D-443): one buffer, nothing to root —
-    // nothing allocates on the heap until the result does, and by then the operands are read.
-    if left_kind == crisol_value::Kind::String
-        && right_kind == crisol_value::Kind::String
-        && let (Some(a), Some(b)) = (
-            Value::from_bits(left).as_address(),
-            Value::from_bits(right).as_address(),
-        )
-    {
+    // **A well-formed string and a string or a number are joined where they lie** (D-443, D-474):
+    // one buffer, which becomes the result's text — nothing to root, since nothing allocates on
+    // the heap until the result does, and by then the operands are read. A number is spelled
+    // straight into the buffer (`"k" + i`), not through a string of its own.
+    if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
         let joined = with_runtime(|runtime| {
             let heap = &runtime.heap;
-            heap.with_wtf8(GcRef::from_address(a), |first, first_ok| {
-                heap.with_wtf8(GcRef::from_address(b), |second, second_ok| {
-                    (first_ok && second_ok).then(|| {
-                        let mut text = Vec::with_capacity(first.len() + second.len());
-                        text.extend_from_slice(first);
-                        text.extend_from_slice(second);
-                        text
-                    })
-                })
-            })
+            let mut text = String::with_capacity(
+                plain_text_hint(heap, left).saturating_add(plain_text_hint(heap, right)),
+            );
+            (push_plain_text(heap, &mut text, left) && push_plain_text(heap, &mut text, right))
+                .then_some(text)
         });
-        if let Some(Some(Some(bytes))) = joined {
-            // SAFETY: two well-formed strings' bytes are UTF-8, and so is the two joined.
-            return new_string(unsafe { std::str::from_utf8_unchecked(&bytes) });
+        if let Some(text) = joined {
+            return new_string_owned(text);
         }
     }
     if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
@@ -955,6 +945,41 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
         return bits;
     }
     from_number(to_number(left) + to_number(right))
+}
+
+/// Appends what `ToString(value)` is when that needs no heap allocation and runs no code: a
+/// well-formed string's text, or a number's spelling (D-474). `false`, with `out` unspecified,
+/// for anything else — the caller then takes the general path.
+fn push_plain_text(heap: &Heap, out: &mut String, value: u64) -> bool {
+    let held = Value::from_bits(value);
+    if let Some(number) = held.as_number() {
+        push_number_text(out, number);
+        return true;
+    }
+    if held.kind() != crisol_value::Kind::String {
+        return false;
+    }
+    held.as_address().is_some_and(|address| {
+        heap.with_wtf8(GcRef::from_address(address), |bytes, well_formed| {
+            if well_formed {
+                // SAFETY: a well-formed string's bytes are UTF-8 (D-395).
+                out.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
+            }
+            well_formed
+        })
+        .unwrap_or(false)
+    })
+}
+
+/// How many bytes [`push_plain_text`] is likely to append for `value`, to size the buffer once.
+fn plain_text_hint(heap: &Heap, value: u64) -> usize {
+    let held = Value::from_bits(value);
+    match held.as_address() {
+        Some(address) if held.kind() == crisol_value::Kind::String => heap
+            .with_wtf8(GcRef::from_address(address), |bytes, _| bytes.len())
+            .unwrap_or(0),
+        _ => 24,
+    }
 }
 
 /// A template literal's substitution: the string `left` followed by `ToString(right)` (D-398).
@@ -19937,6 +19962,80 @@ fn units_match_at(haystack: &[u16], needle: &[u16], at: usize) -> bool {
         .is_some_and(|window| window == needle)
 }
 
+/// `body` over a primitive string's bytes, in place, when the string is well-formed ASCII — one
+/// byte per code unit, so a position in code units is a byte offset (D-474). `None` for any other
+/// value, which the caller then reads as code units. `body` must not touch the heap.
+fn with_ascii<R>(value: u64, body: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let held = Value::from_bits(value);
+    if held.kind() != crisol_value::Kind::String {
+        return None;
+    }
+    let address = held.as_address()?;
+    with_runtime(|runtime| {
+        runtime
+            .heap
+            .with_wtf8(GcRef::from_address(address), |bytes, well_formed| {
+                (well_formed && bytes.is_ascii()).then(|| body(bytes))
+            })
+            .flatten()
+    })
+}
+
+/// Whether arguments `range` are each a number or `undefined`: converted to positions without
+/// running any code, so a string method can read its receiver after converting them (D-474).
+fn plain_positions(argc: u64, argv: *const u64, range: std::ops::Range<usize>) -> bool {
+    range.into_iter().all(|index| {
+        // SAFETY: `argument` checks `index` against `argc`.
+        let held = Value::from_bits(unsafe { argument(argc, argv, index) });
+        held.as_number().is_some() || held.is_undefined()
+    })
+}
+
+/// The code units `start..end` of an ASCII string as a new string (D-474).
+fn ascii_between(value: u64, start: usize, end: usize) -> u64 {
+    let bytes = with_ascii(value, |bytes| {
+        bytes.get(start..end.max(start)).unwrap_or(&[]).to_vec()
+    })
+    .unwrap_or_default();
+    // SAFETY: a run of ASCII bytes is UTF-8.
+    new_string_owned(unsafe { String::from_utf8_unchecked(bytes) })
+}
+
+/// The first position at or after `start` where `needle` sits in `haystack`, comparing bytes.
+fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    let Some((&first, rest)) = needle.split_first() else {
+        return (start <= haystack.len()).then_some(start);
+    };
+    let last = haystack.len().checked_sub(needle.len())?;
+    let mut at = start;
+    while at <= last {
+        let offset = haystack[at..=last].iter().position(|&byte| byte == first)?;
+        at += offset;
+        if haystack[at + 1..at + needle.len()] == *rest {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The ASCII fast path the searching methods share (D-474): the receiver and a primitive string
+/// `search` both well-formed ASCII, and every position argument a number or `undefined`. Answers
+/// the receiver's length and the needle's bytes.
+fn ascii_search(
+    this_value: u64,
+    search: u64,
+    argc: u64,
+    argv: *const u64,
+) -> Option<(usize, Vec<u8>)> {
+    if !plain_positions(argc, argv, 1..2) {
+        return None;
+    }
+    let needle = with_ascii(search, <[u8]>::to_vec)?;
+    let length = with_ascii(this_value, <[u8]>::len)?;
+    Some((length, needle))
+}
+
 fn this_text(this_value: u64) -> Option<String> {
     // **An object receiver is read, not asked.** Asking would call `to_text`, which calls the
     // object's `toString`, which for a string wrapper is this function again — unbounded
@@ -20059,6 +20158,25 @@ extern "C" fn string_index_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // An ASCII receiver and needle are searched as bytes where they lie (D-474).
+    if let Some((length, needle)) = ascii_search(
+        this_value,
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        unsafe { argument(argc, argv, 0) },
+        argc,
+        argv,
+    ) && let Ok(from) = integer_argument(argc, argv, 1)
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped into 0..=len"
+        )]
+        let start = (from.max(0.0).min(index_as_f64(length)) as usize).min(length);
+        return with_ascii(this_value, |bytes| find_bytes(bytes, &needle, start))
+            .flatten()
+            .map_or_else(|| Value::number(-1.0).to_bits(), index_value);
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
@@ -20098,6 +20216,39 @@ extern "C" fn string_last_index_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // An ASCII receiver and needle are searched as bytes where they lie (D-474).
+    if let Some((length, needle)) = ascii_search(
+        this_value,
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        unsafe { argument(argc, argv, 0) },
+        argc,
+        argv,
+    )
+        // SAFETY: as above.
+        && let Ok(from) = coerce_number_strict(unsafe { argument(argc, argv, 1) })
+    {
+        if needle.len() > length {
+            return Value::number(-1.0).to_bits();
+        }
+        let from = if from.is_nan() {
+            f64::INFINITY
+        } else {
+            from.trunc()
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped into 0..=len below"
+        )]
+        let start = (from.max(0.0).min(index_as_f64(length)) as usize).min(length - needle.len());
+        return with_ascii(this_value, |bytes| {
+            (0..=start)
+                .rev()
+                .find(|&at| bytes[at..at + needle.len()] == *needle)
+        })
+        .flatten()
+        .map_or_else(|| Value::number(-1.0).to_bits(), index_value);
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
@@ -20139,12 +20290,28 @@ extern "C" fn string_includes(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let search = unsafe { argument(argc, argv, 0) };
+    // An ASCII receiver and needle are compared as bytes where they lie (D-474); a primitive
+    // string `search` is never a regular expression.
+    if let Some((length, needle)) = ascii_search(this_value, search, argc, argv)
+        && let Ok(from) = integer_argument(argc, argv, 1)
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped into 0..=len"
+        )]
+        let start = (from.max(0.0) as usize).min(length);
+        let found = with_ascii(this_value, |bytes| {
+            find_bytes(bytes, &needle, start).is_some()
+        });
+        return boolean(found == Some(true)).to_bits();
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let search = unsafe { argument(argc, argv, 0) };
     match is_regexp(search) {
         Ok(true) => {
             return raise(
@@ -20185,12 +20352,28 @@ extern "C" fn string_starts_with(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let search = unsafe { argument(argc, argv, 0) };
+    // An ASCII receiver and needle are compared as bytes where they lie (D-474); a primitive
+    // string `search` is never a regular expression.
+    if let Some((length, needle)) = ascii_search(this_value, search, argc, argv)
+        && let Ok(from) = integer_argument(argc, argv, 1)
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped into 0..=len"
+        )]
+        let start = (from.max(0.0) as usize).min(length);
+        let found = with_ascii(this_value, |bytes| {
+            bytes.get(start..start + needle.len()) == Some(needle.as_slice())
+        });
+        return boolean(found == Some(true)).to_bits();
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let search = unsafe { argument(argc, argv, 0) };
     match is_regexp(search) {
         Ok(true) => {
             return raise(
@@ -20226,12 +20409,35 @@ extern "C" fn string_ends_with(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let search = unsafe { argument(argc, argv, 0) };
+    // An ASCII receiver and needle are compared as bytes where they lie (D-474); a primitive
+    // string `search` is never a regular expression.
+    if let Some((length, needle)) = ascii_search(this_value, search, argc, argv)
+        && let Ok(from) = integer_argument(argc, argv, 1)
+    {
+        // SAFETY: as above.
+        let end = if Value::from_bits(unsafe { argument(argc, argv, 1) }).is_undefined() {
+            length
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped into 0..=len"
+            )]
+            let end = (from.max(0.0) as usize).min(length);
+            end
+        };
+        let found = needle.len() <= end
+            && with_ascii(this_value, |bytes| {
+                bytes[end - needle.len()..end] == *needle
+            }) == Some(true);
+        return boolean(found).to_bits();
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let search = unsafe { argument(argc, argv, 0) };
     match is_regexp(search) {
         Ok(true) => {
             return raise(
@@ -20314,6 +20520,16 @@ extern "C" fn string_slice(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // An ASCII receiver is cut by byte offsets, without its code units (D-474).
+    if plain_positions(argc, argv, 0..2)
+        && let Some(length) = with_ascii(this_value, <[u8]>::len)
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        && let Ok(start) = relative_index(unsafe { argument(argc, argv, 0) }, length, 0)
+        // SAFETY: as above.
+        && let Ok(end) = relative_index(unsafe { argument(argc, argv, 1) }, length, length)
+    {
+        return ascii_between(this_value, start, end);
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
@@ -22086,7 +22302,17 @@ fn named_key(name: &str) -> PropertyKey {
 
 /// Internal slot `slot` of `object` and its storage index, if `object` has it.
 fn own_slot(object: u64, slot: Slot) -> Option<(u32, Value)> {
-    own_property_keyed(object, &slot.key())
+    // What `own_property_keyed(object, &slot.key())` answers, with the slot found through
+    // [`Runtime::hidden_slot`]'s cache rather than a key clone and a shape walk (D-474).
+    let handle = handle_of(object)?;
+    with_runtime(|runtime| {
+        let shape = runtime.heap.shape_of(handle)?;
+        let index = runtime.hidden_slot(shape, slot)?;
+        if runtime.heap.is_deleted(handle, index) {
+            return None;
+        }
+        runtime.heap.get(handle, index).map(|value| (index, value))
+    })
 }
 
 /// Internal slot `slot` of `object`, `undefined` when it has none.
@@ -25832,7 +26058,23 @@ pub struct Runtime {
     /// [`own_data`]'s cache (D-443): by the key's address and the shape, where the key is in
     /// that shape (or that it is not).
     own_slots: RefCell<Vec<Option<OwnSlot>>>,
+    /// [`Runtime::hidden_slot`]'s cache (D-474): by an internal slot's name address and a shape,
+    /// where that slot is in the shape (or that it is not).
+    hidden_slots: RefCell<Vec<Option<HiddenSlot>>>,
 }
+
+/// One remembered internal-slot lookup (D-474): the shape, the slot name's address and length,
+/// and where the slot is in that shape — `None` when the shape does not have it.
+#[derive(Clone, Copy, Debug)]
+struct HiddenSlot {
+    shape: crisol_value::ShapeId,
+    address: usize,
+    length: usize,
+    slot: Option<u32>,
+}
+
+/// How many entries [`Runtime::hidden_slots`] holds (a power of two).
+const HIDDEN_SLOTS: usize = 256;
 
 /// One remembered own-property lookup (D-443): the shape, the key, and its slot in that shape —
 /// `None` when the shape does not have it.
@@ -25877,6 +26119,7 @@ impl Runtime {
             heap,
             shapes: RefCell::new(shapes),
             own_slots: RefCell::new(Vec::new()),
+            hidden_slots: RefCell::new(Vec::new()),
         };
         runtime.build_intrinsics();
         // The program's own `$262` carries `global` and `evalScript` too, as a created realm's
@@ -26846,7 +27089,54 @@ impl Runtime {
     /// Writes internal slot `slot` of `object` (D-435) — a property under a key no program can
     /// name, so nothing but the runtime reads or writes it.
     fn define_slot(&self, object: GcRef, slot: Slot, value: Value) {
+        // A slot the object's shape already has is overwritten where it is, which is all
+        // `define_key` does for a key the shape has (D-474).
+        if let Some(shape) = self.heap.shape_of(object)
+            && let Some(index) = self.hidden_slot(shape, slot)
+        {
+            self.heap.set(object, index, value);
+            return;
+        }
         self.define_key(object, &slot.key(), value);
+    }
+
+    /// Where internal slot `slot` is in `shape`, if the shape has it (D-474).
+    ///
+    /// The answer depends only on the shape and the slot's name, and a shape never changes once
+    /// made, so it is remembered by the name's address — a `&'static str`, so its address and
+    /// length identify the text — and the shape. The cache belongs to this runtime, whose shape
+    /// numbers no other live runtime shares (D-469). `Map`/`Set` methods ask for their brand,
+    /// entries and size on every call, and each used to clone a key and walk the shape.
+    fn hidden_slot(&self, shape: crisol_value::ShapeId, slot: Slot) -> Option<u32> {
+        let address = slot.0.as_ptr() as usize;
+        let mixed = ((address as u64) ^ (u64::from(shape.index()) << 40))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let at = usize::try_from(mixed >> (64 - HIDDEN_SLOTS.trailing_zeros())).unwrap_or(0);
+        if let Ok(cache) = self.hidden_slots.try_borrow()
+            && let Some(Some(known)) = cache.get(at)
+            && known.shape == shape
+            && known.address == address
+            && known.length == slot.0.len()
+        {
+            return known.slot;
+        }
+        let found = self
+            .shapes
+            .borrow()
+            .lookup(shape, &slot.key())
+            .map(|found| found.index());
+        if let Ok(mut cache) = self.hidden_slots.try_borrow_mut() {
+            if cache.is_empty() {
+                cache.resize(HIDDEN_SLOTS, None);
+            }
+            cache[at] = Some(HiddenSlot {
+                shape,
+                address,
+                length: slot.0.len(),
+                slot: found,
+            });
+        }
+        found
     }
 
     /// [`Runtime::define`] for a key already made.
@@ -33308,6 +33598,74 @@ fn number_text(number: f64) -> String {
     if number == 0.0 {
         return "0".to_owned();
     }
+    let mut text = String::new();
+    push_number_text(&mut text, number);
+    text
+}
+
+/// [`number_text`], appended to `out` (D-474): what string concatenation and `JSON.stringify`
+/// write, without a `String` per number.
+///
+/// - **A whole number below 2^53 in magnitude** is its decimal digits. Every such number is
+///   exactly an integer and its neighbours are at most 1 apart, so the shortest digits that round
+///   trip are the integer's own, and with `k ≤ n ≤ 21` the specification writes them followed by
+///   `n - k` zeros, which is the integer.
+/// - **Anything else with `1e-6 ≤ |x| < 1e21`** is Rust's `{}`: the same shortest round-trip
+///   digits [`number_text_exponent`] reads from `{:e}`, laid out without an exponent, which is the
+///   specification's layout in exactly that range (`-6 < n ≤ 21`).
+/// - The rest — the exponent forms, `NaN`, the infinities, the zeroes — is [`number_text_exponent`].
+fn push_number_text(out: &mut String, number: f64) {
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    let magnitude = number.abs();
+    if magnitude < EXACT && number.fract() == 0.0 && number != 0.0 {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a whole number below 2^53 in magnitude fits an i64 exactly"
+        )]
+        let mut whole = (number as i64).unsigned_abs();
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            let digit = u8::try_from(whole % 10).unwrap_or(0);
+            digits[at] = b'0' + digit;
+            whole /= 10;
+            if whole == 0 {
+                break;
+            }
+        }
+        if number < 0.0 {
+            out.push('-');
+        }
+        // SAFETY: ASCII digits.
+        out.push_str(unsafe { std::str::from_utf8_unchecked(&digits[at..]) });
+        return;
+    }
+    if (1e-6..1e21).contains(&magnitude) {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{number}");
+        return;
+    }
+    out.push_str(&number_text_exponent(number));
+}
+
+/// [`number_text`] for what [`push_number_text`] does not lay out itself: `NaN`, the infinities,
+/// the zeroes and the exponent forms.
+fn number_text_exponent(number: f64) -> String {
+    if number.is_nan() {
+        return "NaN".to_owned();
+    }
+    if number.is_infinite() {
+        return if number > 0.0 {
+            "Infinity"
+        } else {
+            "-Infinity"
+        }
+        .to_owned();
+    }
+    if number == 0.0 {
+        return "0".to_owned();
+    }
     let sign = if number < 0.0 { "-" } else { "" };
     let scientific = format!("{:e}", number.abs());
     let (mantissa, exponent) = scientific.split_once('e').unwrap_or((&scientific, "0"));
@@ -34301,11 +34659,22 @@ fn bigint_cmp_number(a: &BigInt, n: f64) -> Option<std::cmp::Ordering> {
 
 /// Allocates a string cell holding `text`.
 fn new_string(text: &str) -> u64 {
+    new_string_owned_or_copied(text.into())
+}
+
+/// Allocates a string cell whose text is `text`'s own buffer (D-474): a builder's result becomes
+/// the string without being copied again.
+fn new_string_owned(text: String) -> u64 {
+    new_string_owned_or_copied(text.into_boxed_str())
+}
+
+/// What [`new_string`] and [`new_string_owned`] share.
+fn new_string_owned_or_copied(text: Box<str>) -> u64 {
     with_runtime(|runtime| {
         let shape = runtime.shapes.borrow().root();
         let scope = runtime.heap.scope();
         let cell = scope.alloc(shape, 0);
-        runtime.heap.make_string(cell.handle(), text);
+        runtime.heap.make_string_owned(cell.handle(), text);
         if let Some(prototype) = STRING_PROTOTYPE.with(std::cell::Cell::get) {
             runtime.heap.set_prototype(cell.handle(), Some(prototype));
         }
@@ -35842,6 +36211,16 @@ pub extern "C" fn crisol_iterate_step(record: u64, index: u64) -> u64 {
         }
         return crisol_computed_load(record, index);
     };
+    // A Map or Set iterator whose cached `next` is the built-in one is stepped in place (D-474), as
+    // `step_cached_iterator` does (D-386): the `{ value, done }` that call would make is fresh and
+    // ordinary, read back only here, so skipping it (a native call, an object, two defines and two
+    // lookups per turn) is unobservable. The `[key, value]` pair of an entries iterator is still
+    // made — the loop body sees it.
+    if let Some((handle, kind)) = native_collection_next(iterator, next) {
+        return with_rooted(&[record], || {
+            collection_iterator_item(handle, kind).unwrap_or(Value::EMPTY.to_bits())
+        });
+    }
     with_rooted(&[record, iterator, next], || {
         if !is_callable(next) {
             return raise("an iterator needs a `next` method", "TypeError");
@@ -42410,6 +42789,81 @@ fn json_shell(json: &crisol_builtins::Json) -> u64 {
     }
 }
 
+/// The shape transitions one `JSON.parse` has taken, by the shape and the member's name (D-474).
+///
+/// A document is mostly objects with the same members in the same order, and each member used to
+/// cost [`Runtime::define`]: a [`PropertyKey`] allocated and hashed, then `Shapes::add` and a
+/// lookup. Here the answer — the shape the object moves to, the member's slot there and the
+/// shape's width — is remembered, direct-mapped, for the rest of the parse; a hit checks the shape
+/// and the name's text. It is what `define_key` computes, so a duplicate name (the shape already
+/// has it) still overwrites in place and `__proto__` is still an ordinary member.
+struct JsonTransitions<'a> {
+    entries: Vec<Option<JsonTransition<'a>>>,
+}
+
+/// One remembered [`JsonTransitions`] entry: an object of shape `from` given member `name` moves
+/// to shape `to`, `width` slots wide, with the member in `slot`.
+#[derive(Clone, Copy)]
+struct JsonTransition<'a> {
+    from: crisol_value::ShapeId,
+    name: &'a str,
+    to: crisol_value::ShapeId,
+    slot: u32,
+    width: usize,
+}
+
+impl Default for JsonTransitions<'_> {
+    fn default() -> Self {
+        Self {
+            entries: vec![None; 256],
+        }
+    }
+}
+
+impl<'a> JsonTransitions<'a> {
+    /// `runtime.define(object, name, value)`, through the remembered transitions.
+    fn define(&mut self, runtime: &Runtime, object: GcRef, name: &'a str, value: Value) {
+        let Some(current) = runtime.heap.shape_of(object) else {
+            return;
+        };
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ u64::from(current.index());
+        for byte in name.as_bytes() {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+        }
+        let at = usize::try_from(hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56).unwrap_or(0);
+        let (target, slot, width) = match self.entries[at] {
+            Some(known) if known.from == current && known.name == name => {
+                (known.to, known.slot, known.width)
+            }
+            _ => {
+                let key = PropertyKey::new(name);
+                let found = {
+                    let mut shapes = runtime.shapes.borrow_mut();
+                    let target = shapes.add(current, &key);
+                    shapes
+                        .lookup(target, &key)
+                        .map(|slot| (target, slot.index(), shapes.len(target) as usize))
+                };
+                let Some(found) = found else {
+                    return;
+                };
+                self.entries[at] = Some(JsonTransition {
+                    from: current,
+                    name,
+                    to: found.0,
+                    slot: found.1,
+                    width: found.2,
+                });
+                found
+            }
+        };
+        if target != current {
+            runtime.heap.transition(object, target, width);
+        }
+        runtime.heap.set(object, slot, value);
+    }
+}
+
 /// JSON as a heap value — **iteratively** (D-439): an explicit stack of the containers being
 /// filled, so the depth of the document costs heap, not native frames. Each value is stored into
 /// its container the moment it is made — before the next allocation — and every container hangs
@@ -42420,6 +42874,7 @@ fn from_json(json: &crisol_builtins::Json) -> u64 {
         return root;
     };
     with_rooted(&[root], || {
+        let mut transitions = JsonTransitions::default();
         let mut open = vec![(handle, json, 0usize)];
         while let Some((container, node, next)) = open.last_mut() {
             let child = match node {
@@ -42442,7 +42897,7 @@ fn from_json(json: &crisol_builtins::Json) -> u64 {
                         .heap
                         .set_element(container, index, Value::from_bits(value));
                 }
-                Some(name) => runtime.define(container, name, Value::from_bits(value)),
+                Some(name) => transitions.define(runtime, container, name, Value::from_bits(value)),
             });
             if let Some(inner) = handle_of(value) {
                 open.push((inner, child, 0));
@@ -42744,6 +43199,10 @@ fn create_data_property(object: u64, key: u64, value: u64) -> Result<(), u64> {
 }
 
 /// The state `JSON.stringify` threads through its walk (`JSON Serialization Record`).
+///
+/// **The text goes into one buffer** (D-474): every value, key, separator and indent is appended to
+/// the `out` each step is handed, where each object and array used to build a `String` per member,
+/// join them, and hand the result up to be copied again.
 struct JsonSerializer {
     /// A callable replacer, or `undefined`.
     replacer: u64,
@@ -42755,10 +43214,58 @@ struct JsonSerializer {
     indent: String,
     /// The objects being serialized, for the cycle `TypeError`.
     stack: Vec<u64>,
+    /// Per shape met in this walk, its string-keyed properties in order when they are all an
+    /// object of that shape can enumerate — `None` when the shape cannot say (an index-like key,
+    /// which enumerates first, or an exotic shape). See [`JsonSerializer::plain_members`].
+    members: std::collections::HashMap<crisol_value::ShapeId, Option<JsonMembers>>,
 }
+
+/// A plain object's string keys and their slots, in order, shared by every object of its shape
+/// for one `JSON.stringify` walk (D-474).
+type JsonMembers = std::rc::Rc<[(PropertyKey, u32)]>;
 
 /// How deeply `JSON.stringify` nests before it is a `RangeError` (D-435).
 const JSON_DEPTH_LIMIT: usize = 4096;
+
+/// A property key as `JSON.stringify`'s walk meets it (D-474): an object's name or an array's
+/// index, made into a string value only when something needs one — `toJSON`, a replacer, or the
+/// general `[[Get]]`.
+#[derive(Clone, Copy)]
+enum JsonKey<'a> {
+    Name(&'a str),
+    Index(usize),
+}
+
+impl JsonKey<'_> {
+    /// The key as a string value. Allocates, so the caller roots what it holds.
+    fn value(self) -> u64 {
+        match self {
+            Self::Name(name) => name_value(name),
+            Self::Index(index) => new_string_owned(index.to_string()),
+        }
+    }
+}
+
+/// `toJSON`'s name, at one address, so [`own_data`]'s cache recognises it.
+static TO_JSON: &[u8] = b"toJSON";
+
+/// Whether `value` is an ordinary object and neither it nor anything up its chain has `toJSON`
+/// (D-474) — answered from shapes, through the same [`own_data`] and [`chain_lacks`] the named
+/// load's fast path trusts. Then `GetV(value, "toJSON")` is `undefined` without running anything,
+/// so skipping it is unobservable. A proxy, an exotic object or a `toJSON` anywhere (a getter
+/// included) answers `false`, and the walk asks the general way.
+fn lacks_to_json(value: u64) -> bool {
+    if Value::from_bits(value).kind() != crisol_value::Kind::Object {
+        return false;
+    }
+    let Some(handle) = handle_of(value) else {
+        return false;
+    };
+    with_runtime(|runtime| {
+        matches!(own_data(runtime, handle, TO_JSON), Some(Own::Absent { .. }))
+            && chain_lacks(runtime, handle, TO_JSON)
+    })
+}
 
 impl JsonSerializer {
     /// Everything this walk holds that the collector must see across a call into user code.
@@ -42770,25 +43277,56 @@ impl JsonSerializer {
         live
     }
 
-    /// `SerializeJSONProperty(state, key, holder)` — `None` is `undefined` (nothing to write).
-    fn property(&mut self, holder: u64, key: &str) -> Result<Option<String>, u64> {
-        // One level per nesting of the value, which the program decides (D-435) — bounded by the
-        // stack, and by a depth of its own: each level roots everything the levels above it hold
-        // ([`JsonSerializer::live`]), so the roots grow with the square of the depth, and a 64 MiB
-        // stack let a 300,000-deep array grow them past memory before the stack ran out.
+    /// One level per nesting of the value, which the program decides (D-435) — bounded by the
+    /// stack, and by a depth of its own: each level roots everything the levels above it hold
+    /// ([`JsonSerializer::live`]), so the roots grow with the square of the depth, and a 64 MiB
+    /// stack let a 300,000-deep array grow them past memory before the stack ran out.
+    fn guard(&self) -> Result<(), u64> {
         if stack::exhausted() || self.stack.len() >= JSON_DEPTH_LIMIT {
             return Err(stack::overflow());
         }
-        let key_value = with_rooted(&self.live(&[holder]), || name_value(key));
+        Ok(())
+    }
+
+    /// `key` as a string value, made the first time it is needed and kept in `made`.
+    fn key_value(&self, made: &mut Option<u64>, key: JsonKey<'_>, held: &[u64]) -> u64 {
+        if let Some(value) = *made {
+            return value;
+        }
+        let value = with_rooted(&self.live(held), || key.value());
+        *made = Some(value);
+        value
+    }
+
+    /// `SerializeJSONProperty(state, key, holder)`, appended to `out`; `false` is `undefined`
+    /// (nothing written).
+    fn property(&mut self, holder: u64, key: JsonKey<'_>, out: &mut String) -> Result<bool, u64> {
+        self.guard()?;
+        let key_value = with_rooted(&self.live(&[holder]), || key.value());
         let live = self.live(&[holder, key_value]);
-        let mut value = with_rooted(&live, || crisol_computed_load(holder, key_value));
+        let value = with_rooted(&live, || crisol_computed_load(holder, key_value));
         if Value::from_bits(value).is_exception() {
             return Err(value);
         }
+        self.serialize(holder, key, Some(key_value), value, out)
+    }
+
+    /// `SerializeJSONProperty` from step 2 on, for the `value` that `Get(holder, key)` answered.
+    fn serialize(
+        &mut self,
+        holder: u64,
+        key: JsonKey<'_>,
+        mut key_value: Option<u64>,
+        mut value: u64,
+        out: &mut String,
+    ) -> Result<bool, u64> {
         // `toJSON`, asked of an object or a BigInt (`GetV`, so a primitive BigInt reaches
-        // `BigInt.prototype.toJSON` with itself as the receiver).
+        // `BigInt.prototype.toJSON` with itself as the receiver) — unless the shapes already say
+        // there is none.
         let held = Value::from_bits(value);
-        if held.kind() == crisol_value::Kind::Object || held.is_bigint() {
+        if (held.kind() == crisol_value::Kind::Object || held.is_bigint()) && !lacks_to_json(value)
+        {
+            let key_value = self.key_value(&mut key_value, key, &[holder, value]);
             let live = self.live(&[holder, key_value, value]);
             let method = with_rooted(&live, || property_of(value, "toJSON"));
             if Value::from_bits(method).is_exception() {
@@ -42803,6 +43341,7 @@ impl JsonSerializer {
             }
         }
         if is_callable(self.replacer) {
+            let key_value = self.key_value(&mut key_value, key, &[holder, value]);
             let live = self.live(&[holder, key_value, value]);
             let replacer = self.replacer;
             value = with_rooted(&live, || call_value(replacer, holder, &[key_value, value]));
@@ -42814,7 +43353,8 @@ impl JsonSerializer {
         // through `ToNumber`/`ToString`, which run a program's `valueOf`/`toString`.
         if Value::from_bits(value).kind() == crisol_value::Kind::Object {
             if let Some(raw) = raw_json_text(value) {
-                return Ok(Some(raw));
+                out.push_str(&raw);
+                return Ok(true);
             }
             if let Some((_, primitive)) = own_slot(value, STRING_PRIMITIVE) {
                 let live = self.live(&[value]);
@@ -42825,7 +43365,8 @@ impl JsonSerializer {
                     }
                     crisol_value::Kind::String => {
                         let text = with_rooted(&live, || argument_contents(value))?;
-                        return Ok(Some(crisol_builtins::quote_json_wtf8(text.bytes())));
+                        crisol_builtins::write_json_wtf8(out, text.bytes());
+                        return Ok(true);
                     }
                     crisol_value::Kind::Boolean => primitive.to_bits(),
                     _ if primitive.is_bigint() => primitive.to_bits(),
@@ -42835,18 +43376,25 @@ impl JsonSerializer {
         }
         let held = Value::from_bits(value);
         match held.kind() {
-            crisol_value::Kind::Null => return Ok(Some("null".to_owned())),
+            crisol_value::Kind::Null => {
+                out.push_str("null");
+                return Ok(true);
+            }
             crisol_value::Kind::Boolean => {
-                return Ok(Some(
-                    if is_truthy(held) { "true" } else { "false" }.to_owned(),
-                ));
+                out.push_str(if is_truthy(held) { "true" } else { "false" });
+                return Ok(true);
             }
             crisol_value::Kind::String => {
                 // Read as stored, so a lone surrogate is escaped as `\uXXXX` rather than turned into
                 // U+FFFD first (D-395).
-                let quoted =
-                    with_string_bytes(value, |bytes, _| crisol_builtins::quote_json_wtf8(bytes));
-                return Ok(Some(quoted.unwrap_or_else(|| "\"\"".to_owned())));
+                if with_string_bytes(value, |bytes, _| {
+                    crisol_builtins::write_json_wtf8(out, bytes)
+                })
+                .is_none()
+                {
+                    out.push_str("\"\"");
+                }
+                return Ok(true);
             }
             _ => {}
         }
@@ -42854,89 +43402,221 @@ impl JsonSerializer {
             return Err(raise("a BigInt cannot be serialized in JSON", "TypeError"));
         }
         if let Some(number) = held.as_number() {
-            return Ok(Some(if number.is_finite() {
-                number_text(number)
+            if number.is_finite() {
+                push_number_text(out, number);
             } else {
-                "null".to_owned()
-            }));
+                out.push_str("null");
+            }
+            return Ok(true);
         }
         if held.kind() == crisol_value::Kind::Object && !is_callable(value) {
-            return if is_array_checked(value)? {
-                self.array(value).map(Some)
+            if is_array_checked(value)? {
+                self.array(value, out)?;
             } else {
-                self.object(value).map(Some)
-            };
+                self.object(value, out)?;
+            }
+            return Ok(true);
         }
-        Ok(None)
+        Ok(false)
     }
 
-    /// Enters `value` for the cycle check.
-    fn enter(&mut self, value: u64) -> Result<String, u64> {
+    /// Enters `value` for the cycle check; answers the indentation to step back to.
+    fn enter(&mut self, value: u64) -> Result<usize, u64> {
         if self.stack.contains(&value) {
             return Err(raise("cannot serialize a cyclic structure", "TypeError"));
         }
         self.stack.push(value);
-        let stepback = self.indent.clone();
+        let stepback = self.indent.len();
         self.indent.push_str(&self.gap);
         Ok(stepback)
     }
 
-    /// Joins the members of an object or array the way the specification lays them out.
-    fn wrap(&self, open: char, close: char, parts: &[String], stepback: &str) -> String {
-        if parts.is_empty() {
-            return format!("{open}{close}");
-        }
-        if self.gap.is_empty() {
-            return format!("{open}{}{close}", parts.join(","));
-        }
-        let separator = format!(",\n{}", self.indent);
-        format!(
-            "{open}\n{}{}\n{stepback}{close}",
-            self.indent,
-            parts.join(&separator)
-        )
+    /// Leaves the object or array [`JsonSerializer::enter`] entered.
+    fn leave(&mut self, stepback: usize) {
+        self.stack.pop();
+        self.indent.truncate(stepback);
     }
 
-    /// `SerializeJSONObject(state, value)`.
-    fn object(&mut self, value: u64) -> Result<String, u64> {
-        let stepback = self.enter(value)?;
-        let keys = match &self.property_list {
-            Some(list) => list.clone(),
+    /// What comes before a member: a comma after the first, then a new line and the indentation
+    /// when there is a gap.
+    fn separate(&self, out: &mut String, written: usize) {
+        if written > 0 {
+            out.push(',');
+        }
+        if !self.gap.is_empty() {
+            out.push('\n');
+            out.push_str(&self.indent);
+        }
+    }
+
+    /// The closing bracket, on a line of its own at the outer indentation when there is a gap and
+    /// something was written.
+    fn close(&self, out: &mut String, written: usize, stepback: usize, bracket: char) {
+        if written > 0 && !self.gap.is_empty() {
+            out.push('\n');
+            out.push_str(&self.indent[..stepback]);
+        }
+        out.push(bracket);
+    }
+
+    /// An ordinary object's own enumerable string keys and their slots, when its shape gives them
+    /// in `EnumerableOwnProperties` order (D-474), with the cache word they were read under.
+    ///
+    /// That holds for an object with no proxy, no element store, no typed-array buffer, no exotic
+    /// shape, no deleted slot and no accessor (header flags), whose shape has no index-like key
+    /// (an index enumerates first, in numeric order) and whose every listed property is
+    /// enumerable. Symbol keys — and internal slots, which are keyed like symbols — are not
+    /// enumerated. Anything else is `None`, and the caller lists the keys the general way.
+    fn plain_members(&mut self, value: u64) -> Option<(GcRef, u64, JsonMembers)> {
+        let handle = handle_of(value)?;
+        if proxy_parts(value).is_some() || is_typed_array(value) {
+            return None;
+        }
+        let (word, shape) = with_runtime(|runtime| {
+            let heap = &runtime.heap;
+            let word = heap.cache_word(handle)?;
+            if word
+                & (crisol_gc::cell::DELETED | crisol_gc::cell::ACCESSOR | crisol_gc::cell::EXOTIC)
+                != 0
+                || heap.element_count(handle).is_some()
+            {
+                return None;
+            }
+            Some((word, heap.shape_of(handle)?))
+        })?;
+        let members = match self.members.get(&shape) {
+            Some(known) => known.clone()?,
             None => {
-                let live = self.live(&[]);
-                with_rooted(&live, || enumerable_keys(value))
+                let listed = with_runtime(|runtime| {
+                    let shapes = runtime.shapes.borrow();
+                    if shapes.is_exotic(shape) {
+                        return None;
+                    }
+                    let mut members = Vec::new();
+                    for (key, slot) in shapes.properties(shape) {
+                        if key.is_symbol() {
+                            continue;
+                        }
+                        if key
+                            .as_str()
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_digit)
+                        {
+                            return None;
+                        }
+                        members.push((key, slot.index()));
+                    }
+                    Some(JsonMembers::from(members))
+                });
+                self.members.insert(shape, listed.clone());
+                listed?
             }
         };
-        let mut parts = Vec::new();
-        for key in keys {
-            if let Some(text) = self.property(value, &key)? {
-                let colon = if self.gap.is_empty() { ":" } else { ": " };
-                parts.push(format!(
-                    "{}{colon}{text}",
-                    crisol_builtins::quote_json_wtf8(&name_wtf8(&key))
-                ));
-            }
-        }
-        let out = self.wrap('{', '}', &parts, &stepback);
-        self.stack.pop();
-        self.indent = stepback;
-        Ok(out)
+        let enumerable = with_runtime(|runtime| {
+            members
+                .iter()
+                .all(|(_, slot)| runtime.heap.attributes_of(handle, *slot).enumerable)
+        });
+        enumerable.then_some((handle, word, members))
     }
 
-    /// `SerializeJSONArray(state, value)`.
-    fn array(&mut self, value: u64) -> Result<String, u64> {
+    /// `SerializeJSONObject(state, value)`, appended to `out`.
+    fn object(&mut self, value: u64, out: &mut String) -> Result<(), u64> {
+        let stepback = self.enter(value)?;
+        out.push('{');
+        let colon = if self.gap.is_empty() { ":" } else { ": " };
+        let mut written = 0;
+        // **The keys are listed once, up front**, as `EnumerableOwnProperties` is; each is then read
+        // with `Get` in its turn. A plain object's are read from its shape, and each value straight
+        // from its slot while the object's cache word is the one they were listed under — same
+        // shape, still no deletion and no accessor — so `toJSON`, a getter or a replacer that
+        // changed the object meanwhile sends the next read the general way.
+        let plain = if self.property_list.is_none() {
+            self.plain_members(value)
+        } else {
+            None
+        };
+        if let Some((handle, word, members)) = plain {
+            for (key, slot) in members.iter() {
+                let mark = out.len();
+                self.separate(out, written);
+                let name = key.as_str();
+                crisol_builtins::write_json_wtf8(out, &name_wtf8(name));
+                out.push_str(colon);
+                let current = with_runtime(|runtime| {
+                    (runtime.heap.cache_word(handle) == Some(word))
+                        .then(|| runtime.heap.get(handle, *slot))
+                        .flatten()
+                });
+                let wrote = match current {
+                    Some(member) => {
+                        self.guard()?;
+                        self.serialize(value, JsonKey::Name(name), None, member.to_bits(), out)?
+                    }
+                    None => self.property(value, JsonKey::Name(name), out)?,
+                };
+                if wrote {
+                    written += 1;
+                } else {
+                    out.truncate(mark);
+                }
+            }
+        } else {
+            let keys = match &self.property_list {
+                Some(list) => list.clone(),
+                None => {
+                    let live = self.live(&[]);
+                    with_rooted(&live, || enumerable_keys(value))
+                }
+            };
+            for key in &keys {
+                let mark = out.len();
+                self.separate(out, written);
+                crisol_builtins::write_json_wtf8(out, &name_wtf8(key));
+                out.push_str(colon);
+                if self.property(value, JsonKey::Name(key), out)? {
+                    written += 1;
+                } else {
+                    out.truncate(mark);
+                }
+            }
+        }
+        self.close(out, written, stepback, '}');
+        self.leave(stepback);
+        Ok(())
+    }
+
+    /// `SerializeJSONArray(state, value)`, appended to `out`. An element that is present is its
+    /// own data property, so it is read where it lies; a hole, or anything past the elements now
+    /// (a `toJSON` may have shortened the array), is read with the general `Get`, which walks the
+    /// chain as the specification's does.
+    fn array(&mut self, value: u64, out: &mut String) -> Result<(), u64> {
         let stepback = self.enter(value)?;
         let live = self.live(&[]);
         let length = with_rooted(&live, || indexed_length(value))?;
-        let mut parts = Vec::with_capacity(length);
+        out.push('[');
+        let handle = handle_of(value).filter(|_| proxy_parts(value).is_none());
         for index in 0..length {
-            let text = self.property(value, &index.to_string())?;
-            parts.push(text.unwrap_or_else(|| "null".to_owned()));
+            self.separate(out, index);
+            let element = handle.and_then(|handle| {
+                with_runtime(|runtime| runtime.heap.element(handle, index))
+                    .filter(|element| !element.is_empty())
+            });
+            let wrote = match element {
+                Some(element) => {
+                    self.guard()?;
+                    self.serialize(value, JsonKey::Index(index), None, element.to_bits(), out)?
+                }
+                None => self.property(value, JsonKey::Index(index), out)?,
+            };
+            if !wrote {
+                out.push_str("null");
+            }
         }
-        let out = self.wrap('[', ']', &parts, &stepback);
-        self.stack.pop();
-        self.indent = stepback;
-        Ok(out)
+        self.close(out, length, stepback, ']');
+        self.leave(stepback);
+        Ok(())
     }
 }
 
@@ -43026,7 +43706,7 @@ extern "C" fn json_stringify(
         // SAFETY: as above.
         let space_arg = unsafe { argument(argc, argv, 2) };
         match json_stringify_inner(value, replacer_arg, space_arg) {
-            Ok(Some(text)) => new_string(&text),
+            Ok(Some(text)) => new_string_owned(text),
             Ok(None) => Value::UNDEFINED.to_bits(),
             Err(thrown) => thrown,
         }
@@ -43123,8 +43803,13 @@ fn json_stringify_inner(
         gap,
         indent: String::new(),
         stack: Vec::new(),
+        members: std::collections::HashMap::new(),
     };
-    with_rooted(&[wrapper, replacer], || serializer.property(wrapper, ""))
+    let mut out = String::new();
+    let wrote = with_rooted(&[wrapper, replacer], || {
+        serializer.property(wrapper, JsonKey::Name(""), &mut out)
+    })?;
+    Ok(wrote.then_some(out))
 }
 
 /// `left == right` — equality after coercion.

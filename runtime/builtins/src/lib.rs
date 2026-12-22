@@ -40,6 +40,7 @@ pub use error::{ErrorKind, JsError};
 pub use iterator::{AsyncStepIterator, Step, StepIterator, collect, read_step, take};
 pub use json::{
     Json, ParseError, Source, parse, quote_json_string, quote_json_wtf8, sources, stringify,
+    write_json_wtf8,
 };
 pub use object::{Got, ObjectId, OrdinaryObject, Realm, Setting};
 pub use promise::{Agent, Outcome, PromiseId, Reaction, State};
