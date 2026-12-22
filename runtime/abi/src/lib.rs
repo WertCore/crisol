@@ -93,6 +93,7 @@ mod async_from_sync;
 mod atomics;
 mod base64;
 mod disposable;
+mod dom;
 mod extensions;
 mod frames;
 mod global_lexical;
@@ -111,6 +112,10 @@ pub use async_from_sync::crisol_async_from_sync_iterator;
 use atomics::*;
 use base64::*;
 use disposable::*;
+pub use dom::{
+    DomDocument, DomRenderer, Headless, crisol_enable_dom, dispatch_dom_event, set_dom_renderer,
+    with_dom_document,
+};
 pub use extensions::{
     crisol_enable_abstract_module_source, crisol_enable_function_bind, crisol_enable_has_instance,
     crisol_enable_host_gc, crisol_enable_json, crisol_enable_legacy_regexp,

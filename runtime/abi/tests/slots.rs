@@ -7,11 +7,13 @@
 
 use std::path::Path;
 
-/// The ordinary names spelled like slots: `__proto__`, and the generator frame's keys —
-/// properties of an engine-owned object the program never holds, read and written by name from
-/// compiled code.
+/// The ordinary names spelled like slots: `__proto__`, the generator frame's keys — properties
+/// of an engine-owned object the program never holds, read and written by name from compiled
+/// code — and the DOM's binding, a global the DOM prelude reads and deletes before the program
+/// runs (D-468).
 const ORDINARY: &[&str] = &[
     "PROTO_ACCESSOR",
+    "BINDING",
     "GEN_STATE",
     "GEN_SENT",
     "GEN_THROW",

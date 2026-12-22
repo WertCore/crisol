@@ -235,6 +235,23 @@ pub fn refuse_top_level_return(source: &str) -> Result<(), ParseFailed> {
     refuse_top_level_return_in(&parsed.program)
 }
 
+/// The byte offset just past a program's hashbang and directive prologue (`"use strict";`), where
+/// code can be put ahead of the program's own without changing its strictness (D-468: the DOM
+/// prelude goes there). Zero when it has neither, or does not parse.
+#[must_use]
+pub fn directive_prologue_end(source: &str) -> usize {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, SourceType::cjs()).parse();
+    let program = &parsed.program;
+    let end = program
+        .directives
+        .last()
+        .map(|directive| directive.span.end)
+        .or_else(|| program.hashbang.as_ref().map(|hashbang| hashbang.span.end))
+        .unwrap_or(0);
+    end as usize
+}
+
 /// A `return` outside every function is a `SyntaxError` in a Script (D-446) — the parser, given
 /// CommonJS or `allow_return_outside_function`, lets it through.
 fn refuse_top_level_return_in(program: &Program<'_>) -> Result<(), ParseFailed> {

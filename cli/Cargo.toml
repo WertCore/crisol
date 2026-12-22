@@ -22,6 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 crisol-codegen.workspace = true
+crisol-dom.workspace = true
 crisol-frontend.workspace = true
 crisol-ir.workspace = true
 crisol-value.workspace = true

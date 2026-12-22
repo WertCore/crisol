@@ -12,3 +12,11 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+# The runtime whose DOM this renders (D-468), and the UI engine it renders with — without the GPU
+# renderer, which a window adds.
+crisol-abi.workspace = true
+crisol-ui = { path = "../ui/umbrella", version = "0.0.0", default-features = false }
+
+[dev-dependencies]
+crisol-dom.workspace = true
+crisol-value.workspace = true

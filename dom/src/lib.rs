@@ -33,6 +33,17 @@ use std::borrow::Cow;
 
 use crisol_tree::{Attribute, DirtyFlags, NodeId, NodeKind, Tree, TreeError};
 
+/// The DOM a compiled program sees (M16, D-468): `document`, `Node`, `Element`, `Text`, `Event`,
+/// `style`, `classList`, listeners and dispatch, written in JavaScript over the one native the
+/// runtime's DOM extension provides (`runtime/abi/src/dom.rs`), which operates on a [`Tree`] by
+/// opaque integer handles.
+///
+/// The build compiles it into a program that names `document`, ahead of the program's own code
+/// (after its directive prologue). It is one script with no free names but the runtime's
+/// built-ins, so any engine that provides the native can run it: that is the "one interface" the
+/// dev-mode interpreter will share.
+pub const PRELUDE: &str = include_str!("prelude.js");
+
 /// Lowercases an attribute name the way [`Attribute::new`] does, without allocating for the
 /// overwhelmingly common case of a name that is already lowercase.
 fn normalized(name: &str) -> Cow<'_, str> {

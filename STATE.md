@@ -3,7 +3,9 @@
 **Current milestone:** M13 — codegen. Its acceptance is met; what is left of it is the benchmark
 against QuickJS (and Node) that §7's kill criterion needs, which runs in CI (`bench.yml`). M14 —
 differential testing — has started beside it, and M15 — async and the event loop — with the timers
-and `queueMicrotask` of a command-line program (D-461) and `requestAnimationFrame` (D-465).
+and `queueMicrotask` of a command-line program (D-461) and `requestAnimationFrame` (D-465). **M16 —
+the DOM host API — has started, and its acceptance holds headless:** unmodified Preact 10 renders and
+updates a component tree in a compiled program (D-468); the windowed host is what is left.
 
 **test262: 100%.** The whole corpus — every case, not a sample — passes on CI: **54,022 of 54,022**
 unique paths at `23e7ee0` with the pin at tc39/test262 `1ad4043dde` (CI run 50293822063,
@@ -1962,6 +1964,38 @@ it, and hello world's size is unchanged.
 - **Not done:** windowed compiled programs (M16), `setImmediate`, string handlers (a `TypeError`,
   as in Node), and `this` in a timer callback is the global object where Node passes its
   `Timeout`.
+
+---
+
+## M16 — the DOM host API, started
+
+**A compiled program that names `document` has a DOM, and unmodified Preact 10 renders and updates a
+component tree in it** (D-468) — ROADMAP §M16's acceptance, met headless.
+
+- **Two halves.** What a program sees — `document`, `Node`, `Element`, `Text`, `Event` and its
+  subclasses, `style` (a CSSOM subset), `classList`, `addEventListener` and dispatch — is JavaScript,
+  `dom/src/prelude.js`, compiled in after the program's directive prologue. It stands on one native
+  (`runtime/abi/src/dom.rs`, extension slot 14) that operates on the `crisol-tree` document by
+  opaque integer handles (`NodeId::to_bits`), per §3.1. The prelude keeps one wrapper per handle, so
+  identity is stable, and every JavaScript value the DOM holds is an ordinary traced object.
+- **Frames.** A mutation marks the tree (D-38) and asks for a frame; the frame runs its
+  `requestAnimationFrame` callbacks, then renders once through a `DomRenderer`. A command-line
+  program's is `Headless` (`CRISOL_DOM_TRACE=1` prints a line per render); `crisol_host::ui::
+  UiRenderer` is the real restyle, layout and paint, tested with a host-style loop and a click
+  hit-tested back into the program (`host/tests/dom_frames.rs`).
+- **Events** follow DOM §2.9: capture, the target's capturing then non-capturing listeners, bubble;
+  `stopPropagation`/`stopImmediatePropagation`, `preventDefault` (cancelable, passive), `once`,
+  removal and addition during dispatch, `handleEvent`, `on…` attributes. A throwing listener is
+  reported after the dispatch as an uncaught error (D-461's rule).
+- **Linked on use**: naming `document` links the DOM with the timers and the animation frames;
+  nothing always-linked references it. Hello world's release size is **not yet measured** (D-468).
+- **Acceptance**: the `d468` tests in `cli/tests/build.rs`, plain and under GC stress; Preact's UMD
+  builds are vendored with their licence in `cli/tests/fixtures/preact`.
+- **Not done:** the windowed host (a compiled program linking `crisol-host` and `winit`: an archive
+  of its own, the C entry handing the loop to `winit`), module programs (`build_modules` does not add
+  the prelude), `DocumentFragment`, comments, `window`, `innerHTML` beyond well-formed markup, live
+  `NodeList`s, selectors beyond compound/descendant/child, wrappers never released (a removed node
+  stays in the tree and the identity map), the dev-mode interpreter's binding.
 
 ---
 

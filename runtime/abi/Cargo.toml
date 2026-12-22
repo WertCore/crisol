@@ -52,6 +52,10 @@ workspace = true
 
 [dependencies]
 crisol-builtins.workspace = true
+# The DOM's native half (D-468): the document tree a program's `document` drives. Reached only
+# through `crisol_enable_dom`, so a program that never names `document` dead-strips it.
+crisol-dom.workspace = true
+crisol-tree.workspace = true
 # The compiler, linked into the runtime so source text can be compiled while the program runs —
 # `eval` and `new Function` (D-381). The same frontend and backend the build uses, so run-time code
 # and the program cannot disagree about what a construct means.
