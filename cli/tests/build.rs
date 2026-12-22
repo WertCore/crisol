@@ -21470,6 +21470,47 @@ NotFoundError/8,HierarchyRequestError/3,TypeError,TypeError\n\
     );
 }
 
+/// Names are validated as the DOM standard says (and attribute names refuse `"`, `'` and `<` too, since
+/// they are serialised unescaped); `innerHTML` finds a raw-text element's end tag by ASCII-only case
+/// folding, so `İ` (two code units once `toLowerCase`d) cannot shift it, and only `</name` followed
+/// by whitespace, `/` or `>` ends it; `textarea` and `title` are RCDATA (references decode, tags are
+/// text) where `style` stays raw; `<1` is text.
+#[test]
+fn dom_names_are_validated_and_raw_text_ends_where_html_says_d468() {
+    check(
+        "d468-names",
+        "var d = document, out = []; \
+         function t(f) { try { f(); return 'ok'; } catch (e) { return e.name; } } \
+         out.push(['', 'a b', '<x>', '1a', 'a>b', 'a/b', 'x\\u0000y'].map(function (n) { \
+           return t(function () { d.createElement(n); }); }).join(' ')); \
+         out.push(['my-el', 'svg', 'x:y', '_x', '\\u00e9'].map(function (n) { \
+           return t(function () { d.createElement(n); }); }).join(' ')); \
+         out.push(['x\"y', \"x'y\", 'a=b', 'a/b', 'a>b', 'a<b', '', 'data-ok'].map(function (n) { \
+           return t(function () { d.createElement('p').setAttribute(n, 'v'); }); }).join(' ')); \
+         var svg = 'http://www.w3.org/2000/svg'; \
+         out.push([t(function () { d.createElementNS(svg, 'a b:c'); }), \
+           t(function () { d.createElementNS(svg, 'p:1c'); }), \
+           t(function () { d.createElementNS(svg, 'p:rect'); })].join(' ')); \
+         var div = d.createElement('div'); \
+         div.innerHTML = '<textarea>\\u0130</textarea>x<1>y'; \
+         out.push([div.firstChild.localName, div.firstChild.textContent, div.textContent].join('|')); \
+         div.innerHTML = '<textarea></textareax></textarea>z<textarea>q</TEXTAREA>w'; \
+         out.push([div.firstChild.textContent, div.textContent].join('|')); \
+         div.innerHTML = '<title>a &amp; <b>x</b></TITLE>w<style>p&amp;</style>'; \
+         out.push([div.firstChild.textContent, div.childNodes[2].textContent, div.childNodes.length].join('|')); \
+         return out.join('\\n');",
+        "InvalidCharacterError InvalidCharacterError InvalidCharacterError InvalidCharacterError \
+         InvalidCharacterError InvalidCharacterError InvalidCharacterError\n\
+         ok ok ok ok ok\n\
+         InvalidCharacterError InvalidCharacterError InvalidCharacterError InvalidCharacterError \
+         InvalidCharacterError InvalidCharacterError InvalidCharacterError ok\n\
+         InvalidCharacterError InvalidCharacterError ok\n\
+         textarea|\u{130}|\u{130}x<1>y\n\
+         </textareax>|</textareax>zqw\n\
+         a & <b>x</b>|p&amp;|3",
+    );
+}
+
 /// Attributes, `style` and `classList` (D-468): attribute order is the order they were set, as a
 /// browser serialises it; `style` is a CSSOM subset over the `style` attribute (property access by
 /// camelCase and by name, `setProperty` with priority, `cssText`, removal) that serialises as
