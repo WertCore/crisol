@@ -15679,7 +15679,7 @@ measurement is the first thing to run before merging.
   child; CSS value validation (any value is stored); `AbortSignal` in listener options; releasing
   wrappers; the dev-mode interpreter's binding of the native.
 
-## D-471
+## D-472
 
 **Code compiled ahead of time guards its stack by the running thread's own limit: the prologue's
 fast check is "inside the main thread's stack, above its limit", and anything else asks the

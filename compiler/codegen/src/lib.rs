@@ -292,7 +292,7 @@ const SUPER_STORE_STRICT_SYMBOL: &str = "crisol_super_store_strict";
 // thread's compiled code may run at — a data symbol, a `usize` — and the call that raises the
 // `RangeError` when the stack pointer is below it.
 const STACK_LIMIT_SYMBOL: &str = "crisol_stack_limit";
-/// How far above the limit the stack reaches (D-471): the guard's other bound.
+/// How far above the limit the stack reaches (D-472): the guard's other bound.
 const STACK_SPAN_SYMBOL: &str = "crisol_stack_span";
 const STACK_OVERFLOW_SYMBOL: &str = "crisol_stack_overflow";
 
@@ -998,7 +998,7 @@ struct CachesInFunc {
     sites: HashMap<usize, cranelift_codegen::ir::GlobalValue>,
 }
 
-/// Declares the stack limit (D-435) and its span (D-471) as imported data symbols in `module`.
+/// Declares the stack limit (D-435) and its span (D-472) as imported data symbols in `module`.
 fn declare_stack_limit<M: cranelift_module::Module>(
     module: &mut M,
 ) -> Result<(cranelift_module::DataId, cranelift_module::DataId), CodegenError> {
@@ -1393,7 +1393,7 @@ pub struct Cranelift {
     objects: ObjectHelpers<cranelift_module::FuncId>,
     /// Property keys already emitted as data, so a key used twice is one constant.
     keys: HashMap<String, cranelift_module::DataId>,
-    /// The stack limit every prologue compares against (D-435), and its span (D-471).
+    /// The stack limit every prologue compares against (D-435), and its span (D-472).
     stack_limit: (cranelift_module::DataId, cranelift_module::DataId),
     /// The inline-cache imports (D-463).
     caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
@@ -2139,7 +2139,7 @@ impl Lowering<'_> {
         // Within `[limit, limit + span)` is the main thread with room to spare, decided here. Below
         // the limit (the difference wraps) or above the main stack (another thread's stack, which
         // the shared limit says nothing about) asks the runtime, which checks the thread's own
-        // limit and answers the exception signal or `undefined` (D-471).
+        // limit and answers the exception signal or `undefined` (D-472).
         let above = self.builder.ins().isub(stack, limit);
         let outside = self.builder.ins().icmp(
             cranelift_codegen::ir::condcodes::IntCC::UnsignedGreaterThanOrEqual,
@@ -3939,7 +3939,7 @@ pub struct Jit {
     helpers: HashMap<BinaryOp, cranelift_module::FuncId>,
     objects: ObjectHelpers<cranelift_module::FuncId>,
     keys: HashMap<String, cranelift_module::DataId>,
-    /// The stack limit every prologue compares against (D-435), and its span (D-471).
+    /// The stack limit every prologue compares against (D-435), and its span (D-472).
     stack_limit: (cranelift_module::DataId, cranelift_module::DataId),
     /// The inline-cache imports (D-463).
     caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,

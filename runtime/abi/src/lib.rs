@@ -193,7 +193,7 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_store_ic",
     "crisol_property_store_ic_strict",
     "crisol_cell_chunks",
-    // The stack guard's span (D-471).
+    // The stack guard's span (D-472).
     "crisol_stack_span",
     "crisol_multi_realm",
     "crisol_closure_capture",

@@ -19421,7 +19421,7 @@ fn two_agents_running_one_compiled_function_share_its_caches_safely() {
 }
 
 /// Code compiled ahead of time guards its stack on another thread by **that thread's** limit
-/// (D-471). The prologue compares against the main thread's limit and span, shared by every thread;
+/// (D-472). The prologue compares against the main thread's limit and span, shared by every thread;
 /// an agent's stack lies outside that range — below it on Linux, which made every call there a
 /// false `RangeError` and left two agent tests waiting for ever, above it on macOS, where a runaway
 /// recursion had no guard at all. Here an agent calls functions normally and then recurses until

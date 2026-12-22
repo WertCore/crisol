@@ -44,7 +44,7 @@ fn helpers() -> Vec<(&'static str, *const u8)> {
             "crisol_stack_limit",
             std::ptr::from_ref(&crisol_abi::STACK_LIMIT).cast::<u8>(),
         ),
-        // Its span (D-471): all ones there, so the guard's fast path takes every call.
+        // Its span (D-472): all ones there, so the guard's fast path takes every call.
         (
             "crisol_stack_span",
             std::ptr::from_ref(&crisol_abi::STACK_SPAN).cast::<u8>(),

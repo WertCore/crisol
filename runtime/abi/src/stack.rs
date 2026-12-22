@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub static STACK_LIMIT: AtomicUsize = AtomicUsize::new(0);
 
 /// How far above [`STACK_LIMIT`] the main thread's stack reaches: generated code takes the cold
-/// path when `sp - limit` is not below this (D-471). A stack pointer below the limit wraps to a huge
+/// path when `sp - limit` is not below this (D-472). A stack pointer below the limit wraps to a huge
 /// difference; one above the main stack — another thread's, wherever the system put it — is past
 /// the span. Either way `crisol_stack_overflow` decides with the thread's own limit. All ones until
 /// the main thread knows its stack, which checks nothing, as a zero limit did.
@@ -40,7 +40,7 @@ thread_local! {
     /// walk ends at the latest.
     static THREAD_TOP: Cell<usize> = const { Cell::new(0) };
     /// This thread's top less its limit: what code this thread compiles at run time reads as its
-    /// span (D-471).
+    /// span (D-472).
     static THREAD_SPAN: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
@@ -86,7 +86,7 @@ pub(crate) fn thread_limit_address() -> *const u8 {
     THREAD_LIMIT.with(|cell| cell.as_ptr().cast_const().cast::<u8>())
 }
 
-/// Where this thread's span is, for code it compiles at run time (D-471).
+/// Where this thread's span is, for code it compiles at run time (D-472).
 #[cfg_attr(
     not(feature = "jit"),
     expect(dead_code, reason = "only the JIT reads it")
@@ -106,7 +106,7 @@ pub(crate) fn exhausted() -> bool {
 
 /// `crisol_stack_overflow()` — the stack guard's cold path: raises `RangeError` and returns the
 /// exception signal, which the prologue that called it returns in turn — **when this thread's own
-/// limit says so** (D-471). Otherwise it answers `undefined` and the function runs.
+/// limit says so** (D-472). Otherwise it answers `undefined` and the function runs.
 ///
 /// Code compiled ahead of time compares against the main thread's limit and span, because it is
 /// shared by every thread; a function running on another thread (an agent, a worker) is outside
