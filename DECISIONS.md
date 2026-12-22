@@ -15751,3 +15751,71 @@ any program that writes its `innerHTML` somewhere else.
 5 valid ones (including `x:y`, `_x`, `é`), 7 refused attribute names and one accepted, prefixed
 `createElementNS` cases, `İ` inside a `textarea`, `</textareax>`, an upper-case end tag, `<1>`, and a
 `title` against a `style` — plain and under GC stress. The other seven D-468 tests pass unchanged.
+
+## D-473
+
+**`regexp.js` was 11x slower than QuickJS. Most of that was `@@split` running one full `exec` per
+code unit of the subject. It is about 12x faster now (macOS: 13.7 s to 1.16 s of CPU) after
+eight changes, each measured on its own.**
+
+Status: Accepted.
+
+*Where the time went.* A release build at `1d33f79` was profiled with `bench/profile.py`
+(`CRISOL_KEEP_SYMBOLS=1`, 30 s, 17,165 samples on the program's thread). By inclusive time:
+- `String.prototype.split(/\s+/)` → `RegExp.prototype[@@split]` was **85%**. The spec loop sets the
+  sticky splitter's `lastIndex` to `q` and calls `RegExpExec` at every code unit. The 20,000-unit
+  subject cost 20,000 `exec`s per round, each with a property `Get` of `exec`, a `call_value`, a
+  `Get` and a throwing `Set` of `lastIndex`, and a `SipHash` of `(source, flags)` copied to two
+  `String`s.
+- Everything else was under 15%. That included the engine (`try_at_pos` 9% self) and `malloc`/`free`
+  (23% self, mostly runtime bookkeeping).
+
+After the split fix the profile spread out: `matchAll` steps 31%, `@@replace` 32% (half of that
+UTF-16 conversions), the engine about 25%, and exec result building about 15%. With the utf16
+feature on, regress also tried a match at every position because its start predicate was turned
+off.
+
+*The changes, in order* (median of 3 interleaved runs, user+sys seconds, macOS arm64, same output):
+
+| # | change | regexp.js |
+|---|---|---|
+| 1 | `@@split` over the built-in constructor's splitter (default species or `%RegExp%` itself) with the built-in `exec` runs privately. An unanchored search from `q` finds exactly the sticky matches the loop would. Misses are skipped; the legacy statics get the last success. | 13.72 → 2.03 |
+| 2 | regress (vendored, `crisol:`): the start predicate is used again under `utf16`, for inputs whose code units are bytes. A literal char contributes its UTF-8 bytes, and a literal run is searched as a whole (`memmem`). | 2.10 → 1.85 |
+| 3 | `@@replace` keeps `S` as the string value (no UTF-16 copy and re-made string). A private global replace over an ASCII subject with no named groups is spliced as WTF-8 bytes: `GetSubstitution` over template bytes, replacer arguments straight from bytes, joins through `wtf8::push`, and the cap counted in code units. | 1.80 → 1.64 |
+| 4 | A RegExp carries its matcher's index in a `[[RegExpMatcher]]` slot. The `(source, flags)` map is read only when a RegExp is made, and a pattern already compiled is not recompiled (a literal in a loop). `hasIndices`/`g`/`y` come from the matcher's flags. | 1.64 → 1.53 |
+| 5 | An `exec` result moves straight to a per-thread cached shape for `index`/`input`/`groups` (as D-462's named closures do). `property_of` stopped copying the name, which had defeated the address-keyed key caches on every runtime-internal `Get`. | 1.51 → 1.32 |
+| 6 | Private global `@@match`/`@@replace` and private `@@split` walk one regress iterator instead of building an executor per match. This applies only when not sticky and the `flags` string's Unicode mode is the matcher's; otherwise the old loop runs. | 1.34 → 1.21 |
+| 7 | A `matchAll` step calls the built-in `exec` directly when `Get(R, "exec")` would find it, checks a string `result[0]` for emptiness in place, and `iterator_result` (shared by every iterator) uses a cached `{value, done}` shape. | 1.22 → 1.15 |
+| 8 | `for_each_match` takes a trait object, so the engine is instantiated once, in `crisol-builtins`. As a generic it was instantiated again in `crisol-abi`, +83 KB on every binary. | flat |
+
+*Why each fast path is unobservable.* Every private path is guarded on the same facts as D-444's:
+- the receiver's prototype is this realm's `%RegExp.prototype%`;
+- it has no own `exec`;
+- the prototype's `exec` is the built-in, as a data property;
+- `lastIndex` is an own writable data property holding a number.
+
+`@@split` adds that the splitter came from the built-in constructor, so no program code can reach
+it. Every observable step before the loop still runs as specified: `constructor`, `@@species`,
+`flags`, `Construct` with its `IsRegExp`, and `ToUint32(limit)`. A user `exec`, species, `flags`
+getter or sticky flag takes the specification's path.
+
+*Results on other programs* (same method):
+- regexp peak RSS fell from 15.3 MB to 13.3 MB.
+- json fell 4.6% and collections 12% (from `property_of` and the shared iterator result).
+- strings, arrays, objects, alloc, calls and numeric stayed within their spreads.
+- Release hello world is +656 bytes (2,532,968 → 2,533,624).
+
+*Verified.*
+- Filtered test262 (RegExp, String match/matchAll/replace/replaceAll/search/split, annexB RegExp,
+  regexp literals): 2554 pass and 1 fail. The fail is `unicode_restricted_identity_escape_alpha`,
+  which the local checkout's older copy of the test expects to reject `\A` in Unicode mode. D-452
+  accepts `\A` as a buffer boundary, and `main` behaves the same.
+- regress's own tests pass, with and without `utf16`.
+- New unit tests compare `for_each_match` with an `exec` loop and check that the start predicates
+  find the same matches.
+- Scripted comparisons against `main` and Node cover split, replace, exec/match/matchAll/search and
+  overridden `exec`/`flags`/species, with identical output.
+
+*Not done.* Each `exec` still builds a fresh regress executor (state, backtrack stack, capture
+vectors). Reusing one across calls needs an engine API change. `match_subject` still copies and
+classifies each new subject string.
