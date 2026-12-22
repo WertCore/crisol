@@ -16918,6 +16918,29 @@ impl MatchSubject {
         }
     }
 
+    /// The text, when it is ASCII — its bytes are then its code units.
+    fn ascii(&self) -> Option<&str> {
+        match &self.units {
+            Some(_) => None,
+            None => self.contents.as_text(),
+        }
+    }
+
+    /// The code units, borrowed when they were made already.
+    fn code_units(&self) -> std::borrow::Cow<'_, [u16]> {
+        match &self.units {
+            Some(units) => std::borrow::Cow::Borrowed(units),
+            None => std::borrow::Cow::Owned(
+                self.contents
+                    .as_text()
+                    .unwrap_or_default()
+                    .bytes()
+                    .map(u16::from)
+                    .collect(),
+            ),
+        }
+    }
+
     /// What [`crisol_builtins::JsRegExp::search_from`] searches: the ASCII text, or the code units.
     fn parts(&self) -> (&str, Option<&[u16]>) {
         (
@@ -18415,17 +18438,23 @@ fn advance_unit_index(text: &[u16], index: usize, unicode: bool) -> usize {
 /// replace sets `lastIndex` through an ordinary `Set` so a throwing setter is the answer
 /// (`g-init-lastindex-err`), and steps an empty match by `AdvanceStringIndex`. Everything is in
 /// code units, lone surrogates included (D-395).
-fn replace_via_exec(text: &[u16], rx: u64, replacement: u64) -> u64 {
+fn replace_via_exec(
+    matched: &std::rc::Rc<MatchSubject>,
+    subject: u64,
+    rx: u64,
+    replacement: u64,
+) -> u64 {
     let functional = is_callable(replacement);
-    let template = if functional {
-        Vec::new()
+    let template_contents = if functional {
+        Contents::default()
     } else {
-        match with_rooted(&[rx, replacement], || argument_units(replacement)) {
+        match with_rooted(&[rx, replacement, subject], || {
+            argument_contents(replacement)
+        }) {
             Ok(template) => template,
             Err(thrown) => return thrown,
         }
     };
-    let subject = with_rooted(&[rx, replacement], || new_string_units(text));
     let flags = with_rooted(&[rx, replacement, subject], || property_of(rx, "flags"));
     if Value::from_bits(flags).is_exception() {
         return flags;
@@ -18444,19 +18473,42 @@ fn replace_via_exec(text: &[u16], rx: u64, replacement: u64) -> u64 {
     // (D-444); the replacement is then applied exactly as below.
     if global && match_privately(rx) {
         let found = with_rooted(&[rx, replacement, subject], || {
-            let (matched, _) = match_subject(subject)?;
-            find_all_privately(rx, &matched, unicode)
+            find_all_privately(rx, matched, unicode)
         });
         match found {
             Ok(Some(found)) => {
                 return with_rooted(&[rx, replacement, subject], || {
-                    replace_found(text, &found, subject, replacement, &template)
+                    // An ASCII subject and a pattern without named groups are spliced as bytes, with
+                    // no trip through UTF-16 (D-473).
+                    if let (Some(ascii), true) = (
+                        matched.ascii(),
+                        found.iter().all(|capture| capture.named.is_empty()),
+                    ) {
+                        return replace_found_ascii(
+                            ascii,
+                            &found,
+                            subject,
+                            replacement,
+                            functional,
+                            &template_contents,
+                        );
+                    }
+                    replace_found(
+                        &matched.code_units(),
+                        &found,
+                        subject,
+                        replacement,
+                        &template_contents.units(),
+                    )
                 });
             }
             Ok(None) => {}
             Err(thrown) => return thrown,
         }
     }
+    let text = matched.code_units();
+    let text: &[u16] = &text;
+    let template = template_contents.units();
     // Each result is rooted once, as it is collected, and the subject with them (D-444).
     with_growing_roots(|keep| {
         keep(subject);
@@ -18705,6 +18757,196 @@ fn replace_found(
     new_string_units(&accumulated)
 }
 
+/// [`replace_found`] for an ASCII subject and a pattern with no named groups (D-473): the same
+/// splice, built as WTF-8 bytes. Every offset is a byte offset and a code-unit index at once, the
+/// matched text and captures are made straight from the bytes, and a piece is appended with
+/// [`wtf8::push`] so a replacement ending in a lead surrogate joins one starting with its trail as
+/// the UTF-16 splice would. The length cap counts code units, as [`extend_capped`] does.
+fn replace_found_ascii(
+    text: &str,
+    found: &[crisol_builtins::Captured],
+    subject: u64,
+    replacement: u64,
+    functional: bool,
+    template: &Contents,
+) -> u64 {
+    let span = text.len();
+    let bytes = text.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(span);
+    let mut units = 0usize;
+    let mut next_source = 0usize;
+    let mut piece: Vec<u8> = Vec::new();
+    let template_bytes = template.bytes();
+    let plain_template = !functional && !template_bytes.contains(&b'$');
+    for capture in found {
+        let (start, end) = (capture.start.min(span), capture.end.min(span));
+        piece.clear();
+        if functional {
+            let produced = call_ascii_replacer(text, capture, subject, replacement);
+            let produced = match produced {
+                Ok(produced) => produced,
+                Err(thrown) => return thrown,
+            };
+            piece.extend_from_slice(produced.bytes());
+        } else if plain_template {
+            piece.extend_from_slice(template_bytes);
+        } else if let Err(thrown) = substitution_ascii(text, capture, template_bytes, &mut piece) {
+            return thrown;
+        }
+        if start >= next_source {
+            if let Err(thrown) = append_wtf8(&mut out, &mut units, &bytes[next_source..start]) {
+                return thrown;
+            }
+            if let Err(thrown) = append_wtf8(&mut out, &mut units, &piece) {
+                return thrown;
+            }
+            next_source = end;
+        }
+    }
+    if next_source < span
+        && let Err(thrown) = append_wtf8(&mut out, &mut units, &bytes[next_source..])
+    {
+        return thrown;
+    }
+    new_string_wtf8(out)
+}
+
+/// The function replacement of [`replace_found_ascii`]: called with `(matched, …captures, position,
+/// subject)` — no `groups`, the pattern names none — and its answer `ToString`ed (which propagates).
+fn call_ascii_replacer(
+    text: &str,
+    capture: &crisol_builtins::Captured,
+    subject: u64,
+    replacement: u64,
+) -> Result<Contents, u64> {
+    let slice = |start: usize, end: usize| text.get(start..end).unwrap_or_default();
+    let mut arguments = Vec::with_capacity(capture.groups.len() + 3);
+    arguments.push(with_rooted(&[subject, replacement], || {
+        new_string(slice(capture.start, capture.end))
+    }));
+    for group in &capture.groups {
+        let value = with_rooted(&arguments, || {
+            with_rooted(&[subject, replacement], || match group {
+                Some((start, end)) => new_string(slice(*start, *end)),
+                None => Value::UNDEFINED.to_bits(),
+            })
+        });
+        arguments.push(value);
+    }
+    #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
+    arguments.push(Value::number(capture.start as f64).to_bits());
+    arguments.push(subject);
+    let produced = with_rooted(&arguments, || {
+        with_rooted(&[subject, replacement], || {
+            call_value(replacement, Value::UNDEFINED.to_bits(), &arguments)
+        })
+    });
+    if Value::from_bits(produced).is_exception() {
+        return Err(produced);
+    }
+    argument_contents(produced)
+}
+
+/// `GetSubstitution` (§22.1.3.19.1) of WTF-8 `template` for a match in ASCII `text` with no named
+/// groups, appended to `out` — [`substitution_from_exec`] over bytes. Every `$` form is ASCII, so the
+/// template is scanned byte by byte and anything else in it is copied as it is; `$<` is literal, as
+/// it is when there are no named captures.
+fn substitution_ascii(
+    text: &str,
+    capture: &crisol_builtins::Captured,
+    template: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), u64> {
+    let bytes = text.as_bytes();
+    let span = bytes.len();
+    let (position, end) = (capture.start.min(span), capture.end.min(span));
+    let count = capture.groups.len();
+    let group = |index: usize| -> &[u8] {
+        match capture.groups.get(index - 1) {
+            Some(Some((start, end))) => bytes.get(*start..*end).unwrap_or_default(),
+            _ => &[],
+        }
+    };
+    let mut at = 0;
+    while at < template.len() {
+        if template[at] != b'$' {
+            // A literal run is appended whole, so a surrogate in it can join one across the join.
+            let run = template[at..]
+                .iter()
+                .position(|byte| *byte == b'$')
+                .map_or(template.len(), |offset| at + offset);
+            wtf8::push(out, &template[at..run]);
+            at = run;
+            continue;
+        }
+        if at + 1 >= template.len() {
+            out.push(b'$');
+            at += 1;
+            continue;
+        }
+        match template[at + 1] {
+            b'$' => {
+                out.push(b'$');
+                at += 2;
+            }
+            b'&' => {
+                out.extend_from_slice(&bytes[position..end.max(position)]);
+                at += 2;
+            }
+            b'`' => {
+                out.extend_from_slice(&bytes[..position]);
+                at += 2;
+            }
+            b'\'' => {
+                out.extend_from_slice(&bytes[end.max(position)..]);
+                at += 2;
+            }
+            next @ b'0'..=b'9' => {
+                let one = usize::from(next - b'0');
+                let two = template
+                    .get(at + 2)
+                    .filter(|byte| byte.is_ascii_digit())
+                    .map(|byte| one * 10 + usize::from(*byte - b'0'))
+                    .filter(|index| *index >= 1 && *index <= count);
+                if let Some(index) = two {
+                    out.extend_from_slice(group(index));
+                    at += 3;
+                } else if one >= 1 && one <= count {
+                    out.extend_from_slice(group(one));
+                    at += 2;
+                } else {
+                    out.push(b'$');
+                    at += 1;
+                }
+            }
+            _ => {
+                out.push(b'$');
+                at += 1;
+            }
+        }
+        if out.len() > MAX_STRING_UNITS && wtf8::utf16_len(out) > MAX_STRING_UNITS {
+            return Err(string_too_long());
+        }
+    }
+    Ok(())
+}
+
+/// Appends WTF-8 `piece` to `out` ([`wtf8::push`]), counting its code units into `units` and
+/// refusing past the longest string ([`extend_capped`]).
+fn append_wtf8(out: &mut Vec<u8>, units: &mut usize, piece: &[u8]) -> Result<(), u64> {
+    let length = if piece.is_ascii() {
+        piece.len()
+    } else {
+        wtf8::utf16_len(piece)
+    };
+    if *units + length > MAX_STRING_UNITS {
+        return Err(string_too_long());
+    }
+    *units += length;
+    wtf8::push(out, piece);
+    Ok(())
+}
+
 /// `RegExp.prototype[Symbol.replace]`.
 extern "C" fn regexp_symbol_replace(
     _closure: u64,
@@ -18720,12 +18962,14 @@ extern "C" fn regexp_symbol_replace(
     let given = unsafe { argument(argc, argv, 0) };
     // SAFETY: as above.
     let replacement = unsafe { argument(argc, argv, 1) };
-    let text = match with_rooted(&[this_value, given, replacement], || argument_units(given)) {
-        Ok(text) => text,
-        Err(thrown) => return thrown,
-    };
-    with_rooted(&[this_value, replacement], || {
-        replace_via_exec(&text, this_value, replacement)
+    // `S` is the string itself when it is one (D-444), classified once for the matcher.
+    let (matched, subject) =
+        match with_rooted(&[this_value, given, replacement], || match_subject(given)) {
+            Ok(subject) => subject,
+            Err(thrown) => return thrown,
+        };
+    with_rooted(&[this_value, replacement, subject], || {
+        replace_via_exec(&matched, subject, this_value, replacement)
     })
 }
 
