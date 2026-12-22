@@ -6,7 +6,7 @@ use crate::ir;
 use crate::ir::Node;
 use crate::util::{add_utf8_first_bytes_to_bitmap, utf8_first_byte};
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, vec, vec::Vec};
 use memchr::memmem;
 
 /// Check if a node is anchored to the start of the line/string.
@@ -141,13 +141,30 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
         // StringSets come from TC39 "sequence properties" and are very rare - not worth optimizing.
         Node::StringSet { .. } => arbitrary,
 
-        // We assume that most char nodes have been optimized to ByteSeq or AnyBytes2, so skip
-        // these.
-        // TODO: we could support icase through bitmap of de-folded first bytes.
-        Node::Char { .. } => arbitrary,
+        // crisol: with the `utf16` feature no char becomes a `ByteSequence`, so a char is its own
+        // UTF-8 bytes. A `Char` is exact — case-insensitivity was expanded into a `CharSet` by the
+        // parser — and a surrogate's bytes never occur in the `str` input a byte search runs over,
+        // where no surrogate can match either (D-473).
+        Node::Char { c } => Some(AbstractStartPredicate::Sequence(utf8_bytes(*c))),
 
-        // Cats return the first non-None value, if any.
-        Node::Cat(nodes) => nodes.iter().filter_map(compute_start_predicate).next(),
+        // Cats return the first non-None value, if any. crisol: a literal char there takes the
+        // literal chars right after it too, so the search looks for the whole run (D-473).
+        Node::Cat(nodes) => {
+            let first = nodes
+                .iter()
+                .position(|node| compute_start_predicate(node).is_some())?;
+            if !matches!(nodes[first], Node::Char { .. }) {
+                return compute_start_predicate(&nodes[first]);
+            }
+            let mut bytes = Vec::new();
+            for node in &nodes[first..] {
+                match node {
+                    Node::Char { c } => bytes.extend_from_slice(&utf8_bytes(*c)),
+                    _ => break,
+                }
+            }
+            Some(AbstractStartPredicate::Sequence(bytes))
+        }
 
         // MatchAny (aka .) is too common to do a fast prefix search for.
         Node::MatchAny => arbitrary,
@@ -209,6 +226,22 @@ fn compute_start_predicate(n: &Node) -> Option<AbstractStartPredicate> {
             let bitmap = cps_to_first_byte_bitmap(cps);
             Some(AbstractStartPredicate::Set(bitmap))
         }
+    }
+}
+
+/// crisol: the UTF-8 bytes of code point `c`, a surrogate encoded as three bytes the way UTF-8 would
+/// encode any other code point in its range (D-473).
+fn utf8_bytes(c: u32) -> Vec<u8> {
+    match char::from_u32(c) {
+        Some(ch) => {
+            let mut buffer = [0u8; 4];
+            ch.encode_utf8(&mut buffer).as_bytes().to_vec()
+        }
+        None => vec![
+            0xE0 | ((c >> 12) & 0x0F) as u8,
+            0x80 | ((c >> 6) & 0x3F) as u8,
+            0x80 | (c & 0x3F) as u8,
+        ],
     }
 }
 

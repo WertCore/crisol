@@ -916,7 +916,6 @@ child overflowing its parent is the common case. So the test descends — but st
 at a node with `overflow: hidden`, which confines its descendants and therefore cannot hide
 anything that reaches further.
 
-
 ## D-42 — All mutation goes through `crisol-dom`, not through `Tree`
 
 **Status:** Accepted (M7) · **Affects:** M7, M16
@@ -1566,6 +1565,7 @@ in fifteen seconds. The acceptance was called unreachable because `npm` is alias
 `pmg` wrapper; a real React tree was already on the machine, and the npm behind the alias runs
 fine when invoked directly. Neither claim survived thirty seconds of checking, and both were
 written into `STATE.md` as facts first.
+
 ## D-58 — Terminators are a field, safepoints are mandatory, and the lattice is shallow
 
 **Status:** Accepted (M11) · **Affects:** M11, M12, M13, §3.1
@@ -2264,6 +2264,7 @@ platform, because a pass rate is per-target.
 arrangement as `CRISOL_REQUIRE_GPU` and `CRISOL_REQUIRE_NODE_MODULES`, for the same reason. All
 three paths were verified: absent-and-optional skips, absent-and-required fails,
 present-and-required runs.
+
 ## D-79 — The IR had no arithmetic, and M13's acceptance needs it
 
 **Status:** Accepted (M13) · **Affects:** M11, M13
@@ -2680,6 +2681,7 @@ fails to **resolve** if a name is wrong.
 `crisol-codegen` is a build-time crate and never ships inside one. M14's differential testing
 needs this same ability besides — comparing two backends' results is not possible with only an
 object emitter and a linker in the loop.
+
 ## D-83 — A class is sugar, and reading the snapshot found two bugs no test would have
 
 **Status:** Accepted (M13) · **Affects:** M13
@@ -9968,6 +9970,7 @@ body, and `break` never called `return()`.
   current loop depth, which is right only for the innermost loop; `continue outer` from inside an inner loop's
   `try … finally` skipped it. It now crosses every finally pushed after the target loop was entered.
 - Destructuring and `yield*` still drain through `Op::Iterate`.
+
 ## D-385
 
 **Strict-mode stores throw instead of failing silently, at no cost to sloppy code.**
@@ -10001,6 +10004,7 @@ of those assert exactly these errors.
   every `STRICT` test is a constant and `refused` is `undefined` with its message closure never built — the same machine
   code path the bodies had. Behaviour of sloppy code is unchanged, including its known gaps (an unresolved sloppy
   assignment still makes a local rather than a global; an inherited non-writable property is still shadowed).
+
 ## D-386
 
 **Map and Set iterators are live objects over tombstoned backing arrays.**
@@ -10087,6 +10091,7 @@ closed.
 × 10⁶ as a BigInt, throwing a `TypeError` for a non-date and a `RangeError` for an invalid one, as `toISOString` does.
 Temporal itself is not provided: no `Temporal` global and no `Temporal.Instant` prototype, so code that feature-tests
 `globalThis.Temporal` finds it absent rather than half-present. The method costs one native entry.
+
 ## D-395
 
 **A string can hold a lone UTF-16 surrogate: stored as WTF-8 in the cell's byte store, only when it has one.**
@@ -10211,6 +10216,7 @@ are not about `arguments`); no case that passed before fails now. A 3 000 000-it
 parameter (default profile, three runs each, noisy machine): mapped 3.3–3.4 s against 4.0–4.1 s for the same function
 unmapped before this change, and an unmapped twin 3.6–4.8 s against 4.0–4.2 s — the per-iteration `+` runtime calls
 dominate, and the parameter call does not show.
+
 ## D-398
 
 **`+`, `<` and unary `+` run `ToPrimitive` and can throw; a template substitution is its own IR operator.**
@@ -10342,7 +10348,6 @@ global, sloppy code calls `crisol_global_store`, a plain `[[Set]]` on the global
 global loads, so they now see the write. An implicit global costs a property store, as the specification's model does;
 declared variables are unaffected.
 
-
 ## D-404
 
 **A primitive keeps no property a sloppy assignment gives it; `Reflect` and the primitive constructors follow the
@@ -10367,6 +10372,7 @@ cell. A `var` naming an existing global takes its value. Gated on the program be
 all (`this`, `globalThis`, `eval`, `Function`, `$262`), so a program that cannot observe the difference keeps plain
 slots and pays nothing. `crisol_global_load` also answers properties the global object inherits and calls accessors
 rather than returning their pair.
+
 ## D-405
 
 **Sloppy `with (obj) body` is lowered; the body's identifiers ask the object first.** Any program containing `with` was
@@ -10406,7 +10412,6 @@ refused (`statement`), which failed every test262 case using it, including the n
   but called with `this` undefined), a callee named `eval`/`Function` that the build precompiles (D-383), and code a
   direct `eval` in the body compiles. `with` in strict code is refused at build (a note) rather than reported as a
   `SyntaxError`, since the parser leaves that early error to semantic analysis.
-
 
 ## D-407
 
@@ -10493,6 +10498,7 @@ Also here: class fields and methods defined on a proxy, a non-extensible object 
 through `CreateDataPropertyOrThrow` (traps and `TypeError`s); `eval` code does not refuse private names its caller's
 class declares; a `Function`-constructor function has no binding of its own `anonymous` name; a parenthesized
 assignment target names nothing.
+
 ## D-411
 
 **Dynamic `import()`, module top-level `await` and `import.meta`, ahead of time.** `import(x)` was refused
@@ -10565,6 +10571,7 @@ outright and a module body that awaited was refused at its `await`.
   are evaluated as a DFS without the specification's strongly-connected-component bookkeeping; the
   number of microtask ticks an `import()` or a top-level `await` takes is not the specification's;
   `import()` inside source handed to `eval` at run time is still refused; JSON modules are not supported.
+
 ## D-415
 
 **Typed arrays follow their constructor protocol; `SharedArrayBuffer`, `Atomics` and `Uint8Array` base64/hex
@@ -10609,6 +10616,7 @@ rejects a BigInt, a Number typed array's element store uses `ToNumber` (a BigInt
 `%TypedArray%` answers `IsConstructor`. Not done: `Float16Array`/`getFloat16`, immutable `ArrayBuffer`s, the
 `[[Set]]` receiver cases with a typed array on a prototype chain, and argument-before-`new.target.prototype`
 ordering (crisol reads the prototype when it allocates the receiver).
+
 ## D-417
 
 **Private names are real: one unforgeable key per class evaluation, brand-checked, invisible to reflection.**
@@ -10646,6 +10654,7 @@ and a block's `this` are the class — after the class's inner name is bound (it
 so `static z = C.#x` hit the dead zone). The escape pass walks static fields and blocks one level deep, as instance
 initialisers already were (D-272). `super.x` inside a static element still reads the parent's prototype rather than
 the parent class, the same gap static methods have.
+
 ## D-412
 
 **The rest of the iterator surface, `next` read once, and helpers that refuse re-entry.**
@@ -11590,6 +11599,7 @@ pass. `staging/decorators/public-auto-accessor.js` still fails: a direct `eval` 
 enclosing `let` class binding (`ReferenceError`), which is not a decorator question. `language/*/class` samples and the
 `accessor` filter are unchanged. Also seen, not decorator-related and left: a `const C = class { … }` in a generator,
 whose static method names `C` after a `yield` in the class body, reads `C` in its dead zone.
+
 ## D-435
 
 **A generator's state lives in engine-owned storage; deep recursion is a catchable `RangeError`.**
@@ -11918,6 +11928,7 @@ Measured (test262, local, this branch): `built-ins/JSON`, `built-ins/WeakMap`, `
 `staging/sm/JSON`, `Array/prototype/flat*`, `dst-offset-caching-*`, `extensions/recursion.js` and
 `deep-weakmap`: 908 of 914 pass. The six failures are cross-realm `Construct`/`proto-from-ctor-realm`
 cases and two `toString` cases that need run-time compilation, none of them in code this entry touched.
+
 ## D-438
 
 **Eval and dynamic code: a run-time direct eval's `var`s join the caller's variable environment, `eval`
@@ -15931,3 +15942,71 @@ test262 corpus (only the areas above).
 - `for (const [k, v] of m)` still allocates the pair and walks it through the array destructuring
   path; eliding it needs the lowering to recognise destructuring over an unmodified Map iterator.
 - Global loads by name (`Math`, `String`) have no inline cache (15% of `strings`).
+
+## D-473
+
+**`regexp.js` was 11x slower than QuickJS. Most of that was `@@split` running one full `exec` per
+code unit of the subject. It is about 12x faster now (macOS: 13.7 s to 1.16 s of CPU) after
+eight changes, each measured on its own.**
+
+Status: Accepted.
+
+*Where the time went.* A release build at `1d33f79` was profiled with `bench/profile.py`
+(`CRISOL_KEEP_SYMBOLS=1`, 30 s, 17,165 samples on the program's thread). By inclusive time:
+- `String.prototype.split(/\s+/)` → `RegExp.prototype[@@split]` was **85%**. The spec loop sets the
+  sticky splitter's `lastIndex` to `q` and calls `RegExpExec` at every code unit. The 20,000-unit
+  subject cost 20,000 `exec`s per round, each with a property `Get` of `exec`, a `call_value`, a
+  `Get` and a throwing `Set` of `lastIndex`, and a `SipHash` of `(source, flags)` copied to two
+  `String`s.
+- Everything else was under 15%. That included the engine (`try_at_pos` 9% self) and `malloc`/`free`
+  (23% self, mostly runtime bookkeeping).
+
+After the split fix the profile spread out: `matchAll` steps 31%, `@@replace` 32% (half of that
+UTF-16 conversions), the engine about 25%, and exec result building about 15%. With the utf16
+feature on, regress also tried a match at every position because its start predicate was turned
+off.
+
+*The changes, in order* (median of 3 interleaved runs, user+sys seconds, macOS arm64, same output):
+
+| # | change | regexp.js |
+|---|---|---|
+| 1 | `@@split` over the built-in constructor's splitter (default species or `%RegExp%` itself) with the built-in `exec` runs privately. An unanchored search from `q` finds exactly the sticky matches the loop would. Misses are skipped; the legacy statics get the last success. | 13.72 → 2.03 |
+| 2 | regress (vendored, `crisol:`): the start predicate is used again under `utf16`, for inputs whose code units are bytes. A literal char contributes its UTF-8 bytes, and a literal run is searched as a whole (`memmem`). | 2.10 → 1.85 |
+| 3 | `@@replace` keeps `S` as the string value (no UTF-16 copy and re-made string). A private global replace over an ASCII subject with no named groups is spliced as WTF-8 bytes: `GetSubstitution` over template bytes, replacer arguments straight from bytes, joins through `wtf8::push`, and the cap counted in code units. | 1.80 → 1.64 |
+| 4 | A RegExp carries its matcher's index in a `[[RegExpMatcher]]` slot. The `(source, flags)` map is read only when a RegExp is made, and a pattern already compiled is not recompiled (a literal in a loop). `hasIndices`/`g`/`y` come from the matcher's flags. | 1.64 → 1.53 |
+| 5 | An `exec` result moves straight to a per-thread cached shape for `index`/`input`/`groups` (as D-462's named closures do). `property_of` stopped copying the name, which had defeated the address-keyed key caches on every runtime-internal `Get`. | 1.51 → 1.32 |
+| 6 | Private global `@@match`/`@@replace` and private `@@split` walk one regress iterator instead of building an executor per match. This applies only when not sticky and the `flags` string's Unicode mode is the matcher's; otherwise the old loop runs. | 1.34 → 1.21 |
+| 7 | A `matchAll` step calls the built-in `exec` directly when `Get(R, "exec")` would find it, checks a string `result[0]` for emptiness in place, and `iterator_result` (shared by every iterator) uses a cached `{value, done}` shape. | 1.22 → 1.15 |
+| 8 | `for_each_match` takes a trait object, so the engine is instantiated once, in `crisol-builtins`. As a generic it was instantiated again in `crisol-abi`, +83 KB on every binary. | flat |
+
+*Why each fast path is unobservable.* Every private path is guarded on the same facts as D-444's:
+- the receiver's prototype is this realm's `%RegExp.prototype%`;
+- it has no own `exec`;
+- the prototype's `exec` is the built-in, as a data property;
+- `lastIndex` is an own writable data property holding a number.
+
+`@@split` adds that the splitter came from the built-in constructor, so no program code can reach
+it. Every observable step before the loop still runs as specified: `constructor`, `@@species`,
+`flags`, `Construct` with its `IsRegExp`, and `ToUint32(limit)`. A user `exec`, species, `flags`
+getter or sticky flag takes the specification's path.
+
+*Results on other programs* (same method):
+- regexp peak RSS fell from 15.3 MB to 13.3 MB.
+- json fell 4.6% and collections 12% (from `property_of` and the shared iterator result).
+- strings, arrays, objects, alloc, calls and numeric stayed within their spreads.
+- Release hello world is +656 bytes (2,532,968 → 2,533,624).
+
+*Verified.*
+- Filtered test262 (RegExp, String match/matchAll/replace/replaceAll/search/split, annexB RegExp,
+  regexp literals): 2554 pass and 1 fail. The fail is `unicode_restricted_identity_escape_alpha`,
+  which the local checkout's older copy of the test expects to reject `\A` in Unicode mode. D-452
+  accepts `\A` as a buffer boundary, and `main` behaves the same.
+- regress's own tests pass, with and without `utf16`.
+- New unit tests compare `for_each_match` with an `exec` loop and check that the start predicates
+  find the same matches.
+- Scripted comparisons against `main` and Node cover split, replace, exec/match/matchAll/search and
+  overridden `exec`/`flags`/species, with identical output.
+
+*Not done.* Each `exec` still builds a fresh regress executor (state, backtrack stack, capture
+vectors). Reusing one across calls needs an engine API change. `match_subject` still copies and
+classifies each new subject string.
