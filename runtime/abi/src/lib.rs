@@ -16688,13 +16688,21 @@ fn with_compiled<T>(
 /// built-in. Original flags without `g` (a redefined `flags` getter reporting one) take the
 /// specification's path.
 fn match_privately(rx: u64) -> bool {
+    slot_text(rx, REGEXP_ORIGINAL_FLAGS).is_some_and(|flags| flags.contains('g'))
+        && exec_is_pristine(rx)
+}
+
+/// The part of [`match_privately`] that does not depend on the flags: `rx` is one of this realm's
+/// RegExps, its `exec` is the built-in one inherited from `%RegExp.prototype%`, and its own
+/// `lastIndex` is a writable data property holding a number — so `RegExpExec(rx, S)` is
+/// `RegExpBuiltinExec(rx, S)` and reading or writing `lastIndex` runs no program code.
+fn exec_is_pristine(rx: u64) -> bool {
     let (Some(handle), Some(prototype)) =
         (handle_of(rx), REGEXP_PROTOTYPE.with(std::cell::Cell::get))
     else {
         return false;
     };
     if own_slot(rx, REGEXP_ORIGINAL_SOURCE).is_none()
-        || !slot_text(rx, REGEXP_ORIGINAL_FLAGS).is_some_and(|flags| flags.contains('g'))
         || with_runtime(|runtime| runtime.heap.prototype_of(handle)) != Some(prototype)
     {
         return false;
@@ -16900,6 +16908,22 @@ impl MatchSubject {
             Some(units) => advance_unit_index(units, index, unicode),
             None => index + 1,
         }
+    }
+
+    /// The length in code units.
+    fn len(&self) -> usize {
+        match &self.units {
+            Some(units) => units.len(),
+            None => self.contents.as_text().map_or(0, str::len),
+        }
+    }
+
+    /// What [`crisol_builtins::JsRegExp::search_from`] searches: the ASCII text, or the code units.
+    fn parts(&self) -> (&str, Option<&[u16]>) {
+        (
+            self.contents.as_text().unwrap_or_default(),
+            self.units.as_deref(),
+        )
     }
 
     /// The offsets a match reports, as a [`Subject`].
@@ -18831,6 +18855,19 @@ fn split_from(text: &Contents, rx: u64, limit: u64, species: Option<u64>) -> u64
     if cap == 0 {
         return with_new_array(0, |array| array.to_value().to_bits());
     }
+    // The splitter the built-in `RegExp` constructor made — the default species, or `%RegExp%` named
+    // as one — is a fresh RegExp no program code can reach; with the built-in `exec` it is split
+    // privately (D-473).
+    let builtin_constructor: Native = make_regexp;
+    if species.is_none_or(|constructor| {
+        std::ptr::eq(closure_code(constructor), builtin_constructor as *const u8)
+    }) && exec_is_pristine(splitter)
+        && let Some(answer) = with_rooted(&[splitter], || {
+            split_privately(text, splitter, cap, unicode)
+        })
+    {
+        return answer;
+    }
     // The subject is matched and cut as WTF-16, so a lone surrogate survives (D-440).
     let subject = with_rooted(&[rx, splitter], || text.clone().into_value());
     let units = text.units();
@@ -18930,6 +18967,98 @@ fn split_from(text: &Contents, rx: u64, limit: u64, species: Option<u64>) -> u64
         pieces.push(piece);
         array_of_values(&pieces)
     })
+}
+
+/// One element of a split's answer, as offsets into the subject until it is made.
+enum SplitPiece {
+    /// The subject's code units `start..end`.
+    Range(usize, usize),
+    /// A capture that did not participate.
+    Undefined,
+}
+
+/// `@@split`'s loop over a splitter only the runtime can reach — the default species' fresh RegExp,
+/// whose `exec` is the built-in ([`exec_is_pristine`]) — with the same answer (D-473).
+///
+/// **What makes it unobservable.** The specification's loop sets the splitter's `lastIndex` to `q`,
+/// runs a sticky `RegExpExec` there, and on a miss steps `q` by `AdvanceStringIndex` — one full
+/// `exec` per code unit of the subject, each reading `exec` and `lastIndex` through properties and
+/// building a result object. The splitter is unreachable from program code and every read is a data
+/// property, so only the outcome can be seen: the pieces, and the legacy statics of the last
+/// successful `exec`. The sticky matches that succeed are exactly what an unanchored search from `q`
+/// finds — its first match starts at the first position from `q` where a match at that position
+/// succeeds, and is the match tried there — so the misses in between are skipped, not run. A match
+/// at or past the end is the loop's exit (it only tries `q < size`), and an empty match at `p` steps
+/// on as the specification does. `None` leaves the call to the specification's loop.
+fn split_privately(text: &Contents, splitter: u64, cap: usize, unicode: bool) -> Option<u64> {
+    let subject = std::rc::Rc::new(MatchSubject::new(text.clone()));
+    let size = subject.len();
+    if size == 0 {
+        return None;
+    }
+    let source = slot_pattern(splitter, REGEXP_ORIGINAL_SOURCE)?;
+    let flags_text = slot_text(splitter, REGEXP_ORIGINAL_FLAGS)?;
+    // The matches are found first, with nothing allocated on the heap while the matcher is borrowed.
+    let (pieces, last) = with_compiled(source, flags_text, |pattern| {
+        let (ascii, units) = subject.parts();
+        let mut pieces: Vec<SplitPiece> = Vec::new();
+        let mut last: Option<crisol_builtins::Captured> = None;
+        let mut p = 0usize;
+        let mut q = 0usize;
+        while q < size {
+            let Some(found) = pattern.search_from(ascii, units, q) else {
+                break;
+            };
+            if found.start >= size {
+                break;
+            }
+            let end = found.end.min(size);
+            q = found.start;
+            if end == p {
+                q = subject.advance(q, unicode);
+                last = Some(found);
+                continue;
+            }
+            pieces.push(SplitPiece::Range(p, q));
+            if pieces.len() >= cap {
+                last = Some(found);
+                return (pieces, last);
+            }
+            for group in &found.groups {
+                pieces.push(match group {
+                    Some((start, end)) => SplitPiece::Range(*start, *end),
+                    None => SplitPiece::Undefined,
+                });
+                if pieces.len() >= cap {
+                    last = Some(found);
+                    return (pieces, last);
+                }
+            }
+            last = Some(found);
+            p = end;
+            q = p;
+        }
+        pieces.push(SplitPiece::Range(p, size));
+        (pieces, last)
+    })?;
+    if let (Some(last), Some(hooks)) = (last, extensions::LEGACY_REGEXP_HOOKS.get()) {
+        (hooks.record)(splitter, std::rc::Rc::clone(&subject), last);
+    }
+    let view = subject.view();
+    Some(with_growing_roots(|keep| {
+        let values: Vec<u64> = pieces
+            .iter()
+            .map(|piece| match piece {
+                SplitPiece::Range(start, end) => {
+                    let value = view.slice(*start, *end);
+                    keep(value);
+                    value
+                }
+                SplitPiece::Undefined => Value::UNDEFINED.to_bits(),
+            })
+            .collect();
+        array_of_values(&values)
+    }))
 }
 
 /// `RegExp.prototype[Symbol.split]`.

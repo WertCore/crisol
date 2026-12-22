@@ -368,6 +368,42 @@ impl JsRegExp {
         self.settle(found, start)
     }
 
+    /// The leftmost match starting at or after code-unit index `start`, ignoring `lastIndex` and
+    /// the sticky flag and leaving both alone — what a sticky match tried at `start`, then at each
+    /// later position in turn, finds first (D-473). `units` is `None` for ASCII `text`, whose bytes
+    /// are its code units; otherwise the search runs over `units`, as [`JsRegExp::exec_units`]
+    /// does. Every offset in the result is a code-unit index.
+    pub fn search_from(&self, text: &str, units: Option<&[u16]>, start: usize) -> Option<Captured> {
+        let found = match units {
+            None => {
+                if start > text.len() {
+                    return None;
+                }
+                self.regex.find_from(text, start).next()
+            }
+            Some(units) => {
+                if start > units.len() {
+                    return None;
+                }
+                if self.flags.unicode || self.flags.unicode_sets {
+                    self.regex.find_from_utf16(units, start).next()
+                } else {
+                    self.regex.find_from_ucs2(units, start).next()
+                }
+            }
+        }?;
+        Some(Captured {
+            start: found.range.start,
+            end: found.range.end,
+            groups: found
+                .captures
+                .iter()
+                .map(|capture| capture.as_ref().map(|range| (range.start, range.end)))
+                .collect(),
+            named: self.named_of(&found),
+        })
+    }
+
     /// The common tail of [`JsRegExp::exec_units`] and [`JsRegExp::exec_ascii`], whose offsets are
     /// code-unit indices: the `lastIndex` update and the [`Captured`] of a search from `start`.
     #[inline(always)]
