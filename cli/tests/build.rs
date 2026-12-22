@@ -20095,10 +20095,10 @@ fn animation_frames_and_timers_interleave_d465() {
     check(
         "d465-timers",
         "setTimeout(function () { \
-           print('timer at 200 ms'); \
+           print('timer at 2 s'); \
            requestAnimationFrame(function () { print('raf from the timer'); }); \
            Promise.resolve().then(function () { print('timer promise'); }); \
-         }, 200); \
+         }, 2000); \
          requestAnimationFrame(function () { \
            print('raf 1'); \
            setTimeout(function () { print('timeout from raf 1'); }, 0); \
@@ -20106,7 +20106,7 @@ fn animation_frames_and_timers_interleave_d465() {
          }); \
          requestAnimationFrame(function () { print('raf 2'); }); \
          return 'end';",
-        "raf 1\nraf 1 promise\nraf 2\ntimeout from raf 1\ntimer at 200 ms\ntimer promise\n\
+        "raf 1\nraf 1 promise\nraf 2\ntimeout from raf 1\ntimer at 2 s\ntimer promise\n\
          raf from the timer\nend",
     );
     check(
@@ -20170,7 +20170,7 @@ fn a_throwing_animation_frame_callback_is_an_uncaught_error_d465() {
            Promise.resolve().then(function () { print('never'); }); \
            throw new RangeError('boom'); }); \
          requestAnimationFrame(function () { print('never'); }); \
-         setTimeout(function () { print('never'); }, 100);",
+         setTimeout(function () { print('never'); }, 60000);",
         "first\nsecond",
         "uncaught: RangeError: boom",
     );
@@ -21353,5 +21353,430 @@ fn plural_rules_select_an_intl_mathematical_value_d464() {
                   pl.selectRange(2, 5n), range].join()].join(';');",
         "one,other,one,other;many,one,few,many,few,many;one,other,one,other,one,other,other;\
          other,one,many,many,RangeError",
+    );
+}
+
+// ---- M16: the DOM (D-468) ------------------------------------------------------------------------
+
+/// The DOM is linked on use (D-468): naming `document` gives a program the prelude, the native and
+/// the event loop its frames run in; a program that does not name it has none of them — not even
+/// the interfaces — and code compiled at run time does not link the native either.
+#[test]
+fn the_dom_is_linked_on_use_d468() {
+    let needed = |source: &str, dynamic: bool| {
+        let lowered = crisol_frontend::lower("t", source).expect("parses");
+        crisol::build::needed_extensions(&lowered, dynamic)
+    };
+    assert_eq!(
+        needed("return document.body;", false),
+        [
+            "crisol_enable_timers",
+            "crisol_enable_animation_frames",
+            "crisol_enable_dom"
+        ]
+    );
+    assert_eq!(
+        needed("return globalThis['document'];", false),
+        [
+            "crisol_enable_timers",
+            "crisol_enable_animation_frames",
+            "crisol_enable_dom"
+        ]
+    );
+    assert!(needed("print('hello');", false).is_empty());
+    assert!(needed("class Node {} return new Node();", false).is_empty());
+    assert!(!needed("return 1;", true).contains(&"crisol_enable_dom"));
+    let lowered = crisol_frontend::lower("t", "return document;").expect("parses");
+    assert!(crisol::build::needs_dom(&lowered));
+    check(
+        "d468-not-linked",
+        "var g = globalThis; return [typeof g['docu' + 'ment'], typeof Node, typeof Event, \
+         typeof g.__crisol_dom].join();",
+        "undefined,undefined,undefined,undefined",
+    );
+    check(
+        "d468-linked",
+        "return [typeof document, typeof Node, typeof Element, typeof Text, typeof Event, \
+         typeof globalThis.__crisol_dom, Object.keys(globalThis).indexOf('Node'), \
+         Object.keys(globalThis).indexOf('document') >= 0, document instanceof Node, \
+         document.body instanceof HTMLElement, Object.getPrototypeOf(HTMLElement) === Element].join();",
+        "object,function,function,function,function,undefined,-1,true,true,true,true",
+    );
+    // The prelude goes after the directive prologue, so a strict program stays strict, and a
+    // directive with no semicolon is not called by it.
+    check(
+        "d468-strict",
+        "#!/usr/bin/env crisol\n'use strict'\nreturn typeof document + (function () { return this; })();",
+        "objectundefined",
+    );
+}
+
+/// The node tree (D-468): creation, insertion, removal and replacement, the navigation the diffing
+/// libraries read, `textContent`/`data`/`nodeValue`, the DOM exceptions the tree's refusals become,
+/// and wrapper identity: one JavaScript object per node, so an expando survives (and survives
+/// collection, under GC stress).
+#[test]
+fn the_dom_node_tree_d468() {
+    check(
+        "d468-tree",
+        "var d = document, body = d.body, out = []; \
+         var a = d.createElement('DIV'), t = d.createTextNode('hi'), b = d.createElement('p'); \
+         a.appendChild(t); body.appendChild(a); body.insertBefore(b, a); \
+         out.push([a.tagName, a.localName, a.nodeName, t.nodeName, a.nodeType, t.nodeType, d.nodeType, \
+           a.namespaceURI].join()); \
+         out.push([body.firstChild === b, b.nextSibling === a, a.previousSibling === b, \
+           body.lastChild === a, a.parentNode === body, t.parentElement === a, \
+           body.parentNode === d.documentElement, d.documentElement.parentNode === d, d.parentNode, \
+           d.firstChild === d.documentElement, d.head.nextSibling === body, a.ownerDocument === d, \
+           a.isConnected, d.createElement('i').isConnected, body.contains(t), t.contains(body)].join()); \
+         out.push([body.childNodes.length, a.firstChild.data, t.nodeValue, a.nodeValue, a.textContent, \
+           body.firstChild === body.firstChild, a.hasChildNodes(), b.hasChildNodes()].join()); \
+         a.custom = { x: 41 }; \
+         var garbage = []; for (var i = 0; i < 2000; i++) garbage.push({ i: i }); \
+         out.push(body.lastChild.custom.x + 1); \
+         var hr = d.createElement('hr'); \
+         out.push([body.replaceChild(hr, b) === b, b.parentNode, body.firstChild === hr].join()); \
+         out.push([body.removeChild(hr) === hr, hr.parentNode, body.childNodes.length].join()); \
+         t.data = 'there'; a.appendChild(d.createTextNode('!')); \
+         out.push([a.textContent, a.childNodes.length].join()); \
+         a.textContent = 'reset'; \
+         out.push([a.childNodes.length, a.firstChild.data, a.innerHTML].join()); \
+         function err(f) { try { f(); return 'none'; } catch (e) { return e.name + (e instanceof DOMException ? '/' + e.code : ''); } } \
+         out.push([err(function () { a.appendChild(body); }), err(function () { a.appendChild(a); }), \
+           err(function () { body.removeChild(t); }), \
+           err(function () { a.firstChild.appendChild(d.createElement('i')); }), \
+           err(function () { a.insertBefore(d.createElement('i'), body); }), \
+           err(function () { d.appendChild(d.createElement('i')); }), \
+           err(function () { new Node(); }), err(function () { new Element(); })].join()); \
+         var moved = d.createElement('em'); a.appendChild(moved); b.appendChild(moved); \
+         out.push([moved.parentNode === b, a.childNodes.length, b.childNodes.length].join()); \
+         var deep = a.cloneNode(true), shallow = a.cloneNode(false); \
+         out.push([deep.outerHTML, shallow.outerHTML, deep !== a, deep.firstChild !== a.firstChild].join()); \
+         var text = new Text('free'); out.push([text.data, text.parentNode, text instanceof CharacterData].join()); \
+         return out.join('\\n');",
+        "DIV,div,DIV,#text,1,3,9,http://www.w3.org/1999/xhtml\n\
+         true,true,true,true,true,true,true,true,,true,true,true,true,false,true,false\n\
+         2,hi,hi,,hi,true,true,false\n\
+         42\n\
+         true,,true\n\
+         true,,1\n\
+         there!,2\n\
+         1,reset,reset\n\
+         HierarchyRequestError/3,HierarchyRequestError/3,NotFoundError/8,HierarchyRequestError/3,\
+NotFoundError/8,HierarchyRequestError/3,TypeError,TypeError\n\
+         true,1,1\n\
+         <div>reset</div>,<div></div>,true,true\n\
+         free,,true",
+    );
+}
+
+/// Attributes, `style` and `classList` (D-468): attribute order is the order they were set, as a
+/// browser serialises it; `style` is a CSSOM subset over the `style` attribute (property access by
+/// camelCase and by name, `setProperty` with priority, `cssText`, removal) that serialises as
+/// Chrome does; `classList` is a `DOMTokenList` over `class`. Markup round-trips through
+/// `innerHTML`, SVG keeps its namespace and case, and the selector subset finds what it should.
+#[test]
+fn the_dom_attributes_style_and_class_list_d468() {
+    check(
+        "d468-attributes",
+        "var e = document.createElement('div'), out = []; \
+         e.setAttribute('data-x', '1'); e.id = 'main'; e.className = 'a b'; e.title = 'T'; \
+         out.push([e.getAttribute('data-x'), e.hasAttribute('id'), e.getAttributeNames().join(' '), \
+           e.getAttribute('missing'), e.attributes.length, e.attributes[3].name].join()); \
+         e.removeAttribute('data-x'); \
+         e.classList.add('c'); e.classList.remove('a'); \
+         out.push([e.classList.toggle('d'), e.classList.contains('b'), e.className, e.classList.length].join()); \
+         out.push([e.classList.toggle('b'), e.classList.replace('c', 'z'), e.className, \
+           e.classList.item(0), e.classList.contains('b')].join()); \
+         e.style.color = 'red'; e.style.backgroundColor = 'blue'; e.style.setProperty('--gap', '4px'); \
+         e.style.setProperty('margin-top', '2px', 'important'); e.style['padding-left'] = '1em'; \
+         out.push(e.style.cssText); \
+         out.push([e.getAttribute('style') === e.style.cssText, e.style.marginTop, \
+           e.style.getPropertyPriority('margin-top'), e.style.getPropertyValue('--gap'), e.style.length].join()); \
+         e.style.color = ''; e.style.removeProperty('--gap'); e.style.backgroundColor = null; \
+         out.push(e.style.cssText); \
+         e.style.cssText = 'width:10px;height: 20px ; ;bogus'; \
+         out.push([e.style.cssText, e.style.height, e.style.item(0), e.style.removeProperty('width'), \
+           e.style.cssText].join('|')); \
+         e.hidden = true; \
+         out.push(e.outerHTML); \
+         e.style.cssText = ''; e.hidden = false; \
+         out.push(e.outerHTML); \
+         var host = document.createElement('section'); \
+         host.innerHTML = '<p class=\"x\" data-n=3>one &amp; <b>two</b></p><br><img src=\"a.png\"/>tail&lt;'; \
+         out.push([host.childNodes.length, host.innerHTML, host.querySelector('p > b').textContent, \
+           host.querySelectorAll('p, img').length, host.querySelector('.x').getAttribute('data-n'), \
+           host.firstChild.matches('section p.x'), host.getElementsByTagName('b')[0].closest('p') === host.firstChild].join('|')); \
+         var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); \
+         svg.setAttribute('viewBox', '0 0 10 10'); \
+         svg.appendChild(document.createElementNS('http://www.w3.org/2000/svg', 'linearGradient')); \
+         out.push([svg.namespaceURI, svg.tagName, svg.outerHTML, svg instanceof SVGElement].join('|')); \
+         var input = document.createElement('input'); input.value = 'typed'; input.checked = true; \
+         input.setAttribute('value', 'default'); \
+         out.push([input.value, input.defaultValue, input.checked, input.outerHTML, input.type, \
+           'onclick' in input, 'onClick' in input].join('|')); \
+         return out.join('\\n');",
+        "1,true,data-x id class title,,4,title\n\
+         true,true,b c d,3\n\
+         false,true,z d,z,false\n\
+         color: red; background-color: blue; --gap: 4px; margin-top: 2px !important; padding-left: 1em;\n\
+         true,2px,important,4px,5\n\
+         margin-top: 2px !important; padding-left: 1em;\n\
+         width: 10px; height: 20px;|20px|width|10px|height: 20px;\n\
+         <div id=\"main\" class=\"z d\" title=\"T\" style=\"height: 20px;\" hidden=\"\"></div>\n\
+         <div id=\"main\" class=\"z d\" title=\"T\" style=\"\"></div>\n\
+         4|<p class=\"x\" data-n=\"3\">one &amp; <b>two</b></p><br><img src=\"a.png\">tail&lt;|two|2|3|true|true\n\
+         http://www.w3.org/2000/svg|svg|<svg viewBox=\"0 0 10 10\"><linearGradient></linearGradient></svg>|true\n\
+         typed|default|true|<input value=\"default\">|text|true|false",
+    );
+}
+
+/// Event dispatch (D-468) with DOM §2.9's semantics, which every expectation here is written
+/// from: capture from the document down, the target's capturing then non-capturing listeners, then
+/// the bubble back up; `stopPropagation` in each phase; `stopImmediatePropagation`;
+/// `preventDefault` against cancelable, non-cancelable and passive; `once`; listeners removed and
+/// added during dispatch; duplicates; `handleEvent` objects; `on…` handler attributes; what an event
+/// looks like after dispatch; and the `InvalidStateError` of re-dispatching one in flight.
+#[test]
+fn dom_events_dispatch_with_real_phases_d468() {
+    check(
+        "d468-events",
+        "var log = [], d = document; \
+         var outer = d.createElement('div'), middle = d.createElement('section'), inner = d.createElement('span'); \
+         outer.appendChild(middle); middle.appendChild(inner); d.body.appendChild(outer); \
+         function rec(name, act) { return function (e) { \
+           log.push(name + e.eventPhase + (e.currentTarget === this ? '' : '!this') + (e.target === inner ? '' : '!target')); \
+           if (act) act(e); }; } \
+         function run(type, init) { log = []; var ev = new Event(type, init); var r = inner.dispatchEvent(ev); \
+           return log.join(' ') + ' => ' + r + ' ' + ev.defaultPrevented; } \
+         var out = []; \
+         d.addEventListener('ping', rec('doc-c'), true); d.addEventListener('ping', rec('doc-b')); \
+         outer.addEventListener('ping', rec('outer-c'), true); outer.addEventListener('ping', rec('outer-b')); \
+         inner.addEventListener('ping', rec('inner-b')); inner.addEventListener('ping', rec('inner-c'), true); \
+         out.push(run('ping', { bubbles: true })); \
+         out.push(run('ping')); \
+         outer.addEventListener('stopc', rec('outer-c1', function (e) { e.stopPropagation(); }), true); \
+         outer.addEventListener('stopc', rec('outer-c2'), true); inner.addEventListener('stopc', rec('inner')); \
+         out.push(run('stopc', { bubbles: true })); \
+         inner.addEventListener('stopt', rec('inner-c', function (e) { e.stopPropagation(); }), true); \
+         inner.addEventListener('stopt', rec('inner-b')); outer.addEventListener('stopt', rec('outer-b')); \
+         out.push(run('stopt', { bubbles: true })); \
+         inner.addEventListener('stopb', rec('inner-b1', function (e) { e.stopPropagation(); })); \
+         inner.addEventListener('stopb', rec('inner-b2')); middle.addEventListener('stopb', rec('middle')); \
+         out.push(run('stopb', { bubbles: true })); \
+         inner.addEventListener('imm', rec('one', function (e) { e.stopImmediatePropagation(); })); \
+         inner.addEventListener('imm', rec('two')); outer.addEventListener('imm', rec('outer')); \
+         out.push(run('imm', { bubbles: true })); \
+         inner.addEventListener('cancel', rec('p', function (e) { e.preventDefault(); })); \
+         out.push(run('cancel', { cancelable: true })); \
+         out.push(run('cancel')); \
+         inner.addEventListener('passive', rec('p', function (e) { e.preventDefault(); }), { passive: true }); \
+         out.push(run('passive', { cancelable: true })); \
+         inner.addEventListener('once', rec('once'), { once: true }); \
+         out.push(run('once') + ' / ' + run('once')); \
+         var late = rec('late'); \
+         inner.addEventListener('rm', rec('first', function () { inner.removeEventListener('rm', late); \
+           inner.addEventListener('rm', rec('added')); })); \
+         inner.addEventListener('rm', late); \
+         outer.addEventListener('rm', rec('outer')); \
+         out.push(run('rm', { bubbles: true }) + ' / ' + run('rm', { bubbles: true })); \
+         var dup = rec('dup'); inner.addEventListener('dup', dup); inner.addEventListener('dup', dup); \
+         inner.addEventListener('dup', dup, false); inner.addEventListener('dup', dup, { capture: true }); \
+         out.push(run('dup')); \
+         inner.addEventListener('obj', { handleEvent: function (e) { log.push('handled ' + (this !== inner)); } }); \
+         out.push(run('obj')); \
+         inner.onclick = function (e) { log.push('onclick ' + e.type); return false; }; \
+         log = []; var click = new MouseEvent('click', { bubbles: true, cancelable: true, clientX: 3 }); \
+         out.push([inner.dispatchEvent(click), click.defaultPrevented, log.join(), click.clientX, \
+           typeof inner.onclick, click instanceof UIEvent].join()); \
+         inner.onclick = null; log = []; inner.click(); out.push('after null: ' + log.length); \
+         var ev = new Event('x'); inner.dispatchEvent(ev); \
+         out.push([ev.eventPhase, ev.currentTarget, ev.target === inner, ev.composedPath().length, ev.isTrusted, \
+           typeof ev.timeStamp].join()); \
+         var nested; inner.addEventListener('nest', function (e) { \
+           try { inner.dispatchEvent(e); } catch (x) { nested = x.name; } \
+           log.push(e.composedPath().length); }); \
+         log = []; inner.dispatchEvent(new Event('nest')); out.push(nested + ' ' + log.join()); \
+         try { new Event(); } catch (x) { out.push(x.name); } \
+         var custom = new CustomEvent('c', { detail: { n: 1 } }); out.push(custom.detail.n + ' ' + (custom instanceof Event)); \
+         var target = new EventTarget(); target.addEventListener('t', function (e) { log.push('plain ' + e.eventPhase); }); \
+         log = []; target.dispatchEvent(new Event('t')); out.push(log.join()); \
+         return out.join('\\n');",
+        "doc-c1 outer-c1 inner-c2 inner-b2 outer-b3 doc-b3 => true false\n\
+         doc-c1 outer-c1 inner-c2 inner-b2 => true false\n\
+         outer-c11 outer-c21 => true false\n\
+         inner-c2 => true false\n\
+         inner-b12 inner-b22 => true false\n\
+         one2 => true false\n\
+         p2 => false true\n\
+         p2 => true false\n\
+         p2 => true false\n\
+         once2 => true false /  => true false\n\
+         first2 outer3 => true false / first2 added2 outer3 => true false\n\
+         dup2 dup2 => true false\n\
+         handled true => true false\n\
+         false,true,onclick click,3,function,true\n\
+         after null: 0\n\
+         0,,true,0,false,number\n\
+         InvalidStateError 6\n\
+         TypeError\n\
+         1 true\n\
+         plain 2",
+    );
+}
+
+/// A listener that throws does not stop the dispatch (a browser reports it and carries on); this
+/// host's report of an uncaught error ends the program, at the next microtask checkpoint, as a
+/// timer's or a frame callback's does (D-461, D-465).
+#[test]
+fn a_throwing_listener_is_reported_after_the_dispatch_d468() {
+    check_uncaught(
+        "d468-listener-throws",
+        "var b = document.body; \
+         b.addEventListener('x', function () { print('first'); throw new RangeError('boom'); }); \
+         b.addEventListener('x', function () { print('second'); }); \
+         print('dispatched ' + b.dispatchEvent(new Event('x'))); \
+         setTimeout(function () { print('never'); }, 0);",
+        "first\nsecond\ndispatched true",
+        "uncaught: RangeError: boom",
+    );
+}
+
+/// Builds `source`, runs it with `CRISOL_DOM_TRACE` set (plain and under GC stress), and requires
+/// its output and the renders its headless renderer reported: one line per frame that rendered,
+/// with the mutations it rendered.
+fn check_dom_renders(name: &str, source: &str, stdout: &str, renders: &[u64]) {
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let directory = std::env::temp_dir().join(format!("crisol-acceptance-{name}"));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a working directory");
+    let file = directory.join("main.js");
+    std::fs::write(&file, source).expect("write the source");
+    let binary = directory.join("main");
+    crisol::build::build(&file, &binary, &runtime)
+        .unwrap_or_else(|error| panic!("{name} should build: {error}"));
+    for stress in [false, true] {
+        let mut command = Command::new(&binary);
+        command
+            .env("CRISOL_MAX_MEMORY", TEST_MEMORY_MIB)
+            .env("CRISOL_DOM_TRACE", "1");
+        if stress {
+            command.env("CRISOL_GC_STRESS", "1");
+        }
+        let output = command.output().expect("run the binary");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{name}: {stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            stdout,
+            "{name} (stress {stress})"
+        );
+        let seen: Vec<u64> = stderr
+            .lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("crisol-dom: render ")?;
+                let (_, rest) = rest.split_once(": ")?;
+                rest.split(' ').next()?.parse().ok()
+            })
+            .collect();
+        assert_eq!(seen, renders, "{name} (stress {stress}): {stderr}");
+    }
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// §M16's batching note (D-468): a mutation marks the tree dirty and asks for a frame; the frame
+/// runs the animation frame callbacks and then renders once, whatever they and everything before
+/// them changed. A thousand appends are one render; a program that reads the document and changes
+/// nothing renders nothing.
+#[test]
+fn dom_mutations_render_once_per_frame_d468() {
+    check_dom_renders(
+        "d468-frames",
+        "var list = document.createElement('ul'); document.body.appendChild(list); \
+         for (var i = 0; i < 500; i++) { var li = document.createElement('li'); li.textContent = i; list.appendChild(li); } \
+         requestAnimationFrame(function () { list.firstChild.textContent = 'first'; \
+           list.lastChild.textContent = 'last'; print('raf'); }); \
+         setTimeout(function () { list.removeChild(list.firstChild); print('timer'); }, 100); \
+         print('script');",
+        // The script's completion is the program's result, printed last (`undefined`).
+        "script\nraf\ntimer\nundefined",
+        // The script's 1,001 (the list, and each item's text and the item itself) and the frame
+        // callback's 4 (two texts replaced, each a removal and an append); then the timer's removal.
+        &[1005, 1],
+    );
+    check_dom_renders(
+        "d468-no-renders",
+        "print(document.body.childNodes.length + ' ' + document.documentElement.outerHTML);",
+        "0 <html><head></head><body></body></html>\nundefined",
+        &[],
+    );
+}
+
+/// ROADMAP §M16's acceptance (D-468): Preact 10.29.8, unmodified — its UMD builds, vendored with
+/// their licence in `tests/fixtures/preact` — renders a component tree into `document.body` and
+/// updates it: a class component's `setState` reorders a keyed list (moving the same three nodes
+/// rather than recreating them), a hooks component re-renders on a click dispatched at its button,
+/// and its effects run.
+///
+/// The expected markup is written from what a browser does with the same calls, which is what
+/// Preact's diff issues: attributes in the order Preact sets them (`class`, then `style`), `style`
+/// serialised as Chrome serialises declarations (`color: red; font-size: 12px;`, the number given
+/// `px` by Preact), `onClick` a listener and not an attribute, `key` not an attribute at all.
+///
+/// Effects run "after paint": Preact races a frame against a 100 ms `setTimeout`. The effects are
+/// read 300 ms after the click, so the fallback timer — ordered before it by due time — has run
+/// whether or not a frame came first; at 50 ms a slow macOS runner read them before either.
+#[test]
+fn preact_renders_and_updates_a_component_tree_d468() {
+    let preact = include_str!("fixtures/preact/preact.umd.js");
+    let hooks = include_str!("fixtures/preact/hooks.umd.js");
+    let app = "var h = preact.h, render = preact.render, Component = preact.Component; \
+         var useState = preactHooks.useState, useEffect = preactHooks.useEffect; \
+         var effects = []; \
+         function Counter() { \
+           var state = useState(0), n = state[0], setN = state[1]; \
+           useEffect(function () { effects.push('effect ' + n); }, [n]); \
+           return h('button', { id: 'inc', onClick: function () { setN(n + 1); } }, 'count ' + n); \
+         } \
+         var list; \
+         class List extends Component { \
+           constructor(props) { super(props); this.state = { items: ['a', 'b', 'c'] }; list = this; } \
+           render() { return h('ul', null, this.state.items.map(function (x) { \
+             return h('li', { key: x, 'data-k': x }, x); })); } \
+         } \
+         function App() { \
+           return h('div', { class: 'app', style: { color: 'red', fontSize: 12 } }, h(Counter), h(List)); \
+         } \
+         render(h(App), document.body); \
+         print(document.body.innerHTML); \
+         var before = Array.from(document.querySelectorAll('li')); \
+         list.setState({ items: ['c', 'a', 'b'] }); \
+         setTimeout(function () { \
+           print(document.body.innerHTML); \
+           var after = Array.from(document.querySelectorAll('li')); \
+           print(after[0] === before[2] && after[1] === before[0] && after[2] === before[1]); \
+           document.getElementById('inc').click(); \
+           setTimeout(function () { \
+             print(document.body.innerHTML); \
+             print(effects.join(', ')); \
+           }, 300); \
+         }, 0);";
+    let source = format!("{preact}\n{hooks}\n{app}\n");
+    let initial = "<div class=\"app\" style=\"color: red; font-size: 12px;\"><button id=\"inc\">count 0\
+                   </button><ul><li data-k=\"a\">a</li><li data-k=\"b\">b</li><li data-k=\"c\">c</li>\
+                   </ul></div>";
+    let reordered = "<div class=\"app\" style=\"color: red; font-size: 12px;\"><button id=\"inc\">\
+                     count 0</button><ul><li data-k=\"c\">c</li><li data-k=\"a\">a</li><li \
+                     data-k=\"b\">b</li></ul></div>";
+    let clicked = "<div class=\"app\" style=\"color: red; font-size: 12px;\"><button id=\"inc\">\
+                   count 1</button><ul><li data-k=\"c\">c</li><li data-k=\"a\">a</li><li \
+                   data-k=\"b\">b</li></ul></div>";
+    check(
+        "d468-preact",
+        &source,
+        // The script's completion, printed last, is `undefined`.
+        &format!("{initial}\n{reordered}\ntrue\n{clicked}\neffect 0, effect 1\nundefined"),
     );
 }

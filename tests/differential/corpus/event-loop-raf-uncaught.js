@@ -8,4 +8,4 @@ requestAnimationFrame(() => {
   throw new RangeError("boom");
 });
 requestAnimationFrame(() => print("never"));
-setTimeout(() => print("never"), 100);
+setTimeout(() => print("never"), 60000); // never due: the throw ends the program first

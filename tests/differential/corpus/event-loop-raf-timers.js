@@ -3,13 +3,13 @@
 // rendering"; §8.10 runs every callback of a frame before the loop takes another task. So a timer
 // set by a frame's callback runs after the whole frame, and a callback a timer requests runs after
 // the timer and its microtasks. Which of a zero-delay timer and the next frame comes first depends
-// on the clock in a browser too, so nothing here races the two: the timers are 200 ms apart.
+// on the clock in a browser too, so nothing here races the two: the timers are 2 s apart, well past any startup delay, so the first frame always comes first.
 setTimeout(() => {
-  print("timer at 200 ms");
+  print("timer at 2 s");
   requestAnimationFrame((t) => print("raf from the timer " + typeof t));
   Promise.resolve().then(() => print("timer promise"));
-  setTimeout(() => print("timer at 400 ms"), 200);
-}, 200);
+  setTimeout(() => print("timer at 4 s"), 2000);
+}, 2000);
 requestAnimationFrame(() => {
   print("raf 1");
   setTimeout(() => print("timeout from raf 1"), 0);
