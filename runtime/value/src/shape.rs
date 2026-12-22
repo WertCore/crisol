@@ -30,6 +30,8 @@
 //! answer is stable enough to cache, which is why [`ShapeId`] is dense and comparable.
 
 use std::collections::HashMap;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::key::PropertyKey;
 
@@ -46,6 +48,22 @@ impl ShapeId {
     #[must_use]
     pub const fn index(self) -> u32 {
         self.0
+    }
+
+    /// The shape whose [`ShapeId::index`] is `index`, for a store that keeps the bare number — the
+    /// collector's cell header (D-463). Says nothing about whether such a shape exists.
+    #[inline]
+    #[must_use]
+    pub const fn from_index(index: u32) -> Self {
+        Self(index)
+    }
+
+    /// The shape's number within its own table, without the bits naming the table (D-469): what a
+    /// printout shows, so it does not depend on how many other tables are live.
+    #[inline]
+    #[must_use]
+    pub const fn local(self) -> u32 {
+        self.0 & LOCAL_MASK
     }
 }
 
@@ -166,6 +184,54 @@ pub struct Shapes {
     lookups: std::cell::RefCell<Vec<Option<Memo>>>,
     /// The chains' tables (D-443), named by [`ShapeData::index`].
     indexes: Vec<ChainIndex>,
+    /// This table's number space: every id it hands out is `space << LOCAL_BITS | n` (D-469).
+    space: u32,
+    /// Whether the space belonged to a table that has since been dropped — see
+    /// [`Shapes::recycled`].
+    recycled: bool,
+}
+
+/// Bits of a [`ShapeId`] numbering shapes within one table; the bits above name the table.
+///
+/// **Ids are unique across every live table in the process (D-469)**, so an inline cache filled
+/// by one runtime — one thread, one agent — can never match an object of another, though they run
+/// the same compiled code: the cached header word holds the shape, and two runtimes' shapes never
+/// share a number. Sixteen million shapes per runtime and 256 runtimes at once.
+const LOCAL_BITS: u32 = 24;
+const LOCAL_MASK: u32 = (1 << LOCAL_BITS) - 1;
+/// How many tables can be live at once.
+const SPACES: u32 = 1 << (32 - LOCAL_BITS);
+
+/// The next space never handed out, and the ones dropped tables gave back.
+static NEXT_SPACE: AtomicU32 = AtomicU32::new(0);
+static FREE_SPACES: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// A space for a new table, and whether it was used before: a returned one if any (the lowest, so
+/// a lone runtime keeps space 0), else the next.
+fn take_space() -> (u32, bool) {
+    if let Ok(mut free) = FREE_SPACES.lock()
+        && let Some(position) = free
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, space)| **space)
+            .map(|(position, _)| position)
+    {
+        return (free.swap_remove(position), true);
+    }
+    let space = NEXT_SPACE.fetch_add(1, Ordering::Relaxed);
+    assert!(
+        space < SPACES,
+        "more than {SPACES} shape tables at once: every runtime keeps one"
+    );
+    (space, false)
+}
+
+impl Drop for Shapes {
+    fn drop(&mut self) {
+        if let Ok(mut free) = FREE_SPACES.lock() {
+            free.push(self.space);
+        }
+    }
 }
 
 /// One remembered lookup: the shape, the key, and where it is (or that it is absent).
@@ -184,13 +250,27 @@ impl Shapes {
     #[must_use]
     pub fn new() -> Self {
         let shapes = vec![ShapeData::root(false), ShapeData::root(true)];
+        let (space, recycled) = take_space();
+        let base = space << LOCAL_BITS;
         Self {
             shapes,
-            ordinary_root: ShapeId(0),
-            exotic_root: ShapeId(1),
+            space,
+            recycled,
+            ordinary_root: ShapeId(base),
+            exotic_root: ShapeId(base | 1),
             lookups: std::cell::RefCell::new(Vec::new()),
             indexes: Vec::new(),
         }
+    }
+
+    /// Whether this table's numbers were used by a table that has since been dropped (D-469).
+    ///
+    /// **Its runtime must forget every inline cache before it makes an object**: a cache filled
+    /// under the old table holds the old table's shape numbers, which this one will reuse for
+    /// shapes of other layouts.
+    #[must_use]
+    pub const fn recycled(&self) -> bool {
+        self.recycled
     }
 
     /// The shape of `{}`.
@@ -209,7 +289,8 @@ impl Shapes {
     /// The shape `index` names — what [`ShapeId::index`] answered — if there is one (D-451).
     #[must_use]
     pub fn id(&self, index: u32) -> Option<ShapeId> {
-        ((index as usize) < self.shapes.len()).then_some(ShapeId(index))
+        (index >> LOCAL_BITS == self.space && ((index & LOCAL_MASK) as usize) < self.shapes.len())
+            .then_some(ShapeId(index))
     }
 
     /// Whether access on this shape must take the slow path.
@@ -251,7 +332,11 @@ impl Shapes {
         let count = parent.count + 1;
         let exotic = parent.exotic;
 
-        let id = ShapeId(u32::try_from(self.shapes.len()).expect("shapes fit in u32"));
+        let local = u32::try_from(self.shapes.len())
+            .ok()
+            .filter(|local| *local <= LOCAL_MASK)
+            .expect("a runtime's shapes fit in its number space");
+        let id = ShapeId(self.space << LOCAL_BITS | local);
         let index = (count >= INDEX_FROM).then(|| self.index_for(shape, key, id));
         self.shapes.push(ShapeData {
             parent: Some(shape),
@@ -261,7 +346,7 @@ impl Shapes {
             exotic,
             index,
         });
-        self.shapes[shape.0 as usize]
+        self.shapes[(shape.0 & LOCAL_MASK) as usize]
             .transitions
             .insert(key.clone(), id);
         id
@@ -385,7 +470,7 @@ impl Shapes {
     }
 
     fn data(&self, shape: ShapeId) -> &ShapeData {
-        &self.shapes[shape.0 as usize]
+        &self.shapes[(shape.0 & LOCAL_MASK) as usize]
     }
 }
 

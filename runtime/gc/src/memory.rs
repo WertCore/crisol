@@ -31,7 +31,12 @@ static LIMIT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static TRIGGER: AtomicUsize = AtomicUsize::new(MIN_TRIGGER);
 
 /// The least the heap grows to before it collects: below this a collection costs more than it saves.
-const MIN_TRIGGER: usize = 64 << 20;
+///
+/// **8 MiB, not the 64 it was** (D-467). Small-heap programs never reached 64 MiB of garbage
+/// before their first collection, so their peak RSS was the floor — `arrays` and `numeric` peaked
+/// at 63 and 69 MiB with about 1 MiB live. At 8 MiB they peak at 12 and 11 MiB, and no bench
+/// program's CPU time moved beyond its noise.
+const MIN_TRIGGER: usize = 8 << 20;
 /// The default ceiling, when the machine has more than twice it.
 const DEFAULT_LIMIT: usize = 4 << 30;
 
@@ -115,16 +120,43 @@ pub fn collection_due() -> bool {
 }
 
 /// After a collection: the next one is due when the bytes in use have doubled from what survived
-/// (at least `MIN_TRIGGER`), and never later than seven eighths of the limit.
+/// (at least `MIN_TRIGGER`), and never later than seven eighths of the limit — but always at least
+/// half the remaining headroom later than now (D-467).
+///
+/// **A collection that leaves less than an eighth of the limit free is ineffective, and the third
+/// in a row is the out-of-memory exit.** Before, the trigger was simply capped at seven eighths of
+/// the limit, so a program whose live data sat between that and the limit collected on *every*
+/// allocation and freed nothing — `alloc` under a 24 MiB limit spent twenty minutes of CPU that way
+/// instead of failing. The floor of half the headroom bounds the work: between two collections at
+/// least that much is allocated, so collecting can never become the program's whole run.
 pub fn collected() {
     let limit = limit();
     if limit == usize::MAX {
         return;
     }
+    let live = in_use();
+    let headroom = limit.saturating_sub(live);
+    if headroom < limit / 8 {
+        if INEFFECTIVE.fetch_add(1, Ordering::Relaxed) + 1 >= INEFFECTIVE_LIMIT {
+            out_of_memory();
+        }
+    } else {
+        INEFFECTIVE.store(0, Ordering::Relaxed);
+    }
     let ceiling = limit - limit / 8;
-    let next = in_use().saturating_mul(2).max(MIN_TRIGGER).min(ceiling);
+    // Doubled from what survived, at least the floor, at most the ceiling — unless what survived
+    // is already past the ceiling, when the next collection waits for half the headroom instead.
+    let next = live
+        .saturating_mul(2)
+        .max(MIN_TRIGGER)
+        .min(ceiling.max(live.saturating_add(headroom / 2)));
     TRIGGER.store(next, Ordering::Relaxed);
 }
+
+/// Collections in a row that left less than an eighth of the limit free (D-467).
+static INEFFECTIVE: AtomicUsize = AtomicUsize::new(0);
+/// How many such collections in a row end the program.
+const INEFFECTIVE_LIMIT: usize = 3;
 
 /// Stops the program: the limit is spent. Writes without allocating — the allocator is what failed.
 #[cold]

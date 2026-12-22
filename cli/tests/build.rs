@@ -3995,6 +3995,172 @@ fn objects_survive_a_collection_at_every_allocation() {
     );
 }
 
+/// Inline caches give the general path's answer however the objects behind a site change (D-463,
+/// D-470): own and inherited properties, a prototype method replaced and deleted, a data property
+/// made an accessor, frozen objects, proxies, deleted and re-added properties, more than five
+/// properties, `setPrototypeOf`, constructors adding properties, setters added after an add was
+/// cached; and the polymorphic entries — several receiver shapes at one site, `length` of arrays
+/// (sparse, grown, shrunk), strings (non-ASCII, lone surrogates), functions, arguments and typed
+/// arrays, and getters up the chain that are redefined, shadowed or missing. Expected: Node's output.
+#[test]
+fn inline_caches_answer_what_the_general_path_does() {
+    check(
+        "ic-invalidation",
+        r#"const out = [];
+function get(o) { return o.x; }
+function set(o, v) { o.x = v; }
+class A { constructor() { this.x = 1; } m() { return "A"; } }
+class B extends A { m() { return "B"; } }
+const a = new A(), b = new B();
+for (let i = 0; i < 3; i++) out.push(get(a), get(b), a.m(), b.m());
+A.prototype.m = function () { return "A2"; };
+out.push(a.m(), b.m());
+delete B.prototype.m;
+out.push(b.m());
+const o = { x: 5, y: 6 };
+for (let i = 0; i < 3; i++) { set(o, i); out.push(get(o)); }
+Object.defineProperty(o, "x", { get() { return "getter"; } });
+out.push(get(o));
+set(o, 9); out.push(get(o));
+const f = Object.freeze({ x: 1 });
+set(f, 2); out.push(get(f));
+const p = new Proxy({ x: 7 }, { get(t, k) { return "proxy-" + String(k); } });
+out.push(get(p));
+const d = { x: 3 }; delete d.x; out.push(get(d)); set(d, 4); out.push(get(d));
+const big = {}; for (let i = 0; i < 12; i++) big["k" + i] = i;
+function k9(o) { return o.k9; }
+for (let i = 0; i < 3; i++) out.push(k9(big));
+big.k9 = 99; out.push(k9(big));
+function P() {} P.prototype.x = "proto";
+const q = new P(); out.push(get(q)); out.push(get(q)); P.prototype.x = "proto2"; out.push(get(q));
+q.x = "own"; out.push(get(q));
+Object.setPrototypeOf(q, { x: "other" }); delete q.x; out.push(get(q));
+function C(v) { this.x = v; this.y = v + 1; }
+for (let i = 0; i < 4; i++) { const c = new C(i); out.push(c.x + c.y); }
+Object.defineProperty(C.prototype, "y", { set(v) { this._y = v; }, get() { return "Y"; } });
+const c2 = new C(10); out.push(c2.y, c2._y);
+out.push(get("str"), get(5), (function () { try { return get(null); } catch (e) { return e.constructor.name; } })());
+return out.join(",");
+"#,
+        "1,1,A,B,1,1,A,B,1,1,A,B,A2,B,A2,0,1,2,getter,getter,1,proxy-x,,4,9,9,9,99,proto,proto,proto2,own,other,1,3,5,7,Y,11,,,TypeError",
+    );
+    check(
+        "ic-polymorphic",
+        r#"const out = [];
+function len(o) { return o.length; }
+const arrs = [[1, 2, 3], [], new Array(5), [1, , 3]];
+for (let k = 0; k < 3; k++) for (const a of arrs) out.push(len(a));
+const big = [1, 2]; big.length = 10; out.push(len(big));
+const sparse = []; sparse[100000000] = 1; out.push(len(sparse), len(sparse));
+const grow = [1]; for (let i = 0; i < 5; i++) { grow.push(i); out.push(len(grow)); } grow.pop(); out.push(len(grow));
+out.push(len("abc"), len(""), len("héllo"), len("😀x"), len("\uD800"), len("a\uD800b"));
+out.push(len({ length: 7 }), len(function (a, b) {}), (function () { return len(arguments); })(1, 2, 3));
+const ta = new Uint8Array(4); out.push(len(ta), len(ta));
+const fake = Object.create(Array.prototype); out.push(len(fake));
+class G { constructor(v) { this.v = v; } get dbl() { return this.v * 2; } }
+class H extends G {}
+function dbl(o) { return o.dbl; }
+for (let i = 0; i < 3; i++) out.push(dbl(new G(i)), dbl(new H(i + 10)));
+Object.defineProperty(G.prototype, "dbl", { get() { return "redefined"; }, configurable: true });
+out.push(dbl(new G(1)), dbl(new H(1)));
+Object.defineProperty(H.prototype, "dbl", { value: "data", configurable: true });
+out.push(dbl(new G(1)), dbl(new H(1)));
+const withSetterOnly = Object.create({ set dbl(x) {} }); out.push(String(dbl(withSetterOnly)), String(dbl(withSetterOnly)));
+function poly(o) { return o.id; }
+const kinds = [{ id: 1 }, { a: 0, id: 2 }, { b: 0, c: 0, id: 3 }, { d: 0, id: 4 }, { e: 0, id: 5 }, Object.create({ id: 6 })];
+for (let k = 0; k < 3; k++) for (const o of kinds) out.push(poly(o));
+return out.join(",");
+"#,
+        "3,0,5,3,3,0,5,3,3,0,5,3,10,100000001,100000001,2,3,4,5,6,5,3,0,5,3,1,3,7,2,3,4,4,0,0,20,2,22,4,24,redefined,redefined,redefined,data,undefined,undefined,1,2,3,4,5,6,1,2,3,4,5,6,1,2,3,4,5,6",
+    );
+}
+
+/// Calling anything that is not a function is a `TypeError`, through a plain call and a method
+/// call alike (D-463). A call reads a compiled closure's code straight from the function table
+/// only for a cell marked `CLOSURE`; every other kind of object — whatever it keeps in internal 0 —
+/// must reach `crisol_closure_code` and be refused there. Run plain and under GC stress by `check`.
+#[test]
+fn calling_a_non_callable_of_every_kind_is_a_type_error() {
+    let source = r#"
+        const kinds = [
+          () => new Date(0), () => new Number(1), () => new Boolean(true), () => Object(1n),
+          () => new String("s"), () => Object(Symbol("s")), () => new Map(), () => new Set(),
+          () => [1, 2], () => new ArrayBuffer(8), () => new Uint8Array(4), () => /x/,
+          () => new Error("e"), () => new Proxy({}, {}), () => (function* () {})(),
+          () => Promise.resolve(1), () => (function () { return arguments; })(1, 2),
+          () => [1][Symbol.iterator](), () => new Map().entries(), () => ({}),
+          () => new WeakMap(), () => Math, () => JSON,
+        ];
+        const out = [];
+        const verdict = (call) => {
+          try { call(); return "called"; }
+          catch (e) { return e instanceof TypeError ? "T" : "other"; }
+        };
+        for (const make of kinds) {
+          const value = make();
+          out.push(verdict(() => value()));
+          const holder = { method: value };
+          out.push(verdict(() => holder.method()));
+        }
+        class Base {}
+        class Derived extends Base {}
+        out.push(verdict(() => Base()), verdict(() => Derived()));
+        return out.join("") === "T".repeat(kinds.length * 2 + 2) ? "all TypeError" : out.join(",");
+    "#;
+    check("non-callables", source, "all TypeError");
+}
+
+/// A program whose live data nears its memory limit stops with the out-of-memory exit rather than
+/// collecting on every allocation for ever (D-467). Live data grows by a few objects per iteration
+/// while garbage is made beside it; under a 32 MiB limit that used to reach the band where each
+/// collection freed nothing and the next allocation collected again — minutes of CPU, a stuck job —
+/// before the allocator's hard limit was ever reached.
+#[test]
+fn live_data_near_the_limit_ends_in_the_out_of_memory_exit() {
+    let source = "const keep = []; \
+                  for (let i = 0; i < 1e9; i++) { \
+                    keep.push({a: i, b: {c: i}}); \
+                    for (let j = 0; j < 4; j++) ({x: j, y: [j]}); \
+                  } \
+                  return keep.length;";
+    let Some(runtime) = runtime() else { return };
+    let directory = std::env::temp_dir().join("crisol-acceptance-oom-not-thrash");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a working directory");
+    let file = directory.join("main.js");
+    std::fs::write(&file, source).expect("write the source");
+    let binary = directory.join("main");
+    crisol::build::build(&file, &binary, &runtime).expect("it should build");
+
+    let started = std::time::Instant::now();
+    let mut child = Command::new(&binary)
+        .env("CRISOL_MAX_MEMORY", "32")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run the binary");
+    let limit = std::time::Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for the binary") {
+            break status;
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "still running after {}s: collecting instead of failing",
+                limit.as_secs()
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert_eq!(
+        status.code(),
+        Some(75), // `crisol_gc::memory::OUT_OF_MEMORY_EXIT`
+        "the out-of-memory exit, not {status:?}"
+    );
+}
+
 #[test]
 fn this_at_the_top_level_is_the_global_object() {
     // **This asserted `undefined`, and its reason named the right rule about the wrong thing.**
@@ -19201,6 +19367,137 @@ fn acceptance_case_names_are_unique() {
     assert!(
         duplicates.is_empty(),
         "duplicate acceptance case names: {duplicates:?}"
+    );
+}
+
+/// Two agents run **the same compiled function at once**, each in its own runtime (D-469): the
+/// program's inline-cache records are shared by both threads, so a site one agent filled must never
+/// be taken by the other. Both runtimes are built alike and make the same forty shapes first, so
+/// their next shape numbers line up; then one adds `P`'s properties as `a, b` and the other as
+/// `b, a` — the same shape number, two layouts. Were shape numbers per runtime, a site filled by
+/// one agent would read the other's `a` from `b`'s slot. Each agent's answer must equal what the
+/// main agent computes alone.
+#[test]
+fn two_agents_running_one_compiled_function_share_its_caches_safely() {
+    check(
+        "agents-share-code",
+        "function worker(me) { \
+           function compute(me) { \
+             for (var k = 0; k < 40; k++) { var o = {}; o['pad' + k] = k; } \
+             function P(a, b) { \
+               if (me === 1) { this.b = b; this.a = a; } else { this.a = a; this.b = b; } \
+             } \
+             var s = 0; \
+             for (var i = 0; i < 200000; i++) { \
+               var p = new P(i, me + 1); \
+               s = (s + p.a * 3 + p.b) | 0; \
+               p.a = p.b; s = (s ^ p.a) | 0; \
+               var q = { x: i, y: me }; s = (s + q.x - q.y) | 0; \
+             } \
+             return s; \
+           } \
+           if (me !== undefined) return compute(me); \
+           $262.agent.receiveBroadcast(function (sab) { \
+             var ia = new Int32Array(sab); \
+             var mine = Atomics.add(ia, 0, 1); \
+             while (Atomics.load(ia, 0) < 2) {} \
+             $262.agent.report(mine + ':' + compute(mine)); \
+             $262.agent.leaving(); \
+           }); \
+         } \
+         var expected = ['0:' + worker(0), '1:' + worker(1)]; \
+         $262.agent.start(worker); \
+         $262.agent.start(worker); \
+         $262.agent.broadcast(new SharedArrayBuffer(8)); \
+         var reports = []; \
+         while (reports.length < 2) { \
+           var r = $262.agent.getReport(); \
+           if (r === null) $262.agent.sleep(5); else reports.push(r); \
+         } \
+         reports.sort(); \
+         return reports.join() === expected.join() ? 'agree' : reports.join() + ' vs ' + expected.join();",
+        "agree",
+    );
+}
+
+/// Code compiled ahead of time guards its stack on another thread by **that thread's** limit
+/// (D-472). The prologue compares against the main thread's limit and span, shared by every thread;
+/// an agent's stack lies outside that range — below it on Linux, which made every call there a
+/// false `RangeError` and left two agent tests waiting for ever, above it on macOS, where a runaway
+/// recursion had no guard at all. Here an agent calls functions normally and then recurses until
+/// the stack runs out, which must be a `RangeError` it catches.
+#[test]
+fn a_compiled_function_on_an_agent_thread_guards_its_own_stack() {
+    check(
+        "agents-own-stack",
+        "function worker() { \
+           function add(a, b) { return a + b; } \
+           function deep(n) { return deep(n + 1) + 1; } \
+           var caught = 'none'; \
+           try { deep(0); } catch (e) { caught = e.constructor.name; } \
+           $262.agent.report(add(2, 3) + ':' + caught); \
+           $262.agent.leaving(); \
+         } \
+         $262.agent.start(worker); \
+         var r; \
+         while ((r = $262.agent.getReport()) === null) $262.agent.sleep(2); \
+         return r;",
+        "5:RangeError",
+    );
+}
+
+/// Agents started **one after another** run the same compiled function, each with a different
+/// object layout (D-469). Each agent's runtime is dropped when it finishes and the next one reuses
+/// its shape numbers — so the caches the previous agent filled name the same numbers for other
+/// layouts, and must be forgotten before the new runtime makes an object. Six agents cycle through
+/// the six orders of three properties; each answer must equal the main agent's own, all computed
+/// first so that nothing but the agents fills the sites in between.
+#[test]
+fn agents_started_in_turn_reuse_shape_numbers_safely() {
+    check(
+        "agents-in-turn",
+        "function worker(order) { \
+           function compute(order) { \
+             for (var k = 0; k < 40; k++) { var o = {}; o['pad' + k] = k; } \
+             var names = ['a', 'b', 'c']; \
+             var perm = [[0,1,2],[0,2,1],[1,0,2],[1,2,0],[2,0,1],[2,1,0]][order]; \
+             function P(i) { \
+               for (var j = 0; j < 3; j++) { \
+                 var n = names[perm[j]]; \
+                 if (n === 'a') this.a = i; else if (n === 'b') this.b = i * 2; else this.c = order; \
+               } \
+             } \
+             var s = 0; \
+             for (var i = 0; i < 20000; i++) { \
+               var p = new P(i); \
+               s = (s + p.a + p.b * 3 + p.c * 7) | 0; \
+               p.b = p.a; s = (s ^ p.b) | 0; \
+             } \
+             return s; \
+           } \
+           if (order !== undefined) return compute(order); \
+           $262.agent.receiveBroadcast(function (sab) { \
+             var ia = new Int32Array(sab); \
+             var mine = Atomics.load(ia, 0); \
+             $262.agent.report(mine + ':' + compute(mine)); \
+             $262.agent.leaving(); \
+           }); \
+         } \
+         var got = [], want = []; \
+         for (var n = 0; n < 6; n++) want.push(n + ':' + worker(n)); \
+         for (var n = 0; n < 6; n++) { \
+           $262.agent.start(worker); \
+           var ia = new Int32Array(new SharedArrayBuffer(8)); \
+           ia[0] = n; \
+           $262.agent.broadcast(ia.buffer); \
+           var r; \
+           while ((r = $262.agent.getReport()) === null) $262.agent.sleep(2); \
+           got.push(r); \
+           while ($262.agent.getReport() !== null) {} \
+           $262.agent.sleep(20); \
+         } \
+         return got.join() === want.join() ? 'agree' : got.join() + ' vs ' + want.join();",
+        "agree",
     );
 }
 

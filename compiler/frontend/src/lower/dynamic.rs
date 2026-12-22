@@ -1821,7 +1821,7 @@ impl Lowering {
         init_ids: &[FunctionId],
         script: Option<&[(String, u32)]>,
     ) {
-        let shape = crisol_value::Shapes::new().root();
+        let shape = crisol_value::ShapeId::from_index(0);
         let registry = self.emit(Type::Object(None), Op::CreateObject { shape });
         let registry_slot = self.declare(MODULE_REGISTRY);
         self.write(registry_slot, registry);
@@ -2232,7 +2232,7 @@ impl Lowering {
     /// still in its dead zone throws. Re-exports need nothing here: the namespace table already names
     /// the module that owns each binding.
     pub(super) fn register_live_getters(&mut self, exports: &[super::LocalExport], index: u32) {
-        let shape = crisol_value::Shapes::new().root();
+        let shape = crisol_value::ShapeId::from_index(0);
         let getters = self.emit(Type::Object(None), Op::CreateObject { shape });
         let null = self.emit(Type::Null, Op::Const(Constant::Null));
         self.emit_effect(Op::SetPrototype {
@@ -2280,7 +2280,7 @@ impl Lowering {
 
     /// Makes the module's `import.meta` object, in the init's prologue.
     pub(super) fn make_import_meta(&mut self) {
-        let shape = crisol_value::Shapes::new().root();
+        let shape = crisol_value::ShapeId::from_index(0);
         let meta = self.emit(Type::Object(None), Op::CreateObject { shape });
         let null = self.emit(Type::Null, Op::Const(Constant::Null));
         self.emit_effect(Op::SetPrototype {

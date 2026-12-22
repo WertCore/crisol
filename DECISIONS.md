@@ -13466,7 +13466,7 @@ Node.js by `bench/run.py`, in a dispatch-only workflow (`bench.yml`) on Linux x8
 arm64. It only measures. The numbers decide §7's M13 kill criterion and which of §M13's three call
 optimisations comes first.**
 
-Status: Accepted. Results below (two CI runs).
+Status: Accepted (method). Results pending: see the placeholder below.
 
 §M13 makes a QuickJS comparison unconditional *inside* the milestone, because §7's second kill
 criterion fires right after it: "if AOT output is not at least 2x QuickJS on representative
@@ -13559,42 +13559,10 @@ it are worth checking against the release numbers:
 
 *Results.*
 
-*Results.* Two CI runs, release builds, 5 timed runs per engine, median wall time (QuickJS
-2026-06-04, Node.js 22.15.0). Speed-up = the other engine's median ÷ crisol's, so above 1 means
-crisol is faster.
-
-- **First run** — crisol `4c560f1`, run 50409699828: geometric mean over 8 programs (hello and the
-  then-timing-out `collections` excluded) **0.18x QuickJS / 0.02x Node on Linux x86-64, 0.22x /
-  0.02x on macOS arm64.** `collections` timed out: Map/Set lookup was a linear scan (fixed, D-455).
-  Linux binaries were ~7 MB against ~2.7 MB on macOS and Linux peak RSS was floored at the Python
-  driver's (both fixed, D-460).
-- **After D-455, D-456, D-460 and D-462** — crisol `47d5d9b`, run 50465012138: **0.27x QuickJS /
-  0.03x Node on Linux, 0.35x / 0.04x on macOS** (9 programs). Linux:
-
-| program | crisol s | qjs s | node s | vs qjs | crisol RSS MiB | qjs RSS MiB | binary KiB |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| hello | 0.002 | 0.001 | 0.014 | 0.45x | 4.3 | 3.0 | 2,746 |
-| alloc | 5.617 | 2.430 | 0.152 | 0.43x | 65.4 | 20.6 | 2,798 |
-| arrays | 3.502 | 1.243 | 0.303 | 0.35x | 59.1 | 4.6 | 2,830 |
-| calls | 10.543 | 2.472 | 0.157 | 0.23x | 19.4 | 3.0 | 2,830 |
-| collections | 10.783 | 1.754 | 0.699 | 0.16x | 19.7 | 5.0 | 2,834 |
-| json | 7.150 | 1.443 | 0.550 | 0.20x | 22.8 | 6.6 | 2,878 |
-| numeric | 2.638 | 1.875 | 0.177 | 0.71x | 69.5 | 10.9 | 2,810 |
-| objects | 6.456 | 2.179 | 0.128 | 0.34x | 17.5 | 3.4 | 2,862 |
-| regexp | 16.814 | 1.798 | 0.224 | 0.11x | 18.7 | 3.2 | 2,834 |
-| strings | 7.940 | 1.820 | 0.175 | 0.23x | 32.8 | 3.2 | 2,806 |
-
-  macOS arm64 per program vs QuickJS: alloc 0.50x, arrays 0.45x, calls 0.33x, collections 0.24x,
-  json 0.21x, **numeric 1.36x**, objects 0.43x, regexp 0.11x, strings 0.31x. Compile time is
-  0.13–0.45 s per program; startup (`hello`) is 2–8 ms, 5–8x faster than Node.
-
-*Verdict against §7.* **Not met.** crisol is ~3–4x slower than QuickJS where §7 asks for 2x
-faster. Peak memory is also several times QuickJS's on most programs (arrays 59 vs 4.6 MiB). The
-numbers do **not** point at the calls: profiling (D-459) puts 93–99.9% of the time in the runtime
-— property lookup, heap cell access, allocation — not in generated code, so §M13's three call
-optimisations are worth ≤ 5–8%. What they point to is the object model; its redesign (inline
-slots, addressable handles, inline caches in generated code) is D-463, with per-object memory as
-an explicit goal. regexp (0.11x), json and collections are the worst remaining programs.
+> **PLACEHOLDER: to be filled from the first CI run of `bench.yml`.** Record the run URL, the commit,
+> both platforms' tables (median/min wall, peak RSS, compile time, binary size), the two geometric
+> means, and the verdict against §7's 2x. Then name the call optimisation, or the other bottleneck,
+> that the numbers point to.
 
 ## D-454
 
@@ -14825,6 +14793,324 @@ On the final tree (item 10 plus the clippy type alias), debug build, this machin
 Not verified: Linux (timings and the speed-up are macOS arm64 only), the full test262 corpus (only
 the areas above), and QuickJS side by side (none on this machine).
 
+## D-463
+
+**M13's object model: cells at stable addresses with the shape and flags in a one-word header and
+property slots inline; generated code reaches a cell from a value with one table load, and named
+property loads and stores carry inline caches that compare that word and touch the slot directly.**
+
+Status: Accepted for stages 1–3 (the heap, the property caches, the closure code read), measured below; stage 4 is next.
+
+D-459 found that generated code is 0.1–6.7% of a release program's time and the runtime the rest:
+property lookup 15–38%, heap cell access (a `RefCell` borrow of the whole cell table, a generation
+compare and an enum match per read) 7–28%, `malloc`/`free` 10–37%. Its item 15 is this entry: an
+object representation that generated code can address, inline slots, inline caches in generated
+code, then §M13's call optimisations on top. D-462 (a concurrent agent) takes D-459's items 2–10 in
+`runtime/abi`; this entry keeps out of those paths, so the two merge by file region.
+
+### Constraints that shape it
+
+- **A `Value` stays as it is**: 47 bits of payload, a handle of 31 bits of slot and 16 of
+  generation (D-53, D-248). Stack maps, rooting, weak collections hashed on value bits (D-433) and
+  every `GcRef` user keep working unchanged. A handle is not a machine address; it becomes one
+  through a table, which costs one load.
+- **The collector never moves a cell** (D-433, D-455, and D-459's warning about a compacting
+  collector). Stack maps report roots; they are never rewritten. So a cell's address is stable for
+  its life, which is what lets generated code and caches hold it.
+- **The `Heap` API stays**: about 550 call sites in `runtime/abi` go through `Heap::{get, set,
+  internal, …}` by `GcRef`. The representation changes behind it, so stage 1 touches one crate.
+- **Windows is a target** (CI), and the memory ceiling counts every byte through the global
+  allocator (D-439). So no `mmap` reservation: chunks come from the global allocator and are
+  counted like everything else.
+- **Agents are threads with their own heaps** (D-422), and generated code must not pay a TLS lookup
+  per access. So the slot space is process-wide: one static chunk directory serves every heap.
+
+### Data layout (stage 1)
+
+A **cell** is 64 bytes, aligned to 64 (one cache line), in a **chunk** of 4,096 cells (256 KiB). A
+handle's slot is `chunk << 12 | index`. The process-wide directory `crisol_cell_chunks` is a static
+array of 2^19 chunk pointers (4 MiB of zero-fill, untouched past the chunks in use; no file size).
+A heap owns its chunks; chunk numbers are handed out and returned process-wide, so an agent's heap
+and the main thread's never share one. `cell address = crisol_cell_chunks[slot >> 12] + (slot &
+4095) * 64`.
+
+```text
+word 0     shape u32 | flags u8 | layout u8 | generation u16      (the "header word")
+word 1     prototype: a packed GcRef, or all ones for none
+word 2     ext: *mut Ext, null when the cell needs nothing out of line
+word 3..7  body: five words
+```
+
+- **flags**: `LIVE`, `MARKED`, `DELETED` (some slot is a tombstone, D-386), `ACCESSOR` (some slot
+  holds an accessor pair), `READONLY` (some data slot is non-writable), `PROTO` (the cell is, or
+  was, some object's prototype), `TEXT` (a string's text is in the body), `EXOTIC` (the runtime
+  said so: a proxy). Attributes stay per object (as before); the flags summarise them so a cache
+  can tell "nothing unusual here" from one compare.
+- **layout**: the number of internals kept in the body (0–5), whether they live in `Ext` instead,
+  and how many body words hold property slots now.
+- **body**: property slots from the front (slot *s* in `body[s]` while *s* < 5 − *k*), internals
+  from the back (internal *i* in `body[4 − i]`, so internal 0 — a closure's function index, a
+  proxy's marker — is always at byte 56). A string keeps its `Box<str>` in `body[0..2]`. Slots past
+  the body's room go to `Ext::overflow` in order.
+- **Ext** (boxed, only when needed): overflow slots, internals when more than five, array
+  elements, a string's text when it could not be inline, the byte store, the attribute map and the
+  tombstone set — the fields that were `Object`'s before, minus the ones the body now holds.
+
+An object literal of up to five properties, a closure with up to three captures and its `length`
+and `name`, a cell for a captured variable, and a string are each **one 64-byte cell and no other
+allocation** (the string's text aside). Before, every object was a ~150-byte `Entry` plus a slot
+`Vec` plus an internal `Vec`.
+
+`Heap` methods read cells through the directory with no `RefCell`: one shift, one load, the
+generation compare against the header (kept — it is what makes a stale handle a caught error), and
+the field. Re-entrancy (a `with_text` body writing the same cell) was a `RefCell` panic and is now a
+debug-build assertion: an active-reader count checked by every mutating method, so the acceptance
+suite (a debug build) still catches it.
+
+### The collector
+
+Unchanged in kind: precise, non-moving mark-sweep, roots from scopes and the compiled-frame provider.
+Marking pushes children straight onto the work list (no per-object `Vec`). Sweeping walks the
+heap's chunks up to their high-water mark; a dead cell drops its `Ext` and inline text, clears its
+flags, and advances its generation or is retired at the wrap (as before). The free list is LIFO
+(a test depends on a freed slot being reused). Finalisation, weak references and weak collections
+are runtime structures over handles and `is_live`, which keep their meaning. A heap dropped (an
+agent ending) frees its chunks and returns their numbers.
+
+### Exotic objects
+
+They keep their current runtime representations; what matters is that no cache can hit on them
+wrongly.
+- **Proxies**: flagged `EXOTIC` at creation (one call where `PROXY_MARKER` is written). Every cache
+  compare includes the flags, so a proxy never hits.
+- **Arrays, typed arrays, arguments, string wrappers**: elements and `length` are not shape slots,
+  and the caches only ever fill for keys `own_data` (D-443) answers — never `length`, an index, or
+  a typed array's numeric key. That rule is the one the runtime's fast paths already pass test262
+  with.
+- **Strings, symbols, BigInts**: not object-tagged values, so generated code's tag check sends them
+  to the runtime.
+- **Functions**: ordinary cells with internals in the body. `name`/`length` are read-only, so a
+  function is `READONLY` and stores to it miss (loads still hit).
+- **Module namespaces, the global object**: whatever `own_data` refuses is never cached; global
+  name lookups are a different operation and are not part of this entry.
+
+### Inline caches
+
+Each named `PropertyLoad`/`PropertyStore` site gets a 32-byte writable record in the program's data.
+- **Own load, in generated code**: the value is object-tagged → slot → chunk (one load) → cell →
+  header word with the mark bit and the generation masked off → compare with the site's word →
+  load the slot at the site's byte offset. The body's slot count stays in the compared bits, so a
+  cached offset is always a slot the collector traces, even for an object whose slot count
+  disagreed with its shape. A handful of instructions and two
+  dependent loads beyond the table load; no call. The runtime fills the site only when `own_data`
+  found the key in a body slot and the object was not `DELETED`/`ACCESSOR`/`EXOTIC`, so a hit
+  implies exactly what `own_data` and the accessor test checked.
+- **Own store, in generated code**: the same, with `READONLY` also required clear at fill.
+- **Misses call `crisol_property_load_ic`/`…_store_ic`**, which check the site's slower kinds without
+  touching the runtime's thread-local: an own slot in `Ext::overflow`, and a **prototype hit**
+  (receiver header word, receiver's prototype handle, holder handle, holder slot, and a process-wide
+  **prototype epoch** all equal → read the holder's slot). The epoch is bumped whenever a `PROTO`
+  cell gains a property, changes attributes, gains a tombstone, changes prototype or becomes exotic,
+  so a cached "nothing up the chain until the holder" can only go stale together with the epoch.
+  Holders are read live, so `C.prototype.m = g` needs no bump. Anything else takes the existing
+  general path and refills the site.
+- **GC safety**: a hit makes no call, so it is not a safepoint; its result joins the miss's result
+  as a block parameter declared in the stack map like any call result. A site holds handles (the
+  prototype, the holder) that are never traced: they are dereferenced only after the receiver's
+  header and prototype matched and the epoch did not move, which together say the holder is still
+  on a live receiver's chain.
+
+### Calls (the stage after the caches)
+
+`crisol_closure_code`'s answer is `table[internal 0]` for a closure in the current realm. Generated
+code reads internal 0 at byte 56 of the callee's cell when the layout says it is in the body and it
+is a non-negative number, indexes the program's function table directly, and calls; anything else
+(a built-in, a proxy, another realm, not callable) calls `crisol_closure_code` as now.
+
+### Migration order and the gate per stage
+
+1. The heap behind the unchanged API (`runtime/gc` only, plus `set_exotic` at proxy creation).
+   Gate: the acceptance suite (plain and GC stress), the differential harness, broad test262 slices,
+   then CI's whole corpus; `objects` and `calls` must not regress, and memory per object must fall.
+2. Load and store caches: codegen emits the site records and the fast paths; the runtime gains the
+   two miss entry points and the fill. Gate as above plus `language/expressions/{assignment,
+   property-accessors,…}`, `built-ins/{Object,Proxy,Reflect}`, `language/statements/class`.
+3. The closure code read at call sites. Gate as above plus `built-ins/Function` and the realm tests.
+4. Then D-459's remaining structural items on top: literal and closure creation at a final shape,
+   cell variables as direct slot loads, `length` and global caches.
+
+Each stage is measured release against release on `objects` and `calls` (and the rest of `bench/js`
+where it could matter), user+sys CPU, median of at least three interleaved runs under the release
+lock, with the spread recorded; plus the release `hello` binary size, link-on-use (an empty program
+links nothing new) and peak RSS on `alloc` and `objects`.
+
+### Measurements
+
+macOS arm64, release (`lto = "thin"`, `codegen-units = 1`), user+sys CPU seconds, median of three
+round-robin runs (min–max in brackets), each variant built under the release lock; the machine ran
+another agent's builds and this branch's own acceptance suite throughout, so read absolute times as
+±10% and the ratios as the result. Every variant printed the same output on every program.
+
+- **base**: `7e9fb5c`, before D-463 and D-462.
+- **s1**: stage 1 alone (the heap) on base.
+- **m**: s1 merged with D-462 (D-459's items 2–10 in `runtime/abi`).
+- **s2**: m plus stage 2 (the inline caches).
+
+| program | base | s1 | m | s2 | s2 vs m |
+|---|---|---|---|---|---|
+| objects | 12.72 [12.34–13.34] | 12.32 [12.22–12.71] (−3.1%) | 6.05 [5.98–7.07] | **4.47** [4.27–5.36] | **−26%** |
+| calls | 13.43 [13.37–14.04] | 12.55 [12.40–12.69] (−6.6%) | 8.08 [8.02–8.13] | **3.69** [3.67–3.71] | **−54%** |
+| alloc | 11.43 [11.21–11.44] | 10.89 [10.73–11.01] (−4.7%) | 4.10 [3.96–4.10] | **3.06** [2.96–3.10] | **−25%** |
+| arrays | 6.79 | | 3.31 | 3.05 | −8% |
+| strings | 14.15 | | 7.46 | 7.10 | −5% |
+| json | 6.74 | | 6.30 | 6.24 | −1% (noise) |
+| numeric | 5.80 | | 2.43 | 2.23 | −8% |
+| regexp | 19.73 | | 15.49 | 15.85 | +2% (inside the spread, 15.45–16.64 for m) |
+| collections | 12.43 | | 8.33 | 6.00 | −28% |
+
+(The s1 and m/s2 columns come from two sessions: base was re-measured in the second, 12.14 objects,
+12.88 calls, 10.99 alloc, and the percentages are against the base of the same session.)
+
+Base to s2: objects **2.7x**, calls **3.5x**, alloc **3.6x**, collections 2.1x, arrays 2.2x,
+numeric 2.6x, strings 2.0x, regexp 1.25x, json 1.08x. Stage 1 alone pays little (−3 to −7%), which
+is what D-459 predicted for removing the borrows while the lookups around them stay; its point is
+that it makes stage 2 possible, and stage 2 is the large step on top of D-462.
+
+Memory and size (release):
+
+| | base | m | s2 |
+|---|---|---|---|
+| `hello` binary, bytes | 2,531,704 | 2,532,232 | 2,532,280 (+576 over base) |
+| `hello` peak RSS | 3.1 MiB | 3.2 MiB | 3.2 MiB |
+| one million live `{a, b}` in an array, peak RSS | 277.1 MiB | 79.0 MiB | 79.1 MiB |
+| `objects` peak RSS | 16.7 MiB | 8.2 MiB | 8.2 MiB |
+| `calls` peak RSS | 18.7 MiB | 13.5 MiB | 13.5 MiB |
+| `alloc` peak RSS | 62.5 MiB | 61.4 MiB | 61.4 MiB |
+
+A plain object is now one 64-byte cell (about 83 bytes per object in the million-object test,
+counting its array element and the array's growth), against about 290 before. `alloc` sits at the
+collection trigger's 64 MiB floor (D-439) either way. The chunk directory is 4 MiB of zero-fill
+(`__common`, no file bytes); a program touches the one page naming its chunks. Link-on-use: the
+three cache entry points are referenced only by programs with named property accesses, and the
+size above is the whole cost for `hello`.
+
+**Stage 3 (calls)**, s3 against s2, five round-robin runs, the machine quieter than above (load
+average 8–16 from other work):
+
+| program | s2 | s3 | change |
+|---|---|---|---|
+| calls | 4.19 [4.02–4.44] | 3.94 [3.88–4.09] | **−6.0%** |
+| objects | 5.05 [4.94–5.28] | 4.96 [4.67–5.17] | −1.9% (inside the spread) |
+
+A first, noisier pass (a differential run alongside) gave calls −7.0%, objects −1.4%, alloc +2.8%
+(its spread was 3.9–5.9 s, so no signal). This is the size D-459 predicted for removing
+`crisol_closure_code` (≤ a few percent): small, but it pays, and it is the base for direct calls.
+Size: the call fast path is about 25 instructions per call site; `calls` grows by 16,560 bytes
+(one more 16 KiB text page: 2,228,224 → 2,244,608 bytes of `__TEXT`), `objects` by 64 bytes,
+`hello` by 64 bytes.
+
+Sizes of the release programs per variant (bytes): `hello` 2,531,704 / 2,532,232 / 2,532,280 /
+2,532,344 (base / m / s2 / s3); `calls` 2,617,128 / 2,617,672 / 2,617,752 / 2,634,312; `objects`
+2,634,440 / 2,651,464 / 2,651,544 / 2,651,608.
+
+### Memory is a goal of this entry, measured per stage
+
+The user's standing rule is that memory stays optimal, and CI's D-460 RSS (main `47d5d9b`, Linux,
+crisol / QuickJS MiB) shows how far off it is: arrays 59.1 / 4.6, numeric 69.5 / 10.9, alloc
+65.4 / 20.6, collections 19.7 / 5.0, json 22.8 / 6.6, objects 17.5 / 3.4, strings 32.8 / 3.2,
+hello 4.3 / 3.0. So every stage from here records **bytes per object and per element** and the
+bench programs' peak RSS beside the time, and a stage that grows them has to say why.
+
+Per object, measured (one million live `{a, b}` in an array, peak RSS ÷ 10^6): **~290 bytes before
+D-463, ~83 after** (64 of them the cell; the rest the array element and the array's doubling
+growth). A closure with up to three captures and `length`/`name` is one 64-byte cell; an array
+element is 8 bytes in a `Vec<Value>`; numbers are NaN-boxed, so there are no heap numbers.
+
+Where the bench programs' RSS actually comes from, measured on s3 (release, macOS) by lowering the
+limit with `CRISOL_MAX_MEMORY`, which also lowers the collection trigger to half of it:
+
+| program | limit 1536 (trigger 64 MiB) | limit 48 (24) | limit 24 (12) | CPU across the three |
+|---|---|---|---|---|
+| arrays | 63.2 | 46.0 | 28.2 | 2.91 / 2.91 / 2.89 s |
+| numeric | 69.0 | 45.9 | 26.7 | 2.07 / 2.11 / 2.12 s |
+| alloc | 61.4 | 47.3 | (thrashed, below) | 2.78 / 2.76 s |
+| strings | 29.2 | 29.2 | 28.9 | 7.57 / 6.82 / 6.96 s |
+| json | 18.3 | 18.3 | 18.3 | 5.93 / 6.04 / 6.06 s |
+
+- **arrays, numeric and alloc sit at D-439's 64 MiB trigger floor (`MIN_TRIGGER`)**: their live
+  data is small, and the heap simply does not collect until 64 MiB are in use. A lower trigger
+  costs them no measurable CPU. This is the largest single RSS item and the next memory change:
+  a floor of 8–16 MiB, growing from the live size as now.
+- **But the trigger's ceiling needs fixing first**: with a 24 MiB limit `alloc` did not finish —
+  1,154 s of CPU before it was stopped. The trigger is capped at seven eighths of the limit, so
+  once the live set nears it every allocation collects and frees almost nothing, rather than the
+  program failing with D-439's out-of-memory exit. A collection that recovers less than some
+  fraction should raise the trigger toward the limit and then fail, not loop. That is D-439
+  behaviour, not new in D-463, but a lower floor makes it easier to reach.
+- **strings and json do not move with the trigger** (29 and 18 MiB at any limit): their RSS is
+  data that is live or allocator-held, not uncollected garbage. Suspects, to measure next: UTF-16
+  transcoding buffers (D-459), `String` text boxes (a string's text is its own allocation beside the
+  cell), JSON's intermediate `String`s, and the allocator keeping freed pages.
+- Still per object and worth removing: a function's non-default attributes are a `HashMap` per
+  closure (`name`/`length`), and shapes carry a `HashMap` of transitions each. D-462's cached
+  closure shape and per-shape attributes (D-459 item 10's second half) are the fix for the first.
+
+### Verification
+
+- `cargo test -p crisol-gc`: all pass (32 collector tests, unchanged).
+- The acceptance suite (`CRISOL_REQUIRE_BUILD=1 cargo test -p crisol --all-features --test build`,
+  every program plain and under `CRISOL_GC_STRESS=1`): **681/681** after stage 1 alone, after the
+  D-462 merge plus stage 2, after stage 3, and on the final head (the stricter cache mask).
+- The differential harness (`CRISOL_DIFFERENTIAL=1 CRISOL_DIFF_GENERATED=200`): **0 divergences, all
+  legs agree on 259** after stage 2, after stage 3, and on the final head.
+- test262, local checkout, `CRISOL_TEST262_SCOPE=all`, final head: `built-ins/{Object, Proxy,
+  Reflect, Function, WeakRef, FinalizationRegistry, ShadowRealm}`, `language/expressions/{assignment,
+  property-accessors, delete, super, new, call, object}`, `language/arguments-object`,
+  `language/statements/class/subclass` (and the annexB cases those names match): **7,281/7,281**.
+  A wider first run (adding `language/{statements,expressions}/class` and `built-ins/String/prototype`)
+  ran out of its two-hour slot on this shared machine before reporting; the whole corpus is CI's.
+- A hand check of cache invalidation (`ic_sanity.js`: own and inherited loads, a prototype method
+  replaced and deleted, a data property made an accessor, `Object.freeze`, a proxy, a deleted and
+  re-added property, an object past five slots, `Object.setPrototypeOf`, a constructor adding
+  properties, a setter added to the prototype after the add cache filled, primitive and `null`
+  receivers) prints what Node prints, plain and under GC stress.
+- `cargo clippy -p crisol-gc -p crisol-value -p crisol-abi -p crisol-codegen --all-targets
+  --all-features -- -D warnings` and `cargo fmt --all --check` are clean.
+
+### The direct call rests on a positive mark (stage 4, first)
+
+A security review of stage 3 noted that the call fast path trusted *any* cell whose internal 0 was
+a non-negative number below the table's row count. That was safe — the row is bounds-checked, a
+hole falls back, every other numeric internal 0 is a built-in's negative index (D-101), markers are
+not numbers and JavaScript cannot write internals — but only by convention. Now a compiled closure
+carries a **`CLOSURE` bit** (bit 47 of the header, the layout byte's top bit, which the 0–5 body
+slot count never needed), set by `crisol_create_closure` before it writes internal 0 and by nothing
+else. The call checks the layout byte as one value: `CLOSURE` plus one to five internals in the
+body is 0x81–0x85, one subtract and one compare, as before. Anything else calls
+`crisol_closure_code`. `Heap::set_internal` asserts in debug builds (the acceptance suite) that a
+non-negative number reaches internal 0 only of a `CLOSURE` cell. The bit is part of the cache mask.
+
+`calling_a_non_callable_of_every_kind_is_a_type_error` calls Date, Number, Boolean, BigInt, String
+and Symbol wrappers, Map, Set, an array, an `ArrayBuffer`, a typed array, a RegExp, an Error, a
+proxy of a plain object, a generator object, a promise, an arguments object, two iterators, a plain
+object, a WeakMap, `Math` and `JSON` — each plainly and as a method — and two class constructors
+without `new`: all 48 are `TypeError`, as in Node, plainly and under GC stress. `calls` 3.64 →
+3.67 s (+0.9%, five runs, spread 3.53–3.96), `objects` +0.2%: no cost.
+
+### Assumptions and limits
+
+- **A site record is per program, not per thread.** Shape numbers are per runtime, so a site filled
+  on one thread could describe a different layout on another. That is safe only because no
+  compiled function runs on two threads: an agent compiles its own source with the JIT, whose
+  sites are its own. A program that ever ran one compiled function on two threads would need the
+  site to carry a runtime identity too.
+- **The JIT keeps calls through `crisol_closure_code`**, since its closures index another table;
+  its property sites are as ahead of time.
+- **No add-transition fast path in generated code**: `this.x = x` on a fresh object misses inline
+  and hits the runtime's `ADD` channel (one TLS lookup, a transition and a write, no lookup).
+- Not measured on Linux or Windows. The layout uses nothing platform-specific (the directory is a
+  static, chunks come from the global allocator).
+
 ## D-464
 
 **`Date.prototype.setYear` reads the date before it converts the year; `ToIntlMathematicalValue`
@@ -15082,6 +15368,175 @@ timer against a frame, which a browser does not order either.
 - `performance.now()`, which would share the time origin's clock with the timestamps.
 - Linux and Windows were not run locally; the code uses only `Instant` and `thread::sleep`.
 
+## D-467
+
+**The collector's trigger: a collection that leaves less than an eighth of the limit free is
+ineffective, and three in a row are the out-of-memory exit; and the trigger's floor is 8 MiB, not
+64.**
+
+Status: Accepted.
+
+*The thrash.* D-439's trigger was "twice what survived, at least 64 MiB, at most seven eighths of
+the limit". A program whose live data sat between seven eighths of the limit and the limit had a
+trigger below what it already used, so **every allocation collected** and freed almost nothing, and
+the allocator's hard limit — the out-of-memory exit — was reached only after minutes of that. The
+D-463 measurements found it: `alloc` under a 24 MiB limit spent 1,154 s of CPU before it was
+stopped. Now, after each collection (`crisol_gc::memory::collected`):
+- if less than an eighth of the limit is free, the collection was **ineffective**; the third
+  ineffective collection in a row ends the program with `OUT_OF_MEMORY_EXIT` (75) and D-439's
+  message. Any effective collection resets the count;
+- the next trigger is twice what survived, at least the floor, at most seven eighths of the limit —
+  unless what survived is already past that, when it is **half the remaining headroom** above what
+  survived. So between two collections at least that much is allocated, and collecting can never be
+  the whole of a program's run.
+
+The acceptance test `live_data_near_the_limit_ends_in_the_out_of_memory_exit` grows live data with
+garbage beside it under a 32 MiB limit and requires exit 75 within 120 s: it exits in 1.5 s, and
+with the old rule it was still collecting when the test killed it at 120 s (run both ways).
+
+*The floor.* D-460's RSS showed crisol far above QuickJS, and D-463 traced arrays, numeric and alloc
+to the trigger: `arrays` and `numeric` collect once or twice in a whole run with about 1 MiB live,
+so their peak RSS was the 64 MiB floor. Release, macOS arm64, user+sys CPU median of 3 round-robin
+runs (5 for the last three rows' re-run), floors chosen by a temporary environment knob in one
+build (removed again):
+
+| program | 64 MiB: CPU / RSS | 16 MiB | 8 MiB |
+|---|---|---|---|
+| arrays | 3.09 s / 62.9 MiB | 3.03 / 20.0 | 3.03 / **11.8** |
+| numeric | 2.15 / 69.0 | 2.12 / 19.0 | 2.10 / **11.3** |
+| strings | 7.18 / 29.2 | 7.07 / 23.8 | 7.04 / **16.3** |
+| json | 6.11 / 18.3 | 6.17 / 17.2 | 6.16 / 17.3 |
+| collections | 5.92 / 14.0 | 5.91 / 14.2 | 5.90 / 14.2 |
+| calls | 3.08 / 13.5 | 3.06 / 13.5 | 3.09 / 13.3 |
+| alloc (5 runs) | 3.10 / 61.3 | 3.14 / 50.2 | 3.12 / **50.2** |
+| regexp (5 runs) | 16.33 / 15.4 | 16.30 / 15.4 | 16.34 / 15.5 |
+| objects (5 runs) | 4.62 / 8.1 | 4.66 / 8.2 | 4.64 / 8.2 |
+
+No program's CPU moved beyond its spread (the 3-run pass showed alloc +9.6% and regexp +5% at 8 MiB
+under load; the 5-run re-run gave +0.7% and +0.1%), so the floor is 8 MiB. `alloc` keeps 50 MiB
+because its live set really grows to about 22 MiB and the trigger doubles from it; json's and
+collections' RSS is live data.
+
+*Not done.* The doubling factor itself (2x what survived) is the next lever for `alloc`-like
+programs, and a non-moving heap never returns a chunk to the system while any cell in it lives.
+
+## D-469
+
+**Inline caches are safe when threads share compiled code: shape numbers are unique across live
+runtimes, a site's generated-code channel is one word, the runtime channel is a sequence lock, and a
+runtime that inherits a dropped one's shape numbers first forgets every cache.**
+
+Status: Accepted.
+
+The user wants Web Workers in one binary: compiled functions running on parallel threads, each
+thread its own runtime (heap, shapes, realm). D-463's site records are per program, and a shape
+number meant different layouts in different runtimes, so a site filled by one thread could be taken
+by another and read or write the wrong slot. What makes it safe:
+
+- **Shape numbers name their table** (`crisol_value::shape`): an id is `space << 24 | n`, and every
+  live `Shapes` table has its own space (256 at once, 16 million shapes each). A cached header word
+  holds the shape, so a fill from one runtime never matches another's object. The single-runtime
+  path costs nothing: the compare is the same compare. Printouts use `ShapeId::local()`, and the
+  compiler's type annotations use the plain root number, so IR text does not depend on how many
+  tables are live.
+- **The generated-code channel is one word**: the masked header in the low 48 bits and the slot's
+  byte offset in the top 16 (the header's generation bits, which the mask drops). One load, so a
+  thread never pairs one fill's header with another's offset. It replaced the second load of
+  D-463's layout.
+- **The runtime channel is a sequence lock** over atomic fields: a writer takes `seq` from even to
+  odd with a CAS (losing writers skip — another thread is filling), fences with release, writes,
+  and stores `seq + 2` with release; a reader loads `seq` with acquire, reads, fences with acquire
+  and re-reads `seq`, discarding a fill that moved. Correct on aarch64's weak ordering.
+- **Recycled spaces (a security review's finding)**: a space returns to the pool when its table is
+  dropped (an agent ending), and a new runtime may get it — whose shape numbers then mean new
+  layouts while old fills still name them. Two answers were weighed: never recycling (spaces run
+  out — 256 agents over a process's life — unless ids widen, and a `ShapeId` is 32 bits in the
+  header) and invalidating on reuse. Invalidation costs nothing on any fast path, so: each site is
+  registered in a process-wide list the first time the runtime fills it (one lock per site, not per
+  miss), and a `Runtime` whose `Shapes::recycled()` is true clears every registered site before it
+  makes its first object. Clearing waits out a writer midway rather than skipping.
+- **Direct calls and the prototype epoch** need nothing more: a call reads the callee's own cell
+  and the program's function table, which is immutable once registered; `MULTI_REALM` and the
+  epoch are process-wide atomics, and a chain or add fill is only taken after its header —
+  runtime-specific now — matched.
+
+*A way to run shared code.* `$262.agent.start(f)` now also takes a function compiled with the
+program that captures nothing: the agent makes its own closure over the same function index (flags
+copied) and calls it, in its own runtime. That is the shape of a worker in one binary, and what the
+tests use.
+
+*Tests.*
+- `two_agents_running_one_compiled_function_share_its_caches_safely`: two agents run one function
+  at once, both making the same forty shapes first so their shape numbers would line up, then
+  building `P` as `a, b` in one and `b, a` in the other; each answer must equal the main agent's.
+  With every table forced into space 0 (a temporary experiment) it fails, as it should
+  (`0:-1328419521,1:1346094336` against `-1604578624` twice).
+- `agents_started_in_turn_reuse_shape_numbers_safely`: six agents one after another, each with one
+  of the six orders of three properties, all expected values computed first so only agents fill the
+  sites. With `forget_all` disabled (an experiment) it fails, five answers wrong.
+- Both pass, plainly and under GC stress (`check`).
+
+*Cost* (release, macOS arm64, five round-robin runs against the build just before, load average
+6–9): objects +1.4% (seven runs; spread 4.08–6.45 against 4.19–5.63), calls +0.7%, alloc −3.1%,
+arrays −2.4%, strings −0.7%, json 0.0%, numeric +1.4%, regexp −2.9%, collections +1.4% — all
+inside their spreads.
+
+*Limits.* 256 runtimes at once per process (the table assertion says so). A worker's closure must
+capture nothing and must come from ahead-of-time code. Not run on Linux or Windows locally.
+
+## D-470
+
+**A site's runtime channel remembers four receiver shapes, and caches two more answers: an
+element store's `length` and a getter up the prototype chain; a string's `length` skips the general
+path.**
+
+Status: Accepted.
+
+A profile of `objects` after D-463/D-469 (macOS `sample`, symbols kept) still had the general
+property path — `own_data`, `crisol_property_load`, shape walks, `from_utf8`, `named_key` — as most
+of its time, almost all of it reached from `crisol_property_load_ic`: misses. Three kinds of site
+missed every time:
+- **Polymorphic sites.** `shapes[i].describe()`, `this.area()`, `this.id` see three receiver shapes
+  (`Rect`, `Square`, `Tri`); a single-entry channel refilled on every call.
+- **`length`.** `shapes.length` in a loop condition and `o.d.length` on a string: `own_data` treats
+  `length` as special and never caches it, and a string is not an object at all.
+- **Getters.** `v.len2` is an accessor on `Vec.prototype`; the cache refused accessors.
+
+What changed (`runtime/abi/src/ic.rs`):
+- The runtime channel is **four entries**, each keyed by the receiver's masked header, all under the
+  site's sequence lock. A fill replaces the entry with the same header, else an empty one, else the
+  next in turn. An own property whose header is not the generated-code channel's goes into an entry
+  (`OWN`) rather than displacing it, so a polymorphic own site keeps its first shape inline. A site
+  record is 216 bytes (zero-fill data, no file size).
+- **`LENGTH`**: an object with an element store answers `length` from it before anything else the
+  general load asks; the entry is filled only when the object is not exotic and its shape records
+  no sparse length (D-329), and a hit re-reads the element count (none: the general path).
+- **`GETTER`**: a chain walk that ends at an accessor records it as a chain entry; a hit (receiver
+  header, prototype and the epoch unchanged) reads the pair from the holder and calls the getter
+  with the receiver — unless the reflection hook is linked (it answers some getters itself) or the
+  getter is not callable, which take the general path.
+- **A string's `length`** is answered from the cell (`raw::string_length`: the byte count for ASCII,
+  UTF-16 units otherwise; a lone-surrogate string takes the general path) before the general path.
+
+*Measured* (release, macOS arm64, five round-robin runs, load average 5–8; "before" is D-469):
+
+| program | before | four entries only | + `LENGTH`, `GETTER`, string `length` |
+|---|---|---|---|
+| objects | 4.82 | 4.30 (−10.8%) | **3.24 (−32.8%)** |
+| arrays | 3.10 | 3.18 | **2.56 (−17.2%)** |
+| numeric | 2.57 | 2.34 | **2.31 (−10.1%)** |
+| collections | 6.48 | 6.10 | **6.02 (−7.1%)** |
+| calls | 3.73 | 3.82 | 3.56 (−4.5%) |
+| regexp | 16.05 | 15.60 | 15.62 (−2.7%) |
+| alloc | 3.02 | 3.14 | 3.02 (+0.2%) |
+| strings | 7.38 | 8.15 (noise: spread 7.17–10.96) | 7.41 (+0.4%) |
+| json | 6.40 | 6.47 | 6.44 (+0.7%) |
+
+Peak RSS unchanged. `inline_caches_answer_what_the_general_path_does` runs the invalidation cases
+and a polymorphic/`length`/getter set (sparse and grown arrays, non-ASCII and lone-surrogate
+strings, functions, arguments, typed arrays, a getter redefined, shadowed by data, and setter-only)
+against Node's output, plainly and under GC stress.
+
 ## D-468
 
 **M16 starts: the DOM host API. A compiled program that names `document` gets a DOM whose JavaScript
@@ -15223,6 +15678,42 @@ measurement is the first thing to run before merging.
   `NodeList`/`HTMLCollection` (these are array snapshots); selectors beyond compound, descendant and
   child; CSS value validation (any value is stored); `AbortSignal` in listener options; releasing
   wrappers; the dev-mode interpreter's binding of the native.
+
+## D-472
+
+**Code compiled ahead of time guards its stack by the running thread's own limit: the prologue's
+fast check is "inside the main thread's stack, above its limit", and anything else asks the
+runtime, which compares against the thread's limit.**
+
+Status: Accepted.
+
+*The bug.* D-469's two agent tests hung on CI's Linux jobs (x86_64 and arm64): "agents-in-turn
+did not finish within 400s", "agents-share-code did not finish within 400s", while macOS passed.
+D-435's stack guard compares the stack pointer with `crisol_stack_limit`. Code compiled at run time
+has a limit per thread (the JIT binds the symbol to the thread's own cell), but code compiled ahead
+of time reads one process-wide value — the main thread's. D-469's `$262.agent.start(f)` is the
+first thing that runs ahead-of-time code on another thread. Linux puts thread stacks below the main
+stack, so the agent's stack pointer was below the main thread's limit at every call: every call
+was a false `RangeError`, `worker()` threw before registering for the broadcast, nothing was
+reported, and the main agent waited for ever. macOS puts thread stacks above the main stack, so
+there the agent ran — but with no guard at all: a runaway recursion in it crashed the process
+(`exited with None` in the new test before this change).
+
+*The fix.* A second exported value, `crisol_stack_span` — the main stack's top less its limit. The
+prologue computes `sp - limit` and takes the cold path when that is not below the span: below the
+limit the subtraction wraps, and another thread's stack is outside the range wherever the system
+put it. The cold path, `crisol_stack_overflow`, now decides: it compares with the calling thread's
+own limit, raising `RangeError` (the exception signal) when it is exhausted and answering
+`undefined` otherwise, and the prologue continues into the body on `undefined`. Code compiled at
+run time gets its thread's span through the JIT's symbol table, as it gets its limit. On the main
+thread the fast path is one subtract more than before: `calls` −0.6%, `objects` −1.4%, `numeric`
+−2.8% (five runs, inside the spreads). An agent running ahead-of-time code takes the cold call on
+every call (a thread-local read): correct, and to be made cheap when workers become a feature.
+
+*Tests.* `a_compiled_function_on_an_agent_thread_guards_its_own_stack` runs an ahead-of-time
+function on an agent that calls normally and then recurses until the stack runs out: `5:RangeError`
+now; before, on macOS, the program crashed, and on Linux the agent's first call threw. The two
+hanging tests pass on macOS; Linux is CI's to confirm.
 
 ## D-471
 

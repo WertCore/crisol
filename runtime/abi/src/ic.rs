@@ -1,0 +1,641 @@
+//! Inline caches for named property loads and stores (D-463).
+//!
+//! Generated code gives every `o.x` and `o.x = v` a site record in its data and checks the first
+//! two words itself: the receiver's masked header against `own`, then a load or store at `offset`
+//! bytes into the cell — no call at all. Everything else reaches here, through
+//! [`crisol_property_load_ic`] and the two store entry points, which check the site's other
+//! channel — an own slot past the body, a property on the prototype chain, or the transition that
+//! adds a property — without looking up the thread's runtime, and only on a miss take the general
+//! path and fill the site from what it found.
+//!
+//! **A site only ever describes what the runtime's own fast paths decide (D-443).** It is filled
+//! from [`own_data`]'s answer and the same attribute tests the general load and store make, and a
+//! hit requires the receiver's header — shape, and the flags summarising deletion, accessors,
+//! read-only slots and exotic objects — to equal the one seen when it was filled. For the chain,
+//! the receiver's prototype and the process-wide prototype epoch must also be unchanged, and the
+//! epoch moves whenever an object serving as a prototype changes in a way a lookup could see.
+
+use crisol_gc::GcRef;
+use crisol_gc::cell::{ACCESSOR, DELETED, EXOTIC, IC_SITE_BYTES, PROTO_EPOCH, READONLY, raw};
+use crisol_value::{Address, ShapeId, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::{
+    Own, PROTOTYPE_CHAIN_LIMIT, SPARSE_LENGTH, call_value, chain_lacks, crisol_property_load,
+    is_callable, own_data, property_store, reflection, with_runtime,
+};
+
+/// An entry holds nothing.
+const NONE: u32 = 0;
+/// An own data property of the receiver, in the slot named — one the generated-code channel does
+/// not describe: past the body, or a second (third, fourth) receiver shape at the site.
+const OWN: u32 = 1;
+/// A data property of an object up the prototype chain.
+const CHAIN: u32 = 2;
+/// A store that adds the property: the transition to take.
+const ADD: u32 = 3;
+/// `length` of an object with an element store and no recorded sparse length: its element count.
+const LENGTH: u32 = 4;
+/// An accessor up the prototype chain: call its getter with the receiver (D-470).
+const GETTER: u32 = 5;
+
+/// How many receiver shapes a site's runtime channel remembers (D-470).
+const WAYS: usize = 4;
+
+/// One remembered receiver shape and what to do for it. Every field is atomic; the site's sequence
+/// lock makes a set of them consistent.
+#[repr(C)]
+#[derive(Debug)]
+struct Entry {
+    expect: AtomicU64,
+    kind_slot: AtomicU64,
+    prototype: AtomicU64,
+    holder: AtomicU64,
+    epoch: AtomicU64,
+    shape: AtomicU64,
+}
+
+/// One site's record (D-463, D-469, D-470). The first word is generated code's: the masked header
+/// of a receiver whose property is in a body slot, with that slot's byte offset in the top sixteen
+/// bits (zero: none). One word, so a thread never reads one fill's header with another's offset.
+///
+/// **Shared by every thread running the code**, so every field is atomic. Which runtime filled it
+/// is in the shapes themselves — no two live runtimes share a shape number (D-469) — so a fill
+/// from another thread simply never matches. The rest is the runtime channel: up to [`WAYS`]
+/// entries, one per receiver header (D-470), published under a sequence lock — `seq` is odd while
+/// one writer fills an entry, and a reader that sees it move discards what it read.
+#[repr(C)]
+#[derive(Debug)]
+pub struct Site {
+    own: AtomicU64,
+    seq: AtomicU64,
+    /// [`REGISTERED`], and in the bits above it the next entry to replace when all are in use.
+    meta: AtomicU64,
+    entries: [Entry; WAYS],
+}
+
+/// One entry, read out of a [`Site`] consistently.
+#[derive(Clone, Copy, Debug, Default)]
+struct Channel {
+    /// The masked header the entry describes.
+    expect: u64,
+    /// One of the constants above.
+    kind: u32,
+    /// The property's slot: the receiver's (`OWN`, `ADD`) or the holder's (`CHAIN`).
+    slot: u32,
+    /// The receiver's prototype word when the site was filled (`CHAIN`, `ADD`).
+    prototype: u64,
+    /// The object holding the property (`CHAIN`), packed.
+    holder: u64,
+    /// The prototype epoch when the site was filled (`CHAIN`, `ADD`).
+    epoch: u64,
+    /// The shape the receiver moves to (`ADD`).
+    shape: u64,
+}
+
+/// Set in a site's `meta` once its address is in [`SITES`].
+const REGISTERED: u64 = 1;
+
+/// Every site the runtime has filled, by address (D-469): what [`forget_all`] clears when a dropped
+/// runtime's shape numbers are handed to a new one. A site is added the first time it is filled,
+/// so a program pays one lock per site, not per miss.
+static SITES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Empties every filled site: both channels, as a miss would find them (D-469).
+///
+/// Called when a runtime starts with recycled shape numbers, before it has made any object. Other
+/// runtimes may be using the sites meanwhile; they lose only what they cached.
+pub(super) fn forget_all() {
+    let Ok(sites) = SITES.lock() else {
+        return;
+    };
+    for address in sites.iter() {
+        // SAFETY: an address `register` recorded: a site record in a program's data or in code the
+        // run-time compiler made, neither of which is ever freed; every access is atomic.
+        let site = unsafe { &*std::ptr::with_exposed_provenance::<Site>(*address) };
+        site.clear();
+    }
+}
+
+impl Site {
+    /// Records this site in [`SITES`] the first time it is filled.
+    fn register(&self) {
+        if self.meta.load(Ordering::Relaxed) & REGISTERED != 0 {
+            return;
+        }
+        if let Ok(mut sites) = SITES.lock()
+            && self.meta.fetch_or(REGISTERED, Ordering::Relaxed) & REGISTERED == 0
+        {
+            sites.push(std::ptr::from_ref(self).expose_provenance());
+        }
+    }
+
+    /// Takes the sequence lock: `seq` from even to odd. `None` when another writer holds it and
+    /// `wait` is false.
+    fn lock(&self, wait: bool) -> Option<u64> {
+        loop {
+            let before = self.seq.load(Ordering::Relaxed);
+            if before & 1 == 0
+                && self
+                    .seq
+                    .compare_exchange(before, before + 1, Ordering::Acquire, Ordering::Relaxed)
+                    .is_ok()
+            {
+                // The writes that follow must not become visible before the odd mark.
+                std::sync::atomic::fence(Ordering::Release);
+                return Some(before);
+            }
+            if !wait {
+                return None;
+            }
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Empties both channels, waiting out a writer midway rather than skipping as `publish` does.
+    fn clear(&self) {
+        self.own.store(0, Ordering::Relaxed);
+        let Some(before) = self.lock(true) else {
+            return;
+        };
+        for entry in &self.entries {
+            entry.kind_slot.store(0, Ordering::Relaxed);
+            entry.expect.store(0, Ordering::Relaxed);
+        }
+        self.seq.store(before + 2, Ordering::Release);
+    }
+
+    /// The generated-code channel's word: the header it expects, or zero.
+    fn own_word(&self) -> u64 {
+        self.own.load(Ordering::Relaxed) & 0xFFFF_FFFF_FFFF
+    }
+
+    /// Records an own body-slot hit for generated code.
+    fn set_own(&self, word: u64, offset: u32) {
+        self.register();
+        self.own
+            .store(word | u64::from(offset) << 48, Ordering::Relaxed);
+    }
+
+    /// The entry for a receiver whose masked header is `word`, if there is one and no writer is
+    /// midway.
+    ///
+    /// A sequence-lock read: `seq` with acquire, the entry's fields, an acquire fence, `seq` again
+    /// — so on a weakly ordered CPU (aarch64) it either sees one whole fill or discards what it read.
+    fn channel(&self, word: u64) -> Option<Channel> {
+        let before = self.seq.load(Ordering::Acquire);
+        if before & 1 != 0 {
+            return None;
+        }
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.expect.load(Ordering::Relaxed) == word)?;
+        let kind_slot = entry.kind_slot.load(Ordering::Relaxed);
+        let channel = Channel {
+            expect: word,
+            kind: (kind_slot & 0xFFFF) as u32,
+            slot: (kind_slot >> 32) as u32,
+            prototype: entry.prototype.load(Ordering::Relaxed),
+            holder: entry.holder.load(Ordering::Relaxed),
+            epoch: entry.epoch.load(Ordering::Relaxed),
+            shape: entry.shape.load(Ordering::Relaxed),
+        };
+        std::sync::atomic::fence(Ordering::Acquire);
+        (channel.kind != NONE && self.seq.load(Ordering::Relaxed) == before).then_some(channel)
+    }
+
+    /// Publishes `channel` into the entry for its header — or an empty one, or the next in turn
+    /// when all are in use — unless another thread is publishing into this site right now.
+    fn publish(&self, channel: Channel) {
+        self.register();
+        let Some(before) = self.lock(false) else {
+            return;
+        };
+        let way = self
+            .entries
+            .iter()
+            .position(|entry| entry.expect.load(Ordering::Relaxed) == channel.expect)
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .position(|entry| entry.kind_slot.load(Ordering::Relaxed) & 0xFFFF == 0)
+            })
+            .unwrap_or_else(|| {
+                let meta = self.meta.fetch_add(2, Ordering::Relaxed);
+                (meta >> 1) as usize % WAYS
+            });
+        let entry = &self.entries[way];
+        entry.expect.store(channel.expect, Ordering::Relaxed);
+        entry.kind_slot.store(
+            u64::from(channel.kind) | u64::from(channel.slot) << 32,
+            Ordering::Relaxed,
+        );
+        entry.prototype.store(channel.prototype, Ordering::Relaxed);
+        entry.holder.store(channel.holder, Ordering::Relaxed);
+        entry.epoch.store(channel.epoch, Ordering::Relaxed);
+        entry.shape.store(channel.shape, Ordering::Relaxed);
+        self.seq.store(before + 2, Ordering::Release);
+    }
+
+    /// Records an own data property in `slot` (byte `offset` when it is in the body) for a receiver
+    /// whose header is `word`: in the generated-code channel when that is free or already this
+    /// receiver's, else as a runtime entry (D-470).
+    fn record_own(&self, word: u64, slot: u32, offset: Option<u32>) {
+        let current = self.own_word();
+        match offset {
+            Some(offset) if current == 0 || current == word => self.set_own(word, offset),
+            _ => self.publish(Channel {
+                expect: word,
+                kind: OWN,
+                slot,
+                ..Channel::default()
+            }),
+        }
+    }
+}
+
+const _: () = assert!(size_of::<Site>() == IC_SITE_BYTES);
+
+/// The packed handle of an object-tagged value.
+#[inline]
+fn object_handle(object: u64) -> Option<u64> {
+    let value = Value::from_bits(object);
+    if value.kind() != crisol_value::Kind::Object {
+        return None;
+    }
+    value.as_address().map(Address::get)
+}
+
+/// What the runtime channel answers for a load, if it describes this receiver.
+///
+/// # Safety
+///
+/// `packed` names an object of this thread's heap.
+#[inline]
+unsafe fn load_hit(site: &Channel, packed: u64) -> Option<Value> {
+    // SAFETY: the caller's promise, for each raw read.
+    unsafe {
+        match site.kind {
+            OWN => raw::load_slot(packed, site.slot),
+            LENGTH => {
+                #[expect(
+                    clippy::cast_precision_loss,
+                    reason = "an element store this long cannot be allocated"
+                )]
+                let length = raw::element_count(packed)? as f64;
+                Some(Value::number(length))
+            }
+            CHAIN => {
+                if raw::prototype_word(packed)? != site.prototype
+                    || PROTO_EPOCH.load(Ordering::Relaxed) != site.epoch
+                {
+                    return None;
+                }
+                // The receiver's chain is the one the site saw, so the holder is still on it and
+                // live. Read now, so a write to the holder's slot needs no epoch.
+                raw::load_slot(site.holder, site.slot)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Calls the getter a `GETTER` entry describes, if the receiver's chain is still the one it saw
+/// (D-470): what the general load does once it has walked to the accessor, without the walk.
+/// `None` sends the load the general way — the reflection hook is linked (it answers some getters
+/// itself), or the pair holds no callable getter.
+fn getter_hit(site: &Channel, packed: u64, object: u64) -> Option<u64> {
+    // SAFETY: `packed` names an object of this thread's heap; the holder is on its chain, which the
+    // prototype word and the epoch say is unchanged.
+    let getter = unsafe {
+        if raw::prototype_word(packed)? != site.prototype
+            || PROTO_EPOCH.load(Ordering::Relaxed) != site.epoch
+        {
+            return None;
+        }
+        let pair = raw::load_slot(site.holder, site.slot)?;
+        raw::element(pair.as_address()?.get(), 0)?
+    };
+    if reflection::hook(reflection::ANSWER).is_some() || !is_callable(getter.to_bits()) {
+        return None;
+    }
+    Some(call_value(getter.to_bits(), object, &[]))
+}
+
+/// `object.key`, through `site` (D-463): what generated code calls when its own check missed.
+///
+/// # Safety
+///
+/// `key` must point to `length` readable bytes of UTF-8, and `site` to this site's record.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_property_load_ic(
+    object: u64,
+    key: *const u8,
+    length: u64,
+    site: *mut Site,
+) -> u64 {
+    // SAFETY: generated code passes the record it reserved for this site, which lives as long as
+    // the program; every access to it is atomic.
+    let site = unsafe { &*site };
+    let receiver = object_handle(object);
+    if let Some(packed) = receiver
+        // SAFETY: an object value in a compiled frame names a cell of this thread's heap.
+        && let Some(word) = unsafe { raw::cache_word(packed) }
+        && let Some(channel) = site.channel(word)
+    {
+        if channel.kind == GETTER {
+            if let Some(result) = getter_hit(&channel, packed, object) {
+                return result;
+            }
+        // SAFETY: as above.
+        } else if let Some(value) = unsafe { load_hit(&channel, packed) } {
+            return value.to_bits();
+        }
+    }
+    // A string's `length`, the one property of a primitive a hot loop reads (D-470): the general
+    // path spells the key out, looks for proxies and realms first, and borrows the runtime.
+    if length == 6
+        && !key.is_null()
+        // SAFETY: the caller promises `length` readable bytes at `key`.
+        && unsafe { std::slice::from_raw_parts(key, 6) } == b"length"
+        && Value::from_bits(object).kind() == crisol_value::Kind::String
+        && let Some(address) = Value::from_bits(object).as_address()
+        // SAFETY: a string value in a compiled frame names a cell of this thread's heap.
+        && let Some(units) = unsafe { raw::string_length(address.get()) }
+    {
+        #[expect(
+            clippy::cast_precision_loss,
+            reason = "a string this long cannot be allocated"
+        )]
+        return Value::number(units as f64).to_bits();
+    }
+    // SAFETY: forwarded unchanged.
+    let result = unsafe { crisol_property_load(object, key, length) };
+    if let Some(packed) = receiver
+        && !Value::from_bits(result).is_exception()
+        && let Ok(width) = usize::try_from(length)
+        && !key.is_null()
+    {
+        // SAFETY: the caller promises `length` readable bytes at `key`.
+        let bytes = unsafe { std::slice::from_raw_parts(key, width) };
+        fill_load(site, packed, bytes);
+    }
+    result
+}
+
+/// Records in `site` where a load of `bytes` from `packed` finds its value, when that is a data
+/// property the runtime's fast path would have read.
+fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
+    let Some(handle) = Address::new(packed).map(GcRef::from_address) else {
+        return;
+    };
+    with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let Some(word) = heap.cache_word(handle) else {
+            return;
+        };
+        // An object with an element store answers `length` from it, before anything else the
+        // general load asks (D-470): cached while its shape records no sparse length.
+        if bytes == b"length" {
+            if word & EXOTIC == 0
+                && heap.element_count(handle).is_some()
+                && let Some(shape) = heap.shape_of(handle)
+                && runtime
+                    .shapes
+                    .try_borrow()
+                    .is_ok_and(|shapes| shapes.lookup(shape, &SPARSE_LENGTH.key()).is_none())
+            {
+                site.publish(Channel {
+                    expect: word,
+                    kind: LENGTH,
+                    ..Channel::default()
+                });
+            }
+            return;
+        }
+        match own_data(runtime, handle, bytes) {
+            Some(Own::Slot(slot)) => {
+                if word & (DELETED | ACCESSOR | EXOTIC) != 0 {
+                    return;
+                }
+                site.record_own(word, slot, heap.inline_slot_offset(handle, slot));
+            }
+            Some(Own::Absent { .. }) => {
+                if word & EXOTIC != 0 {
+                    return;
+                }
+                let Some(first) = heap.prototype_of(handle) else {
+                    return;
+                };
+                let mut current = Some(first);
+                for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+                    let Some(object) = current else {
+                        return;
+                    };
+                    match own_data(runtime, object, bytes) {
+                        Some(Own::Absent { .. }) => current = heap.prototype_of(object),
+                        Some(Own::Slot(slot)) => {
+                            let kind = if heap.attributes_of(object, slot).accessor {
+                                GETTER
+                            } else {
+                                CHAIN
+                            };
+                            site.publish(Channel {
+                                expect: word,
+                                kind,
+                                slot,
+                                prototype: first.to_address().get(),
+                                holder: object.to_address().get(),
+                                epoch: PROTO_EPOCH.load(Ordering::Relaxed),
+                                shape: 0,
+                            });
+                            return;
+                        }
+                        None => return,
+                    }
+                }
+            }
+            None => {}
+        }
+    });
+}
+
+/// `object.key = value` in sloppy code, through `site` (D-463).
+///
+/// # Safety
+///
+/// As for [`crisol_property_load_ic`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crisol_property_store_ic(
+    object: u64,
+    key: *const u8,
+    length: u64,
+    value: u64,
+    site: *mut Site,
+) -> u64 {
+    // SAFETY: forwarded unchanged.
+    unsafe { store_ic::<false>(object, key, length, value, site) }
+}
+
+/// `object.key = value` in strict code, through `site` (D-463).
+///
+/// # Safety
+///
+/// As for [`crisol_property_load_ic`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crisol_property_store_ic_strict(
+    object: u64,
+    key: *const u8,
+    length: u64,
+    value: u64,
+    site: *mut Site,
+) -> u64 {
+    // SAFETY: forwarded unchanged.
+    unsafe { store_ic::<true>(object, key, length, value, site) }
+}
+
+/// The body of both store entry points.
+///
+/// # Safety
+///
+/// As for [`crisol_property_load_ic`].
+unsafe fn store_ic<const STRICT: bool>(
+    object: u64,
+    key: *const u8,
+    length: u64,
+    value: u64,
+    site: *mut Site,
+) -> u64 {
+    // SAFETY: generated code passes the record it reserved for this site, which lives as long as
+    // the program; every access to it is atomic.
+    let site = unsafe { &*site };
+    let receiver = object_handle(object);
+    if let Some(packed) = receiver
+        // SAFETY: an object value in a compiled frame names a cell of this thread's heap.
+        && let Some(word) = unsafe { raw::cache_word(packed) }
+        && let Some(channel) = site.channel(word)
+        // SAFETY: as above.
+        && unsafe { store_hit(&channel, packed, Value::from_bits(value)) }
+    {
+        return Value::UNDEFINED.to_bits();
+    }
+    if let Some(packed) = receiver
+        && let Ok(width) = usize::try_from(length)
+        && !key.is_null()
+    {
+        // SAFETY: the caller promises `length` readable bytes at `key`.
+        let bytes = unsafe { std::slice::from_raw_parts(key, width) };
+        if store_and_fill(site, packed, bytes, Value::from_bits(value)) {
+            return Value::UNDEFINED.to_bits();
+        }
+    }
+    // SAFETY: forwarded unchanged.
+    unsafe { property_store::<STRICT>(object, key, length, value) }
+}
+
+/// Stores through the runtime channel, if it describes this receiver.
+///
+/// # Safety
+///
+/// `packed` names an object of this thread's heap.
+unsafe fn store_hit(site: &Channel, packed: u64, value: Value) -> bool {
+    // SAFETY: the caller's promise, for each raw access.
+    unsafe {
+        match site.kind {
+            OWN => raw::store_slot(packed, site.slot, value),
+            ADD => {
+                if raw::prototype_word(packed) != Some(site.prototype)
+                    || PROTO_EPOCH.load(Ordering::Relaxed) != site.epoch
+                {
+                    return false;
+                }
+                let Some(handle) = Address::new(packed).map(GcRef::from_address) else {
+                    return false;
+                };
+                let shape = ShapeId::from_index(u32::try_from(site.shape).unwrap_or(u32::MAX));
+                with_runtime(|runtime| {
+                    runtime
+                        .heap
+                        .transition(handle, shape, site.slot as usize + 1)
+                        && runtime.heap.set(handle, site.slot, value)
+                })
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The store fast path of `property_store` (D-443), recording in `site` what it did. Answers
+/// whether the store happened; when it did not, the general path has the whole job.
+fn store_and_fill(site: &Site, packed: u64, bytes: &[u8], value: Value) -> bool {
+    let Some(handle) = Address::new(packed).map(GcRef::from_address) else {
+        return false;
+    };
+    with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let Some(word) = heap.cache_word(handle) else {
+            return false;
+        };
+        match own_data(runtime, handle, bytes) {
+            Some(Own::Slot(slot)) => {
+                let attributes = heap.attributes_of(handle, slot);
+                if attributes.accessor || !attributes.writable {
+                    return false;
+                }
+                if word & (DELETED | ACCESSOR | READONLY | EXOTIC) == 0 {
+                    site.record_own(word, slot, heap.inline_slot_offset(handle, slot));
+                }
+                heap.set(handle, slot, value)
+            }
+            Some(Own::Absent { key, extensible }) => {
+                if !extensible || word & EXOTIC != 0 || !chain_lacks(runtime, handle, bytes) {
+                    return false;
+                }
+                let Some(current) = heap.shape_of(handle) else {
+                    return false;
+                };
+                let added = {
+                    let Ok(mut shapes) = runtime.shapes.try_borrow_mut() else {
+                        return false;
+                    };
+                    let shape = shapes.add(current, &key);
+                    shapes
+                        .lookup(shape, &key)
+                        .map(|slot| (shape, slot.index(), shapes.len(shape) as usize))
+                };
+                let Some((shape, slot, width)) = added else {
+                    return false;
+                };
+                if shape == current {
+                    return false;
+                }
+                // The epoch and the prototype before the transition, which moves the epoch itself
+                // when the receiver is a prototype — and then the site will simply not hit.
+                let epoch = PROTO_EPOCH.load(Ordering::Relaxed);
+                let prototype = heap
+                    .prototype_of(handle)
+                    .map_or(crisol_gc::cell::NO_PROTOTYPE, |prototype| {
+                        prototype.to_address().get()
+                    });
+                if !heap.transition(handle, shape, width) || !heap.set(handle, slot, value) {
+                    return false;
+                }
+                if width == slot as usize + 1 {
+                    site.publish(Channel {
+                        expect: word,
+                        kind: ADD,
+                        slot,
+                        prototype,
+                        holder: 0,
+                        epoch,
+                        shape: u64::from(shape.index()),
+                    });
+                }
+                true
+            }
+            None => false,
+        }
+    })
+}

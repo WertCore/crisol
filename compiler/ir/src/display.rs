@@ -270,7 +270,7 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         Op::MakeGenerator { body, this_value } => {
             write!(f, "make-generator {body} this={this_value}")
         }
-        Op::CreateObject { shape } => write!(f, "object #{}", shape.index()),
+        Op::CreateObject { shape } => write!(f, "object #{}", shape.local()),
         Op::CaughtValue => write!(f, "caught"),
         Op::GlobalLoad { name } => write!(f, "global {name:?}"),
         Op::GlobalLoadOptional { name } => write!(f, "global? {name:?}"),

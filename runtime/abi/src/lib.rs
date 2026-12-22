@@ -97,6 +97,7 @@ mod dom;
 mod extensions;
 mod frames;
 mod global_lexical;
+mod ic;
 #[cfg(feature = "intl")]
 mod intl;
 mod legacy_regexp;
@@ -125,8 +126,9 @@ pub use frames::{
     FixedRate, FrameSource, HostFrames, animation_frame_clock, crisol_enable_animation_frames,
     run_animation_frame, set_frame_source,
 };
+pub use ic::{crisol_property_load_ic, crisol_property_store_ic, crisol_property_store_ic_strict};
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
-pub use stack::{STACK_LIMIT, crisol_stack_overflow};
+pub use stack::{STACK_LIMIT, STACK_SPAN, crisol_stack_overflow};
 pub use timers::{Turn, crisol_enable_timers, crisol_run_event_loop, event_loop_turn};
 
 /// Every byte the program allocates is counted against its memory limit (D-439): see
@@ -186,6 +188,14 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_store",
     "crisol_define_accessor",
     "crisol_property_load",
+    // The inline caches' miss paths and the chunk directory generated code reads (D-463).
+    "crisol_property_load_ic",
+    "crisol_property_store_ic",
+    "crisol_property_store_ic_strict",
+    "crisol_cell_chunks",
+    // The stack guard's span (D-472).
+    "crisol_stack_span",
+    "crisol_multi_realm",
     "crisol_closure_capture",
     "crisol_create_closure",
     "crisol_closure_set_capture",
@@ -2128,6 +2138,8 @@ pub extern "C" fn crisol_enable_shadow_realm() {
 /// branch that is never taken. A process-wide atomic rather than a thread-local because a plain
 /// load of a global is cheaper than a thread-local access on every target; a realm made on one
 /// thread only makes the others take the slow path, which answers the same thing for them.
+// Exported: generated code reads it before taking a closure's code from its cell (D-463).
+#[unsafe(export_name = "crisol_multi_realm")]
 static MULTI_REALM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 thread_local! {
@@ -25855,9 +25867,15 @@ impl Runtime {
         // promise. Installing at construction rather than leaving it to the entry point means
         // there is no window in which the heap exists but cannot see compiled frames.
         unsafe { install_compiled_roots(&heap) };
+        let shapes = Shapes::new();
+        if shapes.recycled() {
+            // A dropped runtime's shape numbers are this one's now: no cache it filled may match
+            // an object made here (D-469).
+            ic::forget_all();
+        }
         let runtime = Self {
             heap,
-            shapes: RefCell::new(Shapes::new()),
+            shapes: RefCell::new(shapes),
             own_slots: RefCell::new(Vec::new()),
         };
         runtime.build_intrinsics();
@@ -30290,6 +30308,8 @@ pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
             reason = "a function index is far below 2^53"
         )]
         let index = Value::number(function as f64);
+        // The mark a call checks before taking the code from the function table (D-463).
+        runtime.heap.set_closure(closure.handle());
         runtime.heap.set_internal(closure.handle(), 0, index);
         if !constructor {
             runtime
@@ -36805,6 +36825,8 @@ fn new_proxy_object(target: u64, handler: u64) -> u64 {
             let proxy = scope.alloc_with_internals(shape, 0, 3);
             let handle = proxy.handle();
             runtime.heap.set_internal(handle, 0, PROXY_MARKER);
+            // No inline cache may describe a proxy (D-463).
+            runtime.heap.set_exotic(handle);
             runtime
                 .heap
                 .set_internal(handle, PROXY_TARGET_SLOT, Value::from_bits(target));
