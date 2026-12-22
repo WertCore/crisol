@@ -21427,6 +21427,10 @@ fn dom_mutations_render_once_per_frame_d468() {
 /// Preact's diff issues: attributes in the order Preact sets them (`class`, then `style`), `style`
 /// serialised as Chrome serialises declarations (`color: red; font-size: 12px;`, the number given
 /// `px` by Preact), `onClick` a listener and not an attribute, `key` not an attribute at all.
+///
+/// Effects run "after paint": Preact races a frame against a 100 ms `setTimeout`. The effects are
+/// read 300 ms after the click, so the fallback timer — ordered before it by due time — has run
+/// whether or not a frame came first; at 50 ms a slow macOS runner read them before either.
 #[test]
 fn preact_renders_and_updates_a_component_tree_d468() {
     let preact = include_str!("fixtures/preact/preact.umd.js");
@@ -21460,7 +21464,7 @@ fn preact_renders_and_updates_a_component_tree_d468() {
            setTimeout(function () { \
              print(document.body.innerHTML); \
              print(effects.join(', ')); \
-           }, 50); \
+           }, 300); \
          }, 0);";
     let source = format!("{preact}\n{hooks}\n{app}\n");
     let initial = "<div class=\"app\" style=\"color: red; font-size: 12px;\"><button id=\"inc\">count 0\
