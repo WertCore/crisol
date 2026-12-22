@@ -149,21 +149,32 @@ fn build_mode(
     // **A script that calls `import()` builds through the module machinery** (D-411): every module
     // it can import is compiled in as a lazily evaluated module. Any other script lowers exactly as
     // it always has.
-    let lowered = if crisol_frontend::uses_dynamic_import(&text) {
-        if script {
-            crisol_frontend::refuse_top_level_return(&text).map_err(|error| BuildError::Parse {
-                messages: error.errors,
-            })?;
+    let lower_text = |text: &str| {
+        if crisol_frontend::uses_dynamic_import(text) {
+            if script {
+                crisol_frontend::refuse_top_level_return(text).map_err(|error| {
+                    BuildError::Parse {
+                        messages: error.errors,
+                    }
+                })?;
+            }
+            crisol_frontend::lower_script_graph(source, text)
+        } else if script {
+            crisol_frontend::lower_program("crisol_program", text)
+        } else {
+            crisol_frontend::lower("crisol_program", text)
         }
-        crisol_frontend::lower_script_graph(source, &text)
-    } else if script {
-        crisol_frontend::lower_program("crisol_program", &text)
-    } else {
-        crisol_frontend::lower("crisol_program", &text)
+        .map_err(|error| BuildError::Parse {
+            messages: error.errors,
+        })
+    };
+    let mut lowered = lower_text(&text)?;
+    // **A program that names `document` gets the DOM** (D-468): its JavaScript half is compiled in
+    // ahead of the program's own code, and the runtime's native half is linked (below, through
+    // the extension table). Every other program lowers exactly as before.
+    if needs_dom(&lowered) {
+        lowered = lower_text(&with_dom_prelude(&text))?;
     }
-    .map_err(|error| BuildError::Parse {
-        messages: error.errors,
-    })?;
 
     // `ShadowRealm.prototype.importValue` resolves specifiers against the source's directory
     // (D-438).
@@ -172,6 +183,38 @@ fn build_mode(
         .ok()
         .and_then(|path| path.parent().map(|parent| parent.display().to_string()));
     compile_and_link(&lowered, output, runtime, true, dynamic_code, base)
+}
+
+/// The names whose use gives a program the DOM (D-468). Only `document`: the interfaces (`Node`,
+/// `Event`, …) are reached through it in practice, and are common enough words — a linked list's
+/// `Node` class — that naming one should not link a document.
+const DOM_NAMES: &[&str] = &["document"];
+
+/// The enable function of the DOM's native half (D-468).
+const DOM: &str = "crisol_enable_dom";
+
+/// Whether a lowered program names `document` (a global read, a property read, or the name as a
+/// string): only then does it get the DOM (D-468).
+#[must_use]
+pub fn needs_dom(lowered: &crisol_frontend::Lowered) -> bool {
+    names_any(lowered, DOM_NAMES)
+}
+
+/// `text` with the DOM's JavaScript half put ahead of the program's own code, after its hashbang
+/// and directive prologue so a `"use strict"` keeps applying to the program (D-468). The leading
+/// `;` ends a directive written without one, which the prelude's opening parenthesis would
+/// otherwise call.
+#[must_use]
+pub fn with_dom_prelude(text: &str) -> String {
+    let at = crisol_frontend::directive_prologue_end(text).min(text.len());
+    let at = if text.is_char_boundary(at) { at } else { 0 };
+    let mut out = String::with_capacity(text.len() + crisol_dom::PRELUDE.len() + 4);
+    out.push_str(&text[..at]);
+    out.push_str(";\n");
+    out.push_str(crisol_dom::PRELUDE);
+    out.push('\n');
+    out.push_str(&text[at..]);
+    out
 }
 
 /// Compiles an ES module and everything it statically imports to a native executable at `output`
@@ -272,7 +315,8 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
     // `Date.parse`'s browser heuristics (D-451): a date is built from a string through `Date`.
     ("crisol_enable_date_heuristics", &["Date"]),
     // The timers and `queueMicrotask` (D-461); with them the entry point runs the event loop. The
-    // animation frame globals run in that loop, so naming one links it too (D-465).
+    // animation frame globals run in that loop, so naming one links it too (D-465), as does the
+    // DOM, whose mutations are rendered in frames (D-468).
     (
         TIMERS,
         &[
@@ -283,14 +327,18 @@ const EXTENSIONS: &[(&str, &[&str])] = &[
             "queueMicrotask",
             "requestAnimationFrame",
             "cancelAnimationFrame",
+            "document",
         ],
     ),
     // `requestAnimationFrame` and `cancelAnimationFrame` (D-465), on the 60 Hz clock of a program
-    // with no window. Its own slot, so a program with only timers links none of it.
+    // with no window. Its own slot, so a program with only timers links none of it. The DOM renders
+    // in its frames (D-468).
     (
         "crisol_enable_animation_frames",
-        &["requestAnimationFrame", "cancelAnimationFrame"],
+        &["requestAnimationFrame", "cancelAnimationFrame", "document"],
     ),
+    // The DOM's native half (D-468): the document tree, its frame render, the host's event seam.
+    (DOM, DOM_NAMES),
 ];
 
 /// The enable function of the timers and `queueMicrotask` (D-461).
@@ -381,7 +429,8 @@ pub fn needed_extensions(
     EXTENSIONS
         .iter()
         .filter(|(enable, names)| {
-            dynamic_code
+            // Not the DOM: code compiled at run time never gets its JavaScript half (D-468).
+            (dynamic_code && *enable != DOM)
                 || names_any(lowered, names)
                 || (*enable == REGEXP_REWRITE && has_regexp_literal(lowered))
                 || (lists_own_keys && [JSON_METHODS, FUNCTION_BIND, HAS_INSTANCE].contains(enable))

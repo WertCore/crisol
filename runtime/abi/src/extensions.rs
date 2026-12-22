@@ -45,10 +45,13 @@ pub(super) const TIMERS: usize = 12;
 /// `requestAnimationFrame` and `cancelAnimationFrame` (D-465): two globals, then hooks the timers'
 /// event loop reaches. Never linked without [`TIMERS`].
 pub(super) const ANIMATION_FRAMES: usize = 13;
+/// The DOM's native half (D-468): the operation the prelude calls, then hooks the animation frames
+/// reach. Never linked without [`ANIMATION_FRAMES`].
+pub(super) const DOM: usize = 14;
 
 /// Every extension, by slot; empty until its enable function runs.
-pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 14] =
-    [const { std::sync::OnceLock::new() }; 14];
+pub(super) static EXTENSIONS: [std::sync::OnceLock<ExtensionHooks>; 15] =
+    [const { std::sync::OnceLock::new() }; 15];
 
 /// Native `index` of extension `slot`, when that extension is installed: how always-linked code
 /// reaches an extension's hooks without referencing them (D-461).

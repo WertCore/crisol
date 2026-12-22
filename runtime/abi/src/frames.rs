@@ -150,6 +150,10 @@ struct Frames {
     due: Option<f64>,
     /// Whether a frame has been asked for since the last one started.
     requested: bool,
+    /// Whether the document needs rendering (D-468): a frame is wanted with no callback pending.
+    render_wanted: bool,
+    /// Whether a frame is running: the document changing during one is rendered at its end.
+    in_frame: bool,
     /// Where frames come from.
     source: Box<dyn FrameSource>,
 }
@@ -175,6 +179,8 @@ fn with_frames<R>(body: impl FnOnce(&mut Frames) -> R) -> R {
             callbacks: Vec::new(),
             due: None,
             requested: false,
+            render_wanted: false,
+            in_frame: false,
             source: Box::new(FixedRate::sixty_hertz()),
         });
         body(frames)
@@ -213,6 +219,24 @@ pub fn set_frame_source(source: Box<dyn FrameSource>) {
 #[must_use]
 pub fn animation_frame_clock() -> f64 {
     with_frames(|frames| frames.now())
+}
+
+/// The document changed (D-468): a frame is wanted to render it, as if a callback had been requested.
+/// A change during a frame is rendered at that frame's end, so asks for nothing.
+pub(super) fn request_rendering() {
+    with_frames(|frames| {
+        frames.render_wanted = true;
+        if !frames.requested && !frames.in_frame {
+            frames.requested = true;
+            let now = frames.now();
+            frames.due = frames.source.request_frame(now);
+        }
+    });
+}
+
+/// Whether a frame has anything to do: a callback, or a document to render.
+fn frame_pending(frames: &Frames) -> bool {
+    !frames.callbacks.is_empty() || frames.render_wanted
 }
 
 /// Defines the globals on the realm being built: writable, enumerable and configurable, as WebIDL
@@ -312,13 +336,17 @@ extern "C" fn roots(into: u64, _: u64, _: u64, _: u64, _: *const u64) -> u64 {
                 .map(GcRef::from_address),
         );
     });
+    // The DOM's (D-468), whose slot is linked only with this one.
+    if let Some(walk) = extensions::hook(extensions::DOM, dom::ROOTS) {
+        walk(std::ptr::from_mut(into) as u64, 0, 0, 0, std::ptr::null());
+    }
     0
 }
 
 /// [`WAIT`]: milliseconds until the next frame is due (zero when it is), or `undefined`.
 extern "C" fn wait(_: u64, _: u64, _: u64, _: u64, _: *const u64) -> u64 {
     with_frames(|frames| match frames.due {
-        Some(due) if !frames.callbacks.is_empty() => {
+        Some(due) if frame_pending(frames) => {
             Value::number((due - frames.now()).max(0.0)).to_bits()
         }
         _ => Value::UNDEFINED.to_bits(),
@@ -328,7 +356,7 @@ extern "C" fn wait(_: u64, _: u64, _: u64, _: u64, _: *const u64) -> u64 {
 /// [`RUN_DUE`]: runs the frame if a clock source's is due.
 extern "C" fn run_due(_: u64, _: u64, _: u64, _: u64, _: *const u64) -> u64 {
     let due = with_frames(|frames| match frames.due {
-        Some(due) if !frames.callbacks.is_empty() && frames.now() >= due => Some(due),
+        Some(due) if frame_pending(frames) && frames.now() >= due => Some(due),
         _ => None,
     });
     let Some(timestamp) = due else {
@@ -364,8 +392,41 @@ pub fn run_animation_frame(timestamp: f64) -> bool {
     let handles: Vec<u32> = with_frames(|frames| {
         frames.requested = false;
         frames.due = None;
+        frames.in_frame = true;
         frames.callbacks.iter().map(|&(id, _)| id).collect()
     });
+    let ran = run_frame_callbacks(handles, timestamp);
+    // The document is rendered after the callbacks (D-468): once, whatever they and everything
+    // before the frame changed. A frame whose callback threw renders nothing: the program is over.
+    let render = with_frames(|frames| {
+        frames.in_frame = false;
+        std::mem::take(&mut frames.render_wanted)
+    });
+    if !ran {
+        return false;
+    }
+    if render && let Some(render) = extensions::hook(extensions::DOM, dom::RENDER) {
+        render(
+            Value::number(timestamp).to_bits(),
+            0,
+            0,
+            0,
+            std::ptr::null(),
+        );
+    }
+    // Presenting after the render. The source is taken out while it runs, so a host's `present`
+    // can reach this state (a callback it runs could request a frame).
+    let mut source: Box<dyn FrameSource> = with_frames(|frames| {
+        std::mem::replace(&mut frames.source, Box::new(FixedRate::sixty_hertz()))
+    });
+    source.present(timestamp);
+    with_frames(|frames| frames.source = source);
+    true
+}
+
+/// HTML's "run the animation frame callbacks" over `handles`, each followed by a microtask
+/// checkpoint. Answers `false` when one threw (its error left pending).
+fn run_frame_callbacks(handles: Vec<u32>, timestamp: f64) -> bool {
     let stamp = Value::number(timestamp).to_bits();
     for handle in handles {
         // "If handle exists in callbacks": one cancelled by an earlier callback is gone.
@@ -390,13 +451,6 @@ pub fn run_animation_frame(timestamp: f64) -> bool {
             return false;
         }
     }
-    // Rendering after the callbacks. The source is taken out while it runs, so a host's
-    // `present` can reach this state (a callback it runs could request a frame).
-    let mut source: Box<dyn FrameSource> = with_frames(|frames| {
-        std::mem::replace(&mut frames.source, Box::new(FixedRate::sixty_hertz()))
-    });
-    source.present(timestamp);
-    with_frames(|frames| frames.source = source);
     true
 }
 
