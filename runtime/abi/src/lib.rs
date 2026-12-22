@@ -128,7 +128,7 @@ pub use frames::{
 };
 pub use ic::{crisol_property_load_ic, crisol_property_store_ic, crisol_property_store_ic_strict};
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
-pub use stack::{STACK_LIMIT, crisol_stack_overflow};
+pub use stack::{STACK_LIMIT, STACK_SPAN, crisol_stack_overflow};
 pub use timers::{Turn, crisol_enable_timers, crisol_run_event_loop, event_loop_turn};
 
 /// Every byte the program allocates is counted against its memory limit (D-439): see
