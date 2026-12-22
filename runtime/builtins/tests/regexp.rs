@@ -317,3 +317,98 @@ fn an_ascii_exec_agrees_with_exec_and_keeps_the_cursor() {
     assert!(past.exec_ascii("aaa").is_none());
     assert_eq!(past.last_index(), 0, "past the end resets the cursor");
 }
+
+#[test]
+fn for_each_match_walks_as_a_global_exec_loop_does() {
+    // `for_each_match` is the private global loop (D-473): one search carried from match to match,
+    // stepping past an empty match by a character. It must find what repeated `exec`s do, over
+    // ASCII text, code units and code points, empty matches and lookbehind included.
+    fn by_exec(pattern: &str, flags: &str, units: &[u16]) -> Vec<(usize, usize)> {
+        let mut regex = re(pattern, &format!("{flags}g"));
+        let unicode = flags.contains('u');
+        let mut out = Vec::new();
+        while let Some(found) = regex.exec_units(units) {
+            out.push((found.start, found.end));
+            if found.start == found.end {
+                let at = regex.last_index();
+                let pair = unicode
+                    && units
+                        .get(at)
+                        .is_some_and(|unit| (0xD800..0xDC00).contains(unit))
+                    && units
+                        .get(at + 1)
+                        .is_some_and(|unit| (0xDC00..0xE000).contains(unit));
+                regex.set_last_index(at + if pair { 2 } else { 1 });
+            }
+        }
+        out
+    }
+    for (pattern, flags) in [
+        (r"\d+", ""),
+        ("(?:)", ""),
+        ("(?:)", "u"),
+        ("a*", ""),
+        ("(?<=a)b", ""),
+        (r"\s+", ""),
+        ("user", ""),
+        ("^x", "m"),
+        ("x|y", "i"),
+        (".", "u"),
+    ] {
+        for text in [
+            "",
+            "ab12 cd345 x9",
+            "abab\nxay\nYx",
+            "a\u{1F600}b x 7",
+            "useruser",
+        ] {
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let expected = by_exec(pattern, flags, &units);
+            let regex = re(pattern, flags);
+            let mut walked = Vec::new();
+            regex.for_each_match(text, Some(&units), 0, &mut |found| {
+                walked.push((found.start, found.end));
+                true
+            });
+            assert_eq!(
+                walked, expected,
+                "/{pattern}/{flags} over units of {text:?}"
+            );
+            if text.is_ascii() {
+                let mut walked = Vec::new();
+                regex.for_each_match(text, None, 0, &mut |found| {
+                    walked.push((found.start, found.end));
+                    true
+                });
+                assert_eq!(walked, expected, "/{pattern}/{flags} over ASCII {text:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn start_predicates_find_what_trying_every_position_finds() {
+    // The engine skips to where a match can start — a literal run, a first-character set, a start
+    // anchor (D-473). Each case must still find every match at the same place.
+    let text = "0: user0@host0.example.com alpha 0ms\n1: USER1@host1.example.com beta42 17ms\n";
+    for (pattern, flags, expected) in [
+        ("user", "g", 1),
+        ("user", "gi", 2),
+        (r"(user)(\d+)", "g", 1),
+        (r"\d+ms", "g", 2),
+        ("^0", "g", 1),
+        ("^1", "gm", 1),
+        ("^1", "g", 0),
+        ("é|host", "g", 2),
+        (r"(?=host)h", "g", 2),
+        ("[a-c]x|example", "g", 2),
+    ] {
+        let mut regex = re(pattern, flags);
+        let mut count = 0;
+        while let Some(found) = regex.exec_ascii(text) {
+            count += 1;
+            assert!(found.end > found.start, "/{pattern}/{flags}");
+        }
+        assert_eq!(count, expected, "/{pattern}/{flags}");
+    }
+}

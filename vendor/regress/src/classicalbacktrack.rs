@@ -6,7 +6,6 @@ use crate::cursor;
 use crate::cursor::{Backward, Direction, Forward};
 use crate::exec;
 use crate::indexing::{AsciiInput, ElementType, InputIndexer, Utf8Input};
-#[cfg(not(feature = "utf16"))]
 use crate::insn::StartPredicate;
 use crate::insn::{CompiledRegex, Insn, LoopFields};
 use crate::matchers;
@@ -1039,7 +1038,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
 
     /// \return the next match for an anchored regex that only matches at the start.
     /// This avoids any string searching and only tries matching at the given position.
-    #[cfg(not(feature = "utf16"))]
+    /// crisol: used with the `utf16` feature too — the anchor is the same in every encoding.
     fn next_match_anchored(
         &mut self,
         pos: Input::Position,
@@ -1104,11 +1103,19 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
         pos: Input::Position,
         next_start: &mut Option<Input::Position>,
     ) -> Option<Match> {
-        // When UTF-16 support is active prefix search is not used due to the different encoding.
-        #[cfg(feature = "utf16")]
-        return self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {});
-
-        #[cfg(not(feature = "utf16"))]
+        // crisol: the start predicate is used with the `utf16` feature too. Its bytes are the
+        // first UTF-8 bytes of the code points a match can start with, and the prefix search only
+        // runs over an input whose code units are bytes (`CODE_UNITS_ARE_BYTES`); a UTF-16 or UCS-2
+        // input tries every position, as before (D-473) — and is not instantiated with the byte
+        // searchers it would never run, which kept every program's binary larger for nothing.
+        if !Input::CODE_UNITS_ARE_BYTES {
+            return match &self.matcher.re.start_pred {
+                StartPredicate::StartAnchored => self.next_match_anchored(pos, next_start),
+                _ => {
+                    self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {})
+                }
+            };
+        }
         match &self.matcher.re.start_pred {
             StartPredicate::Arbitrary => {
                 self.next_match_with_prefix_search(pos, next_start, &bytesearch::EmptyString {})
