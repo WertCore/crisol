@@ -34,12 +34,12 @@ const CHAIN: u32 = 2;
 /// A store that adds the property: the transition to take.
 const ADD: u32 = 3;
 
-/// One site's record (D-463, D-468). The first word is generated code's: the masked header of a
+/// One site's record (D-463, D-469). The first word is generated code's: the masked header of a
 /// receiver whose property is in a body slot, with that slot's byte offset in the top sixteen bits
 /// (zero: none). One word, so a thread never reads one fill's header with another's offset.
 ///
 /// **Shared by every thread running the code**, so every field is atomic. Which runtime filled it
-/// is in the shapes themselves — no two live runtimes share a shape number (D-468) — so a fill
+/// is in the shapes themselves — no two live runtimes share a shape number (D-469) — so a fill
 /// from another thread simply never matches. The rest is the runtime channel, published under a
 /// sequence lock: `seq` is odd while one writer fills it, and a reader that sees it move discards
 /// what it read.
@@ -78,12 +78,12 @@ struct Channel {
 /// Set in a site's `kind_slot` once its address is in [`SITES`].
 const REGISTERED: u64 = 1 << 16;
 
-/// Every site the runtime has filled, by address (D-468): what [`forget_all`] clears when a dropped
+/// Every site the runtime has filled, by address (D-469): what [`forget_all`] clears when a dropped
 /// runtime's shape numbers are handed to a new one. A site is added the first time it is filled,
 /// so a program pays one lock per site, not per miss.
 static SITES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
-/// Empties every filled site: both channels, as a miss would find them (D-468).
+/// Empties every filled site: both channels, as a miss would find them (D-469).
 ///
 /// Called when a runtime starts with recycled shape numbers, before it has made any object. Other
 /// runtimes may be using the sites meanwhile; they lose only what they cached.

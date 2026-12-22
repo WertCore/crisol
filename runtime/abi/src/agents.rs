@@ -106,7 +106,7 @@ pub(super) fn agent_roots(roots: &mut Vec<GcRef>) {
 /// `$262.agent.start(source)` — runs `source` as a script in a new agent, on a thread of its own.
 ///
 /// **Or `$262.agent.start(f)`, for a function the program compiled ahead of time that captures
-/// nothing** (D-468): the agent makes its own closure over the same compiled code and calls it. Two
+/// nothing** (D-469): the agent makes its own closure over the same compiled code and calls it. Two
 /// agents then run one function's machine code at once, each in its own runtime — the shape of a
 /// Web Worker in one binary, and what the inline caches must survive.
 pub(super) extern "C" fn host_agent_start(

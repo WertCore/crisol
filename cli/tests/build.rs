@@ -19290,7 +19290,7 @@ fn acceptance_case_names_are_unique() {
     );
 }
 
-/// Two agents run **the same compiled function at once**, each in its own runtime (D-468): the
+/// Two agents run **the same compiled function at once**, each in its own runtime (D-469): the
 /// program's inline-cache records are shared by both threads, so a site one agent filled must never
 /// be taken by the other. Both runtimes are built alike and make the same forty shapes first, so
 /// their next shape numbers line up; then one adds `P`'s properties as `a, b` and the other as
@@ -19341,7 +19341,7 @@ fn two_agents_running_one_compiled_function_share_its_caches_safely() {
 }
 
 /// Agents started **one after another** run the same compiled function, each with a different
-/// object layout (D-468). Each agent's runtime is dropped when it finishes and the next one reuses
+/// object layout (D-469). Each agent's runtime is dropped when it finishes and the next one reuses
 /// its shape numbers — so the caches the previous agent filled name the same numbers for other
 /// layouts, and must be forgotten before the new runtime makes an object. Six agents cycle through
 /// the six orders of three properties; each answer must equal the main agent's own, all computed

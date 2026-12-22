@@ -3735,7 +3735,7 @@ impl Lowering<'_> {
         let header = self.builder.ins().load(types::I64, flags, cell, 0);
         let masked = self.builder.ins().band_imm_u(header, CACHE_MASK as i64);
         // The site's first word: the expected header in the low 48 bits, the slot's byte offset in
-        // the top 16 — one load, so it is one fill's pair even when threads share the code (D-468).
+        // the top 16 — one load, so it is one fill's pair even when threads share the code (D-469).
         let record = self.builder.ins().symbol_value(self.pointer, site);
         let word = self.builder.ins().load(types::I64, flags, record, 0);
         let expected = self.builder.ins().band_imm_u(word, 0xFFFF_FFFF_FFFF);

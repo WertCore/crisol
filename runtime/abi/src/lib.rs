@@ -25863,7 +25863,7 @@ impl Runtime {
         let shapes = Shapes::new();
         if shapes.recycled() {
             // A dropped runtime's shape numbers are this one's now: no cache it filled may match
-            // an object made here (D-468).
+            // an object made here (D-469).
             ic::forget_all();
         }
         let runtime = Self {

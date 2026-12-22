@@ -15420,7 +15420,7 @@ collections' RSS is live data.
 *Not done.* The doubling factor itself (2x what survived) is the next lever for `alloc`-like
 programs, and a non-moving heap never returns a chunk to the system while any cell in it lives.
 
-## D-468
+## D-469
 
 **Inline caches are safe when threads share compiled code: shape numbers are unique across live
 runtimes, a site's generated-code channel is one word, the runtime channel is a sequence lock, and a

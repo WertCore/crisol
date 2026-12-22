@@ -58,7 +58,7 @@ impl ShapeId {
         Self(index)
     }
 
-    /// The shape's number within its own table, without the bits naming the table (D-468): what a
+    /// The shape's number within its own table, without the bits naming the table (D-469): what a
     /// printout shows, so it does not depend on how many other tables are live.
     #[inline]
     #[must_use]
@@ -184,7 +184,7 @@ pub struct Shapes {
     lookups: std::cell::RefCell<Vec<Option<Memo>>>,
     /// The chains' tables (D-443), named by [`ShapeData::index`].
     indexes: Vec<ChainIndex>,
-    /// This table's number space: every id it hands out is `space << LOCAL_BITS | n` (D-468).
+    /// This table's number space: every id it hands out is `space << LOCAL_BITS | n` (D-469).
     space: u32,
     /// Whether the space belonged to a table that has since been dropped — see
     /// [`Shapes::recycled`].
@@ -193,7 +193,7 @@ pub struct Shapes {
 
 /// Bits of a [`ShapeId`] numbering shapes within one table; the bits above name the table.
 ///
-/// **Ids are unique across every live table in the process (D-468)**, so an inline cache filled
+/// **Ids are unique across every live table in the process (D-469)**, so an inline cache filled
 /// by one runtime — one thread, one agent — can never match an object of another, though they run
 /// the same compiled code: the cached header word holds the shape, and two runtimes' shapes never
 /// share a number. Sixteen million shapes per runtime and 256 runtimes at once.
@@ -263,7 +263,7 @@ impl Shapes {
         }
     }
 
-    /// Whether this table's numbers were used by a table that has since been dropped (D-468).
+    /// Whether this table's numbers were used by a table that has since been dropped (D-469).
     ///
     /// **Its runtime must forget every inline cache before it makes an object**: a cache filled
     /// under the old table holds the old table's shape numbers, which this one will reuse for
