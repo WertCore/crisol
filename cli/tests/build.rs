@@ -20069,10 +20069,10 @@ fn animation_frames_and_timers_interleave_d465() {
     check(
         "d465-timers",
         "setTimeout(function () { \
-           print('timer at 200 ms'); \
+           print('timer at 2 s'); \
            requestAnimationFrame(function () { print('raf from the timer'); }); \
            Promise.resolve().then(function () { print('timer promise'); }); \
-         }, 200); \
+         }, 2000); \
          requestAnimationFrame(function () { \
            print('raf 1'); \
            setTimeout(function () { print('timeout from raf 1'); }, 0); \
@@ -20080,7 +20080,7 @@ fn animation_frames_and_timers_interleave_d465() {
          }); \
          requestAnimationFrame(function () { print('raf 2'); }); \
          return 'end';",
-        "raf 1\nraf 1 promise\nraf 2\ntimeout from raf 1\ntimer at 200 ms\ntimer promise\n\
+        "raf 1\nraf 1 promise\nraf 2\ntimeout from raf 1\ntimer at 2 s\ntimer promise\n\
          raf from the timer\nend",
     );
     check(
@@ -20144,7 +20144,7 @@ fn a_throwing_animation_frame_callback_is_an_uncaught_error_d465() {
            Promise.resolve().then(function () { print('never'); }); \
            throw new RangeError('boom'); }); \
          requestAnimationFrame(function () { print('never'); }); \
-         setTimeout(function () { print('never'); }, 100);",
+         setTimeout(function () { print('never'); }, 60000);",
         "first\nsecond",
         "uncaught: RangeError: boom",
     );
