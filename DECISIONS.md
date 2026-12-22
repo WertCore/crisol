@@ -15223,3 +15223,40 @@ measurement is the first thing to run before merging.
   `NodeList`/`HTMLCollection` (these are array snapshots); selectors beyond compound, descendant and
   child; CSS value validation (any value is stored); `AbortSignal` in listener options; releasing
   wrappers; the dev-mode interpreter's binding of the native.
+
+## D-471
+
+**The DOM prelude validates names as the DOM standard does, and its `innerHTML` parser finds raw-text
+and RCDATA end tags at the right offsets.**
+
+Status: Accepted
+
+An automated security review of M16 (D-468) found three ways the prelude could produce markup that
+does not mean what its tree says:
+
+- **Names.** `setAttribute` only refused names with a space or `>`, and `createElement` /
+  `createElementNS` only refused the empty name, so `p.setAttribute('x"><b', 1)` serialised as
+  injectable markup. Element local names now follow DOM §1.1 ("valid element local name"); attribute
+  local names and namespace prefixes refuse ASCII whitespace, NUL, `/`, `=` and `>` as the standard
+  says, and crisol also refuses `"`, `'` and `<` — a name is written into serialised markup unescaped,
+  and those three would let it end its own attribute. Invalid names throw `InvalidCharacterError`.
+  The `innerHTML` parser drops an attribute whose name could not be set instead of failing midway,
+  and treats `<` not followed by an ASCII letter (or a name `createElement` refuses) as text, as
+  HTML's tokenizer does.
+- **Case folding.** `lower` used `toLowerCase`, which folds non-ASCII letters too and can change a
+  string's length (`İ` becomes two code units), so an end-tag offset found in a lowered copy of the
+  markup could point at the wrong place in the original. It is now ASCII lowercase, as the DOM and
+  HTML standards define it: same length, same offsets.
+- **End tags.** A raw-text element ended at the first `</name` even when a letter followed
+  (`</stylex>`). Only `</name` followed by whitespace, `/` or `>` ends it now ("appropriate end tag").
+  `textarea` and `title` were not special at all, so `</textareax>` inside one was dropped as an
+  unknown end tag; they are now RCDATA — text up to the appropriate end tag, with character
+  references decoded. Serialisation is unchanged: RCDATA text is escaped like any text.
+
+crisol's DOM does not run scripts, so none of this executed anything; it mattered for fidelity and for
+any program that writes its `innerHTML` somewhere else.
+
+*Verified.* `dom_names_are_validated_and_raw_text_ends_where_html_says_d468`: 7 invalid element names,
+5 valid ones (including `x:y`, `_x`, `é`), 7 refused attribute names and one accepted, prefixed
+`createElementNS` cases, `İ` inside a `textarea`, `</textareax>`, an upper-case end tag, `<1>`, and a
+`title` against a `style` — plain and under GC stress. The other seven D-468 tests pass unchanged.

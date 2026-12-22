@@ -40,8 +40,51 @@
     throw new TypeError('Illegal constructor');
   }
 
+  // ASCII lowercase, as the DOM and HTML standards define it: only A–Z change, so the result has
+  // the same length and offsets as the input (`toLowerCase` folds other letters too, and can change
+  // the length — offsets found in its result would not point into the original).
   function lower(text) {
-    return text.toLowerCase();
+    return text.replace(/[A-Z]+/g, (run) => run.toLowerCase());
+  }
+
+  function isAsciiAlpha(code) {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+  }
+
+  // A valid element local name (DOM §1.1 "valid element local name"): starting with an ASCII
+  // letter, anything but ASCII whitespace, NUL, `/` and `>`; otherwise `:`, `_` or a non-ASCII
+  // code point first, then only ASCII alphanumerics, `-`, `.`, `:`, `_` and non-ASCII.
+  function isValidElementName(name) {
+    if (name.length === 0) return false;
+    const first = name.charCodeAt(0);
+    if (isAsciiAlpha(first)) {
+      for (let i = 1; i < name.length; i++) {
+        const code = name.charCodeAt(i);
+        if (isSpace(code) || code === 0 || code === 47 || code === 62) return false;
+      }
+      return true;
+    }
+    if (!(first === 58 || first === 95 || first >= 0x80)) return false;
+    for (let i = 1; i < name.length; i++) {
+      const code = name.charCodeAt(i);
+      const ok = isAsciiAlpha(code) || (code >= 48 && code <= 57) || code === 45 || code === 46 ||
+        code === 58 || code === 95 || code >= 0x80;
+      if (!ok) return false;
+    }
+    return true;
+  }
+
+  // A valid attribute local name or namespace prefix (DOM §1.1): non-empty, no ASCII whitespace,
+  // NUL, `/`, `=` or `>`. crisol also refuses `"`, `'` and `<`, which the standard allows: a name is
+  // written into serialised markup unescaped, and those would let it end its own attribute.
+  function isValidAttributeName(name) {
+    if (name.length === 0) return false;
+    for (let i = 0; i < name.length; i++) {
+      const code = name.charCodeAt(i);
+      if (isSpace(code) || code === 0 || code === 47 || code === 61 || code === 62 ||
+        code === 34 || code === 39 || code === 60) return false;
+    }
+    return true;
   }
 
   function isSpace(code) {
@@ -703,7 +746,7 @@
     }
     setAttribute(name, value) {
       name = String(name);
-      if (name.length === 0 || name.indexOf(' ') >= 0 || name.indexOf('>') >= 0) {
+      if (!isValidAttributeName(name)) {
         fail('InvalidCharacterError', "'" + name + "' is not a valid attribute name.");
       }
       const key = lower(name);
@@ -1437,6 +1480,8 @@
   const VOID = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta',
     'param', 'source', 'track', 'wbr']);
   const RAW_TEXT = new Set(['style', 'script', 'xmp', 'iframe', 'noembed', 'noframes', 'plaintext']);
+  // RCDATA: text up to the appropriate end tag like raw text, but character references decode.
+  const RCDATA = new Set(['textarea', 'title']);
 
   function escapeText(text) {
     return text.replaceAll('&', '&amp;').replaceAll('\u00a0', '&nbsp;').replaceAll('<', '&lt;')
@@ -1544,7 +1589,9 @@
       let j = open + 1;
       while (j < html.length && !isSpace(html.charCodeAt(j)) && html[j] !== '>' && html[j] !== '/') j++;
       const tag = html.slice(open + 1, j);
-      if (tag.length === 0) {
+      // HTML opens a tag only where an ASCII letter follows `<`; anything else is text, as is a
+      // name createElement would refuse.
+      if (tag.length === 0 || !isAsciiAlpha(tag.charCodeAt(0)) || !isValidElementName(tag)) {
         text(open, open + 1);
         i = open + 1;
         continue;
@@ -1585,15 +1632,31 @@
             value = html.slice(valueStart, j);
           }
         }
-        if (name.length > 0 && !element.hasAttribute(name)) element.setAttribute(name, decodeEntities(value));
+        // An attribute whose name could not be set is dropped, not a parse failure midway.
+        if (isValidAttributeName(name) && !element.hasAttribute(name)) {
+          element.setAttribute(name, decodeEntities(value));
+        }
       }
       parent.appendChild(element);
       i = j;
       const local = element.localName;
-      if (element.namespaceURI === XHTML && RAW_TEXT.has(local)) {
-        const close = lower(html).indexOf('</' + local, i);
+      const rcdata = element.namespaceURI === XHTML && RCDATA.has(local);
+      if (element.namespaceURI === XHTML && (RAW_TEXT.has(local) || rcdata)) {
+        // The end tag is `</name` followed by whitespace, `/` or `>` (HTML "appropriate end tag"),
+        // found on an ASCII-lowercased copy, which keeps every offset of the original.
+        const folded = lower(html);
+        let close = folded.indexOf('</' + local, i);
+        while (close >= 0) {
+          const next = close + 2 + local.length;
+          const code = next < html.length ? html.charCodeAt(next) : 62;
+          if (isSpace(code) || code === 47 || code === 62) break;
+          close = folded.indexOf('</' + local, close + 1);
+        }
         const end = close < 0 ? html.length : close;
-        if (end > i) element.appendChild(documentObject.createTextNode(html.slice(i, end)));
+        if (end > i) {
+          const content = html.slice(i, end);
+          element.appendChild(documentObject.createTextNode(rcdata ? decodeEntities(content) : content));
+        }
         const after = close < 0 ? html.length : html.indexOf('>', close);
         i = after < 0 ? html.length : after + 1;
         continue;
@@ -1735,7 +1798,9 @@
     }
     createElement(name) {
       name = String(name);
-      if (name.length === 0) fail('InvalidCharacterError', "The tag name provided ('') is not a valid name.");
+      if (!isValidElementName(name)) {
+        fail('InvalidCharacterError', "The tag name provided ('" + name + "') is not a valid name.");
+      }
       const local = lower(name);
       return make(N(CREATE_ELEMENT, local), XHTML, local, null);
     }
@@ -1745,7 +1810,9 @@
       const colon = name.indexOf(':');
       const prefix = colon < 0 ? null : name.slice(0, colon);
       const local = colon < 0 ? name : name.slice(colon + 1);
-      if (local.length === 0) fail('InvalidCharacterError', "The qualified name provided is not a valid name.");
+      if (!isValidElementName(local) || (prefix !== null && !isValidAttributeName(prefix))) {
+        fail('InvalidCharacterError', "The qualified name provided ('" + name + "') is not a valid name.");
+      }
       return make(N(CREATE_ELEMENT, local), ns, local, prefix);
     }
     createTextNode(data) {
