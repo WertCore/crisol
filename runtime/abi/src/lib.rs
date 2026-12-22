@@ -20113,15 +20113,20 @@ fn match_result(
         }
         #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
         let index = Value::number(subject.unit_index(found.start) as f64);
-        with_runtime(|runtime| {
-            runtime.define(array, "index", index);
-            runtime.define(array, "input", Value::from_bits(input));
-        });
         // `groups` is built after `array` holds its elements, so a collection during its own
-        // allocation finds them rooted through the live array.
+        // allocation finds them rooted through the live array; then `index`, `input` and `groups`
+        // are defined in that order.
         let groups = named_groups_object(subject, found);
         with_rooted(&[groups], || {
-            with_runtime(|runtime| runtime.define(array, "groups", Value::from_bits(groups)));
+            with_runtime(|runtime| {
+                define_exec_result(
+                    runtime,
+                    array,
+                    index,
+                    Value::from_bits(input),
+                    Value::from_bits(groups),
+                );
+            });
         });
         // `indices` (the `d` flag): a `[start, end]` pair per group, built after the array holds its
         // elements so a collection during its allocation finds them rooted through the live array.
@@ -20133,6 +20138,65 @@ fn match_result(
         }
         array.to_value().to_bits()
     })
+}
+
+/// The root shape, the shape an `exec` result array has once it carries `index`, `input` and
+/// `groups`, those three slots, and the width — see [`EXEC_RESULT_SHAPE`].
+type ExecResultShape = (
+    crisol_value::ShapeId,
+    crisol_value::ShapeId,
+    [u32; 3],
+    usize,
+);
+
+thread_local! {
+    /// [`ExecResultShape`], made on a thread's first match (D-473). A shape never changes once made
+    /// and a thread's runtime is never replaced, so the entry never goes stale.
+    static EXEC_RESULT_SHAPE: std::cell::Cell<Option<ExecResultShape>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Defines `index`, `input` and `groups`, in that order, on a fresh `exec` result array: one
+/// transition straight to the cached shape and three slot writes when the array is still at the
+/// root shape, which a fresh one is; otherwise one property at a time, as before (D-473).
+fn define_exec_result(runtime: &Runtime, array: GcRef, index: Value, input: Value, groups: Value) {
+    const NAMES: [&str; 3] = ["index", "input", "groups"];
+    let values = [index, input, groups];
+    let cached = runtime.heap.shape_of(array).and_then(|current| {
+        if let Some((root, target, slots, width)) = EXEC_RESULT_SHAPE.get()
+            && root == current
+        {
+            return Some((target, slots, width));
+        }
+        let mut shapes = runtime.shapes.try_borrow_mut().ok()?;
+        let root = shapes.root();
+        if current != root {
+            return None;
+        }
+        let keys = NAMES.map(named_key);
+        let mut target = root;
+        for key in &keys {
+            target = shapes.add(target, key);
+        }
+        let mut slots = [0u32; 3];
+        for (slot, key) in slots.iter_mut().zip(&keys) {
+            *slot = shapes.lookup(target, key)?.index();
+        }
+        let width = shapes.len(target) as usize;
+        EXEC_RESULT_SHAPE.set(Some((root, target, slots, width)));
+        Some((target, slots, width))
+    });
+    if let Some((target, slots, width)) = cached
+        && runtime.heap.transition(array, target, width)
+    {
+        for (slot, value) in slots.into_iter().zip(values) {
+            runtime.heap.set(array, slot, value);
+        }
+        return;
+    }
+    for (name, value) in NAMES.into_iter().zip(values) {
+        runtime.define_key(array, &named_key(name), value);
+    }
 }
 
 /// A string as the code units JavaScript counts.
@@ -42423,9 +42487,10 @@ fn super_store(base: u64, key: u64, value: u64, receiver: u64, strict: bool) -> 
 
 /// A named property of `object`, read as a value.
 fn property_of(object: u64, name: &str) -> u64 {
-    let key = name.to_owned();
-    // SAFETY: `key` is a live Rust string.
-    unsafe { crisol_property_load(object, key.as_ptr(), key.len() as u64) }
+    // Not copied first: the copy was a fresh address every call, which the key caches (D-462) are
+    // keyed by, so it missed them every time (D-473).
+    // SAFETY: `name` is a live Rust string.
+    unsafe { crisol_property_load(object, name.as_ptr(), name.len() as u64) }
 }
 
 /// `/source/flags` — a regular expression object.
