@@ -22111,7 +22111,17 @@ fn named_key(name: &str) -> PropertyKey {
 
 /// Internal slot `slot` of `object` and its storage index, if `object` has it.
 fn own_slot(object: u64, slot: Slot) -> Option<(u32, Value)> {
-    own_property_keyed(object, &slot.key())
+    // What `own_property_keyed(object, &slot.key())` answers, with the slot found through
+    // [`Runtime::hidden_slot`]'s cache rather than a key clone and a shape walk (D-474).
+    let handle = handle_of(object)?;
+    with_runtime(|runtime| {
+        let shape = runtime.heap.shape_of(handle)?;
+        let index = runtime.hidden_slot(shape, slot)?;
+        if runtime.heap.is_deleted(handle, index) {
+            return None;
+        }
+        runtime.heap.get(handle, index).map(|value| (index, value))
+    })
 }
 
 /// Internal slot `slot` of `object`, `undefined` when it has none.
@@ -25857,7 +25867,23 @@ pub struct Runtime {
     /// [`own_data`]'s cache (D-443): by the key's address and the shape, where the key is in
     /// that shape (or that it is not).
     own_slots: RefCell<Vec<Option<OwnSlot>>>,
+    /// [`Runtime::hidden_slot`]'s cache (D-474): by an internal slot's name address and a shape,
+    /// where that slot is in the shape (or that it is not).
+    hidden_slots: RefCell<Vec<Option<HiddenSlot>>>,
 }
+
+/// One remembered internal-slot lookup (D-474): the shape, the slot name's address and length,
+/// and where the slot is in that shape — `None` when the shape does not have it.
+#[derive(Clone, Copy, Debug)]
+struct HiddenSlot {
+    shape: crisol_value::ShapeId,
+    address: usize,
+    length: usize,
+    slot: Option<u32>,
+}
+
+/// How many entries [`Runtime::hidden_slots`] holds (a power of two).
+const HIDDEN_SLOTS: usize = 256;
 
 /// One remembered own-property lookup (D-443): the shape, the key, and its slot in that shape —
 /// `None` when the shape does not have it.
@@ -25902,6 +25928,7 @@ impl Runtime {
             heap,
             shapes: RefCell::new(shapes),
             own_slots: RefCell::new(Vec::new()),
+            hidden_slots: RefCell::new(Vec::new()),
         };
         runtime.build_intrinsics();
         // The program's own `$262` carries `global` and `evalScript` too, as a created realm's
@@ -26871,7 +26898,54 @@ impl Runtime {
     /// Writes internal slot `slot` of `object` (D-435) — a property under a key no program can
     /// name, so nothing but the runtime reads or writes it.
     fn define_slot(&self, object: GcRef, slot: Slot, value: Value) {
+        // A slot the object's shape already has is overwritten where it is, which is all
+        // `define_key` does for a key the shape has (D-474).
+        if let Some(shape) = self.heap.shape_of(object)
+            && let Some(index) = self.hidden_slot(shape, slot)
+        {
+            self.heap.set(object, index, value);
+            return;
+        }
         self.define_key(object, &slot.key(), value);
+    }
+
+    /// Where internal slot `slot` is in `shape`, if the shape has it (D-474).
+    ///
+    /// The answer depends only on the shape and the slot's name, and a shape never changes once
+    /// made, so it is remembered by the name's address — a `&'static str`, so its address and
+    /// length identify the text — and the shape. The cache belongs to this runtime, whose shape
+    /// numbers no other live runtime shares (D-469). `Map`/`Set` methods ask for their brand,
+    /// entries and size on every call, and each used to clone a key and walk the shape.
+    fn hidden_slot(&self, shape: crisol_value::ShapeId, slot: Slot) -> Option<u32> {
+        let address = slot.0.as_ptr() as usize;
+        let mixed = ((address as u64) ^ (u64::from(shape.index()) << 40))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let at = usize::try_from(mixed >> (64 - HIDDEN_SLOTS.trailing_zeros())).unwrap_or(0);
+        if let Ok(cache) = self.hidden_slots.try_borrow()
+            && let Some(Some(known)) = cache.get(at)
+            && known.shape == shape
+            && known.address == address
+            && known.length == slot.0.len()
+        {
+            return known.slot;
+        }
+        let found = self
+            .shapes
+            .borrow()
+            .lookup(shape, &slot.key())
+            .map(|found| found.index());
+        if let Ok(mut cache) = self.hidden_slots.try_borrow_mut() {
+            if cache.is_empty() {
+                cache.resize(HIDDEN_SLOTS, None);
+            }
+            cache[at] = Some(HiddenSlot {
+                shape,
+                address,
+                length: slot.0.len(),
+                slot: found,
+            });
+        }
+        found
     }
 
     /// [`Runtime::define`] for a key already made.
