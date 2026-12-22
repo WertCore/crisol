@@ -19962,6 +19962,80 @@ fn units_match_at(haystack: &[u16], needle: &[u16], at: usize) -> bool {
         .is_some_and(|window| window == needle)
 }
 
+/// `body` over a primitive string's bytes, in place, when the string is well-formed ASCII — one
+/// byte per code unit, so a position in code units is a byte offset (D-474). `None` for any other
+/// value, which the caller then reads as code units. `body` must not touch the heap.
+fn with_ascii<R>(value: u64, body: impl FnOnce(&[u8]) -> R) -> Option<R> {
+    let held = Value::from_bits(value);
+    if held.kind() != crisol_value::Kind::String {
+        return None;
+    }
+    let address = held.as_address()?;
+    with_runtime(|runtime| {
+        runtime
+            .heap
+            .with_wtf8(GcRef::from_address(address), |bytes, well_formed| {
+                (well_formed && bytes.is_ascii()).then(|| body(bytes))
+            })
+            .flatten()
+    })
+}
+
+/// Whether arguments `range` are each a number or `undefined`: converted to positions without
+/// running any code, so a string method can read its receiver after converting them (D-474).
+fn plain_positions(argc: u64, argv: *const u64, range: std::ops::Range<usize>) -> bool {
+    range.into_iter().all(|index| {
+        // SAFETY: `argument` checks `index` against `argc`.
+        let held = Value::from_bits(unsafe { argument(argc, argv, index) });
+        held.as_number().is_some() || held.is_undefined()
+    })
+}
+
+/// The code units `start..end` of an ASCII string as a new string (D-474).
+fn ascii_between(value: u64, start: usize, end: usize) -> u64 {
+    let bytes = with_ascii(value, |bytes| {
+        bytes.get(start..end.max(start)).unwrap_or(&[]).to_vec()
+    })
+    .unwrap_or_default();
+    // SAFETY: a run of ASCII bytes is UTF-8.
+    new_string_owned(unsafe { String::from_utf8_unchecked(bytes) })
+}
+
+/// The first position at or after `start` where `needle` sits in `haystack`, comparing bytes.
+fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    let Some((&first, rest)) = needle.split_first() else {
+        return (start <= haystack.len()).then_some(start);
+    };
+    let last = haystack.len().checked_sub(needle.len())?;
+    let mut at = start;
+    while at <= last {
+        let offset = haystack[at..=last].iter().position(|&byte| byte == first)?;
+        at += offset;
+        if haystack[at + 1..at + needle.len()] == *rest {
+            return Some(at);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// The ASCII fast path the searching methods share (D-474): the receiver and a primitive string
+/// `search` both well-formed ASCII, and every position argument a number or `undefined`. Answers
+/// the receiver's length and the needle's bytes.
+fn ascii_search(
+    this_value: u64,
+    search: u64,
+    argc: u64,
+    argv: *const u64,
+) -> Option<(usize, Vec<u8>)> {
+    if !plain_positions(argc, argv, 1..2) {
+        return None;
+    }
+    let needle = with_ascii(search, <[u8]>::to_vec)?;
+    let length = with_ascii(this_value, <[u8]>::len)?;
+    Some((length, needle))
+}
+
 fn this_text(this_value: u64) -> Option<String> {
     // **An object receiver is read, not asked.** Asking would call `to_text`, which calls the
     // object's `toString`, which for a string wrapper is this function again — unbounded
@@ -20084,6 +20158,22 @@ extern "C" fn string_index_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // An ASCII receiver and needle are searched as bytes where they lie (D-474).
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    if let Some((length, needle)) =
+        ascii_search(this_value, unsafe { argument(argc, argv, 0) }, argc, argv)
+        && let Ok(from) = integer_argument(argc, argv, 1)
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped into 0..=len"
+        )]
+        let start = (from.max(0.0).min(index_as_f64(length)) as usize).min(length);
+        return with_ascii(this_value, |bytes| find_bytes(bytes, &needle, start))
+            .flatten()
+            .map_or_else(|| Value::number(-1.0).to_bits(), index_value);
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
@@ -20123,6 +20213,35 @@ extern "C" fn string_last_index_of(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // An ASCII receiver and needle are searched as bytes where they lie (D-474).
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    if let Some((length, needle)) =
+        ascii_search(this_value, unsafe { argument(argc, argv, 0) }, argc, argv)
+        // SAFETY: as above.
+        && let Ok(from) = coerce_number_strict(unsafe { argument(argc, argv, 1) })
+    {
+        if needle.len() > length {
+            return Value::number(-1.0).to_bits();
+        }
+        let from = if from.is_nan() {
+            f64::INFINITY
+        } else {
+            from.trunc()
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped into 0..=len below"
+        )]
+        let start = (from.max(0.0).min(index_as_f64(length)) as usize).min(length - needle.len());
+        return with_ascii(this_value, |bytes| {
+            (0..=start)
+                .rev()
+                .find(|&at| bytes[at..at + needle.len()] == *needle)
+        })
+        .flatten()
+        .map_or_else(|| Value::number(-1.0).to_bits(), index_value);
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
@@ -20164,12 +20283,26 @@ extern "C" fn string_includes(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let search = unsafe { argument(argc, argv, 0) };
+    // An ASCII receiver and needle are compared as bytes where they lie (D-474); a primitive
+    // string `search` is never a regular expression.
+    if let Some((length, needle)) = ascii_search(this_value, search, argc, argv)
+        && let Ok(from) = integer_argument(argc, argv, 1)
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped into 0..=len"
+        )]
+        let start = (from.max(0.0) as usize).min(length);
+        let found = with_ascii(this_value, |bytes| find_bytes(bytes, &needle, start).is_some());
+        return boolean(found == Some(true)).to_bits();
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let search = unsafe { argument(argc, argv, 0) };
     match is_regexp(search) {
         Ok(true) => {
             return raise(
@@ -20210,12 +20343,28 @@ extern "C" fn string_starts_with(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let search = unsafe { argument(argc, argv, 0) };
+    // An ASCII receiver and needle are compared as bytes where they lie (D-474); a primitive
+    // string `search` is never a regular expression.
+    if let Some((length, needle)) = ascii_search(this_value, search, argc, argv)
+        && let Ok(from) = integer_argument(argc, argv, 1)
+    {
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped into 0..=len"
+        )]
+        let start = (from.max(0.0) as usize).min(length);
+        let found = with_ascii(this_value, |bytes| {
+            bytes.get(start..start + needle.len()) == Some(needle.as_slice())
+        });
+        return boolean(found == Some(true)).to_bits();
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let search = unsafe { argument(argc, argv, 0) };
     match is_regexp(search) {
         Ok(true) => {
             return raise(
@@ -20251,12 +20400,34 @@ extern "C" fn string_ends_with(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let search = unsafe { argument(argc, argv, 0) };
+    // An ASCII receiver and needle are compared as bytes where they lie (D-474); a primitive
+    // string `search` is never a regular expression.
+    if let Some((length, needle)) = ascii_search(this_value, search, argc, argv)
+        && let Ok(from) = integer_argument(argc, argv, 1)
+    {
+        // SAFETY: as above.
+        let end = if Value::from_bits(unsafe { argument(argc, argv, 1) }).is_undefined() {
+            length
+        } else {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "clamped into 0..=len"
+            )]
+            let end = (from.max(0.0) as usize).min(length);
+            end
+        };
+        let found = needle.len() <= end
+            && with_ascii(this_value, |bytes| bytes[end - needle.len()..end] == *needle)
+                == Some(true);
+        return boolean(found).to_bits();
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
     };
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let search = unsafe { argument(argc, argv, 0) };
     match is_regexp(search) {
         Ok(true) => {
             return raise(
@@ -20339,6 +20510,16 @@ extern "C" fn string_slice(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // An ASCII receiver is cut by byte offsets, without its code units (D-474).
+    if plain_positions(argc, argv, 0..2)
+        && let Some(length) = with_ascii(this_value, <[u8]>::len)
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        && let Ok(start) = relative_index(unsafe { argument(argc, argv, 0) }, length, 0)
+        // SAFETY: as above.
+        && let Ok(end) = relative_index(unsafe { argument(argc, argv, 1) }, length, length)
+    {
+        return ascii_between(this_value, start, end);
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
