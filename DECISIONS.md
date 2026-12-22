@@ -15751,3 +15751,141 @@ any program that writes its `innerHTML` somewhere else.
 5 valid ones (including `x:y`, `_x`, `é`), 7 refused attribute names and one accepted, prefixed
 `createElementNS` cases, `İ` inside a `textarea`, `</textareax>`, an upper-case end tag, `<1>`, and a
 `title` against a `style` — plain and under GC stress. The other seven D-468 tests pass unchanged.
+
+## D-474
+
+**The built-ins behind `json`, `strings` and `collections` — where CI had crisol 4–5x behind
+QuickJS after the object-model redesign — profiled and fixed in seven measured steps: release CPU
+time on this machine `json` 5.88 → 1.15 s (5.1x), `strings` 6.27 → 3.17 s (2.0x), `collections`
+5.66 → 3.54 s (1.6x), every output identical, peak RSS unchanged, hello world +128 bytes.**
+
+Status: Accepted. One commit per item (`D-474 (N): …`), each message carrying its own A/B.
+
+*Method.* Release builds (the CI profile, plus `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only` for the
+profiles) under the release lock, `bench/profile.py` with `CRISOL_KEEP_SYMBOLS=1` (the link strips
+symbols otherwise, and every runtime frame reads `???`), macOS arm64. Each A/B builds the bench
+program with both compilers and runs them interleaved (A B, B A, A B); the figure is user+sys CPU of
+the program (`wait4`), median of three (five where the machine was loaded); peak RSS is the max.
+Another agent built throughout (load average 3–7), so only pairs measured together are compared.
+
+### Where the time went (base `1d33f79`, self/inclusive % of the program thread)
+
+- **json** (5,066 samples): `JSON.stringify` 82% incl, `JSON.parse` 17%. malloc/free 38% self, memcpy
+  10%. Inside stringify: every key made into a string value and read back through
+  `crisol_computed_load` (20%), a `toJSON` chain walk per object and array (`crisol_property_load`
+  15.5%), `format!` per number (`number_text` 9.8%) and per member (`fmt::format` 16%), a `String`
+  per member joined and copied up a level (`finish_grow` 17%), `enumerable_keys` 9%.
+- **strings** (5,475): `crisol_add` 28.7% incl (a number spelled through `format!` and the result
+  copied three times), `crisol_property_load_ic` 23% → `crisol_property_load` 18%: **every method
+  load off a primitive string missed the inline cache** (the IC took object receivers only), and
+  `code_units` 13% — `slice` and `indexOf` transcoded the whole 2,000-character receiver to UTF-16
+  per call.
+- **collections** (5,421): `crisol_iterate_step` 39.6% — `call_value` of the built-in `next` 20%
+  and the `{ value, done }` object it made 13.4%; `own_property_keyed` 10.5%, `Slot::key` 6.8% and
+  `Shapes::lookup` 8.5% — every Map/Set method finding its brand, entries and size by cloning a
+  hidden key and walking the shape; `locate_entry` 8.7%.
+
+### The items
+
+| # | change | program: before → after (CPU s), change |
+|---|---|---|
+| 1 | `for-of` steps a Map/Set iterator whose cached `next` is the built-in one in place (`native_collection_next`, as `step_cached_iterator` does since D-386): the result object is fresh and read only there, so skipping it is unobservable; the `[k, v]` pair is still made | collections 5.71 → 4.38 (−23%) |
+| 2 | a primitive string's method load goes through the site's runtime channel: a string is a cell whose prototype word is `%String.prototype%` and whose header has `TEXT`, so no object entry matches it; only `CHAIN`/`GETTER` entries are filled for it (`own_data` refuses `length` and indices); off while there are several realms, where the primitive's prototype is the current realm's | strings 6.04 → 4.98 (−17.5%) |
+| 3 | `push_number_text`: a whole number below 2^53 as its digits, anything else in `1e-6 ≤ \|x\| < 1e21` through `{}`, the exponent forms as before; `+` with a well-formed string and a string or number writes one buffer that becomes the cell's text (`Heap::make_string_owned`) | strings 4.77 → 3.75 (−21%), json 5.57 → 5.12 (−8%), collections −4% |
+| 4 | `JSON.stringify` writes one buffer; `toJSON` skipped when `own_data`/`chain_lacks` say the chain has none; a plain object's keys listed from its shape (cached per shape for the walk) and its values read from their slots while its cache word is the one they were listed under; an array's present elements read in place; key strings made only for `toJSON`, a replacer or the general `[[Get]]` | json 5.12 → 1.32 (**−74%**) |
+| 5 | `own_slot`/`slot_of`/`has_slot` and `define_slot` find an internal slot through `Runtime::hidden_slot`, by the slot name's address and the shape (per runtime: shape numbers are per live runtime, D-469) | collections 4.66 → 4.10 (−12%) |
+| 6 | `indexOf`, `lastIndexOf`, `includes`, `startsWith`, `endsWith`, `slice` on a well-formed ASCII receiver and needle, with number/`undefined` positions (converted without running code), work on the bytes in place | strings 3.90 → 3.14 (−19%) |
+| 7 | `JSON.parse`: `JsonTransitions` remembers shape transitions by shape and member name for the parse (what `define_key` computes; duplicates and `__proto__` unchanged); strings copied in runs; integers of up to 15 digits accumulated exactly | json 2.04 → 1.72 (−16%, five runs at load 6–7) |
+
+All of it, base against the final tree, measured together (three interleaved runs; CPU s):
+
+| program | base | D-474 | speed-up | peak RSS (MB) |
+|---|---|---|---|---|
+| json | 5.88 | 1.15 | **5.1x** | 18.2 → 17.0 |
+| strings | 6.27 | 3.17 | **2.0x** | 16.4 → 16.0 |
+| collections | 5.66 | 3.54 | **1.6x** | 14.2 → 14.1 |
+| arrays | 2.36 | 2.14 | 1.10x | 12.6 → 12.7 |
+| numeric | 2.06 | 1.97 | 1.04x | 11.5 → 11.4 |
+| regexp | 19.37 | 18.57 | 1.04x (noisy) | 15.6 → 15.5 |
+| alloc | 2.79 | 2.79 | 1.00x | 50.5 → 50.3 |
+| objects | 2.84 | 2.87 | 0.99x | 8.2 → 8.2 |
+| calls | 3.33 | 3.41 | 0.98x | 13.4 → 13.4 |
+
+`calls` measured 2.5% slower here and 6% slower in a five-run repeat (objects +0.3% there). Its
+profile has no D-474 code in it (no `hidden_slot`, `own_slot`, string paths or JSON; `crisol_add`
+2.9 → 2.3% self); the base was linked with line tables and the final without, and LTO layout
+moved. Not resolved — CI's numbers will say whether it is real.
+
+Size: release hello world 2,532,968 → 2,533,096 bytes (+128). Every new path is reached from a
+built-in or the IC miss path a program already links.
+
+After (final tree), what is left: **json** 1,335 samples — parse 61% (the `Json` tree built and
+dropped: `Parser::string`/`key` 21%, drop 9%; cell allocation 11%), stringify 33% (escaping 7.5%);
+**strings** — `crisol_global_load` 15% (`Math.imul`/`String.fromCharCode` by name every
+iteration), string allocation 15%, `crisol_closure_code` 10%; **collections** — `own_slot` 16% (three
+internal-slot reads per Map/Set call), `locate_entry` 16%, `crisol_create_object` 8.7% from the
+program itself: `for (const [k, v] of m)` boxes `k` and `v` in cells because the `forEach` arrow's
+parameters have the same names (`escape.rs` matches by name, D-459 item 10).
+
+### Why each is safe
+
+- **1.** Exactly the shortcut D-386 already takes for spread and `Array.from`, now also in the
+  lazy `for-of` record: the check is identity with the intrinsic `next`, so a replaced
+  `%MapIteratorPrototype%.next` (or an own `next`) still goes through `call_value` and the result
+  object's `done`/`value` reads.
+- **2.** A hit requires the string cell's header and prototype word and the prototype epoch to be what
+  the fill saw, as for objects; a `GETTER` hit calls with the primitive as receiver, as the general
+  load does; patching or deleting a method moves the epoch.
+- **3.** For integers below 2^53 the shortest round-trip digits are the integer's; in the fixed range
+  Rust's `{}` and `{:e}` give the same shortest digits. 44 numbers × 5 spellings print what the
+  previous build printed (one, `1e15 + 0.3`, differs from Node there by a round-half-even tie in the
+  last digit — before and after alike).
+- **4.** `EnumerableOwnProperties` is still taken once up front; a slot is read directly only while
+  the object's masked header (shape, deletion, accessor, exotic flags) is unchanged, which is exactly
+  when its own data property is that slot; anything that ran user code and changed the object sends
+  the next read through `[[Get]]`. Shapes with an index-like key (which enumerate first), exotic
+  shapes, proxies, element stores, typed arrays, non-enumerable properties, an array replacer and
+  `rawJSON`/wrapper objects keep the general walk.
+- **5.** The cache answers the shape lookup `own_property_keyed` made; deletion and the value are
+  still read from the object. `define_slot` on a key the shape has did only `heap.set`.
+- **6.** Number and `undefined` positions convert without user code, so reading the receiver after
+  them is unobservable; a regular expression is never a primitive string. Everything else takes
+  the code-unit path.
+- **7.** The transition answer is a function of the shape and the name; a hit checks both.
+
+### Verified
+
+- A 56-case `JSON.stringify` program (prototype and getter `toJSON`, getters deleting later keys,
+  `toJSON` redefining a later key as a getter, replacer functions and arrays, gaps, holes, shrinking
+  arrays, proxies with traps, typed arrays, wrappers, `rawJSON`, lone surrogates, cycles, BigInt), a
+  25-case `JSON.parse` program and a 4,000-call string-search program print what the base build
+  prints and what Node prints, except where the base already differed (a cycle error's wording, two
+  lone-surrogate `\u` escapes that `JSON.parse` refuses, the tie above).
+- New acceptance test `builtin_fast_paths_answer_what_the_general_paths_do_d474` (Node's output,
+  plain and under GC stress), and a unit test that the run-copying JSON escape matches the old
+  character walk.
+- test262, filtered (`CRISOL_TEST262_SCOPE=all`) to `built-ins/JSON`, `built-ins/String/prototype`,
+  `built-ins/Map`, `built-ins/Set`, `built-ins/MapIteratorPrototype`, `built-ins/SetIteratorPrototype`,
+  `built-ins/Array/prototype/join`, `language/expressions/addition`,
+  `language/expressions/template-literal`, `language/statements/for-of` (and their `annexB`
+  matches): **2,840 of 2,840 pass**.
+- Acceptance suite (`CRISOL_REQUIRE_BUILD=1 cargo test -p crisol --all-features --test build`):
+  **707 of 707**. `cargo test --workspace --all-features --exclude crisol`: pass. Differential
+  (`CRISOL_DIFF_GENERATED=200`): 263 programs, **0 divergences** (no `qjs` here).
+- `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D warnings`,
+  `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --no-deps --all-features`: clean.
+
+Not verified: Linux and QuickJS side by side (none here; CI's `bench.yml` is the check), the whole
+test262 corpus (only the areas above).
+
+### Not done
+
+- `JSON.parse` still builds the intermediate `Json` tree and drops it (about 30% of what remains of
+  `json`); a token tape with member counts, read top-down into cells, would remove it.
+- String `+=` in a loop still copies the whole left side per step (no rope or builder); it was not
+  among the top costs here.
+- Map/Set calls still read three internal slots per call; keeping a collection's entries and size
+  in the cell's internals would remove that.
+- `for (const [k, v] of m)` still allocates the pair and walks it through the array destructuring
+  path; eliding it needs the lowering to recognise destructuring over an unmodified Map iterator.
+- Global loads by name (`Math`, `String`) have no inline cache (15% of `strings`).
