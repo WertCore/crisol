@@ -708,6 +708,12 @@ fn write_string_by_char(out: &mut String, text: &str) {
     out.push('"');
 }
 
+/// So `Json::Object`'s ordering choice is not quietly undone by someone reaching for a map.
+const _: fn() = || {
+    fn assert_not_used<T>() {}
+    assert_not_used::<BTreeMap<String, Json>>();
+};
+
 #[cfg(test)]
 mod escape_tests {
     #[test]
@@ -727,9 +733,3 @@ mod escape_tests {
         );
     }
 }
-
-/// So `Json::Object`'s ordering choice is not quietly undone by someone reaching for a map.
-const _: fn() = || {
-    fn assert_not_used<T>() {}
-    assert_not_used::<BTreeMap<String, Json>>();
-};

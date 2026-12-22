@@ -20159,10 +20159,13 @@ extern "C" fn string_index_of(
     argv: *const u64,
 ) -> u64 {
     // An ASCII receiver and needle are searched as bytes where they lie (D-474).
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    if let Some((length, needle)) =
-        ascii_search(this_value, unsafe { argument(argc, argv, 0) }, argc, argv)
-        && let Ok(from) = integer_argument(argc, argv, 1)
+    if let Some((length, needle)) = ascii_search(
+        this_value,
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        unsafe { argument(argc, argv, 0) },
+        argc,
+        argv,
+    ) && let Ok(from) = integer_argument(argc, argv, 1)
     {
         #[expect(
             clippy::cast_possible_truncation,
@@ -20214,9 +20217,13 @@ extern "C" fn string_last_index_of(
     argv: *const u64,
 ) -> u64 {
     // An ASCII receiver and needle are searched as bytes where they lie (D-474).
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    if let Some((length, needle)) =
-        ascii_search(this_value, unsafe { argument(argc, argv, 0) }, argc, argv)
+    if let Some((length, needle)) = ascii_search(
+        this_value,
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        unsafe { argument(argc, argv, 0) },
+        argc,
+        argv,
+    )
         // SAFETY: as above.
         && let Ok(from) = coerce_number_strict(unsafe { argument(argc, argv, 1) })
     {
@@ -20296,7 +20303,9 @@ extern "C" fn string_includes(
             reason = "clamped into 0..=len"
         )]
         let start = (from.max(0.0) as usize).min(length);
-        let found = with_ascii(this_value, |bytes| find_bytes(bytes, &needle, start).is_some());
+        let found = with_ascii(this_value, |bytes| {
+            find_bytes(bytes, &needle, start).is_some()
+        });
         return boolean(found == Some(true)).to_bits();
     }
     let units = match coercible_units(this_value) {
@@ -20420,8 +20429,9 @@ extern "C" fn string_ends_with(
             end
         };
         let found = needle.len() <= end
-            && with_ascii(this_value, |bytes| bytes[end - needle.len()..end] == *needle)
-                == Some(true);
+            && with_ascii(this_value, |bytes| {
+                bytes[end - needle.len()..end] == *needle
+            }) == Some(true);
         return boolean(found).to_bits();
     }
     let units = match coercible_units(this_value) {
@@ -33617,8 +33627,7 @@ fn push_number_text(out: &mut String, number: f64) {
         let mut at = digits.len();
         loop {
             at -= 1;
-            #[expect(clippy::cast_possible_truncation, reason = "a single decimal digit")]
-            let digit = (whole % 10) as u8;
+            let digit = u8::try_from(whole % 10).unwrap_or(0);
             digits[at] = b'0' + digit;
             whole /= 10;
             if whole == 0 {
@@ -42789,7 +42798,18 @@ fn json_shell(json: &crisol_builtins::Json) -> u64 {
 /// and the name's text. It is what `define_key` computes, so a duplicate name (the shape already
 /// has it) still overwrites in place and `__proto__` is still an ordinary member.
 struct JsonTransitions<'a> {
-    entries: Vec<Option<(crisol_value::ShapeId, &'a str, crisol_value::ShapeId, u32, usize)>>,
+    entries: Vec<Option<JsonTransition<'a>>>,
+}
+
+/// One remembered [`JsonTransitions`] entry: an object of shape `from` given member `name` moves
+/// to shape `to`, `width` slots wide, with the member in `slot`.
+#[derive(Clone, Copy)]
+struct JsonTransition<'a> {
+    from: crisol_value::ShapeId,
+    name: &'a str,
+    to: crisol_value::ShapeId,
+    slot: u32,
+    width: usize,
 }
 
 impl Default for JsonTransitions<'_> {
@@ -42812,8 +42832,8 @@ impl<'a> JsonTransitions<'a> {
         }
         let at = usize::try_from(hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56).unwrap_or(0);
         let (target, slot, width) = match self.entries[at] {
-            Some((shape, known, target, slot, width)) if shape == current && known == name => {
-                (target, slot, width)
+            Some(known) if known.from == current && known.name == name => {
+                (known.to, known.slot, known.width)
             }
             _ => {
                 let key = PropertyKey::new(name);
@@ -42827,7 +42847,13 @@ impl<'a> JsonTransitions<'a> {
                 let Some(found) = found else {
                     return;
                 };
-                self.entries[at] = Some((current, name, found.0, found.1, found.2));
+                self.entries[at] = Some(JsonTransition {
+                    from: current,
+                    name,
+                    to: found.0,
+                    slot: found.1,
+                    width: found.2,
+                });
                 found
             }
         };
@@ -43191,8 +43217,12 @@ struct JsonSerializer {
     /// Per shape met in this walk, its string-keyed properties in order when they are all an
     /// object of that shape can enumerate — `None` when the shape cannot say (an index-like key,
     /// which enumerates first, or an exotic shape). See [`JsonSerializer::plain_members`].
-    members: std::collections::HashMap<crisol_value::ShapeId, Option<std::rc::Rc<[(PropertyKey, u32)]>>>,
+    members: std::collections::HashMap<crisol_value::ShapeId, Option<JsonMembers>>,
 }
+
+/// A plain object's string keys and their slots, in order, shared by every object of its shape
+/// for one `JSON.stringify` walk (D-474).
+type JsonMembers = std::rc::Rc<[(PropertyKey, u32)]>;
 
 /// How deeply `JSON.stringify` nests before it is a `RangeError` (D-435).
 const JSON_DEPTH_LIMIT: usize = 4096;
@@ -43232,10 +43262,8 @@ fn lacks_to_json(value: u64) -> bool {
         return false;
     };
     with_runtime(|runtime| {
-        matches!(
-            own_data(runtime, handle, TO_JSON),
-            Some(Own::Absent { .. })
-        ) && chain_lacks(runtime, handle, TO_JSON)
+        matches!(own_data(runtime, handle, TO_JSON), Some(Own::Absent { .. }))
+            && chain_lacks(runtime, handle, TO_JSON)
     })
 }
 
@@ -43359,8 +43387,10 @@ impl JsonSerializer {
             crisol_value::Kind::String => {
                 // Read as stored, so a lone surrogate is escaped as `\uXXXX` rather than turned into
                 // U+FFFD first (D-395).
-                if with_string_bytes(value, |bytes, _| crisol_builtins::write_json_wtf8(out, bytes))
-                    .is_none()
+                if with_string_bytes(value, |bytes, _| {
+                    crisol_builtins::write_json_wtf8(out, bytes)
+                })
+                .is_none()
                 {
                     out.push_str("\"\"");
                 }
@@ -43437,10 +43467,7 @@ impl JsonSerializer {
     /// (an index enumerates first, in numeric order) and whose every listed property is
     /// enumerable. Symbol keys — and internal slots, which are keyed like symbols — are not
     /// enumerated. Anything else is `None`, and the caller lists the keys the general way.
-    fn plain_members(
-        &mut self,
-        value: u64,
-    ) -> Option<(GcRef, u64, std::rc::Rc<[(PropertyKey, u32)]>)> {
+    fn plain_members(&mut self, value: u64) -> Option<(GcRef, u64, JsonMembers)> {
         let handle = handle_of(value)?;
         if proxy_parts(value).is_some() || is_typed_array(value) {
             return None;
@@ -43448,7 +43475,9 @@ impl JsonSerializer {
         let (word, shape) = with_runtime(|runtime| {
             let heap = &runtime.heap;
             let word = heap.cache_word(handle)?;
-            if word & (crisol_gc::cell::DELETED | crisol_gc::cell::ACCESSOR | crisol_gc::cell::EXOTIC) != 0
+            if word
+                & (crisol_gc::cell::DELETED | crisol_gc::cell::ACCESSOR | crisol_gc::cell::EXOTIC)
+                != 0
                 || heap.element_count(handle).is_some()
             {
                 return None;
@@ -43468,12 +43497,17 @@ impl JsonSerializer {
                         if key.is_symbol() {
                             continue;
                         }
-                        if key.as_str().as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                        if key
+                            .as_str()
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_digit)
+                        {
                             return None;
                         }
                         members.push((key, slot.index()));
                     }
-                    Some(std::rc::Rc::<[(PropertyKey, u32)]>::from(members))
+                    Some(JsonMembers::from(members))
                 });
                 self.members.insert(shape, listed.clone());
                 listed?
