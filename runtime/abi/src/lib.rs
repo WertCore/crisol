@@ -8674,8 +8674,13 @@ fn iterator_result(value: u64, done: bool) -> u64 {
         with_rooted(&[object], || {
             if let Some(into) = handle_of(object) {
                 with_runtime(|runtime| {
-                    runtime.define(into, "value", Value::from_bits(value));
-                    runtime.define(into, "done", boolean(done));
+                    define_fresh(
+                        runtime,
+                        into,
+                        &ITER_RESULT_SHAPE,
+                        ["value", "done"],
+                        [Value::from_bits(value), boolean(done)],
+                    );
                 });
             }
         });
@@ -19531,7 +19536,14 @@ extern "C" fn regexp_string_iterator_next(
     let modes = modes as u8;
     let (global, unicode) = (modes & 1 != 0, modes & 2 != 0);
     with_rooted(&[this_value, matcher, subject], || {
-        let result = regexp_exec_value(matcher, subject);
+        // `RegExpExec`: the built-in `exec` is called directly when it is the one `Get(R, "exec")`
+        // would find (D-473) — the same call, without the lookup.
+        let result = if exec_is_pristine(matcher) {
+            let arguments = [subject];
+            regexp_exec(0, matcher, 0, 1, arguments.as_ptr())
+        } else {
+            regexp_exec_value(matcher, subject)
+        };
         if Value::from_bits(result).is_exception() {
             return result;
         }
@@ -19543,12 +19555,17 @@ extern "C" fn regexp_string_iterator_next(
             // **An empty match is stepped over by hand**, or `lastIndex` stays put and the next
             // call finds it again for ever — the correction the global `@@match` loop makes.
             let first = with_rooted(&[this_value, result, matcher], || indexed_get(result, 0));
-            let matched =
-                match with_rooted(&[this_value, result, matcher], || string_argument(first)) {
-                    Ok(matched) => matched,
-                    Err(thrown) => return thrown,
-                };
-            if matched.is_empty() {
+            // `ToString(first)`: a string is itself, read in place rather than copied (D-473).
+            let empty = match with_string_bytes(first, |bytes, _| bytes.is_empty()) {
+                Some(empty) => empty,
+                None => {
+                    match with_rooted(&[this_value, result, matcher], || string_argument(first)) {
+                        Ok(matched) => matched.is_empty(),
+                        Err(thrown) => return thrown,
+                    }
+                }
+            };
+            if empty {
                 // `ToLength(? Get(R, "lastIndex"))`, then a throwing `Set` — a `lastIndex` whose
                 // coercion throws, or one made non-writable, is the answer.
                 let stepped = with_rooted(&[result, matcher], || {
@@ -19581,30 +19598,12 @@ extern "C" fn regexp_string_iterator_next(
 
 /// `{ value: undefined, done: true }` — the answer an exhausted iterator keeps giving.
 fn regexp_iter_result_done() -> u64 {
-    let result = crisol_create_object();
-    with_rooted(&[result], || {
-        if let Some(into) = handle_of(result) {
-            with_runtime(|runtime| {
-                runtime.define(into, "value", Value::UNDEFINED);
-                runtime.define(into, "done", Value::TRUE);
-            });
-        }
-    });
-    result
+    iterator_result(Value::UNDEFINED.to_bits(), true)
 }
 
 /// `{ value, done: false }` — one step of a walk.
 fn regexp_iter_result_value(value: u64) -> u64 {
-    let result = crisol_create_object();
-    with_rooted(&[result, value], || {
-        if let Some(into) = handle_of(result) {
-            with_runtime(|runtime| {
-                runtime.define(into, "value", Value::from_bits(value));
-                runtime.define(into, "done", Value::FALSE);
-            });
-        }
-    });
-    result
+    iterator_result(value, false)
 }
 
 /// Latches a RegExp String Iterator to done.
@@ -20161,30 +20160,38 @@ fn match_result(
     })
 }
 
-/// The root shape, the shape an `exec` result array has once it carries `index`, `input` and
-/// `groups`, those three slots, and the width — see [`EXEC_RESULT_SHAPE`].
-type ExecResultShape = (
+/// A fresh object's root shape, the shape it has once it carries a fixed list of properties, their
+/// slots, and the width — see [`define_fresh`].
+type FreshShape<const N: usize> = (
     crisol_value::ShapeId,
     crisol_value::ShapeId,
-    [u32; 3],
+    [u32; N],
     usize,
 );
 
 thread_local! {
-    /// [`ExecResultShape`], made on a thread's first match (D-473). A shape never changes once made
-    /// and a thread's runtime is never replaced, so the entry never goes stale.
-    static EXEC_RESULT_SHAPE: std::cell::Cell<Option<ExecResultShape>> =
+    /// The [`FreshShape`] of an `exec` result array: `index`, `input`, `groups` (D-473).
+    static EXEC_RESULT_SHAPE: std::cell::Cell<Option<FreshShape<3>>> =
+        const { std::cell::Cell::new(None) };
+    /// The [`FreshShape`] of an iterator result: `value`, `done` (D-473).
+    static ITER_RESULT_SHAPE: std::cell::Cell<Option<FreshShape<2>>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Defines `index`, `input` and `groups`, in that order, on a fresh `exec` result array: one
-/// transition straight to the cached shape and three slot writes when the array is still at the
-/// root shape, which a fresh one is; otherwise one property at a time, as before (D-473).
-fn define_exec_result(runtime: &Runtime, array: GcRef, index: Value, input: Value, groups: Value) {
-    const NAMES: [&str; 3] = ["index", "input", "groups"];
-    let values = [index, input, groups];
-    let cached = runtime.heap.shape_of(array).and_then(|current| {
-        if let Some((root, target, slots, width)) = EXEC_RESULT_SHAPE.get()
+/// Defines the data properties `names`, in that order, with `values` on `object`: one transition
+/// straight to the shape cached in `cache` and a slot write each when the object is still at the
+/// root shape, which a fresh one is; otherwise one property at a time (D-473). A shape never changes
+/// once made and a thread's runtime is never replaced, so a cached entry never goes stale — the same
+/// argument as a named closure's (D-462).
+fn define_fresh<const N: usize>(
+    runtime: &Runtime,
+    object: GcRef,
+    cache: &'static std::thread::LocalKey<std::cell::Cell<Option<FreshShape<N>>>>,
+    names: [&'static str; N],
+    values: [Value; N],
+) {
+    let cached = runtime.heap.shape_of(object).and_then(|current| {
+        if let Some((root, target, slots, width)) = cache.get()
             && root == current
         {
             return Some((target, slots, width));
@@ -20194,30 +20201,41 @@ fn define_exec_result(runtime: &Runtime, array: GcRef, index: Value, input: Valu
         if current != root {
             return None;
         }
-        let keys = NAMES.map(named_key);
+        let keys = names.map(named_key);
         let mut target = root;
         for key in &keys {
             target = shapes.add(target, key);
         }
-        let mut slots = [0u32; 3];
+        let mut slots = [0u32; N];
         for (slot, key) in slots.iter_mut().zip(&keys) {
             *slot = shapes.lookup(target, key)?.index();
         }
         let width = shapes.len(target) as usize;
-        EXEC_RESULT_SHAPE.set(Some((root, target, slots, width)));
+        cache.set(Some((root, target, slots, width)));
         Some((target, slots, width))
     });
     if let Some((target, slots, width)) = cached
-        && runtime.heap.transition(array, target, width)
+        && runtime.heap.transition(object, target, width)
     {
         for (slot, value) in slots.into_iter().zip(values) {
-            runtime.heap.set(array, slot, value);
+            runtime.heap.set(object, slot, value);
         }
         return;
     }
-    for (name, value) in NAMES.into_iter().zip(values) {
-        runtime.define_key(array, &named_key(name), value);
+    for (name, value) in names.into_iter().zip(values) {
+        runtime.define_key(object, &named_key(name), value);
     }
+}
+
+/// Defines `index`, `input` and `groups`, in that order, on a fresh `exec` result array.
+fn define_exec_result(runtime: &Runtime, array: GcRef, index: Value, input: Value, groups: Value) {
+    define_fresh(
+        runtime,
+        array,
+        &EXEC_RESULT_SHAPE,
+        ["index", "input", "groups"],
+        [index, input, groups],
+    );
 }
 
 /// A string as the code units JavaScript counts.
