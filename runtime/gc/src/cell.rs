@@ -430,7 +430,8 @@ impl Cell {
 /// The bytes of one inline-cache site record in a program's data (D-463): the first word is the
 /// masked header an own body-slot hit compares, the second that slot's byte offset. The rest
 /// belong to the runtime.
-pub const IC_SITE_BYTES: usize = 64;
+/// Three words, then four entries of six for the runtime (D-470).
+pub const IC_SITE_BYTES: usize = 216;
 
 /// Reads and writes through a packed handle without a `Heap` — the runtime's inline-cache paths,
 /// which run before anything has looked up the thread's runtime (D-463).
@@ -494,6 +495,61 @@ pub mod raw {
         let cell = unsafe { cell(packed)? };
         // SAFETY: a live cell, only read.
         unsafe { (*cell).slot(slot as usize) }
+    }
+
+    /// How many elements the object has, if it has an element store.
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn element_count(packed: u64) -> Option<usize> {
+        // SAFETY: the caller's promise.
+        let cell = unsafe { cell(packed)? };
+        // SAFETY: a live cell, only read.
+        unsafe { (*cell).ext() }?.elements.as_ref().map(Vec::len)
+    }
+
+    /// Element `index`, if the object has an element store that long.
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn element(packed: u64, index: usize) -> Option<Value> {
+        // SAFETY: the caller's promise.
+        let cell = unsafe { cell(packed)? };
+        // SAFETY: a live cell, only read.
+        unsafe { (*cell).ext() }?
+            .elements
+            .as_ref()?
+            .get(index)
+            .copied()
+    }
+
+    /// A well-formed string cell's length in UTF-16 code units; `None` for a string holding a lone
+    /// surrogate (its text is WTF-8 in the byte store) or a cell with no text.
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn string_length(packed: u64) -> Option<usize> {
+        // SAFETY: the caller's promise.
+        let cell = unsafe { cell(packed)? };
+        // SAFETY: a live cell, only read.
+        let cell = unsafe { &*cell };
+        let text = cell
+            .inline_text()
+            .or_else(|| cell.ext().and_then(|ext| ext.text.as_deref()))?;
+        Some(if text.is_ascii() {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        })
     }
 
     /// Writes property slot `slot`, returning whether the object has it.

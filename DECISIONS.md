@@ -15483,3 +15483,56 @@ inside their spreads.
 
 *Limits.* 256 runtimes at once per process (the table assertion says so). A worker's closure must
 capture nothing and must come from ahead-of-time code. Not run on Linux or Windows locally.
+
+## D-470
+
+**A site's runtime channel remembers four receiver shapes, and caches two more answers: an
+element store's `length` and a getter up the prototype chain; a string's `length` skips the general
+path.**
+
+Status: Accepted.
+
+A profile of `objects` after D-463/D-469 (macOS `sample`, symbols kept) still had the general
+property path — `own_data`, `crisol_property_load`, shape walks, `from_utf8`, `named_key` — as most
+of its time, almost all of it reached from `crisol_property_load_ic`: misses. Three kinds of site
+missed every time:
+- **Polymorphic sites.** `shapes[i].describe()`, `this.area()`, `this.id` see three receiver shapes
+  (`Rect`, `Square`, `Tri`); a single-entry channel refilled on every call.
+- **`length`.** `shapes.length` in a loop condition and `o.d.length` on a string: `own_data` treats
+  `length` as special and never caches it, and a string is not an object at all.
+- **Getters.** `v.len2` is an accessor on `Vec.prototype`; the cache refused accessors.
+
+What changed (`runtime/abi/src/ic.rs`):
+- The runtime channel is **four entries**, each keyed by the receiver's masked header, all under the
+  site's sequence lock. A fill replaces the entry with the same header, else an empty one, else the
+  next in turn. An own property whose header is not the generated-code channel's goes into an entry
+  (`OWN`) rather than displacing it, so a polymorphic own site keeps its first shape inline. A site
+  record is 216 bytes (zero-fill data, no file size).
+- **`LENGTH`**: an object with an element store answers `length` from it before anything else the
+  general load asks; the entry is filled only when the object is not exotic and its shape records
+  no sparse length (D-329), and a hit re-reads the element count (none: the general path).
+- **`GETTER`**: a chain walk that ends at an accessor records it as a chain entry; a hit (receiver
+  header, prototype and the epoch unchanged) reads the pair from the holder and calls the getter
+  with the receiver — unless the reflection hook is linked (it answers some getters itself) or the
+  getter is not callable, which take the general path.
+- **A string's `length`** is answered from the cell (`raw::string_length`: the byte count for ASCII,
+  UTF-16 units otherwise; a lone-surrogate string takes the general path) before the general path.
+
+*Measured* (release, macOS arm64, five round-robin runs, load average 5–8; "before" is D-469):
+
+| program | before | four entries only | + `LENGTH`, `GETTER`, string `length` |
+|---|---|---|---|
+| objects | 4.82 | 4.30 (−10.8%) | **3.24 (−32.8%)** |
+| arrays | 3.10 | 3.18 | **2.56 (−17.2%)** |
+| numeric | 2.57 | 2.34 | **2.31 (−10.1%)** |
+| collections | 6.48 | 6.10 | **6.02 (−7.1%)** |
+| calls | 3.73 | 3.82 | 3.56 (−4.5%) |
+| regexp | 16.05 | 15.60 | 15.62 (−2.7%) |
+| alloc | 3.02 | 3.14 | 3.02 (+0.2%) |
+| strings | 7.38 | 8.15 (noise: spread 7.17–10.96) | 7.41 (+0.4%) |
+| json | 6.40 | 6.47 | 6.44 (+0.7%) |
+
+Peak RSS unchanged. `inline_caches_answer_what_the_general_path_does` runs the invalidation cases
+and a polymorphic/`length`/getter set (sparse and grown arrays, non-ASCII and lone-surrogate
+strings, functions, arguments, typed arrays, a getter redefined, shadowed by data, and setter-only)
+against Node's output, plainly and under GC stress.

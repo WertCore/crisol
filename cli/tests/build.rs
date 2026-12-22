@@ -3995,6 +3995,86 @@ fn objects_survive_a_collection_at_every_allocation() {
     );
 }
 
+/// Inline caches give the general path's answer however the objects behind a site change (D-463,
+/// D-470): own and inherited properties, a prototype method replaced and deleted, a data property
+/// made an accessor, frozen objects, proxies, deleted and re-added properties, more than five
+/// properties, `setPrototypeOf`, constructors adding properties, setters added after an add was
+/// cached; and the polymorphic entries — several receiver shapes at one site, `length` of arrays
+/// (sparse, grown, shrunk), strings (non-ASCII, lone surrogates), functions, arguments and typed
+/// arrays, and getters up the chain that are redefined, shadowed or missing. Expected: Node's output.
+#[test]
+fn inline_caches_answer_what_the_general_path_does() {
+    check(
+        "ic-invalidation",
+        r#"const out = [];
+function get(o) { return o.x; }
+function set(o, v) { o.x = v; }
+class A { constructor() { this.x = 1; } m() { return "A"; } }
+class B extends A { m() { return "B"; } }
+const a = new A(), b = new B();
+for (let i = 0; i < 3; i++) out.push(get(a), get(b), a.m(), b.m());
+A.prototype.m = function () { return "A2"; };
+out.push(a.m(), b.m());
+delete B.prototype.m;
+out.push(b.m());
+const o = { x: 5, y: 6 };
+for (let i = 0; i < 3; i++) { set(o, i); out.push(get(o)); }
+Object.defineProperty(o, "x", { get() { return "getter"; } });
+out.push(get(o));
+set(o, 9); out.push(get(o));
+const f = Object.freeze({ x: 1 });
+set(f, 2); out.push(get(f));
+const p = new Proxy({ x: 7 }, { get(t, k) { return "proxy-" + String(k); } });
+out.push(get(p));
+const d = { x: 3 }; delete d.x; out.push(get(d)); set(d, 4); out.push(get(d));
+const big = {}; for (let i = 0; i < 12; i++) big["k" + i] = i;
+function k9(o) { return o.k9; }
+for (let i = 0; i < 3; i++) out.push(k9(big));
+big.k9 = 99; out.push(k9(big));
+function P() {} P.prototype.x = "proto";
+const q = new P(); out.push(get(q)); out.push(get(q)); P.prototype.x = "proto2"; out.push(get(q));
+q.x = "own"; out.push(get(q));
+Object.setPrototypeOf(q, { x: "other" }); delete q.x; out.push(get(q));
+function C(v) { this.x = v; this.y = v + 1; }
+for (let i = 0; i < 4; i++) { const c = new C(i); out.push(c.x + c.y); }
+Object.defineProperty(C.prototype, "y", { set(v) { this._y = v; }, get() { return "Y"; } });
+const c2 = new C(10); out.push(c2.y, c2._y);
+out.push(get("str"), get(5), (function () { try { return get(null); } catch (e) { return e.constructor.name; } })());
+return out.join(",");
+"#,
+        "1,1,A,B,1,1,A,B,1,1,A,B,A2,B,A2,0,1,2,getter,getter,1,proxy-x,,4,9,9,9,99,proto,proto,proto2,own,other,1,3,5,7,Y,11,,,TypeError",
+    );
+    check(
+        "ic-polymorphic",
+        r#"const out = [];
+function len(o) { return o.length; }
+const arrs = [[1, 2, 3], [], new Array(5), [1, , 3]];
+for (let k = 0; k < 3; k++) for (const a of arrs) out.push(len(a));
+const big = [1, 2]; big.length = 10; out.push(len(big));
+const sparse = []; sparse[100000000] = 1; out.push(len(sparse), len(sparse));
+const grow = [1]; for (let i = 0; i < 5; i++) { grow.push(i); out.push(len(grow)); } grow.pop(); out.push(len(grow));
+out.push(len("abc"), len(""), len("héllo"), len("😀x"), len("\uD800"), len("a\uD800b"));
+out.push(len({ length: 7 }), len(function (a, b) {}), (function () { return len(arguments); })(1, 2, 3));
+const ta = new Uint8Array(4); out.push(len(ta), len(ta));
+const fake = Object.create(Array.prototype); out.push(len(fake));
+class G { constructor(v) { this.v = v; } get dbl() { return this.v * 2; } }
+class H extends G {}
+function dbl(o) { return o.dbl; }
+for (let i = 0; i < 3; i++) out.push(dbl(new G(i)), dbl(new H(i + 10)));
+Object.defineProperty(G.prototype, "dbl", { get() { return "redefined"; }, configurable: true });
+out.push(dbl(new G(1)), dbl(new H(1)));
+Object.defineProperty(H.prototype, "dbl", { value: "data", configurable: true });
+out.push(dbl(new G(1)), dbl(new H(1)));
+const withSetterOnly = Object.create({ set dbl(x) {} }); out.push(String(dbl(withSetterOnly)), String(dbl(withSetterOnly)));
+function poly(o) { return o.id; }
+const kinds = [{ id: 1 }, { a: 0, id: 2 }, { b: 0, c: 0, id: 3 }, { d: 0, id: 4 }, { e: 0, id: 5 }, Object.create({ id: 6 })];
+for (let k = 0; k < 3; k++) for (const o of kinds) out.push(poly(o));
+return out.join(",");
+"#,
+        "3,0,5,3,3,0,5,3,3,0,5,3,10,100000001,100000001,2,3,4,5,6,5,3,0,5,3,1,3,7,2,3,4,4,0,0,20,2,22,4,24,redefined,redefined,redefined,data,undefined,undefined,1,2,3,4,5,6,1,2,3,4,5,6,1,2,3,4,5,6",
+    );
+}
+
 /// Calling anything that is not a function is a `TypeError`, through a plain call and a method
 /// call alike (D-463). A call reads a compiled closure's code straight from the function table
 /// only for a cell marked `CLOSURE`; every other kind of object — whatever it keeps in internal 0 —
