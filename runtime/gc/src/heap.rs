@@ -549,6 +549,12 @@ impl Heap {
     /// Separate from allocation for the same reason `make_array` is: the cell is allocated
     /// first so it is rooted, and only then filled.
     pub fn make_string(&self, handle: GcRef, text: &str) -> bool {
+        self.make_string_owned(handle, text.into())
+    }
+
+    /// [`Heap::make_string`] taking the text's own allocation, so a builder's buffer becomes the
+    /// cell's text without a copy (D-474).
+    pub fn make_string_owned(&self, handle: GcRef, text: Box<str>) -> bool {
         with_cell_mut!(self, handle, |cell| {
             drop(cell.take_inline_text());
             if let Some(ext) = cell.ext_mut() {
@@ -556,9 +562,9 @@ impl Heap {
             }
             if cell.inline_slots() == 0 && cell.inline_internals() <= 3 && !cell.has(INTERNALS_OUT)
             {
-                cell.put_inline_text(text.into());
+                cell.put_inline_text(text);
             } else {
-                cell.ext_or_make().text = Some(text.into());
+                cell.ext_or_make().text = Some(text);
             }
             true
         })

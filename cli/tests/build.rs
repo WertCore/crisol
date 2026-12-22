@@ -21821,3 +21821,56 @@ fn preact_renders_and_updates_a_component_tree_d468() {
         &format!("{initial}\n{reordered}\ntrue\n{clicked}\neffect 0, effect 1\nundefined"),
     );
 }
+
+/// D-474's built-in fast paths answer what the general paths do: a primitive string's method load
+/// through the site's channel (patched, getter on `String.prototype`, removed), the ASCII search
+/// and slice paths beside non-ASCII, lone-surrogate and coercible arguments, numbers written into a
+/// concatenation, `for-of` over a Map stepped in place and through a replaced `next`, a Set changed
+/// mid-walk, `JSON.stringify` of objects whose `toJSON` or getter changes the object mid-walk, an
+/// indented array with holes, an inherited `toJSON`, and `JSON.parse` with duplicate keys,
+/// diverging key orders, `__proto__`, `-0` and a 15-digit integer. Expected: Node's output.
+#[test]
+fn builtin_fast_paths_answer_what_the_general_paths_do_d474() {
+    check(
+        "builtin-fast-paths-d474",
+        r#"const out = [];
+const s = "abcabc";
+function cc(t, i) { return t.charCodeAt(i); }
+for (let i = 0; i < 3; i++) out.push(cc(s, i), s.indexOf("c", i), s.slice(i, i + 2));
+const saved = String.prototype.charCodeAt;
+String.prototype.charCodeAt = function (i) { return "patched" + i; };
+out.push(cc(s, 1));
+String.prototype.charCodeAt = saved;
+out.push(cc(s, 1));
+Object.defineProperty(String.prototype, "first", { get() { return this[0]; }, configurable: true });
+function first(t) { return t.first; }
+out.push(first("xy"), first("é"), first("\uD800z").charCodeAt(0));
+delete String.prototype.first;
+out.push(String(first("xy")));
+out.push("héllo".indexOf("l"), "a\uD800b".indexOf("b"), "abc".slice(-2), "abc".indexOf("c", { valueOf() { return 1; } }));
+out.push("k" + 7 + "_" + 0.5 + -0 + 1e21 + 2 ** 53 + NaN);
+const m = new Map([[1, "a"], [2, "b"]]);
+for (const [k, v] of m) out.push(k + v);
+const it = m[Symbol.iterator]();
+const proto = Object.getPrototypeOf(it);
+const next = proto.next;
+proto.next = function () { const r = next.call(this); out.push("next"); return r; };
+for (const [k] of m) out.push(k);
+proto.next = next;
+const st = new Set(["x", "y"]);
+for (const v of st) { out.push(v); if (v === "x") { st.delete("y"); st.add("z"); } }
+const o = { a: 1, b: { toJSON() { delete o.c; o.d = 4; return "B"; } }, c: 3 };
+out.push(JSON.stringify(o));
+const g = { a: 1, get b() { Object.defineProperty(g, "c", { get() { return "C"; }, enumerable: true }); return 2; }, c: 3 };
+out.push(JSON.stringify(g));
+out.push(JSON.stringify([1, , { x: [2, undefined] }], null, 1).split("\n").join("/"));
+Object.prototype.toJSON = function () { return "P"; };
+out.push(JSON.stringify({ a: [1] }));
+delete Object.prototype.toJSON;
+out.push(JSON.stringify(JSON.parse('[{"a":1,"b":2,"a":3},{"b":1,"a":2},{"__proto__":5}]')));
+out.push(1 / JSON.parse("-0"), JSON.parse("123456789012345") + 1);
+return out.join(",");
+"#,
+        r#"97,2,ab,98,2,bc,99,2,ca,patched1,98,x,é,55296,undefined,2,2,bc,2,k7_0.501e+219007199254740992NaN,1a,2b,next,1,next,2,next,x,z,{"a":1,"b":"B"},{"a":1,"b":2,"c":"C"},[/ 1,/ null,/ {/  "x": [/   2,/   null/  ]/ }/],"P",[{"a":3,"b":2},{"b":1,"a":2},{"__proto__":5}],-Infinity,123456789012346"#,
+    );
+}

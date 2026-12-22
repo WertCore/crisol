@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     Own, PROTOTYPE_CHAIN_LIMIT, SPARSE_LENGTH, call_value, chain_lacks, crisol_property_load,
-    is_callable, own_data, property_store, reflection, with_runtime,
+    is_callable, multi_realm, own_data, property_store, reflection, with_runtime,
 };
 
 /// An entry holds nothing.
@@ -267,6 +267,25 @@ fn object_handle(object: u64) -> Option<u64> {
     value.as_address().map(Address::get)
 }
 
+/// The packed handle of a load's receiver that the runtime channel may describe: an object, or a
+/// primitive string while there is one realm (D-474).
+///
+/// A string is a cell whose prototype word is `%String.prototype%` and whose header carries `TEXT`,
+/// so no object's entry can match it. Its own properties are `length` and its indices, which
+/// [`fill_load`] never records (`own_data` refuses both), so the only entries a string fills are
+/// `CHAIN` and `GETTER` — `s.charCodeAt` found on the prototype — and a hit answers what the general
+/// load's chain walk would, the getter called with the primitive as receiver. With several realms
+/// a primitive's prototype is the current realm's, not the cell's, so strings keep the general path.
+#[inline]
+fn load_receiver(object: u64) -> Option<u64> {
+    let value = Value::from_bits(object);
+    match value.kind() {
+        crisol_value::Kind::Object => value.as_address().map(Address::get),
+        crisol_value::Kind::String if !multi_realm() => value.as_address().map(Address::get),
+        _ => None,
+    }
+}
+
 /// What the runtime channel answers for a load, if it describes this receiver.
 ///
 /// # Safety
@@ -339,9 +358,9 @@ pub unsafe extern "C" fn crisol_property_load_ic(
     // SAFETY: generated code passes the record it reserved for this site, which lives as long as
     // the program; every access to it is atomic.
     let site = unsafe { &*site };
-    let receiver = object_handle(object);
+    let receiver = load_receiver(object);
     if let Some(packed) = receiver
-        // SAFETY: an object value in a compiled frame names a cell of this thread's heap.
+        // SAFETY: an object or string value in a compiled frame names a cell of this thread's heap.
         && let Some(word) = unsafe { raw::cache_word(packed) }
         && let Some(channel) = site.channel(word)
     {

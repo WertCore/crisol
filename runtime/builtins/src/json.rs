@@ -414,6 +414,19 @@ impl Parser<'_> {
             }
         }
         let text = &self.text[start..self.at];
+        // A whole number of up to 15 digits is exact in an f64 at every step of accumulating it,
+        // so it is read directly rather than through the float parser (D-474). `-0` stays `-0`.
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.len() <= 15 && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            let magnitude = digits
+                .bytes()
+                .fold(0.0, |sum, digit| sum * 10.0 + f64::from(digit - b'0'));
+            return Ok(Json::Number(if digits.len() == text.len() {
+                magnitude
+            } else {
+                -magnitude
+            }));
+        }
         text.parse::<f64>()
             .map(Json::Number)
             .map_err(|_| self.error("not a number"))
@@ -454,10 +467,16 @@ impl Parser<'_> {
                 // between the quotes is an error, not a newline.
                 0x00..=0x1F => return Err(self.error("control character in string")),
                 _ => {
-                    let rest = &self.text[self.at..];
-                    let character = rest.chars().next().ok_or_else(|| self.error("bad utf-8"))?;
-                    self.at += character.len_utf8();
-                    out.push(character);
+                    // The run up to the next quote, backslash or control character, copied
+                    // whole (D-474). It ends at an ASCII byte, which is never inside a multi-byte
+                    // character, so both ends are character boundaries of the source text.
+                    let start = self.at;
+                    let run = self.bytes[start..]
+                        .iter()
+                        .position(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+                        .unwrap_or(self.bytes.len() - start);
+                    self.at += run;
+                    out.push_str(&self.text[start..self.at]);
                 }
             }
         }
@@ -598,31 +617,75 @@ pub fn quote_json_string(text: &str) -> String {
 /// what `JSON.stringify("\uD834")` must produce. The output is ASCII-safe there, so plain text.
 #[must_use]
 pub fn quote_json_wtf8(bytes: &[u8]) -> String {
-    if let Some(text) = crate::wtf8::as_utf8(bytes) {
-        return quote_json_string(text);
-    }
     let mut out = String::with_capacity(bytes.len() + 2);
+    write_json_wtf8(&mut out, bytes);
+    out
+}
+
+/// [`quote_json_wtf8`], appended to `out` (D-474): what `JSON.stringify` writes for a string or a
+/// key, straight into its one output buffer.
+pub fn write_json_wtf8(out: &mut String, bytes: &[u8]) {
+    if let Some(text) = crate::wtf8::as_utf8(bytes) {
+        write_string(out, text);
+        return;
+    }
     out.push('"');
     let mut run = String::new();
     for point in crate::wtf8::code_points(bytes) {
         match char::from_u32(point) {
             Some(character) => run.push(character),
             None => {
-                let quoted = quote_json_string(&run);
-                out.push_str(&quoted[1..quoted.len() - 1]);
+                write_unquoted(out, &run);
                 run.clear();
                 let _ = write!(out, "\\u{point:04x}");
             }
         }
     }
-    let quoted = quote_json_string(&run);
-    out.push_str(&quoted[1..quoted.len() - 1]);
+    write_unquoted(out, &run);
     out.push('"');
-    out
 }
 
 /// Escapes a string the way `JSON.stringify` does.
 fn write_string(out: &mut String, text: &str) {
+    out.push('"');
+    write_unquoted(out, text);
+    out.push('"');
+}
+
+/// [`write_string`] without the quotes. Runs of characters that need no escape — every byte but
+/// `"`, `\` and the C0 controls, which are never part of a multi-byte character — are copied whole.
+fn write_unquoted(out: &mut String, text: &str) {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    for (at, byte) in bytes.iter().enumerate() {
+        if *byte >= 0x20 && *byte != b'"' && *byte != b'\\' {
+            continue;
+        }
+        // Both ends are ASCII positions, so both are character boundaries.
+        out.push_str(&text[start..at]);
+        start = at + 1;
+        match *byte {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            // Every other control character gets the long form. `/` is deliberately *not*
+            // escaped: it is legal either way, and escaping it makes output differ from every
+            // other implementation for no benefit.
+            control => {
+                let _ = write!(out, "\\u{control:04x}");
+            }
+        }
+    }
+    out.push_str(&text[start..]);
+}
+
+/// The escaping [`write_unquoted`] replaced, kept as the reference its unit test compares with.
+#[cfg(test)]
+fn write_string_by_char(out: &mut String, text: &str) {
     out.push('"');
     for character in text.chars() {
         match character {
@@ -650,3 +713,23 @@ const _: fn() = || {
     fn assert_not_used<T>() {}
     assert_not_used::<BTreeMap<String, Json>>();
 };
+
+#[cfg(test)]
+mod escape_tests {
+    #[test]
+    fn run_copying_escape_matches_the_character_walk() {
+        let mut every: String = (0u32..0x80).filter_map(char::from_u32).collect();
+        every.push_str("é\u{7f}\u{80}\u{2028}😀\"\\a\u{1}b");
+        for text in [every.as_str(), "", "plain", "\"", "\\\\", "end\n", "\u{0}"] {
+            let mut fast = String::new();
+            super::write_string(&mut fast, text);
+            let mut reference = String::new();
+            super::write_string_by_char(&mut reference, text);
+            assert_eq!(fast, reference, "{text:?}");
+        }
+        assert_eq!(
+            super::quote_json_wtf8(b"a\xED\xA0\x80\"\n"),
+            "\"a\\ud800\\\"\\n\""
+        );
+    }
+}
