@@ -414,6 +414,19 @@ impl Parser<'_> {
             }
         }
         let text = &self.text[start..self.at];
+        // A whole number of up to 15 digits is exact in an f64 at every step of accumulating it,
+        // so it is read directly rather than through the float parser (D-474). `-0` stays `-0`.
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.len() <= 15 && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            let magnitude = digits
+                .bytes()
+                .fold(0.0, |sum, digit| sum * 10.0 + f64::from(digit - b'0'));
+            return Ok(Json::Number(if digits.len() == text.len() {
+                magnitude
+            } else {
+                -magnitude
+            }));
+        }
         text.parse::<f64>()
             .map(Json::Number)
             .map_err(|_| self.error("not a number"))
@@ -454,10 +467,16 @@ impl Parser<'_> {
                 // between the quotes is an error, not a newline.
                 0x00..=0x1F => return Err(self.error("control character in string")),
                 _ => {
-                    let rest = &self.text[self.at..];
-                    let character = rest.chars().next().ok_or_else(|| self.error("bad utf-8"))?;
-                    self.at += character.len_utf8();
-                    out.push(character);
+                    // The run up to the next quote, backslash or control character, copied
+                    // whole (D-474). It ends at an ASCII byte, which is never inside a multi-byte
+                    // character, so both ends are character boundaries of the source text.
+                    let start = self.at;
+                    let run = self.bytes[start..]
+                        .iter()
+                        .position(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+                        .unwrap_or(self.bytes.len() - start);
+                    self.at += run;
+                    out.push_str(&self.text[start..self.at]);
                 }
             }
         }

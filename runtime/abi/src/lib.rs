@@ -42780,6 +42780,64 @@ fn json_shell(json: &crisol_builtins::Json) -> u64 {
     }
 }
 
+/// The shape transitions one `JSON.parse` has taken, by the shape and the member's name (D-474).
+///
+/// A document is mostly objects with the same members in the same order, and each member used to
+/// cost [`Runtime::define`]: a [`PropertyKey`] allocated and hashed, then `Shapes::add` and a
+/// lookup. Here the answer — the shape the object moves to, the member's slot there and the
+/// shape's width — is remembered, direct-mapped, for the rest of the parse; a hit checks the shape
+/// and the name's text. It is what `define_key` computes, so a duplicate name (the shape already
+/// has it) still overwrites in place and `__proto__` is still an ordinary member.
+struct JsonTransitions<'a> {
+    entries: Vec<Option<(crisol_value::ShapeId, &'a str, crisol_value::ShapeId, u32, usize)>>,
+}
+
+impl Default for JsonTransitions<'_> {
+    fn default() -> Self {
+        Self {
+            entries: vec![None; 256],
+        }
+    }
+}
+
+impl<'a> JsonTransitions<'a> {
+    /// `runtime.define(object, name, value)`, through the remembered transitions.
+    fn define(&mut self, runtime: &Runtime, object: GcRef, name: &'a str, value: Value) {
+        let Some(current) = runtime.heap.shape_of(object) else {
+            return;
+        };
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64 ^ u64::from(current.index());
+        for byte in name.as_bytes() {
+            hash = (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3);
+        }
+        let at = usize::try_from(hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56).unwrap_or(0);
+        let (target, slot, width) = match self.entries[at] {
+            Some((shape, known, target, slot, width)) if shape == current && known == name => {
+                (target, slot, width)
+            }
+            _ => {
+                let key = PropertyKey::new(name);
+                let found = {
+                    let mut shapes = runtime.shapes.borrow_mut();
+                    let target = shapes.add(current, &key);
+                    shapes
+                        .lookup(target, &key)
+                        .map(|slot| (target, slot.index(), shapes.len(target) as usize))
+                };
+                let Some(found) = found else {
+                    return;
+                };
+                self.entries[at] = Some((current, name, found.0, found.1, found.2));
+                found
+            }
+        };
+        if target != current {
+            runtime.heap.transition(object, target, width);
+        }
+        runtime.heap.set(object, slot, value);
+    }
+}
+
 /// JSON as a heap value — **iteratively** (D-439): an explicit stack of the containers being
 /// filled, so the depth of the document costs heap, not native frames. Each value is stored into
 /// its container the moment it is made — before the next allocation — and every container hangs
@@ -42790,6 +42848,7 @@ fn from_json(json: &crisol_builtins::Json) -> u64 {
         return root;
     };
     with_rooted(&[root], || {
+        let mut transitions = JsonTransitions::default();
         let mut open = vec![(handle, json, 0usize)];
         while let Some((container, node, next)) = open.last_mut() {
             let child = match node {
@@ -42812,7 +42871,7 @@ fn from_json(json: &crisol_builtins::Json) -> u64 {
                         .heap
                         .set_element(container, index, Value::from_bits(value));
                 }
-                Some(name) => runtime.define(container, name, Value::from_bits(value)),
+                Some(name) => transitions.define(runtime, container, name, Value::from_bits(value)),
             });
             if let Some(inner) = handle_of(value) {
                 open.push((inner, child, 0));
