@@ -1928,8 +1928,11 @@ thread_local! {
 /// The compiled patterns, by `(source, flags)`, and the last string matched against (D-444).
 #[derive(Default)]
 struct RegExpCache {
-    /// Every pattern compiled so far.
-    patterns: std::collections::HashMap<(String, String), crisol_builtins::JsRegExp>,
+    /// Where each pattern compiled so far sits in `compiled`, by `(source, flags)`. Consulted when a
+    /// RegExp is made; a match goes straight to the index its `[[RegExpMatcher]]` slot holds (D-473).
+    patterns: std::collections::HashMap<(String, String), usize>,
+    /// Every pattern compiled so far, once per distinct `(source, flags)`.
+    compiled: Vec<crisol_builtins::JsRegExp>,
     /// The last string matched against, keyed by its cell and where its bytes lie.
     ///
     /// **A global match loop hands `exec` the same string on every call**, and copying it out of
@@ -4168,6 +4171,9 @@ const SYMBOL_DESCRIPTION: &str = "description";
 /// them, mirroring how the iterator internals are held.
 const REGEXP_ORIGINAL_SOURCE: Slot = Slot("[[OriginalSource]]");
 const REGEXP_ORIGINAL_FLAGS: Slot = Slot("[[OriginalFlags]]");
+/// `[[RegExpMatcher]]`: the index of the compiled pattern in [`RegExpCache::compiled`] (D-473).
+/// Set with the two above and replaced with them by `compile`.
+const REGEXP_MATCHER: Slot = Slot("[[RegExpMatcher]]");
 
 /// `Symbol(description)`.
 ///
@@ -16614,7 +16620,7 @@ fn with_pattern<T>(
     // The fallback keeps a receiver built some other way working.
     // `[[RegExpMatcher]]` is the receiver's own: an object merely inheriting from a RegExp, or one
     // with `source`/`flags` properties, is not a pattern.
-    own_slot(this_value, REGEXP_ORIGINAL_SOURCE)?;
+    matcher_of(this_value)?;
     // `ToLength(? Get(rx, "lastIndex"))` comes first — a throwing `lastIndex` getter or a value
     // whose coercion throws aborts the call (the `coerce-lastindex-err` cases), and a `valueOf`
     // that recompiles the pattern is seen by the match that follows.
@@ -16626,19 +16632,18 @@ fn with_pattern<T>(
         Ok(index) => index,
         Err(thrown) => return Some(Err(thrown)),
     };
-    let source = slot_pattern(this_value, REGEXP_ORIGINAL_SOURCE)?;
-    let flags_text = slot_text(this_value, REGEXP_ORIGINAL_FLAGS)?;
+    // The matcher is read after `lastIndex`, which a `compile` in its `valueOf` may have replaced.
+    let index = matcher_of(this_value)?;
     // **Only a global or sticky match consults and updates `lastIndex`** (`RegExpBuiltinExec`): one
     // that is neither always starts at zero and leaves `lastIndex` untouched. `Some(Err)` is the
     // thrown value from a failing write-back, `Some(Ok)` the body's outcome, `None` a receiver that
     // is not a usable pattern.
-    let global_or_sticky = flags_text.contains('g') || flags_text.contains('y');
-
-    let (outcome, moved) = with_compiled(source, flags_text, |pattern| {
+    let (outcome, moved, global_or_sticky) = with_matcher(index, |pattern| {
+        let global_or_sticky = pattern.flags().uses_last_index();
         let start = if global_or_sticky { cursor } else { 0 };
         pattern.set_last_index(start);
         let outcome = body(pattern);
-        (outcome, pattern.last_index())
+        (outcome, pattern.last_index(), global_or_sticky)
     })?;
 
     // **A global or sticky match writes `lastIndex` back with `Throw`** — a non-writable `lastIndex`
@@ -16654,23 +16659,44 @@ fn with_pattern<T>(
     Some(Ok(outcome))
 }
 
-/// Runs `body` over the compiled matcher for `source`/`flags_text`, compiling it on first use;
-/// `None` when the pair does not compile.
-fn with_compiled<T>(
-    source: String,
-    flags_text: String,
+/// The index in [`RegExpCache::compiled`] of the pattern for `source`/`flags_text`, compiling it on
+/// first use: `Ok` the index, `Err` the compiler's message (a `SyntaxError`). A pattern the engine
+/// falls over on is an `Err` too — a panic must not cross an `extern "C"` boundary.
+fn matcher_index(source: &str, flags_text: &str) -> Result<usize, String> {
+    let key = (source.to_owned(), flags_text.to_owned());
+    if let Some(index) = PATTERNS.with(|cache| cache.borrow().patterns.get(&key).copied()) {
+        return Ok(index);
+    }
+    let flags = crisol_builtins::Flags::parse(flags_text)
+        .map_err(|_| "invalid regular expression flags".to_owned())?;
+    let compiled = std::panic::catch_unwind(|| crisol_builtins::JsRegExp::new(source, flags))
+        .map_err(|_| "this pattern is not supported".to_owned())??;
+    Ok(PATTERNS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let index = cache.compiled.len();
+        cache.compiled.push(compiled);
+        cache.patterns.insert(key, index);
+        index
+    }))
+}
+
+/// Runs `body` over the compiled pattern at `index` in [`RegExpCache::compiled`].
+fn with_matcher<T>(
+    index: usize,
     body: impl FnOnce(&mut crisol_builtins::JsRegExp) -> T,
 ) -> Option<T> {
-    PATTERNS.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        let key = (source, flags_text);
-        if !cache.patterns.contains_key(&key) {
-            let flags = crisol_builtins::Flags::parse(&key.1).ok()?;
-            let compiled = crisol_builtins::JsRegExp::new(&key.0, flags).ok()?;
-            cache.patterns.insert(key.clone(), compiled);
-        }
-        cache.patterns.get_mut(&key).map(body)
-    })
+    PATTERNS.with(|cache| cache.borrow_mut().compiled.get_mut(index).map(body))
+}
+
+/// The `[[RegExpMatcher]]` of `rx` — its index in [`RegExpCache::compiled`] — or `None` when `rx`
+/// is not a RegExp.
+fn matcher_of(rx: u64) -> Option<usize> {
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the slot holds an index the runtime stored"
+    )]
+    slot_number(rx, REGEXP_MATCHER).map(|index| index as usize)
 }
 
 /// Whether `rx` is a RegExp a global `@@match` may match privately (D-444): one of this realm's
@@ -16688,7 +16714,9 @@ fn with_compiled<T>(
 /// built-in. Original flags without `g` (a redefined `flags` getter reporting one) take the
 /// specification's path.
 fn match_privately(rx: u64) -> bool {
-    slot_text(rx, REGEXP_ORIGINAL_FLAGS).is_some_and(|flags| flags.contains('g'))
+    matcher_of(rx)
+        .and_then(|index| with_matcher(index, |pattern| pattern.flags().global))
+        .unwrap_or(false)
         && exec_is_pristine(rx)
 }
 
@@ -16702,7 +16730,7 @@ fn exec_is_pristine(rx: u64) -> bool {
     else {
         return false;
     };
-    if own_slot(rx, REGEXP_ORIGINAL_SOURCE).is_none()
+    if matcher_of(rx).is_none()
         || with_runtime(|runtime| runtime.heap.prototype_of(handle)) != Some(prototype)
     {
         return false;
@@ -16732,14 +16760,11 @@ fn find_all_privately(
     text: &std::rc::Rc<MatchSubject>,
     unicode: bool,
 ) -> Result<Option<Vec<crisol_builtins::Captured>>, u64> {
-    let (Some(source), Some(flags_text)) = (
-        slot_pattern(rx, REGEXP_ORIGINAL_SOURCE),
-        slot_text(rx, REGEXP_ORIGINAL_FLAGS),
-    ) else {
+    let Some(index) = matcher_of(rx) else {
         return Ok(None);
     };
     // Nothing allocates on the heap while the matcher is borrowed: the matches are found first.
-    let Some(found) = with_compiled(source, flags_text, |pattern| {
+    let Some(found) = with_matcher(index, |pattern| {
         let mut found: Vec<crisol_builtins::Captured> = Vec::new();
         let mut at = 0;
         loop {
@@ -16826,11 +16851,6 @@ fn pattern_property(object: u64, name: &str) -> Option<String> {
 /// RegExp-*like* object with no slot falls back to its observable `source`.
 fn original_source(object: u64) -> Option<String> {
     slot_pattern(object, REGEXP_ORIGINAL_SOURCE).or_else(|| pattern_property(object, "source"))
-}
-
-/// A RegExp's **fixed** flags, read from its `[[OriginalFlags]]` slot (see [`original_source`]).
-fn original_flags(object: u64) -> Option<String> {
-    slot_text(object, REGEXP_ORIGINAL_FLAGS).or_else(|| property_text(object, "flags"))
 }
 
 /// `RegExp.prototype.test`.
@@ -17074,17 +17094,17 @@ extern "C" fn regexp_exec(
         Ok(subject) => subject,
         Err(thrown) => return thrown,
     };
-    // `hasIndices` is read from the original flags for the same reason the matcher is: the result's
-    // shape is fixed at construction, not by a shadowed `flags` property.
-    let has_indices = original_flags(this_value).is_some_and(|flags| flags.contains('d'));
     // Rooted across the array's allocation: `this_value` reached here in a register and the
     // text came out of it. `S` too, which a coerced argument made, across a `lastIndex` whose
-    // `valueOf` allocates.
+    // `valueOf` allocates. `hasIndices` is the matcher's own flag for the same reason the matcher
+    // is: the result's shape is fixed at construction, not by a shadowed `flags` property.
     let outcome = with_rooted(&[this_value, string], || {
-        with_pattern(this_value, |pattern| run_pattern(pattern, &text))
+        with_pattern(this_value, |pattern| {
+            (run_pattern(pattern, &text), pattern.flags().has_indices)
+        })
     });
     match outcome {
-        Some(Ok(Some(found))) => {
+        Some(Ok((Some(found), has_indices))) => {
             // `input` is `S` itself — the string `exec` was given, not a copy of it (D-444).
             let result = with_rooted(&[this_value, string], || {
                 match_result(text.view(), &found, has_indices, string)
@@ -17097,7 +17117,7 @@ extern "C" fn regexp_exec(
             result
         }
         // **`null`, not `undefined`**, which is what `while ((m = re.exec(s)) !== null)` tests.
-        Some(Ok(None)) => Value::NULL.to_bits(),
+        Some(Ok((None, _))) => Value::NULL.to_bits(),
         // A throwing write-back of `lastIndex` is the answer.
         Some(Err(thrown)) => thrown,
         // **A receiver with no `[[RegExpMatcher]]` is a `TypeError`, not a null match** — calling
@@ -19240,10 +19260,9 @@ fn split_privately(text: &Contents, splitter: u64, cap: usize, unicode: bool) ->
     if size == 0 {
         return None;
     }
-    let source = slot_pattern(splitter, REGEXP_ORIGINAL_SOURCE)?;
-    let flags_text = slot_text(splitter, REGEXP_ORIGINAL_FLAGS)?;
+    let index = matcher_of(splitter)?;
     // The matches are found first, with nothing allocated on the heap while the matcher is borrowed.
-    let (pieces, last) = with_compiled(source, flags_text, |pattern| {
+    let (pieces, last) = with_matcher(index, |pattern| {
         let (ascii, units) = subject.parts();
         let mut pieces: Vec<SplitPiece> = Vec::new();
         let mut last: Option<crisol_builtins::Captured> = None;
@@ -42505,19 +42524,13 @@ fn initialize_regexp(
     // unwind out of it aborts the process — the program dies on a signal with nothing to say
     // which pattern did it. A pattern the engine cannot compile is a `SyntaxError`, whether
     // the compiler says so or falls over saying it: three test262 cases were being reported as
-    // crashes because `\p{…}` property escapes take the second route.
-    let compiled = std::panic::catch_unwind(|| crisol_builtins::JsRegExp::new(&source, parsed));
-    let compiled = match compiled {
-        Ok(Ok(compiled)) => compiled,
-        Ok(Err(message)) => return raise(&message, "SyntaxError"),
-        Err(_) => return raise("this pattern is not supported", "SyntaxError"),
+    // crashes because `\p{…}` property escapes take the second route (`matcher_index`). A pattern
+    // already compiled is not compiled again — a literal in a loop makes a RegExp per iteration,
+    // and they all share one matcher (D-473).
+    let index = match matcher_index(&source, &flags_text) {
+        Ok(index) => index,
+        Err(message) => return raise(&message, "SyntaxError"),
     };
-    PATTERNS.with(|cache| {
-        cache
-            .borrow_mut()
-            .patterns
-            .insert((source.clone(), flags_text.clone()), compiled);
-    });
 
     let object = target.unwrap_or_else(|| crisol_create_object());
     let fresh = target.is_none();
@@ -42539,6 +42552,11 @@ fn initialize_regexp(
                 REGEXP_ORIGINAL_SOURCE,
                 Value::from_bits(source_value),
             );
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "an index into the pattern table"
+            )]
+            runtime.define_slot(handle, REGEXP_MATCHER, Value::number(index as f64));
         });
         // **The flags are stored in the canonical `dgimsuy` order**, not as the program wrote them, so
         // `new RegExp("x", "yx").flags` reads back `"gimsuy"`-ordered (`flags/return-order`). Matching
@@ -42552,7 +42570,7 @@ fn initialize_regexp(
             // `[[OriginalFlags]]` slot, and every `re.flags`/`re.global` resolves to a getter that reads
             // it. That makes them non-writable (`S15.10.7.*_A10`), lets a program install a throwing
             // `global` getter the `flags` getter then runs (`get-global-err`), and keeps `re.flags`
-            // reflecting a reassigned `re.global` (`coerce-global`). Internal reads use `original_flags`.
+            // reflecting a reassigned `re.global` (`coerce-global`). Internal reads use the matcher's flags.
             runtime.define_slot(handle, REGEXP_ORIGINAL_FLAGS, Value::from_bits(flags_value));
             // `lastIndex` is the cursor, and it is a property because a program may assign to it — the
             // compiled pattern is set from it rather than owning it. It is **writable but not
