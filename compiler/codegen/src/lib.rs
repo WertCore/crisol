@@ -292,6 +292,8 @@ const SUPER_STORE_STRICT_SYMBOL: &str = "crisol_super_store_strict";
 // thread's compiled code may run at — a data symbol, a `usize` — and the call that raises the
 // `RangeError` when the stack pointer is below it.
 const STACK_LIMIT_SYMBOL: &str = "crisol_stack_limit";
+/// How far above the limit the stack reaches (D-471): the guard's other bound.
+const STACK_SPAN_SYMBOL: &str = "crisol_stack_span";
 const STACK_OVERFLOW_SYMBOL: &str = "crisol_stack_overflow";
 
 /// The runtime symbol each unary operator calls when its operand's type is not known.
@@ -996,15 +998,21 @@ struct CachesInFunc {
     sites: HashMap<usize, cranelift_codegen::ir::GlobalValue>,
 }
 
-/// Declares the stack limit (D-435) as an imported data symbol in `module`.
+/// Declares the stack limit (D-435) and its span (D-471) as imported data symbols in `module`.
 fn declare_stack_limit<M: cranelift_module::Module>(
     module: &mut M,
-) -> Result<cranelift_module::DataId, CodegenError> {
-    module
-        .declare_data(STACK_LIMIT_SYMBOL, Linkage::Import, true, false)
-        .map_err(|error| CodegenError::Backend {
-            message: error.to_string(),
-        })
+) -> Result<(cranelift_module::DataId, cranelift_module::DataId), CodegenError> {
+    let backend = |error: cranelift_module::ModuleError| CodegenError::Backend {
+        message: error.to_string(),
+    };
+    Ok((
+        module
+            .declare_data(STACK_LIMIT_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+        module
+            .declare_data(STACK_SPAN_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+    ))
 }
 
 /// Appends the five operands every compiled function takes.
@@ -1351,6 +1359,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         SUPER_STORE_SYMBOL,
         SUPER_STORE_STRICT_SYMBOL,
         STACK_LIMIT_SYMBOL,
+        STACK_SPAN_SYMBOL,
         STACK_OVERFLOW_SYMBOL,
         PROPERTY_LOAD_IC_SYMBOL,
         PROPERTY_STORE_IC_SYMBOL,
@@ -1384,8 +1393,8 @@ pub struct Cranelift {
     objects: ObjectHelpers<cranelift_module::FuncId>,
     /// Property keys already emitted as data, so a key used twice is one constant.
     keys: HashMap<String, cranelift_module::DataId>,
-    /// The stack limit every prologue compares against (D-435).
-    stack_limit: cranelift_module::DataId,
+    /// The stack limit every prologue compares against (D-435), and its span (D-471).
+    stack_limit: (cranelift_module::DataId, cranelift_module::DataId),
     /// The inline-cache imports (D-463).
     caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
     /// Inline-cache site records made so far, which names the next.
@@ -1716,9 +1725,12 @@ impl Backend for Cranelift {
                 )
             })
             .collect();
-        let stack_limit = self
-            .module
-            .declare_data_in_func(self.stack_limit, &mut context.func);
+        let stack_limit = (
+            self.module
+                .declare_data_in_func(self.stack_limit.0, &mut context.func),
+            self.module
+                .declare_data_in_func(self.stack_limit.1, &mut context.func),
+        );
         let caches = caches_in_func(
             &mut self.module,
             self.caches,
@@ -2072,7 +2084,10 @@ struct Lowering<'a> {
     /// Each property key this function names, as the address of its constant.
     keys: HashMap<String, cranelift_codegen::ir::GlobalValue>,
     /// The address of the stack limit the prologue compares the stack pointer against (D-435).
-    stack_limit: cranelift_codegen::ir::GlobalValue,
+    stack_limit: (
+        cranelift_codegen::ir::GlobalValue,
+        cranelift_codegen::ir::GlobalValue,
+    ),
     /// The inline caches' imports and site records (D-463).
     caches: CachesInFunc,
     /// The function table and the multi-realm flag, when calls read a closure's code directly
@@ -2107,24 +2122,46 @@ impl Lowering<'_> {
         let address = self
             .builder
             .ins()
-            .symbol_value(self.pointer, self.stack_limit);
+            .symbol_value(self.pointer, self.stack_limit.0);
         let limit = self
             .builder
             .ins()
             .load(self.pointer, MemFlagsData::trusted(), address, 0);
+        let address = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.stack_limit.1);
+        let span = self
+            .builder
+            .ins()
+            .load(self.pointer, MemFlagsData::trusted(), address, 0);
         let stack = self.builder.ins().get_stack_pointer(self.pointer);
-        let exhausted = self.builder.ins().icmp(
-            cranelift_codegen::ir::condcodes::IntCC::UnsignedLessThan,
-            stack,
-            limit,
+        // Within `[limit, limit + span)` is the main thread with room to spare, decided here. Below
+        // the limit (the difference wraps) or above the main stack (another thread's stack, which
+        // the shared limit says nothing about) asks the runtime, which checks the thread's own
+        // limit and answers the exception signal or `undefined` (D-471).
+        let above = self.builder.ins().isub(stack, limit);
+        let outside = self.builder.ins().icmp(
+            cranelift_codegen::ir::condcodes::IntCC::UnsignedGreaterThanOrEqual,
+            above,
+            span,
         );
         let overflow = self.builder.create_block();
+        let thrown = self.builder.create_block();
         let body = self.builder.create_block();
-        self.builder.ins().brif(exhausted, overflow, &[], body, &[]);
+        self.builder.ins().brif(outside, overflow, &[], body, &[]);
         self.builder.set_cold_block(overflow);
+        self.builder.set_cold_block(thrown);
         self.builder.switch_to_block(overflow);
         let call = self.builder.ins().call(self.objects.stack_overflow, &[]);
         let signal = self.builder.inst_results(call)[0];
+        let failed = self.builder.ins().icmp_imm_u(
+            cranelift_codegen::ir::condcodes::IntCC::Equal,
+            signal,
+            crisol_value::Value::EXCEPTION.to_bits() as i64,
+        );
+        self.builder.ins().brif(failed, thrown, &[], body, &[]);
+        self.builder.switch_to_block(thrown);
         self.builder.ins().return_(&[signal]);
         self.builder.switch_to_block(body);
     }
@@ -3902,8 +3939,8 @@ pub struct Jit {
     helpers: HashMap<BinaryOp, cranelift_module::FuncId>,
     objects: ObjectHelpers<cranelift_module::FuncId>,
     keys: HashMap<String, cranelift_module::DataId>,
-    /// The stack limit every prologue compares against (D-435).
-    stack_limit: cranelift_module::DataId,
+    /// The stack limit every prologue compares against (D-435), and its span (D-471).
+    stack_limit: (cranelift_module::DataId, cranelift_module::DataId),
     /// The inline-cache imports (D-463).
     caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
     /// Inline-cache site records made so far, which names the next.
@@ -4110,9 +4147,12 @@ impl Jit {
                 )
             })
             .collect();
-        let stack_limit = self
-            .module
-            .declare_data_in_func(self.stack_limit, &mut context.func);
+        let stack_limit = (
+            self.module
+                .declare_data_in_func(self.stack_limit.0, &mut context.func),
+            self.module
+                .declare_data_in_func(self.stack_limit.1, &mut context.func),
+        );
         let caches = caches_in_func(
             &mut self.module,
             self.caches,

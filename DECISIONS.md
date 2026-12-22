@@ -15536,3 +15536,39 @@ Peak RSS unchanged. `inline_caches_answer_what_the_general_path_does` runs the i
 and a polymorphic/`length`/getter set (sparse and grown arrays, non-ASCII and lone-surrogate
 strings, functions, arguments, typed arrays, a getter redefined, shadowed by data, and setter-only)
 against Node's output, plainly and under GC stress.
+
+## D-471
+
+**Code compiled ahead of time guards its stack by the running thread's own limit: the prologue's
+fast check is "inside the main thread's stack, above its limit", and anything else asks the
+runtime, which compares against the thread's limit.**
+
+Status: Accepted.
+
+*The bug.* D-469's two agent tests hung on CI's Linux jobs (x86_64 and arm64): "agents-in-turn
+did not finish within 400s", "agents-share-code did not finish within 400s", while macOS passed.
+D-435's stack guard compares the stack pointer with `crisol_stack_limit`. Code compiled at run time
+has a limit per thread (the JIT binds the symbol to the thread's own cell), but code compiled ahead
+of time reads one process-wide value — the main thread's. D-469's `$262.agent.start(f)` is the
+first thing that runs ahead-of-time code on another thread. Linux puts thread stacks below the main
+stack, so the agent's stack pointer was below the main thread's limit at every call: every call
+was a false `RangeError`, `worker()` threw before registering for the broadcast, nothing was
+reported, and the main agent waited for ever. macOS puts thread stacks above the main stack, so
+there the agent ran — but with no guard at all: a runaway recursion in it crashed the process
+(`exited with None` in the new test before this change).
+
+*The fix.* A second exported value, `crisol_stack_span` — the main stack's top less its limit. The
+prologue computes `sp - limit` and takes the cold path when that is not below the span: below the
+limit the subtraction wraps, and another thread's stack is outside the range wherever the system
+put it. The cold path, `crisol_stack_overflow`, now decides: it compares with the calling thread's
+own limit, raising `RangeError` (the exception signal) when it is exhausted and answering
+`undefined` otherwise, and the prologue continues into the body on `undefined`. Code compiled at
+run time gets its thread's span through the JIT's symbol table, as it gets its limit. On the main
+thread the fast path is one subtract more than before: `calls` −0.6%, `objects` −1.4%, `numeric`
+−2.8% (five runs, inside the spreads). An agent running ahead-of-time code takes the cold call on
+every call (a thread-local read): correct, and to be made cheap when workers become a feature.
+
+*Tests.* `a_compiled_function_on_an_agent_thread_guards_its_own_stack` runs an ahead-of-time
+function on an agent that calls normally and then recurses until the stack runs out: `5:RangeError`
+now; before, on macOS, the program crashed, and on Linux the agent's first call threw. The two
+hanging tests pass on macOS; Linux is CI's to confirm.

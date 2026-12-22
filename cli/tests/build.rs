@@ -19420,6 +19420,32 @@ fn two_agents_running_one_compiled_function_share_its_caches_safely() {
     );
 }
 
+/// Code compiled ahead of time guards its stack on another thread by **that thread's** limit
+/// (D-471). The prologue compares against the main thread's limit and span, shared by every thread;
+/// an agent's stack lies outside that range — below it on Linux, which made every call there a
+/// false `RangeError` and left two agent tests waiting for ever, above it on macOS, where a runaway
+/// recursion had no guard at all. Here an agent calls functions normally and then recurses until
+/// the stack runs out, which must be a `RangeError` it catches.
+#[test]
+fn a_compiled_function_on_an_agent_thread_guards_its_own_stack() {
+    check(
+        "agents-own-stack",
+        "function worker() { \
+           function add(a, b) { return a + b; } \
+           function deep(n) { return deep(n + 1) + 1; } \
+           var caught = 'none'; \
+           try { deep(0); } catch (e) { caught = e.constructor.name; } \
+           $262.agent.report(add(2, 3) + ':' + caught); \
+           $262.agent.leaving(); \
+         } \
+         $262.agent.start(worker); \
+         var r; \
+         while ((r = $262.agent.getReport()) === null) $262.agent.sleep(2); \
+         return r;",
+        "5:RangeError",
+    );
+}
+
 /// Agents started **one after another** run the same compiled function, each with a different
 /// object layout (D-469). Each agent's runtime is dropped when it finishes and the next one reuses
 /// its shape numbers — so the caches the previous agent filled name the same numbers for other

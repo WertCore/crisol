@@ -192,6 +192,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
     ];
     // Data, not a function: this thread's stack limit, which the code it compiles runs on (D-435).
     table.push(("crisol_stack_limit", super::stack::thread_limit_address()));
+    table.push(("crisol_stack_span", super::stack::thread_span_address()));
     // Data too: the cell chunk directory inline caches read (D-463).
     table.push((
         "crisol_cell_chunks",

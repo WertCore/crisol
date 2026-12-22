@@ -24,6 +24,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[unsafe(export_name = "crisol_stack_limit")]
 pub static STACK_LIMIT: AtomicUsize = AtomicUsize::new(0);
 
+/// How far above [`STACK_LIMIT`] the main thread's stack reaches: generated code takes the cold
+/// path when `sp - limit` is not below this (D-471). A stack pointer below the limit wraps to a huge
+/// difference; one above the main stack — another thread's, wherever the system put it — is past
+/// the span. Either way `crisol_stack_overflow` decides with the thread's own limit. All ones until
+/// the main thread knows its stack, which checks nothing, as a zero limit did.
+#[unsafe(export_name = "crisol_stack_span")]
+pub static STACK_SPAN: AtomicUsize = AtomicUsize::new(usize::MAX);
+
 thread_local! {
     /// This thread's limit — what [`exhausted`] compares against, and what code this thread
     /// compiles at run time reads.
@@ -31,6 +39,9 @@ thread_local! {
     /// The highest address of this thread's stack, zero when unknown — where the collector's frame
     /// walk ends at the latest.
     static THREAD_TOP: Cell<usize> = const { Cell::new(0) };
+    /// This thread's top less its limit: what code this thread compiles at run time reads as its
+    /// span (D-471).
+    static THREAD_SPAN: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 /// The least room left below the limit, and the most: a hundred-and-twenty-eighth of the stack,
@@ -54,6 +65,7 @@ pub(crate) fn enter_thread() {
     if let Some((limit, top)) = compute_limit() {
         THREAD_LIMIT.with(|cell| cell.set(limit));
         THREAD_TOP.with(|cell| cell.set(top));
+        THREAD_SPAN.with(|cell| cell.set(top - limit));
     }
 }
 
@@ -62,6 +74,7 @@ pub(crate) fn enter_thread() {
 pub(crate) fn enter_main_thread() {
     enter_thread();
     STACK_LIMIT.store(THREAD_LIMIT.with(Cell::get), Ordering::Relaxed);
+    STACK_SPAN.store(THREAD_SPAN.with(Cell::get), Ordering::Relaxed);
 }
 
 /// The address of this thread's limit, for code compiled at run time on it to read.
@@ -71,6 +84,15 @@ pub(crate) fn enter_main_thread() {
 )]
 pub(crate) fn thread_limit_address() -> *const u8 {
     THREAD_LIMIT.with(|cell| cell.as_ptr().cast_const().cast::<u8>())
+}
+
+/// Where this thread's span is, for code it compiles at run time (D-471).
+#[cfg_attr(
+    not(feature = "jit"),
+    expect(dead_code, reason = "only the JIT reads it")
+)]
+pub(crate) fn thread_span_address() -> *const u8 {
+    THREAD_SPAN.with(|cell| cell.as_ptr().cast_const().cast::<u8>())
 }
 
 /// Whether the stack has run past this thread's limit — the question a native recursion the
@@ -83,11 +105,22 @@ pub(crate) fn exhausted() -> bool {
 }
 
 /// `crisol_stack_overflow()` — the stack guard's cold path: raises `RangeError` and returns the
-/// exception signal, which the prologue that called it returns in turn.
+/// exception signal, which the prologue that called it returns in turn — **when this thread's own
+/// limit says so** (D-471). Otherwise it answers `undefined` and the function runs.
+///
+/// Code compiled ahead of time compares against the main thread's limit and span, because it is
+/// shared by every thread; a function running on another thread (an agent, a worker) is outside
+/// that range wherever the system placed its stack, and lands here on every call. On Linux thread
+/// stacks sit below the main one, so before this every such call was a false `RangeError` — two
+/// agent tests hung waiting for a report their agents never sent.
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_stack_overflow() -> u64 {
-    overflow()
+    if exhausted() {
+        overflow()
+    } else {
+        super::Value::UNDEFINED.to_bits()
+    }
 }
 
 /// Raises the `RangeError` deep recursion is, returning the exception signal.
