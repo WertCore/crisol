@@ -524,13 +524,16 @@ fn keyed_slot(object: u64, key: u64) -> Option<(u64, KeyedSlot)> {
             return Some((packed, *entry));
         }
         let handle = handle_of(object)?;
-        let name = GcRef::from_address(Value::from_bits(key).as_address()?);
-        let slot = runtime.heap.with_text(name, |text| {
-            match super::own_data(runtime, handle, text.as_bytes()) {
-                Some(super::Own::Slot(slot)) => Some(slot),
-                _ => None,
-            }
-        })??;
+        // The key as the general path spells it: a string beginning with the marker U+FDD0, or
+        // holding a lone surrogate, names a property under an escaped spelling (D-395).
+        let name = super::key_of(Value::from_bits(key))?;
+        if name.is_symbol() {
+            return None;
+        }
+        let slot = match super::own_data(runtime, handle, name.as_str().as_bytes()) {
+            Some(super::Own::Slot(slot)) => slot,
+            _ => return None,
+        };
         // `own_data` answers `Slot` for an accessor too; the header flag rules every one out.
         let attributes = runtime.heap.attributes_of(handle, slot);
         if attributes.accessor {
