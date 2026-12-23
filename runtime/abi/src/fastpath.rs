@@ -570,7 +570,13 @@ pub(super) fn keyed_store(object: u64, key: u64, value: u64) -> bool {
         return false;
     };
     // SAFETY: as in `keyed_load`; no `Heap::with_*` body is running here.
-    entry.writable && unsafe { raw::store_slot(packed, entry.slot, Value::from_bits(value)) }
+    let stored =
+        entry.writable && unsafe { raw::store_slot(packed, entry.slot, Value::from_bits(value)) };
+    if stored {
+        // SAFETY: as above (D-480).
+        unsafe { super::inline_alloc::store_barrier(packed, Value::from_bits(value)) };
+    }
+    stored
 }
 
 #[cfg(test)]

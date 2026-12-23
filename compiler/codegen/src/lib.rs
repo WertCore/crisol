@@ -27,6 +27,7 @@
 
 use std::collections::HashMap;
 
+mod alloc;
 mod fast;
 
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Value as ClifValue, types};
@@ -941,6 +942,16 @@ struct Caches<F, D> {
     element_store: F,
     /// The same, in strict code.
     element_store_strict: F,
+    /// `crisol_alloc_free`, the run of free cells generated code allocates from (D-480).
+    alloc_free: D,
+    /// `crisol_create_literal_at(table, length, site) -> object` (D-480).
+    create_literal_at: F,
+    /// `crisol_create_cell_at(site) -> cell` (D-480).
+    create_cell_at: F,
+    /// `crisol_create_array_of(values, count) -> array` (D-480).
+    create_array_of: F,
+    /// `crisol_write_barrier(object, value)` (D-480).
+    write_barrier: F,
 }
 
 /// Declares the inline-cache imports in `module`.
@@ -1038,6 +1049,44 @@ fn declare_caches<M: cranelift_module::Module>(
                 signature
             })
             .map_err(backend)?,
+        alloc_free: module
+            .declare_data(alloc::ALLOC_FREE_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+        create_literal_at: module
+            .declare_function(alloc::CREATE_LITERAL_AT_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(pointer));
+                signature.params.push(AbiParam::new(types::I64));
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        create_cell_at: module
+            .declare_function(alloc::CREATE_CELL_AT_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        write_barrier: module
+            .declare_function(alloc::WRITE_BARRIER_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(types::I64));
+                signature.params.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        create_array_of: module
+            .declare_function(alloc::CREATE_ARRAY_OF_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(pointer));
+                signature.params.push(AbiParam::new(types::I64));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
     })
 }
 
@@ -1061,6 +1110,8 @@ fn caches_in_func<M: cranelift_module::Module>(
                 // An element store's site (D-476): its first word is the header of a receiver
                 // whose present elements may be overwritten in place.
                 Op::ComputedStore { .. } => fast::ELEMENT_SITE_BYTES,
+                // An allocation site's record (D-480).
+                ref op if alloc::has_alloc_site(op) => alloc::ALLOC_SITE_BYTES,
                 _ => continue,
             };
             let mut description = cranelift_module::DataDescription::new();
@@ -1097,6 +1148,11 @@ fn caches_in_func<M: cranelift_module::Module>(
             literal_fill: module.declare_func_in_func(caches.literal_fill, func),
             element_store: module.declare_func_in_func(caches.element_store, func),
             element_store_strict: module.declare_func_in_func(caches.element_store_strict, func),
+            alloc_free: module.declare_data_in_func(caches.alloc_free, func),
+            create_literal_at: module.declare_func_in_func(caches.create_literal_at, func),
+            create_cell_at: module.declare_func_in_func(caches.create_cell_at, func),
+            create_array_of: module.declare_func_in_func(caches.create_array_of, func),
+            write_barrier: module.declare_func_in_func(caches.write_barrier, func),
         },
         sites,
         fusion: closure_fusion(function),
@@ -3312,6 +3368,10 @@ impl Lowering<'_> {
                     .call(self.objects.construct_result, &[this_value, returned]);
                 Some(self.builder.inst_results(result)[0])
             }
+            // Made with its elements in one call (D-480).
+            Op::CreateArray { elements } if !elements.is_empty() => {
+                Some(self.create_array_of(elements))
+            }
             Op::CreateArray { elements } => {
                 // Allocated at its final length and then filled, so the array never exists in
                 // a half-built state across a safepoint — each element's evaluation can
@@ -3737,13 +3797,7 @@ impl Lowering<'_> {
                 let call = self.builder.ins().call(self.objects.pending, &[]);
                 Some(self.builder.inst_results(call)[0])
             }
-            Op::CellCreate => {
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.caches.helpers.create_cell, &[]);
-                Some(self.builder.inst_results(call)[0])
-            }
+            Op::CellCreate => Some(self.create_cell_at(instruction)),
             Op::CellLoad { cell } => {
                 let cell = self.value(*cell);
                 Some(self.cell_access(cell, None)?)
@@ -3753,7 +3807,9 @@ impl Lowering<'_> {
                 let value = self.value(*value);
                 Some(self.cell_access(cell, Some(value))?)
             }
-            Op::CreateLiteral { keys, values } => Some(self.create_literal(keys, values)?),
+            Op::CreateLiteral { keys, values } => {
+                Some(self.create_literal_at(instruction, keys, values)?)
+            }
             Op::CreateObject { .. } => {
                 // No shape argument: an object literal is empty until its first property is
                 // stored, and the lowering says so by allocating at the root shape and then
@@ -4078,6 +4134,7 @@ impl Lowering<'_> {
             None => self.builder.ins().load(types::I64, flags, address, offset),
             Some(value) => {
                 self.builder.ins().store(flags, value, address, offset);
+                self.write_barrier(header, cell, value);
                 self.undefined()
             }
         };
@@ -4369,6 +4426,7 @@ impl Lowering<'_> {
                 let offset = self.builder.ins().ushr_imm_u(word, 48);
                 let address = self.builder.ins().iadd(cell, offset);
                 self.builder.ins().store(flags, value, address, 0);
+                self.write_barrier(header, object, value);
                 self.undefined()
             }
         };

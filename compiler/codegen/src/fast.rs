@@ -285,6 +285,7 @@ impl Lowering<'_> {
 
         self.builder.switch_to_block(hit);
         self.builder.ins().store(flags, value, address, 0);
+        self.write_barrier(header, object, value);
         let undefined = self.undefined();
         self.builder.ins().jump(join, &[BlockArg::Value(undefined)]);
 

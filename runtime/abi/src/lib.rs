@@ -99,6 +99,7 @@ mod fastpath;
 mod frames;
 mod global_lexical;
 mod ic;
+mod inline_alloc;
 #[cfg(feature = "intl")]
 mod intl;
 mod legacy_regexp;
@@ -132,6 +133,9 @@ pub use frames::{
     run_animation_frame, set_frame_source,
 };
 pub use ic::{crisol_property_load_ic, crisol_property_store_ic, crisol_property_store_ic_strict};
+pub use inline_alloc::{
+    crisol_create_array_of, crisol_create_cell_at, crisol_create_literal_at, crisol_write_barrier,
+};
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
 pub use stack::{STACK_LIMIT, STACK_SPAN, crisol_stack_overflow};
 pub use timers::{Turn, crisol_enable_timers, crisol_run_event_loop, event_loop_turn};
@@ -193,6 +197,12 @@ pub const SYMBOLS: &[&str] = &[
     // An object literal at its final shape (D-476).
     "crisol_create_literal",
     "crisol_literal_fill",
+    // Allocation in generated code: the run of free cells and the sites' slow paths (D-480).
+    "crisol_alloc_free",
+    "crisol_create_literal_at",
+    "crisol_create_cell_at",
+    "crisol_create_array_of",
+    "crisol_write_barrier",
     "crisol_computed_store_ic",
     "crisol_computed_store_strict_ic",
     "crisol_property_store",
@@ -26618,6 +26628,11 @@ impl Runtime {
         let made = RUNTIMES_MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         SOLE_RUNTIME.store(made == 0, std::sync::atomic::Ordering::SeqCst);
         let heap = Heap::new();
+        // The first runtime's heap hands generated code a run of free cells (D-480); the gate
+        // generated code checks first is the one this store sets.
+        if made == 0 {
+            heap.own_inline_allocation();
+        }
         // ROADMAP §3.1 asks for a stress mode, and for compiled code it is the only way to
         // test rooting at all: a missing root normally shows up as a use-after-free under
         // memory pressure, far from the code that caused it. Collecting on every allocation
@@ -26739,6 +26754,8 @@ impl Runtime {
             realms.push(RealmRecord::EMPTY);
             u32::try_from(realms.len() - 1).ok()
         })?;
+        // A site's record names the program realm's `%Object.prototype%` (D-480).
+        self.heap.release_inline_allocation();
         MULTI_REALM.store(true, std::sync::atomic::Ordering::Relaxed);
         RealmRecord::EMPTY.install();
         CURRENT_REALM.with(|current| current.set(realm));

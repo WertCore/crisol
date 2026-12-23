@@ -662,7 +662,13 @@ unsafe fn store_hit(site: &Channel, packed: u64, value: Value) -> bool {
     // SAFETY: the caller's promise, for each raw access.
     unsafe {
         match site.kind {
-            OWN => raw::store_slot(packed, site.slot, value),
+            OWN => {
+                let stored = raw::store_slot(packed, site.slot, value);
+                if stored {
+                    super::inline_alloc::store_barrier(packed, value);
+                }
+                stored
+            }
             ADD => {
                 if raw::prototype_word(packed) != Some(site.prototype)
                     || PROTO_EPOCH.load(Ordering::Relaxed) != site.epoch
