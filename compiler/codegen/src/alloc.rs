@@ -40,7 +40,9 @@ pub(super) const WRITE_BARRIER_SYMBOL: &str = "crisol_write_barrier";
 /// object; a string, a symbol and a BigInt follow it.
 const FIRST_CELL_TAG: i64 = 0xFFF9;
 /// The bytes of an allocation site's record: the header template, then the prototype word.
-pub(super) const ALLOC_SITE_BYTES: usize = 16;
+pub(super) const ALLOC_SITE_BYTES: usize = 24;
+/// `crisol_construct_this_at(callee, site) -> receiver`, in `crisol-abi`'s `SYMBOLS`.
+pub(super) const CONSTRUCT_THIS_AT_SYMBOL: &str = "crisol_construct_this_at";
 
 /// Byte offsets as Cranelift takes them.
 fn offset(bytes: usize) -> i32 {
@@ -52,10 +54,15 @@ impl Lowering<'_> {
     /// that answers the object, every body word `undefined`) when it does not; answers the object
     /// value and its cell's address. Body words `filled..5` are `undefined` on both paths; the
     /// caller writes the first `filled`.
+    ///
+    /// `guard` runs once the record is known filled, with the record's address and the slow
+    /// block: it may branch to the slow block, and answers the prototype word when it is not the
+    /// record's second word.
     fn allocate_at(
         &mut self,
         site: GlobalValue,
         filled: usize,
+        guard: impl FnOnce(&mut Self, ClifValue, cranelift_codegen::ir::Block) -> Option<ClifValue>,
         slow: impl FnOnce(&mut Self, ClifValue) -> ClifValue,
     ) -> (ClifValue, ClifValue) {
         let flags = MemFlagsData::trusted();
@@ -83,6 +90,7 @@ impl Lowering<'_> {
             .brif(template, known, &[], slow_block, &[]);
 
         self.builder.switch_to_block(known);
+        let prototype = guard(self, record, slow_block);
         let run = self
             .builder
             .ins()
@@ -107,7 +115,8 @@ impl Lowering<'_> {
             .band_imm_u(header, GENERATION_BITS.cast_signed());
         let header = self.builder.ins().bor(generation, template);
         self.builder.ins().store(flags, header, cell, 0);
-        let prototype = self.builder.ins().load(types::I64, flags, record, 8);
+        let prototype =
+            prototype.unwrap_or_else(|| self.builder.ins().load(types::I64, flags, record, 8));
         self.builder
             .ins()
             .store(flags, prototype, cell, offset(PROTOTYPE_OFFSET));
@@ -155,10 +164,15 @@ impl Lowering<'_> {
         let table = crisol_ir::literal_key_table(keys);
         let (pointer, length) = self.text_operands(&table)?;
         let helper = self.caches.helpers.create_literal_at;
-        let (object, cell) = self.allocate_at(site, values.len(), |this, record| {
-            let call = this.builder.ins().call(helper, &[pointer, length, record]);
-            this.builder.inst_results(call)[0]
-        });
+        let (object, cell) = self.allocate_at(
+            site,
+            values.len(),
+            |_, _, _| None,
+            |this, record| {
+                let call = this.builder.ins().call(helper, &[pointer, length, record]);
+                this.builder.inst_results(call)[0]
+            },
+        );
         for (slot, value) in values.iter().enumerate() {
             let value = self.value(*value);
             self.builder.ins().store(
@@ -190,15 +204,100 @@ impl Lowering<'_> {
     pub(super) fn create_cell_at(&mut self, instruction: &crisol_ir::Instruction) -> ClifValue {
         let site = self.caches.sites[&(std::ptr::from_ref(instruction) as usize)];
         let helper = self.caches.helpers.create_cell_at;
-        let (object, _) = self.allocate_at(site, 0, |this, record| {
-            let call = this.builder.ins().call(helper, &[record]);
-            this.builder.inst_results(call)[0]
-        });
+        let (object, _) = self.allocate_at(
+            site,
+            0,
+            |_, _, _| None,
+            |this, record| {
+                let call = this.builder.ins().call(helper, &[record]);
+                this.builder.inst_results(call)[0]
+            },
+        );
         object
     }
 }
 
 impl Lowering<'_> {
+    /// A named store that adds its property, made inline from the site's add record (D-480): the
+    /// five words at `IC_CHAIN_OFFSET` of a store site, which loads alone use for chain records —
+    /// the receiver's masked header before, its prototype word, the prototype epoch, the masked
+    /// header after, and the new slot's byte offset. The runtime fills them where it publishes an
+    /// `ADD` entry, only when the transition changes nothing but the shape and the body's slot
+    /// count, the new slot is the next body word, and the receiver is no prototype; the prototype
+    /// word and the epoch say nothing up the chain has a setter or a read-only property of that
+    /// name, as the `ADD` entry's do. A hit writes the header (keeping the generation and mark
+    /// bits) and the value, then the barrier, and jumps to `join`; anything else goes to `miss`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pieces of the store the caller already has"
+    )]
+    pub(super) fn add_store(
+        &mut self,
+        cell: ClifValue,
+        header: ClifValue,
+        masked: ClifValue,
+        object: ClifValue,
+        value: ClifValue,
+        site: GlobalValue,
+        join: cranelift_codegen::ir::Block,
+        miss: cranelift_codegen::ir::Block,
+    ) {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let flags = MemFlagsData::trusted();
+        let word = |name: usize| offset(crisol_gc::cell::IC_CHAIN_OFFSET + 8 * name);
+        let gated = self.builder.create_block();
+        let same_header = self.builder.create_block();
+        let same_chain = self.builder.create_block();
+        let hit = self.builder.create_block();
+
+        let sole_address = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.sole);
+        let sole = self.builder.ins().load(types::I8, flags, sole_address, 0);
+        self.builder.ins().brif(sole, gated, &[], miss, &[]);
+
+        self.builder.switch_to_block(gated);
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let before = self.builder.ins().load(types::I64, flags, record, word(0));
+        let same = self.builder.ins().icmp(IntCC::Equal, masked, before);
+        self.builder.ins().brif(same, same_header, &[], miss, &[]);
+
+        self.builder.switch_to_block(same_header);
+        let prototype = self
+            .builder
+            .ins()
+            .load(types::I64, flags, cell, offset(PROTOTYPE_OFFSET));
+        let recorded = self.builder.ins().load(types::I64, flags, record, word(1));
+        let same = self.builder.ins().icmp(IntCC::Equal, prototype, recorded);
+        self.builder.ins().brif(same, same_chain, &[], miss, &[]);
+
+        self.builder.switch_to_block(same_chain);
+        let epoch_address = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.epoch);
+        let epoch = self.builder.ins().load(types::I64, flags, epoch_address, 0);
+        let recorded = self.builder.ins().load(types::I64, flags, record, word(2));
+        let same = self.builder.ins().icmp(IntCC::Equal, epoch, recorded);
+        self.builder.ins().brif(same, hit, &[], miss, &[]);
+
+        self.builder.switch_to_block(hit);
+        let after = self.builder.ins().load(types::I64, flags, record, word(3));
+        let slot = self.builder.ins().load(types::I64, flags, record, word(4));
+        let kept = self.builder.ins().band_imm_u(
+            header,
+            (GENERATION_BITS | crisol_gc::cell::MARKED).cast_signed(),
+        );
+        let moved = self.builder.ins().bor(kept, after);
+        self.builder.ins().store(flags, moved, cell, 0);
+        let address = self.builder.ins().iadd(cell, slot);
+        self.builder.ins().store(flags, value, address, 0);
+        self.write_barrier(header, object, value);
+        let undefined = self.undefined();
+        self.builder.ins().jump(join, &[BlockArg::Value(undefined)]);
+    }
+
     /// The write barrier (D-480), after generated code stored `value` into the cell of `object`
     /// whose header word was `header`: when the cell is marked — old, to the generational
     /// collector — and `value` names a cell, `crisol_write_barrier` records the cell if the value
@@ -237,9 +336,71 @@ impl Lowering<'_> {
     }
 }
 
+impl Lowering<'_> {
+    /// The receiver of `new callee(…)` (D-476, D-480), allocated inline when `callee` is the
+    /// compiled constructor the site's record names: `[template, callee, offset]` — the receiver's
+    /// header, the constructor's value, and the byte offset of its `prototype` slot in its body.
+    /// The runtime fills the record only when `crisol_construct_this` would have taken D-476's
+    /// short way for that constructor (a compiled constructor, no accessor or tombstone, `prototype`
+    /// an own data property in the body) — which stays so for the constructor's life: `prototype`
+    /// of a function is non-configurable, so it stays a data property in that slot. Its value is
+    /// read here every time, and must be an object, as there.
+    pub(super) fn construct_receiver_at(
+        &mut self,
+        instruction: &crisol_ir::Instruction,
+        callee: ClifValue,
+    ) -> ClifValue {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        let site = self.caches.sites[&(std::ptr::from_ref(instruction) as usize)];
+        let helper = self.caches.helpers.construct_this_at;
+        let (object, _) = self.allocate_at(
+            site,
+            0,
+            |this, record, slow| {
+                let flags = MemFlagsData::trusted();
+                let same_callee = this.builder.create_block();
+                let object_prototype = this.builder.create_block();
+                let recorded = this.builder.ins().load(types::I64, flags, record, 8);
+                let same = this.builder.ins().icmp(IntCC::Equal, callee, recorded);
+                this.builder.ins().brif(same, same_callee, &[], slow, &[]);
+
+                this.builder.switch_to_block(same_callee);
+                let cell = this.known_cell(callee);
+                let slot = this.builder.ins().load(types::I64, flags, record, 16);
+                let address = this.builder.ins().iadd(cell, slot);
+                let prototype = this.builder.ins().load(types::I64, flags, address, 0);
+                let tag = this.builder.ins().ushr_imm_u(prototype, 47);
+                let is_object = this
+                    .builder
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, tag, FIRST_CELL_TAG);
+                this.builder
+                    .ins()
+                    .brif(is_object, object_prototype, &[], slow, &[]);
+
+                this.builder.switch_to_block(object_prototype);
+                Some(
+                    this.builder
+                        .ins()
+                        .band_imm_u(prototype, PAYLOAD_MASK.cast_signed()),
+                )
+            },
+            |this, record| {
+                let call = this.builder.ins().call(helper, &[callee, record]);
+                this.builder.inst_results(call)[0]
+            },
+        );
+        object
+    }
+}
+
+/// The bits of an object value that are its packed handle — what a prototype word holds.
+const PAYLOAD_MASK: u64 = (1 << 47) - 1;
+
 /// Whether `op` gets an allocation site's record (D-480).
 pub(super) fn has_alloc_site(op: &crisol_ir::Op) -> bool {
     match op {
+        crisol_ir::Op::Construct { .. } => true,
         crisol_ir::Op::CreateLiteral { values, .. } => values.len() <= BODY_WORDS,
         crisol_ir::Op::CellCreate => true,
         _ => false,

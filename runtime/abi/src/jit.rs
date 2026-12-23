@@ -100,6 +100,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_create_cell_at,
         crisol_create_array_of,
         crisol_write_barrier,
+        crisol_construct_this_at,
         crisol_computed_store_ic,
         crisol_computed_store_strict_ic,
         crisol_property_store,

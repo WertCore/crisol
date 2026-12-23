@@ -134,7 +134,8 @@ pub use frames::{
 };
 pub use ic::{crisol_property_load_ic, crisol_property_store_ic, crisol_property_store_ic_strict};
 pub use inline_alloc::{
-    crisol_create_array_of, crisol_create_cell_at, crisol_create_literal_at, crisol_write_barrier,
+    crisol_construct_this_at, crisol_create_array_of, crisol_create_cell_at,
+    crisol_create_literal_at, crisol_write_barrier,
 };
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
 pub use stack::{STACK_LIMIT, STACK_SPAN, crisol_stack_overflow};
@@ -203,6 +204,7 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_create_cell_at",
     "crisol_create_array_of",
     "crisol_write_barrier",
+    "crisol_construct_this_at",
     "crisol_computed_store_ic",
     "crisol_computed_store_strict_ic",
     "crisol_property_store",

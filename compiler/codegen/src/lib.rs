@@ -952,6 +952,8 @@ struct Caches<F, D> {
     create_array_of: F,
     /// `crisol_write_barrier(object, value)` (D-480).
     write_barrier: F,
+    /// `crisol_construct_this_at(callee, site) -> receiver` (D-480).
+    construct_this_at: F,
 }
 
 /// Declares the inline-cache imports in `module`.
@@ -1070,6 +1072,15 @@ fn declare_caches<M: cranelift_module::Module>(
                 signature
             })
             .map_err(backend)?,
+        construct_this_at: module
+            .declare_function(alloc::CONSTRUCT_THIS_AT_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(types::I64));
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
         write_barrier: module
             .declare_function(alloc::WRITE_BARRIER_SYMBOL, Linkage::Import, &{
                 let mut signature = module.make_signature();
@@ -1153,6 +1164,7 @@ fn caches_in_func<M: cranelift_module::Module>(
             create_cell_at: module.declare_func_in_func(caches.create_cell_at, func),
             create_array_of: module.declare_func_in_func(caches.create_array_of, func),
             write_barrier: module.declare_func_in_func(caches.write_barrier, func),
+            construct_this_at: module.declare_func_in_func(caches.construct_this_at, func),
         },
         sites,
         fusion: closure_fusion(function),
@@ -3327,11 +3339,8 @@ impl Lowering<'_> {
                 // link here rather than in a separate step that could be omitted. It is also
                 // where **not everything callable can be constructed** is decided, because
                 // this is the last moment before the body could have side effects.
-                let created = self
-                    .builder
-                    .ins()
-                    .call(self.objects.construct_this, &[callee]);
-                let this_value = self.builder.inst_results(created)[0];
+                // Inline when the site knows the constructor (D-480).
+                let this_value = self.construct_receiver_at(instruction, callee);
 
                 // **Resolved before the arguments are laid out, and the order matters.**
                 // `argv` points into this frame, and the collector reaches those words only
@@ -4393,6 +4402,13 @@ impl Lowering<'_> {
             self.builder.ins().brif(same, hit, &[], chain, &[]);
             self.builder.switch_to_block(chain);
             self.chain_load(cell, masked, site, join, miss);
+        } else if let Some((value, _)) = store {
+            // A store that adds the property may move the receiver to its next shape inline
+            // (D-480).
+            let add = self.builder.create_block();
+            self.builder.ins().brif(same, hit, &[], add, &[]);
+            self.builder.switch_to_block(add);
+            self.add_store(cell, header, masked, object, value, site, join, miss);
         } else {
             self.builder.ins().brif(same, hit, &[], miss, &[]);
         }

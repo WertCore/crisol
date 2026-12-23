@@ -26,6 +26,20 @@ pub struct AllocSite {
     template: u64,
     /// The prototype word of an object made here.
     prototype: u64,
+    /// Unused: the record is as long as a [`ConstructSite`].
+    unused: u64,
+}
+
+/// A `new` site's record (D-480): the receiver's header, the constructor it was filled for, and
+/// the byte offset of that constructor's `prototype` slot in its body.
+#[repr(C)]
+pub struct ConstructSite {
+    /// The header of a receiver made here, without its generation; zero until filled.
+    template: u64,
+    /// The constructor's value.
+    callee: u64,
+    /// Where in the constructor's cell its `prototype` is.
+    offset: u64,
 }
 
 /// Fills `site` from `object`, just made at it, when inline allocation may use it.
@@ -66,6 +80,60 @@ unsafe fn fill(site: *mut AllocSite, object: u64) {
         (*site).prototype = prototype;
         (*site).template = template;
     }
+}
+
+/// The receiver of `new callee(…)` when generated code could not make it (D-480): D-476's short
+/// way when it applies — and then `site` is filled for `callee`, so the next `new` of it here is
+/// inline — or the general path.
+///
+/// # Safety
+///
+/// `site` must be null or point to the site's record.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_construct_this_at(callee: u64, site: *mut ConstructSite) -> u64 {
+    let Some(receiver) = super::fastpath::construct_receiver(callee) else {
+        return super::crisol_construct_this(callee);
+    };
+    if site.is_null() || !sole_runtime() || multi_realm() {
+        return receiver;
+    }
+    // SAFETY: the caller's promise.
+    let site = unsafe { &mut *site };
+    if site.template != 0 && site.callee == callee {
+        return receiver;
+    }
+    let (Some(callee_packed), Some(packed)) = (
+        Value::from_bits(callee).as_address().map(|a| a.get()),
+        Value::from_bits(receiver).as_address().map(|a| a.get()),
+    ) else {
+        return receiver;
+    };
+    // SAFETY: values of this thread's heap.
+    let (Some(template), Some(word), Some(false)) = (
+        unsafe { raw::cache_word(packed) },
+        unsafe { raw::cache_word(callee_packed) },
+        unsafe { raw::has_ext(packed) },
+    ) else {
+        return receiver;
+    };
+    let offset = with_runtime(|runtime| {
+        if !runtime.heap.allocates_inline() {
+            return None;
+        }
+        let handle = crisol_gc::GcRef::from_address(crisol_value::Address::new(callee_packed)?);
+        let slot = super::fastpath::prototype_slot(runtime, handle, word)?;
+        runtime.heap.inline_slot_offset(handle, slot)
+    });
+    if let Some(offset) = offset
+        && template & (crisol_gc::cell::INTERNALS_OUT | crisol_gc::cell::TEXT) == 0
+    {
+        site.template = 0;
+        site.callee = callee;
+        site.offset = u64::from(offset);
+        site.template = template;
+    }
+    receiver
 }
 
 /// `{ k1: …, kN: … }` (N ≤ 5) when it cannot be made inline: [`super::crisol_create_literal`], then
