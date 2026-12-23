@@ -92,6 +92,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_property_store_ic_strict,
         crisol_closure_capture,
         crisol_create_closure,
+        crisol_create_named_closure,
         crisol_closure_set_capture,
         crisol_closure_code,
         crisol_construct_this,

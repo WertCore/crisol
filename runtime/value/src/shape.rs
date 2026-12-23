@@ -29,7 +29,9 @@
 //! access. That cache belongs to the IR (M11), not here. What belongs here is a lookup whose
 //! answer is stable enough to cache, which is why [`ShapeId`] is dense and comparable.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -116,6 +118,39 @@ impl Default for Attributes {
     }
 }
 
+impl Attributes {
+    /// The four flags as bits: writable 1, enumerable 2, configurable 4, accessor 8 — what a
+    /// shape keeps for the property it adds (D-478).
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        (self.writable as u8)
+            | (self.enumerable as u8) << 1
+            | (self.configurable as u8) << 2
+            | (self.accessor as u8) << 3
+    }
+
+    /// The attributes [`Attributes::bits`] answered.
+    #[must_use]
+    pub const fn from_bits(bits: u8) -> Self {
+        Self {
+            writable: bits & 1 != 0,
+            enumerable: bits & 2 != 0,
+            configurable: bits & 4 != 0,
+            accessor: bits & 8 != 0,
+        }
+    }
+}
+
+/// What a shape fixes about its properties' attributes, for every object at it (D-478), by the
+/// shape's local number: `None` for a shape whose properties all have [`Attributes::DATA`], else
+/// the attributes of slots `0..len` — slots past the end are `DATA`. A shape that adds a `DATA`
+/// property shares its parent's entry, so a branch of the tree pays once.
+///
+/// **Shared with the heap**, which answers an object's attributes from it when the object keeps no
+/// map of its own: V8's descriptor array, where a function's read-only `length` and `name` live
+/// once per map rather than once per function. Written only by [`Shapes::add_with`].
+pub type FixedAttributes = Rc<RefCell<Vec<Option<Rc<[Attributes]>>>>>;
+
 /// Where a property's value lives in an object's slot array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Slot(u32);
@@ -138,11 +173,16 @@ struct ShapeData {
     added: Option<(PropertyKey, Slot)>,
     /// How many properties this shape has in total.
     count: u32,
-    /// Shapes reached by adding one more property.
+    /// The [`Attributes::bits`] of the property this shape adds (D-478).
+    attributes: u8,
+    /// Shapes reached by adding one more property with [`Attributes::DATA`].
     ///
     /// This is what makes the second object of a given literal free: the names were compared
     /// when the first one was built, and never again.
     transitions: HashMap<PropertyKey, ShapeId>,
+    /// Shapes reached by adding a property with other attributes (D-478): a function's `length`
+    /// and `name`. Each target's `added` and `attributes` say which key and attributes it is for.
+    fixed: Vec<ShapeId>,
     /// Whether property access on this object has to take the slow path (ROADMAP §3.2).
     exotic: bool,
     /// The [`ChainIndex`] that answers [`Shapes::lookup`] for this shape, once it has
@@ -181,11 +221,13 @@ pub struct Shapes {
     /// A memo of [`Shapes::lookup`] on shapes with many properties (D-439): `(shape, key)` →
     /// slot, absent answers included. A shape never changes once made, so an entry never goes
     /// stale; it is direct-mapped on the key's hash and the shape, so a collision only replaces.
-    lookups: std::cell::RefCell<Vec<Option<Memo>>>,
+    lookups: RefCell<Vec<Option<Memo>>>,
     /// The chains' tables (D-443), named by [`ShapeData::index`].
     indexes: Vec<ChainIndex>,
     /// This table's number space: every id it hands out is `space << LOCAL_BITS | n` (D-469).
     space: u32,
+    /// The attributes shapes fix for their objects (D-478), shared with the heap.
+    fixed: FixedAttributes,
     /// Whether the space belonged to a table that has since been dropped — see
     /// [`Shapes::recycled`].
     recycled: bool,
@@ -258,9 +300,27 @@ impl Shapes {
             recycled,
             ordinary_root: ShapeId(base),
             exotic_root: ShapeId(base | 1),
-            lookups: std::cell::RefCell::new(Vec::new()),
+            lookups: RefCell::new(Vec::new()),
             indexes: Vec::new(),
+            fixed: Rc::default(),
         }
+    }
+
+    /// The table of attributes shapes fix (D-478), for the heap to answer from.
+    #[must_use]
+    pub fn fixed_attributes(&self) -> FixedAttributes {
+        Rc::clone(&self.fixed)
+    }
+
+    /// The attributes `shape` gives the property in `slot`, for an object with none of its own
+    /// (D-478): [`Attributes::DATA`] unless a property on the way to `shape` was added with others.
+    #[must_use]
+    pub fn attributes(&self, shape: ShapeId, slot: Slot) -> Attributes {
+        self.fixed
+            .borrow()
+            .get((shape.0 & LOCAL_MASK) as usize)
+            .and_then(|entry| entry.as_ref()?.get(slot.0 as usize).copied())
+            .unwrap_or(Attributes::DATA)
     }
 
     /// Whether this table's numbers were used by a table that has since been dropped (D-469).
@@ -320,11 +380,32 @@ impl Shapes {
     /// assignment does not change an object's shape. Returning the same id for that case is
     /// what stops `for (…) obj.x = i` from growing the tree once per iteration.
     pub fn add(&mut self, shape: ShapeId, key: &PropertyKey) -> ShapeId {
+        self.add_with(shape, key, Attributes::DATA)
+    }
+
+    /// [`Shapes::add`] for a property every object reaching the new shape has with `attributes`
+    /// (D-478): the shape keeps them, so no object needs a map of its own for them. A different
+    /// transition from adding the same key with other attributes, so `{length, name}` built by
+    /// assignment never reaches a function's shape, whose two are read-only.
+    pub fn add_with(
+        &mut self,
+        shape: ShapeId,
+        key: &PropertyKey,
+        attributes: Attributes,
+    ) -> ShapeId {
         if self.lookup(shape, key).is_some() {
             return shape;
         }
-        if let Some(existing) = self.data(shape).transitions.get(key) {
-            return *existing;
+        let bits = attributes.bits();
+        if attributes == Attributes::DATA {
+            if let Some(existing) = self.data(shape).transitions.get(key) {
+                return *existing;
+            }
+        } else if let Some(existing) = self.data(shape).fixed.iter().copied().find(|target| {
+            let data = self.data(*target);
+            data.attributes == bits && data.added.as_ref().is_some_and(|(name, _)| name == key)
+        }) {
+            return existing;
         }
 
         let parent = self.data(shape);
@@ -342,14 +423,44 @@ impl Shapes {
             parent: Some(shape),
             added: Some((key.clone(), slot)),
             count,
+            attributes: bits,
             transitions: HashMap::new(),
+            fixed: Vec::new(),
             exotic,
             index,
         });
-        self.shapes[(shape.0 & LOCAL_MASK) as usize]
-            .transitions
-            .insert(key.clone(), id);
+        let parent = &mut self.shapes[(shape.0 & LOCAL_MASK) as usize];
+        if attributes == Attributes::DATA {
+            parent.transitions.insert(key.clone(), id);
+        } else {
+            parent.fixed.push(id);
+        }
+        self.fix_attributes(shape, id, slot, attributes);
         id
+    }
+
+    /// Records what `child`, made from `parent` by adding `slot` with `attributes`, fixes
+    /// (D-478): the parent's entry, extended when the new property is not `DATA`.
+    fn fix_attributes(&self, parent: ShapeId, child: ShapeId, slot: Slot, attributes: Attributes) {
+        let mut table = self.fixed.borrow_mut();
+        let inherited = table
+            .get((parent.0 & LOCAL_MASK) as usize)
+            .and_then(Clone::clone);
+        let entry = if attributes == Attributes::DATA {
+            inherited
+        } else {
+            let mut list = inherited.map(|list| list.to_vec()).unwrap_or_default();
+            list.resize(slot.0 as usize, Attributes::DATA);
+            list.push(attributes);
+            Some(Rc::from(list))
+        };
+        if let Some(entry) = entry {
+            let at = (child.0 & LOCAL_MASK) as usize;
+            if table.len() <= at {
+                table.resize(at + 1, None);
+            }
+            table[at] = Some(entry);
+        }
     }
 
     /// The table for `child`, a child of `parent` that adds `key` (D-443): the parent's, extended,
@@ -486,7 +597,9 @@ impl ShapeData {
             parent: None,
             added: None,
             count: 0,
+            attributes: Attributes::DATA.bits(),
             transitions: HashMap::new(),
+            fixed: Vec::new(),
             exotic,
             index: None,
         }

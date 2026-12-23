@@ -75,6 +75,11 @@ const INLINE_MASK: u64 = 0b111 << INLINE_SHIFT;
 /// from the table only for a cell carrying this bit (D-463), so the shortcut rests on a positive
 /// mark rather than on no other object happening to keep a non-negative number there.
 pub const CLOSURE: u64 = 1 << 47;
+/// Where a compiled closure's captures begin among its internals (D-478): internal 0 is its
+/// function index and internal 1 its kind, so capture *j* is internal `CLOSURE_CAPTURES_AT + j`.
+/// Part of the contract with generated code, which writes captures into a fresh closure and reads
+/// them in a prologue straight from the body when they fit there.
+pub const CLOSURE_CAPTURES_AT: usize = 2;
 /// Where the generation starts.
 pub(crate) const GENERATION_SHIFT: u32 = 48;
 

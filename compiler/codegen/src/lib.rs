@@ -208,6 +208,8 @@ const PROPERTY_LOAD_IC_SYMBOL: &str = "crisol_property_load_ic";
 const PROPERTY_STORE_IC_SYMBOL: &str = "crisol_property_store_ic";
 const PROPERTY_STORE_IC_STRICT_SYMBOL: &str = "crisol_property_store_ic_strict";
 const CELL_CHUNKS_SYMBOL: &str = "crisol_cell_chunks";
+/// `crisol_create_named_closure(function, captures, name, length, js_length) -> closure` (D-478).
+const CREATE_NAMED_CLOSURE_SYMBOL: &str = "crisol_create_named_closure";
 /// Set once a second realm exists, when a call must go through `crisol_closure_code` (D-463).
 const MULTI_REALM_SYMBOL: &str = "crisol_multi_realm";
 const CLOSURE_CAPTURE_SYMBOL: &str = "crisol_closure_capture";
@@ -903,6 +905,9 @@ struct Caches<F, D> {
     store_strict: F,
     /// `crisol_cell_chunks`, the directory of cell chunks.
     chunks: D,
+    /// `crisol_create_named_closure(function, captures, name, length, js_length) -> closure`: a
+    /// closure made at its final shape and named in one call (D-478).
+    create_named_closure: F,
 }
 
 /// Declares the inline-cache imports in `module`.
@@ -939,6 +944,18 @@ fn declare_caches<M: cranelift_module::Module>(
         chunks: module
             .declare_data(CELL_CHUNKS_SYMBOL, Linkage::Import, true, false)
             .map_err(backend)?,
+        create_named_closure: {
+            let mut signature = module.make_signature();
+            signature.params.push(AbiParam::new(types::I64));
+            signature.params.push(AbiParam::new(types::I64));
+            signature.params.push(AbiParam::new(pointer));
+            signature.params.push(AbiParam::new(types::I64));
+            signature.params.push(AbiParam::new(types::I64));
+            signature.returns.push(AbiParam::new(types::I64));
+            module
+                .declare_function(CREATE_NAMED_CLOSURE_SYMBOL, Linkage::Import, &signature)
+                .map_err(backend)?
+        },
     })
 }
 
@@ -986,9 +1003,86 @@ fn caches_in_func<M: cranelift_module::Module>(
             store: module.declare_func_in_func(caches.store, func),
             store_strict: module.declare_func_in_func(caches.store_strict, func),
             chunks: module.declare_data_in_func(caches.chunks, func),
+            create_named_closure: module.declare_func_in_func(caches.create_named_closure, func),
         },
         sites,
+        fusion: closure_fusion(function),
     })
+}
+
+/// The closures a function makes and names in one runtime call (D-478).
+///
+/// The frontend lowers a function expression as `Closure`, a string constant for its name, a number
+/// for its `length`, and `NameClosure` (D-298): an allocation, a string allocation and a call that
+/// transitions the closure twice. When those four sit together in one block — nothing between them
+/// that could see the closure unnamed — and the name constant is used by nothing else, the closure
+/// is made at its final shape with both properties written, by `crisol_create_named_closure`, and
+/// the name constant and `NameClosure` are not lowered at all.
+#[derive(Debug, Default)]
+struct Fusion {
+    /// By the closure's IR value: its name and `length`.
+    named: HashMap<u32, (String, f64)>,
+    /// The instructions the fused call stands in for, by address.
+    skip: std::collections::HashSet<usize>,
+}
+
+/// Finds [`Fusion`]'s closures in `function`.
+fn closure_fusion(function: &Function) -> Fusion {
+    let mut uses: HashMap<u32, usize> = HashMap::new();
+    for block in &function.blocks {
+        let operands = block
+            .instructions
+            .iter()
+            .flat_map(|instruction| instruction.op.operands())
+            .chain(block.terminator.operands());
+        for operand in operands {
+            *uses.entry(operand.index()).or_default() += 1;
+        }
+    }
+    let mut fusion = Fusion::default();
+    for block in &function.blocks {
+        // The closure made last in this block, while only constants have followed it.
+        let mut fresh: Option<u32> = None;
+        let mut strings: HashMap<u32, (&str, usize)> = HashMap::new();
+        let mut numbers: HashMap<u32, f64> = HashMap::new();
+        for instruction in &block.instructions {
+            let address = std::ptr::from_ref(instruction) as usize;
+            let result = instruction.result.map(|result| result.index());
+            match &instruction.op {
+                Op::Closure { .. } => fresh = result,
+                Op::Const(Constant::String(text)) => {
+                    if let Some(result) = result {
+                        strings.insert(result, (text.as_str(), address));
+                    }
+                }
+                Op::Const(Constant::Number(number)) => {
+                    if let Some(result) = result {
+                        numbers.insert(result, *number);
+                    }
+                }
+                Op::Const(_) => {}
+                Op::NameClosure {
+                    closure,
+                    name,
+                    length,
+                } if fresh == Some(closure.index()) => {
+                    if let (Some((text, constant)), Some(number)) =
+                        (strings.get(&name.index()), numbers.get(&length.index()))
+                        && uses.get(&name.index()) == Some(&1)
+                    {
+                        fusion
+                            .named
+                            .insert(closure.index(), ((*text).to_owned(), *number));
+                        fusion.skip.insert(*constant);
+                        fusion.skip.insert(address);
+                    }
+                    fresh = None;
+                }
+                _ => fresh = None,
+            }
+        }
+    }
+    fusion
 }
 
 /// The inline caches of one function being lowered (D-463).
@@ -996,6 +1090,8 @@ struct CachesInFunc {
     helpers: Caches<cranelift_codegen::ir::FuncRef, cranelift_codegen::ir::GlobalValue>,
     /// Each named load's and store's site record, by the instruction's address.
     sites: HashMap<usize, cranelift_codegen::ir::GlobalValue>,
+    /// The closures made and named in one call (D-478).
+    fusion: Fusion,
 }
 
 /// Declares the stack limit (D-435) and its span (D-472) as imported data symbols in `module`.
@@ -1366,6 +1462,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         PROPERTY_STORE_IC_STRICT_SYMBOL,
         CELL_CHUNKS_SYMBOL,
         MULTI_REALM_SYMBOL,
+        CREATE_NAMED_CLOSURE_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -2330,14 +2427,8 @@ impl Lowering<'_> {
         // Captures come out of the closure, not off the argument list. They are positional and
         // the pairing with `Op::Closure`'s `captures` is by index, which `verify_module` checks
         // — it is the one rule that cannot be checked from a single function.
-        for (index, slot) in function.captures.iter().enumerate() {
-            let position = i64::try_from(index).unwrap_or(i64::MAX);
-            let position = self.builder.ins().iconst(types::I64, position);
-            let call = self
-                .builder
-                .ins()
-                .call(self.objects.capture, &[closure, position]);
-            let value = self.builder.inst_results(call)[0];
+        let captured = self.read_captures(closure, function.captures.len());
+        for (slot, value) in function.captures.iter().zip(captured) {
             let variable = self.variable(*slot);
             self.builder.def_var(variable, value);
         }
@@ -2356,6 +2447,93 @@ impl Lowering<'_> {
 
         self.builder.seal_all_blocks();
         Ok(())
+    }
+
+    /// The `count` captured values of `closure`, the function's own closure, in order.
+    ///
+    /// Read straight from the cell when it is a compiled closure with exactly this many internals,
+    /// all in its body — what `crisol_create_closure` makes for a function with these captures —
+    /// like a V8 context slot: a tag test, the chunk load, a header compare and one load per capture
+    /// (D-478). Anything else asks `crisol_closure_capture` for each, as every prologue did before.
+    fn read_captures(&mut self, closure: ClifValue, count: usize) -> Vec<ClifValue> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        use crisol_gc::cell::{BODY_WORDS, CLOSURE_CAPTURES_AT, INTERNAL_ZERO_OFFSET};
+        const OBJECT_TAG: u64 = 0x7FFC_8000_0000_0000;
+        let slow_reads = |lowering: &mut Self| -> Vec<ClifValue> {
+            (0..count)
+                .map(|index| {
+                    let position = i64::try_from(index).unwrap_or(i64::MAX);
+                    let position = lowering.builder.ins().iconst(types::I64, position);
+                    let call = lowering
+                        .builder
+                        .ins()
+                        .call(lowering.objects.capture, &[closure, position]);
+                    lowering.builder.inst_results(call)[0]
+                })
+                .collect()
+        };
+        let internals = count + CLOSURE_CAPTURES_AT;
+        if count == 0 || internals > BODY_WORDS {
+            return slow_reads(self);
+        }
+        let flags = MemFlagsData::trusted();
+        let tagged = self.builder.create_block();
+        let found = self.builder.create_block();
+        let fast = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let join = self.builder.create_block();
+        for _ in 0..count {
+            self.builder.append_block_param(join, types::I64);
+        }
+        self.builder.set_cold_block(slow);
+
+        let tag = self.builder.ins().ushr_imm_u(closure, 47);
+        let is_object = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag, (OBJECT_TAG >> 47) as i64);
+        self.builder.ins().brif(is_object, tagged, &[], slow, &[]);
+
+        self.builder.switch_to_block(tagged);
+        let (chunk, cell) = self.chunk_and_cell(closure);
+        self.builder.ins().brif(chunk, found, &[], slow, &[]);
+
+        // The layout byte: the `CLOSURE` bit and the count of internals kept in the body, with the
+        // "internals out of line" bit clear (D-463).
+        self.builder.switch_to_block(found);
+        let header = self.builder.ins().load(types::I64, flags, cell, 0);
+        let layout = self.builder.ins().ushr_imm_u(header, 40);
+        let layout = self.builder.ins().band_imm_u(layout, 0x8F);
+        let expected = 0x80 | i64::try_from(internals).unwrap_or(0);
+        let matches = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, layout, expected);
+        self.builder.ins().brif(matches, fast, &[], slow, &[]);
+
+        self.builder.switch_to_block(fast);
+        let loaded: Vec<cranelift_codegen::ir::BlockArg> = (0..count)
+            .map(|index| {
+                let offset = INTERNAL_ZERO_OFFSET - 8 * (CLOSURE_CAPTURES_AT + index);
+                cranelift_codegen::ir::BlockArg::Value(self.builder.ins().load(
+                    types::I64,
+                    flags,
+                    cell,
+                    i32::try_from(offset).unwrap_or(i32::MAX),
+                ))
+            })
+            .collect();
+        self.builder.ins().jump(join, &loaded);
+
+        self.builder.switch_to_block(slow);
+        let called: Vec<cranelift_codegen::ir::BlockArg> = slow_reads(self)
+            .into_iter()
+            .map(cranelift_codegen::ir::BlockArg::Value)
+            .collect();
+        self.builder.ins().jump(join, &called);
+
+        self.builder.switch_to_block(join);
+        self.builder.block_params(join).to_vec()
     }
 
     fn block(&self, index: u32) -> cranelift_codegen::ir::Block {
@@ -2440,6 +2618,15 @@ impl Lowering<'_> {
     }
 
     fn instruction(&mut self, instruction: &crisol_ir::Instruction) -> Result<(), CodegenError> {
+        // A closure's name constant and `NameClosure`, done by the call that made it (D-478).
+        if self
+            .caches
+            .fusion
+            .skip
+            .contains(&(std::ptr::from_ref(instruction) as usize))
+        {
+            return Ok(());
+        }
         // The live set the IR recorded at this safepoint is exactly what Cranelift needs, so
         // it is handed over verbatim. This is the whole reason §M11 insisted safepoints be
         // explicit rather than inferred: without it there would be nothing to declare, and a
@@ -2808,19 +2995,61 @@ impl Lowering<'_> {
                     i64::from(function.index()) + i64::from(self.function_base),
                 );
                 let count_value = self.builder.ins().iconst(types::I64, count);
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.objects.create_closure, &[index, count_value]);
+                let named = instruction
+                    .result
+                    .and_then(|result| self.caches.fusion.named.get(&result.index()).cloned());
+                let call = match named {
+                    // Made at its final shape and named in the same call (D-478).
+                    Some((name, length)) => {
+                        let (pointer, size) = self.text_operands(&name)?;
+                        #[expect(
+                            clippy::cast_possible_wrap,
+                            reason = "iconst takes an i64 and the bit pattern is what matters"
+                        )]
+                        let length = self.builder.ins().iconst(
+                            types::I64,
+                            crisol_value::Value::number(length).to_bits() as i64,
+                        );
+                        self.builder.ins().call(
+                            self.caches.helpers.create_named_closure,
+                            &[index, count_value, pointer, size, length],
+                        )
+                    }
+                    None => self
+                        .builder
+                        .ins()
+                        .call(self.objects.create_closure, &[index, count_value]),
+                };
                 let closure = self.builder.inst_results(call)[0];
 
-                for (position, capture) in captures.iter().enumerate() {
-                    let value = self.value(*capture);
-                    let position = i64::try_from(position).unwrap_or(i64::MAX);
-                    let position = self.builder.ins().iconst(types::I64, position);
-                    self.builder
-                        .ins()
-                        .call(self.objects.set_capture, &[closure, position, value]);
+                if captures.len() + crisol_gc::cell::CLOSURE_CAPTURES_AT
+                    <= crisol_gc::cell::BODY_WORDS
+                {
+                    // The internals of a fresh closure with this many captures are in its body
+                    // (D-463), so each capture is one store at a fixed offset (D-478). No write
+                    // barrier: the collector is a stop-the-world mark-sweep that runs only inside an
+                    // allocation, and nothing here allocates.
+                    let cell = self.cell_address(closure);
+                    for (position, capture) in captures.iter().enumerate() {
+                        let value = self.value(*capture);
+                        let offset = crisol_gc::cell::INTERNAL_ZERO_OFFSET
+                            - 8 * (crisol_gc::cell::CLOSURE_CAPTURES_AT + position);
+                        self.builder.ins().store(
+                            MemFlagsData::trusted(),
+                            value,
+                            cell,
+                            i32::try_from(offset).unwrap_or(i32::MAX),
+                        );
+                    }
+                } else {
+                    for (position, capture) in captures.iter().enumerate() {
+                        let value = self.value(*capture);
+                        let position = i64::try_from(position).unwrap_or(i64::MAX);
+                        let position = self.builder.ins().iconst(types::I64, position);
+                        self.builder
+                            .ins()
+                            .call(self.objects.set_capture, &[closure, position, value]);
+                    }
                 }
                 Some(closure)
             }
@@ -3587,6 +3816,36 @@ impl Lowering<'_> {
             &[callee, this_value, new_target, argc, argv],
         );
         self.builder.inst_results(call)[0]
+    }
+
+    /// The address of the cell an object-tagged `value` names, through the chunk directory (D-463):
+    /// for a value known to be a live object, so no tag or chunk check (D-478).
+    fn cell_address(&mut self, value: ClifValue) -> ClifValue {
+        self.chunk_and_cell(value).1
+    }
+
+    /// [`Lowering::cell_address`], with the chunk's address too: null for a slot no chunk holds.
+    fn chunk_and_cell(&mut self, value: ClifValue) -> (ClifValue, ClifValue) {
+        use crisol_gc::cell::{CELL_BYTES, CHUNK_BITS, CHUNK_CELLS};
+        let flags = MemFlagsData::trusted();
+        let slot = self.builder.ins().band_imm_u(value, 0x7FFF_FFFF);
+        let chunk_number = self.builder.ins().ushr_imm_u(slot, i64::from(CHUNK_BITS));
+        let entry_offset = self.builder.ins().ishl_imm_u(chunk_number, 3);
+        let directory = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.chunks);
+        let entry = self.builder.ins().iadd(directory, entry_offset);
+        let chunk = self.builder.ins().load(types::I64, flags, entry, 0);
+        let index = self
+            .builder
+            .ins()
+            .band_imm_u(slot, (CHUNK_CELLS - 1) as i64);
+        let cell_offset = self
+            .builder
+            .ins()
+            .ishl_imm_u(index, i64::from(CELL_BYTES.trailing_zeros()));
+        (chunk, self.builder.ins().iadd(chunk, cell_offset))
     }
 
     /// The machine code `callee` runs, read from its cell where that is safe (D-463): an object

@@ -1722,6 +1722,17 @@ pub unsafe fn install_compiled_roots(heap: &Heap) {
                 );
             }
         });
+        // The cached closure names (D-478).
+        CLOSURE_NAMES.with(|names| {
+            if let Ok(entries) = names.try_borrow() {
+                roots.extend(
+                    entries
+                        .iter()
+                        .filter_map(|(_, _, value)| Value::from_bits(*value).as_address())
+                        .map(GcRef::from_address),
+                );
+            }
+        });
         // Every tagged template's site object (D-432).
         TEMPLATE_OBJECTS.with(|templates| {
             if let Ok(entries) = templates.try_borrow() {
@@ -26605,6 +26616,8 @@ impl Runtime {
         // there is no window in which the heap exists but cannot see compiled frames.
         unsafe { install_compiled_roots(&heap) };
         let shapes = Shapes::new();
+        // An object with no attribute map of its own has what its shape fixes (D-478).
+        heap.set_fixed_attributes(shapes.fixed_attributes());
         if shapes.recycled() {
             // A dropped runtime's shape numbers are this one's now: no cache it filled may match
             // an object made here (D-469).
@@ -30891,7 +30904,11 @@ pub extern "C" fn crisol_closure_capture(closure: u64, index: u64) -> u64 {
 /// closure keeping its function index in property slot zero lost it as soon as anything stored
 /// a property on the function — and `class C {}` stores `prototype` on its constructor, which
 /// made every class constructor silently uncallable.
-const CLOSURE_CAPTURES_AT: u32 = 2;
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "a handful of internals, shared with generated code (D-478)"
+)]
+const CLOSURE_CAPTURES_AT: u32 = crisol_gc::cell::CLOSURE_CAPTURES_AT as u32;
 
 /// A closure's second internal: `1` for a function without `[[Construct]]` — an arrow, a method,
 /// an accessor, a generator or an async function — so `new` and `extends` refuse it (D-428).
@@ -31144,10 +31161,9 @@ fn give_function_prototype(closure_bits: u64) {
         if !constructor || has {
             return;
         }
-        let shape = runtime.shapes.borrow().root();
+        let cached = closure_shapes(runtime);
         let scope = runtime.heap.scope();
         let closure = handle;
-        let closure_value = closure_bits;
         // **Every function gets a `prototype` object.** `new f()` links an instance to it and
         // `x instanceof f` looks for it, so a function without one makes both silently wrong —
         // `instanceof` answers `false` for an object the constructor just made. The class
@@ -31155,11 +31171,7 @@ fn give_function_prototype(closure_bits: u64) {
         //
         // Eager, and that costs an allocation per closure that most never use. Creating it on
         // first read would avoid that, at the price of a property read that mutates the heap.
-        let prototype = scope.alloc(shape, 0);
-        // An ordinary object, so it inherits `Object.prototype`: `new F().toString` resolves, and
-        // `String.prototype.charAt.call(new F)` reads `"[object Object]"` rather than failing to
-        // find any `toString` at all.
-        runtime.inherit_from_object(prototype.handle());
+        let prototype = new_function_prototype(runtime, &scope, &cached, closure_bits);
         let key = named_key("prototype");
         let (target, slot, width) = {
             let mut shapes = runtime.shapes.borrow_mut();
@@ -31167,104 +31179,244 @@ fn give_function_prototype(closure_bits: u64) {
                 .heap
                 .shape_of(closure)
                 .unwrap_or_else(|| shapes.root());
-            let target = shapes.add(current, &key);
+            // **A function's `prototype` is not enumerable.** Left as an ordinary property it
+            // turned up in `Object.keys(f)` and in `for (k in f)` — for every function a program
+            // can see, which is most of the objects it has. The shape fixes that (D-478), so no
+            // function needs an attribute map of its own for it.
+            let target = shapes.add_with(current, &key, FUNCTION_PROTOTYPE_ATTRIBUTES);
             match shapes.lookup(target, &key) {
                 Some(slot) => (target, slot, shapes.len(target) as usize),
                 None => return,
             }
         };
         runtime.heap.transition(closure, target, width);
-        runtime
-            .heap
-            .set(closure, slot.index(), prototype.to_value());
-        // **A function's `prototype` is not enumerable.** Left as an ordinary property it
-        // turned up in `Object.keys(f)` and in `for (k in f)` — for every function a program
-        // can see, which is most of the objects it has.
-        runtime.heap.set_attributes(
-            closure,
-            slot.index(),
-            crisol_value::Attributes {
-                writable: true,
-                enumerable: false,
-                configurable: false,
-                accessor: false,
-            },
-        );
-        // The link back, which is what `new f().constructor === f` reads.
-        runtime.define_linking(
-            prototype.handle(),
-            "constructor",
-            Value::from_bits(closure_value),
-        );
+        runtime.heap.set(closure, slot.index(), prototype);
     });
 }
 
-/// The root shape, the shape a closure at it has once named (the root plus `length` then `name`),
-/// the `length` and `name` slots, and the width — see [`NAMED_CLOSURE_SHAPE`].
-type NamedClosureShape = (
-    crisol_value::ShapeId,
-    crisol_value::ShapeId,
-    u32,
-    u32,
-    usize,
-);
+/// What a function's own `prototype` permits: writable, nothing else (§10.2.6 `MakeConstructor`).
+const FUNCTION_PROTOTYPE_ATTRIBUTES: crisol_value::Attributes = crisol_value::Attributes {
+    writable: true,
+    enumerable: false,
+    configurable: false,
+    accessor: false,
+};
+
+/// What a function's own `length` and `name` permit: configurable, nothing else (D-298).
+const FUNCTION_NAME_ATTRIBUTES: crisol_value::Attributes = crisol_value::Attributes {
+    writable: false,
+    enumerable: false,
+    configurable: true,
+    accessor: false,
+};
+
+/// What a function's `prototype` object's `constructor` permits: writable and configurable.
+const CONSTRUCTOR_LINK_ATTRIBUTES: crisol_value::Attributes = crisol_value::Attributes {
+    writable: true,
+    enumerable: false,
+    configurable: true,
+    accessor: false,
+};
+
+/// The shapes every closure is made at (D-478), made once per thread's runtime: a shape never
+/// changes once made and a thread's runtime is never replaced, so the entry never goes stale.
+/// Each fixes its properties' attributes, so no closure carries an attribute map.
+#[derive(Clone, Copy, Debug)]
+struct ClosureShapes {
+    /// The root, which a closure made unnamed sits at.
+    root: crisol_value::ShapeId,
+    /// The root plus read-only `length` (slot 0) then `name` (slot 1).
+    named: crisol_value::ShapeId,
+    /// `named` plus a non-enumerable `prototype` (slot 2): a constructor's.
+    constructor: crisol_value::ShapeId,
+    /// A constructor's `prototype` object: the root plus a non-enumerable `constructor` (slot 0).
+    prototype_object: crisol_value::ShapeId,
+}
 
 thread_local! {
-    /// [`NamedClosureShape`], made once per thread's runtime (D-462). A shape never changes once
-    /// made and a thread's runtime is never replaced, so the entry never goes stale.
-    static NAMED_CLOSURE_SHAPE: std::cell::Cell<Option<NamedClosureShape>> =
+    /// [`ClosureShapes`] (D-462, D-478).
+    static CLOSURE_SHAPES: std::cell::Cell<Option<ClosureShapes>> =
         const { std::cell::Cell::new(None) };
+    /// Function names already made into strings, by where their text is (D-478): a closure made
+    /// again shares its `name` string with the last one rather than allocating its own. A string
+    /// has no identity a program can see. Direct-mapped; the strings are roots while cached.
+    static CLOSURE_NAMES: RefCell<Vec<(usize, usize, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many entries [`CLOSURE_NAMES`] holds (a power of two).
+const CLOSURE_NAME_CACHE: usize = 256;
+
+/// The thread's [`ClosureShapes`], made on first use.
+fn closure_shapes(runtime: &Runtime) -> ClosureShapes {
+    if let Some(cached) = CLOSURE_SHAPES.get() {
+        return cached;
+    }
+    let mut shapes = runtime.shapes.borrow_mut();
+    let root = shapes.root();
+    let with_length = shapes.add_with(root, &named_key("length"), FUNCTION_NAME_ATTRIBUTES);
+    let named = shapes.add_with(with_length, &named_key("name"), FUNCTION_NAME_ATTRIBUTES);
+    let constructor = shapes.add_with(
+        named,
+        &named_key("prototype"),
+        FUNCTION_PROTOTYPE_ATTRIBUTES,
+    );
+    let prototype_object =
+        shapes.add_with(root, &named_key("constructor"), CONSTRUCTOR_LINK_ATTRIBUTES);
+    let cached = ClosureShapes {
+        root,
+        named,
+        constructor,
+        prototype_object,
+    };
+    CLOSURE_SHAPES.set(Some(cached));
+    cached
+}
+
+/// A constructor's fresh `prototype` object, linked back to `closure` through `constructor`
+/// (§10.2.6 `MakeConstructor`): one cell at its final shape, its one slot written. An ordinary
+/// object, so it inherits `Object.prototype`: `new F().toString` resolves.
+fn new_function_prototype(
+    runtime: &Runtime,
+    scope: &crisol_gc::Scope<'_>,
+    cached: &ClosureShapes,
+    closure: u64,
+) -> Value {
+    let prototype = scope.alloc(cached.prototype_object, 1);
+    runtime.inherit_from_object(prototype.handle());
+    runtime
+        .heap
+        .set(prototype.handle(), 0, Value::from_bits(closure));
+    prototype.to_value()
+}
+
+/// The string `name`/`name_length` spell, from [`CLOSURE_NAMES`] when it was made before.
+///
+/// # Safety
+///
+/// `name` points to `name_length` readable bytes of UTF-8 that stay put (a constant of the
+/// program's data, or of code compiled at run time, which is never freed).
+unsafe fn closure_name(name: *const u8, name_length: u64) -> u64 {
+    let Ok(length) = usize::try_from(name_length) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    let address = name as usize;
+    let at = (address >> 3 ^ length).wrapping_mul(0x9E37_79B9) & (CLOSURE_NAME_CACHE - 1);
+    // SAFETY: the caller's promise.
+    let bytes = unsafe { std::slice::from_raw_parts(name, length) };
+    let hit = CLOSURE_NAMES.with(|names| {
+        let names = names.borrow();
+        let &(known, known_length, value) = names.get(at)?;
+        (known == address && known_length == length).then_some(value)
+    });
+    if let Some(value) = hit
+        && handle_of(value).is_some_and(|handle| {
+            with_runtime(|runtime| {
+                runtime
+                    .heap
+                    .with_text(handle, |text| text.as_bytes() == bytes)
+                    .unwrap_or(false)
+            })
+        })
+    {
+        return value;
+    }
+    // SAFETY: the caller's promise.
+    let made = unsafe { crisol_create_string(name, name_length) };
+    CLOSURE_NAMES.with(|names| {
+        let mut names = names.borrow_mut();
+        if names.is_empty() {
+            names.resize(CLOSURE_NAME_CACHE, (0, 0, Value::UNDEFINED.to_bits()));
+        }
+        names[at] = (address, length, made);
+    });
+    made
+}
+
+/// [`crisol_create_closure`] and [`crisol_name_closure`] at once (D-478), for a closure the
+/// frontend names with a constant: the cell is made straight at its final shape — the root plus
+/// `length` and `name`, and a constructor's `prototype` — with every property written and no
+/// attribute map, since the shape fixes them. A constructor's `prototype` object is made with it.
+/// The captures arrive afterwards, written by generated code.
+///
+/// # Safety
+///
+/// As for [`closure_name`].
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_create_named_closure(
+    function: u64,
+    captures: u64,
+    name: *const u8,
+    name_length: u64,
+    length: u64,
+) -> u64 {
+    let constructor = captures & CLOSURE_NON_CONSTRUCTOR == 0;
+    let sloppy = captures & CLOSURE_SLOPPY != 0;
+    let captures = usize::try_from(captures & (CLOSURE_NON_CONSTRUCTOR - 1)).unwrap_or(0);
+    // SAFETY: the caller's promise. Rooted by the cache before anything else allocates.
+    let name = unsafe { closure_name(name, name_length) };
+    with_rooted(&[name], || {
+        with_runtime(|runtime| {
+            let cached = closure_shapes(runtime);
+            let (shape, width) = if constructor {
+                (cached.constructor, 3)
+            } else {
+                (cached.named, 2)
+            };
+            let scope = runtime.heap.scope();
+            let closure =
+                scope.alloc_with_internals(shape, width, captures + CLOSURE_CAPTURES_AT as usize);
+            let handle = closure.handle();
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a function index is far below 2^53"
+            )]
+            let index = Value::number(function as f64);
+            // The mark a call checks before taking the code from the function table (D-463).
+            runtime.heap.set_closure(handle);
+            runtime.heap.set_internal(handle, 0, index);
+            if !constructor {
+                runtime
+                    .heap
+                    .set_internal(handle, CLOSURE_KIND_AT, Value::number(1.0));
+            } else if sloppy {
+                runtime
+                    .heap
+                    .set_internal(handle, CLOSURE_KIND_AT, Value::number(2.0));
+            }
+            if let Some(prototype) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) {
+                runtime.heap.set_prototype(handle, Some(prototype));
+            }
+            runtime.heap.set(handle, 0, Value::from_bits(length));
+            runtime.heap.set(handle, 1, Value::from_bits(name));
+            if constructor {
+                let prototype =
+                    new_function_prototype(runtime, &scope, &cached, closure.to_value().to_bits());
+                runtime.heap.set(handle, 2, prototype);
+            }
+            closure.to_value().to_bits()
+        })
+    })
 }
 
 /// [`crisol_name_closure`] for a closure still at the root shape, which is every closure the
 /// moment it is made: one transition straight to the cached named shape and two slot writes,
-/// rather than two shape lookups, two additions and two transitions. Answers whether it applied;
-/// a closure already carrying properties (a NamedEvaluation rename) takes the general loop.
+/// rather than two shape lookups, two additions and two transitions (D-462). The shape fixes the
+/// two properties' attributes (D-478). Answers whether it applied; a closure already carrying
+/// properties (a NamedEvaluation rename) takes the general loop.
 fn name_fresh_closure(runtime: &Runtime, handle: GcRef, name: u64, length: u64) -> bool {
     let Some(current) = runtime.heap.shape_of(handle) else {
         return false;
     };
-    let cached = NAMED_CLOSURE_SHAPE
-        .get()
-        .filter(|(root, ..)| *root == current);
-    let (target, length_slot, name_slot, width) = match cached {
-        Some((_, target, length_slot, name_slot, width)) => (target, length_slot, name_slot, width),
-        None => {
-            let Ok(mut shapes) = runtime.shapes.try_borrow_mut() else {
-                return false;
-            };
-            let root = shapes.root();
-            if current != root {
-                return false;
-            }
-            let (length_key, name_key) = (named_key("length"), named_key("name"));
-            let with_length = shapes.add(root, &length_key);
-            let target = shapes.add(with_length, &name_key);
-            let (Some(length_slot), Some(name_slot)) = (
-                shapes.lookup(target, &length_key),
-                shapes.lookup(target, &name_key),
-            ) else {
-                return false;
-            };
-            let width = shapes.len(target) as usize;
-            let entry = (target, length_slot.index(), name_slot.index(), width);
-            NAMED_CLOSURE_SHAPE.set(Some((root, entry.0, entry.1, entry.2, entry.3)));
-            entry
-        }
-    };
-    if !runtime.heap.transition(handle, target, width) {
+    if runtime.shapes.try_borrow_mut().is_err() {
         return false;
     }
-    let attributes = crisol_value::Attributes {
-        writable: false,
-        enumerable: false,
-        configurable: true,
-        accessor: false,
-    };
-    for (slot, value) in [(length_slot, length), (name_slot, name)] {
-        runtime.heap.set(handle, slot, Value::from_bits(value));
-        runtime.heap.set_attributes(handle, slot, attributes);
+    let cached = closure_shapes(runtime);
+    if current != cached.root || !runtime.heap.transition(handle, cached.named, 2) {
+        return false;
     }
+    runtime.heap.set(handle, 0, Value::from_bits(length));
+    runtime.heap.set(handle, 1, Value::from_bits(name));
     true
 }
 
