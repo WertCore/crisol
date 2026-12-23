@@ -16386,3 +16386,114 @@ against 0.10x at the base. numeric is at 0.10x Node, against 0.07x. Hello world 
   array element types (`computed_load`/`store`). The latter belongs to the arrays agent.
 - No type feedback, so a function's parameters stay `unknown`. Speculation inside the function
   covers some of that.
+
+## D-479
+
+**Closed-world adaptations of V8's optimising tiers: captured variables decided per binding,
+interprocedural specialisation with unboxed direct entries, watched-slot reads of globals and
+namespace members, inline `Math` intrinsics, NaN-canonical boxing, and mapped `arguments` seen
+through closures.**
+
+Status: Accepted.
+
+*1. Captured variables per binding (`escape.rs`).* The pass answered by name: a name assigned
+anywhere and mentioned inside any function made every binding of it a heap cell, so loop counters
+(`for (let i …)` beside a callback with its own `i`) and every assigned local of a function
+mentioning a same-named outer variable were cells, recreated per iteration. Now the walk keeps a
+scope stack (parameters, `var`s, lexical declarations, catch parameters, class names, loop heads,
+switch cases; a boundary per function, arrow, field initialiser, `accessor` initialiser and static
+block), and a mention counts only when it does not resolve inside the innermost function. A program
+naming `eval` or holding `with` keeps the by-name rule. The result is still a set of names (two
+bindings of one name, one captured, both get a cell).
+
+*2. Interprocedural specialisation (`crisol_opt::optimize_program`).* TurboFan's call
+specialisation, with the closed world in place of feedback:
+- **Callees.** A call's target is known when the callee's fact names a function (D-475's closure
+  facts), or the cell it was read from only ever held closures of one function. A whole-program
+  cell analysis (`cell_facts`) proves the second when the cell does not escape and its first store
+  is the closure, in the block that made the cell, with only safe ops between; when the cell does
+  escape (a program observing the global object passes global function cells to `bind-global`)
+  but every store is one function's closure, the target is a **hint**, which a call guards.
+- **Fixpoint.** Parameter facts of each specialisable function (no `arguments`, rest, mapped
+  parameters, generator or async, at most 8 parameters, no activation record) are the join of what
+  its known call sites pass, coarsened to int32 / number / type; return facts flow back to callers
+  through the typer's return oracle. Monotone from `never`, at most 32 rounds, else nothing is
+  specialised. A function's generic entry does not contribute to its own parameters (fib's
+  recursion goes through the specialised entry); a call whose arguments do not fit takes the
+  generic entry (`fits`).
+- **Codegen.** A specialised function gets a second, local entry taking `(closure, this,
+  params…)` with each parameter in its representation (i32/f64/boxed); the generic entry stays for
+  every escaped use. A direct call checks the one-realm flag (and, for a hint, that the callee is
+  a compiled closure whose internal 0 is the target's index) and calls the entry; the cold path is
+  the uniform call.
+- **The typer gave up?** `infer` records the blocks it visited and whether it hit its pass cap;
+  a function it gave up on answers `unknown` and is never specialised (security review: reading
+  "no fact" as "unreached" once gave such a function a `never` return).
+
+*3. Watched slots.* A global read, and a member read of a namespace global (`Math`, `JSON`,
+`Reflect`, `Atomics`, `Number`, `Object`), get a three-word site: receiver, prototype epoch, slot
+address. The runtime (`crisol_global_load_ic`, `crisol_namespace_load_ic`) fills it only for an own
+data property while the process has one runtime and one realm, after `Heap::watched_slot` flags the
+receiver `PROTO` — from then on every change that could move or reinterpret the slot (a property
+added or deleted, an attribute changed, the object made exotic; an overflow slot's storage is
+reallocated only by a transition) moves the epoch. A hit is the two gates, the receiver's bits
+(generation included, so a reused cell never matches), the epoch, and one load; value writes are
+read fresh. The `crisol_global_load` path (`attributes_of`, `own_data`, UTF-8 checks) was 35% of
+`numeric.js`.
+
+*4. `Math` intrinsics.* `imul` (int32 arguments), `sqrt`, `floor`, `ceil`, `trunc`, `abs`, `min`,
+`max` (number arguments; two for `min`/`max`) are computed inline at a call whose callee is read as
+a property of that name. The guard is on the code, not the object: the callee's internal 0 must be
+the built-in's native id, which `crisol_intrinsic_ids` exports, computed at compile time from the
+natives tables. Cranelift's `fmin`/`fmax` order `-0` below `+0` and propagate NaN as JavaScript does.
+
+*5. NaN-canonical boxing.* `box_f64` was a bitcast, so `-NaN` (`fneg`), x86's default NaN or a
+propagated payload could box as a tagged value. It now selects the canonical NaN; conversions from
+integers use `box_f64_exact`.
+
+*6. Mapped `arguments` through closures.* `function f(a){const g=()=>a; arguments[0]=9; return g()}`
+returned 1 (Node: 9): a closure captured a parameter slot the mapped object no longer updates. A
+closure naming a parameter of a mapped function now captures the hidden `arguments` object (` mapped
+<function>`) and reads and writes the parameter through it, in plain, generator and async bodies;
+such functions keep the mapped object. A hidden name that does not resolve refuses the build
+instead of declaring a fresh local.
+
+*Security review (four findings, all fixed with tests).*
+- A named function expression's own name is put in the lowering's by-name shared set only while
+  the expression is lowered; left there, a generator parameter of the same name read later was
+  treated as a cell in the body but not the stub.
+- `accessor` initialisers get the field initialiser's boundary.
+- Generator/async bodies declare their private mapped object under the hidden name closures
+  capture; an unresolved hidden name fails closed.
+- The pass-cap fallback above.
+
+*Measured* (macOS arm64, release, `bench/run.py --runs 3`, median wall seconds; base `22f1393`
+run back to back on the same machine):
+
+| program | base | D-479 | change | node |
+|---|---:|---:|---:|---:|
+| alloc | 0.901 | 0.830 | -8% | 0.136 |
+| arrays | 0.763 | 0.772 | flat | 0.330 |
+| calls | 1.440 | 0.990 | -31% | 0.170 |
+| collections | 2.849 | 2.646 | -7% | 0.589 |
+| json | 1.013 | 1.010 | flat | 0.449 |
+| numeric | 0.810 | 0.428 | -47% | 0.139 |
+| objects | 0.972 | 0.980 | flat | 0.144 |
+| regexp | 0.943 | 0.945 | flat | 0.218 |
+| strings | 2.843 | 1.984 | -30% | 0.158 |
+
+Geometric mean 0.18x Node at the base, 0.22x after. Hello world: 2250 KiB, 3.0 MiB peak RSS,
+unchanged.
+
+*Not done.*
+- **Inlining** of small known callees, and of known `map`/`forEach`/`reduce`/`filter`/`some`/
+  `every` callbacks into a guarded loop. The callee facts and the guard shapes (direct-call and
+  intrinsic guards) are what it needs. In `calls.js` the remaining cost is
+  `crisol_create_named_closure` (33% inclusive) for the arrow made every iteration and passed to
+  `apply3`: inlining `apply3` would let that closure never be made.
+- **Scalar replacement** of non-escaping objects (`escape.rs` decides cells only).
+- Intrinsic results are boxed: the typer does not know a call's callee is the built-in, so
+  `Math.sqrt(x) * 2` boxes and unboxes. A speculative call fact (guarded the same way) would fix
+  it.
+- Watched slots cover globals and namespace members only; other overflow own slots still go
+  through the runtime channel.

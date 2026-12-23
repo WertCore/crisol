@@ -773,7 +773,7 @@ pub const GLOBAL_SITE_WORDS: usize = 3;
 /// # Safety
 ///
 /// `name` must point to `length` readable bytes of UTF-8, and `site` to a zeroed or previously
-/// filled record of [`GLOBAL_SITE_WORDS`] words, or be null.
+/// filled record of three words, or be null.
 #[unsafe(no_mangle)]
 #[must_use]
 pub unsafe extern "C" fn crisol_global_load_ic(
@@ -824,7 +824,7 @@ pub unsafe extern "C" fn crisol_global_load_ic(
 /// # Safety
 ///
 /// `key` must point to `length` readable bytes of UTF-8, and `site` to a zeroed or previously
-/// filled record of [`GLOBAL_SITE_WORDS`] words, or be null.
+/// filled record of three words, or be null.
 #[unsafe(no_mangle)]
 #[must_use]
 pub unsafe extern "C" fn crisol_namespace_load_ic(

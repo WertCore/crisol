@@ -108,6 +108,9 @@ pub fn optimize(function: &mut Function) -> Facts {
     facts
 }
 
+/// What a call of a known function answers, by function index and argument facts (D-479).
+pub(crate) type Returns<'a> = &'a dyn Fn(u32, &[Fact]) -> Option<Fact>;
+
 /// What the typer of one function is told from outside it (D-479): facts about its parameters
 /// (for a specialised entry, which only proven call sites reach), about values read out of cells
 /// the whole program proved, and about what a known callee returns.
@@ -119,7 +122,7 @@ pub(crate) struct Context<'a> {
     /// What the whole-program cell analysis found about `cell.load` results.
     pub cells: Option<&'a program::CellFacts>,
     /// What a call of a known function answers when it does not throw, by function index.
-    pub returns: Option<&'a dyn Fn(u32, &[Fact]) -> Option<Fact>>,
+    pub returns: Option<Returns<'a>>,
 }
 
 /// Every slot a function's prologue fills from outside — parameters, `this`, captures and the
@@ -344,6 +347,10 @@ fn reverse_postorder(function: &Function) -> Vec<usize> {
 
 /// Runs one block from its entry state, joins what it computes into `values` and what it passes
 /// into its successors' parameters and entry states. Answers whether anything changed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pass's shared tables, borrowed separately from what it writes"
+)]
 fn visit(
     function: &Function,
     index: usize,
