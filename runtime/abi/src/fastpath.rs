@@ -12,7 +12,7 @@
 use std::cell::{Cell, RefCell};
 
 use crisol_gc::GcRef;
-use crisol_gc::cell::{DELETED, EXOTIC, PROTO_EPOCH, raw};
+use crisol_gc::cell::{ACCESSOR, CLOSURE, DELETED, EXOTIC, PROTO_EPOCH, raw};
 use crisol_value::{ShapeId, Value};
 
 use super::{
@@ -45,7 +45,14 @@ pub(super) struct FastCaches {
     plain: RefCell<Vec<(u64, u8)>>,
     /// The last prototype found to have no index anywhere up its chain, and the epoch then.
     chain: Cell<(u64, u64)>,
+    /// By a closure's masked header word, the slot of its `prototype` ([`NO_SLOT`]: none).
+    prototype_slots: RefCell<Vec<(u64, u32)>>,
 }
+
+/// How many closure headers [`FastCaches::prototype_slots`] remembers (a power of two).
+const PROTOTYPE_SLOTS: usize = 64;
+/// A remembered shape without a `prototype`.
+const NO_SLOT: u32 = u32::MAX;
 
 /// The names a literal's key table spells: `<length>:<bytes>` per key, in order (D-476). `None` for a
 /// malformed table, which the compiler never makes.
@@ -343,4 +350,142 @@ pub unsafe extern "C" fn crisol_computed_store_strict_ic(
     site: *const super::ic::Site,
 ) -> u64 {
     element_store_ic::<true>(object, key, value, site)
+}
+
+/// A function about to be called many times by a built-in — `map`'s callback, `sort`'s comparator
+/// — with its machine code looked up once (D-476). The code a closure runs never changes, so
+/// looking it up per element only repeated the same answer.
+pub(super) struct Callee {
+    value: u64,
+    /// Null only if a realm hook answered none, which calls nothing, as before.
+    code: Option<super::Native>,
+}
+
+impl Callee {
+    /// `value`'s code, through the same lookup a compiled call site makes.
+    pub(super) fn new(value: u64) -> Self {
+        let code = super::crisol_closure_code(value);
+        // SAFETY: `crisol_closure_code` answers a compiled function or a native, and every one of
+        // them has exactly this signature.
+        let code = (!code.is_null())
+            .then(|| unsafe { std::mem::transmute::<*const u8, super::Native>(code) });
+        Self { value, code }
+    }
+
+    /// Calls the function with `this` and `args`, through the uniform convention.
+    ///
+    /// Every call the runtime makes on the program's behalf — a callback, a getter, a trap, a bound
+    /// function's target, a generator's body — so a native recursion through calls is bounded as
+    /// compiled recursion is (D-435).
+    #[inline]
+    pub(super) fn call(&self, this_value: u64, args: &[u64]) -> u64 {
+        if super::stack::exhausted() {
+            return super::stack::overflow();
+        }
+        let Some(code) = self.code else {
+            return Value::UNDEFINED.to_bits();
+        };
+        // The convention requires at least one readable slot even for no arguments. A callback's
+        // few arguments go on the stack: a `Vec` here was an allocation per call (D-476).
+        let mut inline = [Value::UNDEFINED.to_bits(); 6];
+        let spilled;
+        let slots: &[u64] = if args.len() <= inline.len() {
+            inline[..args.len()].copy_from_slice(args);
+            &inline
+        } else {
+            spilled = args.to_vec();
+            &spilled
+        };
+        code(
+            self.value,
+            this_value,
+            Value::UNDEFINED.to_bits(),
+            args.len() as u64,
+            slots.as_ptr(),
+        )
+    }
+}
+
+/// `Array.prototype.push` on a plain array (D-476): the values appended to its element run and the
+/// new length answered, or `None` for anything the general path has to decide — not a plain array,
+/// an index somewhere up its chain (a setter there receives the write), or growth past the dense
+/// limit. A plain array's `length` is its element count, so `count + argc` is what `push` answers.
+pub(super) fn push_plain(this_value: u64, argc: u64, argv: *const u64) -> Option<u64> {
+    let (array, count) = plain_array_by_header(this_value)?;
+    let added = usize::try_from(argc).ok()?;
+    let total = count.checked_add(added)?;
+    if total > super::DENSE_ELEMENT_LIMIT || !chain_free_of_indices_cached(this_value) {
+        return None;
+    }
+    with_runtime(|runtime| {
+        for position in 0..added {
+            // SAFETY: the convention guarantees `argc` readable values at `argv`.
+            let value = unsafe { super::argument(argc, argv, position) };
+            runtime
+                .heap
+                .set_element(array, count + position, Value::from_bits(value));
+        }
+    });
+    Some(super::index_value(total))
+}
+
+/// The slot of `prototype` in the shape of `handle`, whose masked header is `word`: remembered by
+/// the word, since a shape's keys never change (adding one makes a new shape).
+fn prototype_slot(runtime: &Runtime, handle: GcRef, word: u64) -> Option<u32> {
+    let at = (word.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize & (PROTOTYPE_SLOTS - 1);
+    if let Ok(memo) = runtime.fast.prototype_slots.try_borrow()
+        && let Some((seen, slot)) = memo.get(at)
+        && *seen == word
+    {
+        return (*slot != NO_SLOT).then_some(*slot);
+    }
+    let shape = runtime.heap.shape_of(handle)?;
+    let slot = runtime
+        .shapes
+        .try_borrow()
+        .ok()?
+        .lookup(shape, &named_key("prototype"))
+        .map(|slot| slot.index());
+    if let Ok(mut memo) = runtime.fast.prototype_slots.try_borrow_mut() {
+        if memo.is_empty() {
+            memo.resize(PROTOTYPE_SLOTS, (0, NO_SLOT));
+        }
+        memo[at] = (word, slot.unwrap_or(NO_SLOT));
+    }
+    slot
+}
+
+/// The receiver `new callee(…)` makes when `callee` is a compiled constructor whose `prototype` is
+/// an own data property holding an object (D-476): a fresh ordinary object inheriting from it.
+/// `None` sends everything else — a built-in, a proxy, a bound function, an accessor or primitive
+/// `prototype` — down the general path, which this answers exactly as for the case it takes.
+pub(super) fn construct_receiver(callee: u64) -> Option<u64> {
+    if Value::from_bits(callee).kind() != crisol_value::Kind::Object {
+        return None;
+    }
+    let packed = Value::from_bits(callee).as_address()?.get();
+    // SAFETY: a value the program holds names a cell of this thread's heap, or none.
+    let word = unsafe { raw::cache_word(packed) }?;
+    // Only a compiled closure (never a proxy, a bound function or a built-in), with no tombstone
+    // and no accessor anywhere among its own properties, so its `prototype` is plain data.
+    if word & CLOSURE == 0 || word & (DELETED | EXOTIC | ACCESSOR) != 0 {
+        return None;
+    }
+    if !super::is_constructor_itself(callee) {
+        return None;
+    }
+    let handle = handle_of(callee)?;
+    with_runtime(|runtime| {
+        let slot = prototype_slot(runtime, handle, word)?;
+        let prototype = runtime.heap.get(handle, slot)?;
+        if prototype.kind() != crisol_value::Kind::Object {
+            return None;
+        }
+        let parent = GcRef::from_address(prototype.as_address()?);
+        let shape = runtime.shapes.try_borrow().ok()?.root();
+        let scope = runtime.heap.scope();
+        let object = scope.alloc(shape, 0);
+        runtime.heap.set_prototype(object.handle(), Some(parent));
+        Some(object.to_value().to_bits())
+    })
 }

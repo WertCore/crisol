@@ -21993,3 +21993,44 @@ return out.join(",");"#,
         r#"2,,2,,,2,proto,own,g,5,8,true,5,true,4,2,-56,0,4,x:2,n,n,1,2,3,4,5,2,,42,3,2,1,2,w0,3,3,w1,o,1,w2,s,3,s,4294967295,far,h,,trap0,trap0,2,99,6,2,z2,z2,0,10,20,30"#,
     );
 }
+
+/// `new` of a compiled constructor, `push` onto a plain array and the callback built-ins taken the
+/// short way (D-476) answer as the general path does: a primitive or replaced `prototype`, the
+/// functions that are not constructors, derived classes, bound functions and proxies, a setter up
+/// the chain, a frozen array or a pinned `length`, and an array-like.
+#[test]
+fn construct_push_and_callbacks_match_the_general_path() {
+    check(
+        "construct-push-callbacks",
+        r#"var out = [];
+function F(x) { this.x = x; }
+var a = new F(1); out.push(Object.getPrototypeOf(a) === F.prototype, a.x);
+F.prototype = 5; var b = new F(2); out.push(Object.getPrototypeOf(b) === Object.prototype);
+F.prototype = { tag: "t" }; var c = new F(3); out.push(c.tag);
+F.prototype = null; out.push(Object.getPrototypeOf(new F(4)) === Object.prototype);
+var arrow = () => 1; try { new arrow(); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+function* g() {} try { new g(); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+var m = { meth() {} }; try { new m.meth(); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+async function af() {} try { new af(); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+class A { constructor() { this.k = 1; } } class B extends A { constructor() { super(); this.j = 2; } }
+var bb = new B(); out.push(bb instanceof B, bb instanceof A, bb.k + bb.j);
+var Bound = F.bind(null, 9); F.prototype = { bound: true }; var bd = new Bound(); out.push(bd.bound, bd.x);
+function G() {} Object.defineProperty(G, "prototype", { value: { viaDefine: 1 } }); out.push(new G().viaDefine);
+function H() { return { other: 1 }; } out.push(new H().other);
+function Pr() {} var P = new Proxy(Pr, {}); out.push(Object.getPrototypeOf(new P()) === Pr.prototype);
+for (var i = 0; i < 3; i++) { function L() { this.i = i; } L.prototype.n = i; out.push(new L().n); }
+var frozen = Object.freeze([1]); try { frozen.push(2); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+var hits = []; Object.defineProperty(Array.prototype, 3, { set: function (v) { hits.push(v); }, configurable: true });
+var arr = [0, 1, 2]; arr.push("x", "y"); out.push(arr.length, hits.join("|"), arr[4]);
+delete Array.prototype[3];
+var like = { length: 2 }; Array.prototype.push.call(like, "a"); out.push(like.length, like[2]);
+var fixed = [1, 2]; Object.defineProperty(fixed, "length", { writable: false }); try { fixed.push(3); out.push("no"); } catch (e) { out.push(e instanceof TypeError, fixed.length); }
+var holes = [1, , 3]; out.push(holes.push(4), holes.length, 1 in holes);
+var big = []; for (var j = 0; j < 100000; j++) big.push(j); out.push(big.length, big[99999], big.push());
+var cmp = 0; var s = [5, 1, 4].sort(function (p, q) { cmp++; return p - q; }); out.push(s.join(""), cmp > 0);
+out.push([3, 1, 2].map(function (v) { return v * this.k; }, { k: 10 }).join("-"));
+out.push([1, 2, 3].reduce(function (p, q) { return p + q; }), [1, 2, 3].filter(function (v) { return v & 1; }).length);
+return out.join(",");"#,
+        r#"true,1,true,t,true,true,true,true,true,true,true,3,true,9,1,1,true,0,1,2,true,5,x,y,3,a,true,2,4,4,false,100000,99999,100000,145,true,30-10-20,6,2"#,
+    );
+}
