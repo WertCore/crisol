@@ -328,12 +328,23 @@ fn object_handle(object: u64) -> Option<u64> {
 /// The packed handle of a load's receiver that the runtime channel may describe: an object, or a
 /// primitive string while there is one realm (D-474).
 ///
-/// A string is a cell whose prototype word is `%String.prototype%` and whose header carries `TEXT`,
-/// so no object's entry can match it. Its own properties are `length` and its indices, which
-/// [`fill_load`] never records (`own_data` refuses both), so the only entries a string fills are
-/// `CHAIN` and `GETTER` — `s.charCodeAt` found on the prototype — and a hit answers what the general
-/// load's chain walk would, the getter called with the primitive as receiver. With several realms
-/// a primitive's prototype is the current realm's, not the cell's, so strings keep the general path.
+/// A string is a cell whose prototype word is `%String.prototype%`. Its header does **not** set it
+/// apart from every object: a flat string's carries `TEXT`, but a rope (D-477: `TEXT` clear, two
+/// internals) or a lone-surrogate string (`TEXT` clear, text in the byte store) has the root shape
+/// and flags an object can have too. What makes a shared entry sound is the keys:
+///
+/// * A string's only own properties are `length` and its indices. [`fill_load`] records nothing for
+///   either: `length` only as `LENGTH` (an element store, which no string has, so `load_hit` misses)
+///   or as a function's own slot (the header's `CLOSURE`, which no string has), and an index never
+///   (`own_data` refuses keys starting with a digit, and `length`).
+/// * So any entry a string can hit is for a key it lacks. An `OWN` entry's header names a shape
+///   holding that key, never the root shape a string has. A `CHAIN` or `GETTER` entry says "not own;
+///   found on the chain starting at this prototype word" — and for a string that is exactly the
+///   general load: the walk from its prototype, a getter called with the primitive as receiver.
+///
+/// Generated code's inline paths keep to the same split: `s.length` on a primitive reads the cell's
+/// lengths word (or misses), and only other keys reach the chain record. With several realms a
+/// primitive's prototype is the current realm's, not the cell's, so strings keep the general path.
 #[inline]
 fn load_receiver(object: u64) -> Option<u64> {
     let value = Value::from_bits(object);
