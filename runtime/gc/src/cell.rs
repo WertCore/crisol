@@ -118,7 +118,8 @@ pub const fn text_lengths(bytes: usize, units: Option<usize>) -> u64 {
     (bytes as u64 & 0xFFFF_FFFF) | units << TEXT_UNITS_SHIFT
 }
 /// Body word 0 of a string that is a rope (D-477): the concatenation of its internals 0 and 1, both
-/// strings, not yet written out. Word 1 is its lengths word. A rope has [`TEXT`] clear, no slots and
+/// strings, not yet written out. Word 1 is its lengths word, word 2 its weight (the cells its tree
+/// holds, as a number value; see `Heap::rope_weight`). A rope has [`TEXT`] clear, no slots and
 /// exactly two internals in the body; it is flattened — its text made, its internals dropped — the
 /// first time anything reads its text.
 pub const ROPE_MARK: u64 = 0x524F_5045_524F_5045;
@@ -678,11 +679,22 @@ impl Cell {
     }
 
     /// Makes this freshly allocated cell (no slots, two internals) a rope of `left` and `right`,
-    /// whose combined text has `bytes` bytes and `units` UTF-16 code units.
-    pub(crate) fn make_rope(&mut self, left: Value, right: Value, bytes: usize, units: usize) {
+    /// whose combined text has `bytes` bytes and `units` UTF-16 code units, and whose tree holds
+    /// `weight` cells.
+    pub(crate) fn make_rope(
+        &mut self,
+        left: Value,
+        right: Value,
+        bytes: usize,
+        units: usize,
+        weight: u32,
+    ) {
         debug_assert!(self.inline_slots() == 0 && self.inline_internals() == 2);
         self.body[0] = ROPE_MARK;
         self.body[1] = text_lengths(bytes, Some(units));
+        // A number, so the word is never mistaken for a reference by anything that reads it as a
+        // value; no slot or internal covers it.
+        self.body[2] = Value::number(f64::from(weight)).to_bits();
         self.body[BODY_WORDS - 1] = left.to_bits();
         self.body[BODY_WORDS - 2] = right.to_bits();
     }
@@ -696,6 +708,23 @@ impl Cell {
                 Value::from_bits(self.body[BODY_WORDS - 2]),
             )
         })
+    }
+
+    /// How many cells a rope's tree holds — itself, its inner ropes and their flat leaves, a
+    /// shared subtree counted each time it appears — or 1 for anything that is not a rope.
+    #[inline]
+    pub(crate) fn rope_weight(&self) -> u32 {
+        if !self.is_rope() {
+            return 1;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "written by make_rope from a u32"
+        )]
+        Value::from_bits(self.body[2])
+            .as_number()
+            .map_or(1, |weight| weight as u32)
     }
 
     /// A rope's byte length.

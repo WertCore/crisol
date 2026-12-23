@@ -26761,20 +26761,42 @@ struct CollectionSlots {
     size: u32,
 }
 
-/// One remembered global data property (D-477): the name (its address and bytes), the global
-/// object and its masked header then, the heap's layout epoch then, and the slot.
-#[derive(Clone, Debug)]
+/// One remembered global data property (D-477): the name (its address, length and bytes, kept in
+/// place so remembering one allocates nothing), the global object and its masked header then, the
+/// heap's layout epoch then, and the slot.
+#[derive(Clone, Copy, Debug)]
 struct GlobalSlot {
     address: usize,
-    name: Box<[u8]>,
+    length: u8,
+    name: [u8; GLOBAL_NAME_BYTES],
     globals: GcRef,
     word: u64,
     epoch: u64,
     slot: u32,
 }
 
-/// How many entries [`Runtime::global_slots`] holds (a power of two).
+/// How many entries [`Runtime::global_slots`] holds (a power of two): 128 sets of two ways.
 const GLOBAL_SLOTS: usize = 256;
+
+/// The longest global name [`Runtime::global_slots`] remembers; a longer one is always looked up.
+const GLOBAL_NAME_BYTES: usize = 32;
+
+impl GlobalSlot {
+    /// Whether this entry is for the name of `length` bytes at `name`.
+    ///
+    /// # Safety
+    ///
+    /// `name` must point to `length` readable bytes.
+    unsafe fn names(&self, name: *const u8, length: usize) -> bool {
+        if self.address != name as usize || usize::from(self.length) != length {
+            return false;
+        }
+        // SAFETY: the caller's promise; the bytes are compared, since a key from a temporary buffer
+        // may reuse an address.
+        let bytes = unsafe { std::slice::from_raw_parts(name, length) };
+        self.name.get(..length) == Some(bytes)
+    }
+}
 
 /// One remembered internal-slot lookup (D-474): the shape, the slot name's address and length,
 /// and where the slot is in that shape — `None` when the shape does not have it.
@@ -26891,17 +26913,38 @@ impl Runtime {
         let Ok(mut cache) = self.global_slots.try_borrow_mut() else {
             return;
         };
+        let Ok(length) = u8::try_from(text.len()) else {
+            return;
+        };
+        if text.len() > GLOBAL_NAME_BYTES {
+            return;
+        }
         if cache.is_empty() {
             cache.resize(GLOBAL_SLOTS, None);
         }
-        cache[global_slot_index(name)] = Some(GlobalSlot {
+        let mut bytes = [0; GLOBAL_NAME_BYTES];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        let entry = GlobalSlot {
             address: name as usize,
-            name: text.as_bytes().into(),
+            length,
+            name: bytes,
             globals,
             word,
             epoch: self.heap.layout_epoch(),
             slot,
-        });
+        };
+        // Two ways per set: the same name, or an empty way, is overwritten first; otherwise the
+        // second way is, so two hot names that share a set both stay.
+        let set = global_slot_index(name);
+        let way = [set, set + 1]
+            .into_iter()
+            .find(|&at| {
+                cache[at].as_ref().is_none_or(|known| {
+                    known.address == entry.address && known.length == entry.length
+                })
+            })
+            .unwrap_or(set + 1);
+        cache[way] = Some(entry);
     }
 
     /// Builds every intrinsic of the current realm into the cells, ending with its global object.
@@ -35679,6 +35722,22 @@ fn new_string_with(fill: impl FnOnce(&Heap, GcRef) -> bool) -> u64 {
 /// that fits a cell's body is cheaper copied.
 const ROPE_MIN_BYTES: usize = crisol_gc::cell::SHORT_TEXT_BYTES + 1;
 
+/// The fewest cells a rope's tree holds before `+` may write it out (D-477): below this its
+/// overhead is a few hundred KiB at most, and every read flattens it anyway.
+const ROPE_FLOOR_WEIGHT: u32 = 4096;
+
+/// What one cell of a rope's tree costs, in bytes of text it must stand for (D-477). Past the floor,
+/// a rope whose cells outweigh its text this way is written out by the `+` that made it, so a rope
+/// never keeps much more than its own text's size alive in cells, whatever the pattern of `+`
+/// that built it. Each write-out copies the text, but the next one comes only once the text has
+/// grown by a sixty-fourth of itself in new cells' worth, so the copying stays proportional to the
+/// final length.
+const ROPE_CELL_BYTES: u64 = 64;
+
+/// The longest flat right half `+` extends in place of adding a rope cell (D-477; see
+/// [`rope_append_tail`]).
+const ROPE_TAIL_BYTES: usize = crisol_gc::cell::SHORT_TEXT_BYTES;
+
 /// `left + right` for two strings as a rope (D-477, V8's `ConsString`): one cell naming the two,
 /// written out the first time anything reads its text. `s += x` in a loop then costs a cell per
 /// step instead of a copy of everything so far. `None` — the caller copies — for a short result,
@@ -35686,19 +35745,85 @@ const ROPE_MIN_BYTES: usize = crisol_gc::cell::SHORT_TEXT_BYTES + 1;
 /// other string.
 fn rope_concat(left: u64, right: u64) -> Option<u64> {
     let (left_handle, right_handle) = (handle_of(left)?, handle_of(right)?);
-    with_runtime(|runtime| {
-        let (left_bytes, left_units) = runtime.heap.well_formed_lengths(left_handle)?;
-        let (right_bytes, right_units) = runtime.heap.well_formed_lengths(right_handle)?;
-        if right_bytes == 0 {
-            return Some(left);
-        }
-        if left_bytes == 0 {
-            return Some(right);
-        }
-        let bytes = left_bytes + right_bytes;
-        if bytes < ROPE_MIN_BYTES || left_units + right_units > MAX_STRING_UNITS {
+    let (left_bytes, left_units, right_bytes, right_units, left_weight, right_weight) =
+        with_runtime(|runtime| {
+            let heap = &runtime.heap;
+            let (left_bytes, left_units) = heap.well_formed_lengths(left_handle)?;
+            let (right_bytes, right_units) = heap.well_formed_lengths(right_handle)?;
+            Some((
+                left_bytes,
+                left_units,
+                right_bytes,
+                right_units,
+                heap.rope_weight(left_handle),
+                heap.rope_weight(right_handle),
+            ))
+        })?;
+    if right_bytes == 0 {
+        return Some(left);
+    }
+    if left_bytes == 0 {
+        return Some(right);
+    }
+    let bytes = left_bytes + right_bytes;
+    let units = left_units + right_units;
+    if bytes < ROPE_MIN_BYTES || units > MAX_STRING_UNITS {
+        return None;
+    }
+    // A small rope is cheaper left as it is: one cell per `+`, no copy, no garbage.
+    if right_bytes <= ROPE_TAIL_BYTES
+        && left_weight >= ROPE_FLOOR_WEIGHT
+        && let Some(rope) = rope_append_tail(left, left_handle, right, right_bytes, bytes, units)
+    {
+        return Some(rope);
+    }
+    let weight = left_weight.saturating_add(right_weight).saturating_add(1);
+    new_rope(left, right, bytes, units, weight)
+}
+
+/// `rope + piece` where the rope already holds [`ROPE_FLOOR_WEIGHT`] cells, its right half is a
+/// flat string and the two pieces together fit a cell's body (D-477): a new rope of the old one's
+/// left half and the two pieces copied into one short string. Without this, `s += "ab"` in a loop
+/// holds a rope cell and a leaf cell — 128 bytes — per two bytes of text, and the write-outs
+/// [`ROPE_CELL_BYTES`] then forces come every few appends; with it, two cells stand for up to 32
+/// bytes, and the old rope cell and tail are garbage. Neither old cell is changed, so anything else
+/// holding them still sees its own text.
+fn rope_append_tail(
+    left: u64,
+    left_handle: GcRef,
+    right: u64,
+    right_bytes: usize,
+    bytes: usize,
+    units: usize,
+) -> Option<u64> {
+    let (head, tail, head_weight) = with_runtime(|runtime| {
+        let (head, tail) = runtime.heap.rope_parts(left_handle)?;
+        let tail_handle = tail.as_address().map(GcRef::from_address)?;
+        if runtime.heap.is_rope(tail_handle) {
             return None;
         }
+        let (tail_bytes, _) = runtime.heap.well_formed_lengths(tail_handle)?;
+        let head_weight = head.as_address().map_or(1, |head| {
+            runtime.heap.rope_weight(GcRef::from_address(head))
+        });
+        (tail_bytes + right_bytes <= ROPE_TAIL_BYTES).then_some((head, tail, head_weight))
+    })?;
+    // `left` keeps `head` and `tail` alive while the joined tail is made; then `new_rope` roots
+    // both halves.
+    let joined = with_rooted(&[left, right], || join_plain(tail.to_bits(), right))?;
+    // The joined tail is one cell; the new rope is another.
+    let weight = head_weight.saturating_add(2);
+    with_rooted(&[left, joined], || {
+        new_rope(head.to_bits(), joined, bytes, units, weight)
+    })
+}
+
+/// A rope cell of `left` and `right` (two well-formed strings, neither empty, `bytes` and `units`
+/// long together, their trees and this cell `weight` cells), written out at once if those cells
+/// outweigh its text (see [`ROPE_CELL_BYTES`]).
+fn new_rope(left: u64, right: u64, bytes: usize, units: usize, weight: u32) -> Option<u64> {
+    let (left_handle, right_handle) = (handle_of(left)?, handle_of(right)?);
+    with_runtime(|runtime| {
         let shape = runtime.shapes.borrow().root();
         let scope = runtime.heap.scope();
         // The operands came as arguments, which no stack map covers during this call.
@@ -35710,12 +35835,16 @@ fn rope_concat(left: u64, right: u64) -> Option<u64> {
             Value::from_bits(left),
             Value::from_bits(right),
             bytes,
-            left_units + right_units,
+            units,
+            weight,
         ) {
             return None;
         }
         if let Some(prototype) = STRING_PROTOTYPE.with(std::cell::Cell::get) {
             runtime.heap.set_prototype(cell.handle(), Some(prototype));
+        }
+        if weight > ROPE_FLOOR_WEIGHT && u64::from(weight) * ROPE_CELL_BYTES > bytes as u64 {
+            runtime.heap.flatten(cell.handle());
         }
         cell.handle()
             .to_value()
@@ -36315,17 +36444,15 @@ unsafe fn global_cached(name: *const u8, length: u64) -> Option<u64> {
     let length = usize::try_from(length).ok()?;
     with_runtime(|runtime| {
         let globals = GLOBALS.with(std::cell::Cell::get)?;
-        let at = global_slot_index(name);
+        let set = global_slot_index(name);
         let cache = runtime.global_slots.try_borrow().ok()?;
-        let known = cache.get(at)?.as_ref()?;
-        if known.address != name as usize || known.name.len() != length {
-            return None;
-        }
-        // SAFETY: the caller's promise; the bytes are compared, since a key from a temporary
-        // buffer may reuse an address.
-        let bytes = unsafe { std::slice::from_raw_parts(name, length) };
-        if *known.name != *bytes
-            || known.globals != globals
+        let known = cache
+            .get(set..set + 2)?
+            .iter()
+            .flatten()
+            // SAFETY: the caller's promise.
+            .find(|known| unsafe { known.names(name, length) })?;
+        if known.globals != globals
             || known.epoch != runtime.heap.layout_epoch()
             || runtime.heap.cache_word(globals) != Some(known.word)
         {
@@ -36335,10 +36462,11 @@ unsafe fn global_cached(name: *const u8, length: u64) -> Option<u64> {
     })
 }
 
-/// Where in [`Runtime::global_slots`] the name at `name` goes.
+/// The first of the two ways in [`Runtime::global_slots`] the name at `name` may be in.
 fn global_slot_index(name: *const u8) -> usize {
     let mixed = (name as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    usize::try_from(mixed >> (64 - GLOBAL_SLOTS.trailing_zeros())).unwrap_or(0)
+    let sets = GLOBAL_SLOTS / 2;
+    2 * usize::try_from(mixed >> (64 - sets.trailing_zeros())).unwrap_or(0)
 }
 
 /// Throws a fresh error of `kind` carrying `message`.
@@ -45054,11 +45182,13 @@ fn json_stringify_inner(
         shape_enumerable: std::collections::HashMap::new(),
     };
     // Sized from the last result on this thread (D-477): a program stringifying the same kind of
-    // document again writes it without growing the buffer step by step.
+    // document again writes it without growing the buffer step by step. Capped at 64 KiB, so one
+    // huge document does not make every later small one reserve (and then shrink) its size; a
+    // bigger result grows from there by doubling.
     thread_local! {
         static LAST_LENGTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    let mut out = String::with_capacity(LAST_LENGTH.with(std::cell::Cell::get).min(1 << 24));
+    let mut out = String::with_capacity(LAST_LENGTH.with(std::cell::Cell::get).min(1 << 16));
     let wrote = with_rooted(&[wrapper, replacer], || {
         serializer.property(wrapper, JsonKey::Name(""), &mut out)
     })?;

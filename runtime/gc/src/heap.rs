@@ -742,7 +742,8 @@ impl Heap {
 
     /// Turns `handle` — allocated with no slots and two internals — into a rope (D-477): the string
     /// `left` followed by the string `right`, both well-formed, written out only when something
-    /// reads it. `bytes` and `units` are the two's lengths added.
+    /// reads it. `bytes` and `units` are the two's lengths added, `weight` the cells of both trees
+    /// plus this one (see [`Heap::rope_weight`]).
     pub fn make_rope(
         &self,
         handle: GcRef,
@@ -750,6 +751,7 @@ impl Heap {
         right: Value,
         bytes: usize,
         units: usize,
+        weight: u32,
     ) -> bool {
         with_cell_mut!(self, handle, |cell| {
             if cell.inline_slots() != 0
@@ -760,7 +762,7 @@ impl Heap {
             {
                 return false;
             }
-            cell.make_rope(left, right, bytes, units);
+            cell.make_rope(left, right, bytes, units, weight);
             true
         })
         .unwrap_or(false)
@@ -792,6 +794,20 @@ impl Heap {
                 text.encode_utf16().count()
             },
         ))
+    }
+
+    /// The cells a rope's tree keeps alive (D-477): 1 for a flat string, and for a rope itself plus
+    /// both halves' weights, a shared half counted at each use. What `+` weighs against the text's
+    /// length to decide when a rope has become mostly overhead.
+    #[must_use]
+    pub fn rope_weight(&self, handle: GcRef) -> u32 {
+        with_cell!(self, handle, |cell| cell.rope_weight()).unwrap_or(1)
+    }
+
+    /// A rope's two halves (D-477), or `None` for anything that is not a rope.
+    #[must_use]
+    pub fn rope_parts(&self, handle: GcRef) -> Option<(Value, Value)> {
+        with_cell!(self, handle, |cell| cell.rope_parts()).flatten()
     }
 
     /// Whether `handle` is a rope not yet written out (D-477).
