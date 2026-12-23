@@ -16489,7 +16489,8 @@ world: 2,250 → 2,266 KiB binary, 3.0 MiB peak RSS both. Interleaved `user+sys`
 - Filtered test262 over `built-ins/RegExp` and `String.prototype.{match,matchAll,replace,
   replaceAll,split,search}`: 2289 of 2290. The one failure,
   `RegExp/unicode_restricted_identity_escape_alpha.js` (`RegExp("\\A", "u")` does not throw),
-  fails the same way on the base build.
+  fails the same way on the base build: D-452 accepts `\A`, and the local checkout's copy of the
+  test predates the pin's.
 
 *Not done.*
 - **RegExp** (0.24x Node): the engine (`regress` backtracking) is over a quarter of the profile;
