@@ -564,6 +564,16 @@ impl Heap {
         self.layout_epoch.get()
     }
 
+    /// Whether `handle` has an attribute map of its own (D-477): without one, every property's
+    /// attributes are what its shape fixes, the same for every object of the shape.
+    #[must_use]
+    pub fn has_attribute_map(&self, handle: GcRef) -> bool {
+        with_cell!(self, handle, |cell| cell
+            .ext()
+            .is_some_and(|ext| ext.attributes.is_some()))
+        .unwrap_or(true)
+    }
+
     /// Sets what the property in `slot` permits.
     pub fn set_attributes(&self, handle: GcRef, slot: u32, attributes: Attributes) -> bool {
         self.layout_epoch.set(self.layout_epoch.get().wrapping_add(1));
