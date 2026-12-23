@@ -26524,11 +26524,17 @@ fn call_value(callee: u64, this_value: u64, args: &[u64]) -> u64 {
     if code.is_null() {
         return Value::UNDEFINED.to_bits();
     }
-    // The convention requires at least one readable slot even for no arguments.
-    let mut slots = args.to_vec();
-    if slots.is_empty() {
-        slots.push(Value::UNDEFINED.to_bits());
-    }
+    // The convention requires at least one readable slot even for no arguments. A callback's few
+    // arguments go on the stack: a `Vec` here was an allocation per call of every callback (D-476).
+    let mut inline = [Value::UNDEFINED.to_bits(); 6];
+    let spilled;
+    let slots: &[u64] = if args.len() <= inline.len() {
+        inline[..args.len()].copy_from_slice(args);
+        &inline
+    } else {
+        spilled = args.to_vec();
+        &spilled
+    };
     // SAFETY: `code` came from `crisol_closure_code`, which returns either a compiled function
     // or `crisol_not_a_function` — both have exactly this signature.
     let function: Native = unsafe { std::mem::transmute::<*const u8, Native>(code) };
@@ -26561,8 +26567,8 @@ pub struct Runtime {
     /// [`Runtime::hidden_slot`]'s cache (D-474): by an internal slot's name address and a shape,
     /// where that slot is in the shape (or that it is not).
     hidden_slots: RefCell<Vec<Option<HiddenSlot>>>,
-    /// The shapes object literals end at, by key table (D-476).
-    literal_shapes: fastpath::LiteralShapes,
+    /// The memos of the allocation and array fast paths (D-476).
+    fast: fastpath::FastCaches,
 }
 
 /// One remembered internal-slot lookup (D-474): the shape, the slot name's address and length,
@@ -26622,7 +26628,7 @@ impl Runtime {
             shapes: RefCell::new(shapes),
             own_slots: RefCell::new(Vec::new()),
             hidden_slots: RefCell::new(Vec::new()),
-            literal_shapes: fastpath::LiteralShapes::default(),
+            fast: fastpath::FastCaches::default(),
         };
         runtime.build_intrinsics();
         // The program's own `$262` carries `global` and `evalScript` too, as a created realm's
@@ -31625,6 +31631,10 @@ fn species_create(original: u64, length: f64) -> Result<u64, u64> {
 /// proxy, no per-element rules, extensible, a writable `length`, and no length recorded past the
 /// dense part. Holes are still possible and are the caller's to check.
 fn plain_array(object: u64) -> Option<(GcRef, usize)> {
+    // An array whose shape and flags make it plain, from one cache probe (D-476).
+    if let Some(found) = fastpath::plain_array_by_header(object) {
+        return Some(found);
+    }
     let (handle, count) = elements_of(object)?;
     if proxy_parts(object).is_some()
         || own_slot(object, ELEMENT_RULES).is_some()
@@ -31722,12 +31732,7 @@ fn create_index_or_throw(target: u64, index: usize, value: u64) -> Result<(), u6
         && ((index < count && element_present(handle, index))
             // A shape with no index-named key cannot hold this one (D-462): the probe that spelled
             // the index out and walked the shape is only for the rare array that has one.
-            || with_runtime(|runtime| {
-                runtime
-                    .heap
-                    .shape_of(handle)
-                    .is_some_and(|shape| shape_free_of_indices(runtime, shape))
-            })
+            || fastpath::free_of_index_keys(handle).unwrap_or(false)
             || own_property(target, &number_text(index_as_f64(index))).is_none())
     {
         with_runtime(|runtime| {
@@ -31886,6 +31891,10 @@ fn delete_index_or_throw(object: u64, index: usize) -> Result<(), u64> {
 
 /// `HasProperty(object, index)`, with a throwing `has` trap propagating.
 fn has_index(object: u64, index: usize) -> Result<bool, u64> {
+    // One raw read for the common case (D-476).
+    if fastpath::present_element(object, index).is_some() {
+        return Ok(true);
+    }
     if let Some((array, length)) = elements_of(object)
         && index < length
         && element_present(array, index)
@@ -32463,6 +32472,10 @@ fn coerce_number_strict(bits: u64) -> Result<f64, u64> {
 
 /// The element at `index` of an array-like.
 fn indexed_get(value: u64, index: usize) -> u64 {
+    // One raw read for the common case (D-476).
+    if let Some(element) = fastpath::present_element(value, index) {
+        return element;
+    }
     // The fast path is a present dense element. A hole — or an index past the dense part — is a
     // full `Get`: an accessor stored by name, or an index inherited from `Array.prototype` /
     // `Object.prototype`, answers it, where reading the hole straight gave `undefined`.
@@ -32729,10 +32742,16 @@ extern "C" fn array_map(
         with_rooted(&[result], || {
             for index in 0..length {
                 // A hole is preserved, not mapped (D-282).
-                if !has_index(receiver, index)? {
-                    continue;
-                }
-                let element = indexed_get_checked(receiver, index)?;
+                // A present element of the array's own store is the whole answer (D-476).
+                let element = match fastpath::present_element(receiver, index) {
+                    Some(element) => element,
+                    None => {
+                        if !has_index(receiver, index)? {
+                            continue;
+                        }
+                        indexed_get_checked(receiver, index)?
+                    }
+                };
                 let mapped = with_rooted(&[element], || {
                     call_value(callback, this_arg, &[element, index_value(index), receiver])
                 });
@@ -32775,10 +32794,16 @@ extern "C" fn array_filter(
             let mut kept = 0;
             for index in 0..length {
                 // A hole is skipped — never tested, never kept (D-282).
-                if !has_index(receiver, index)? {
-                    continue;
-                }
-                let element = indexed_get_checked(receiver, index)?;
+                // A present element of the array's own store is the whole answer (D-476).
+                let element = match fastpath::present_element(receiver, index) {
+                    Some(element) => element,
+                    None => {
+                        if !has_index(receiver, index)? {
+                            continue;
+                        }
+                        indexed_get_checked(receiver, index)?
+                    }
+                };
                 let verdict = with_rooted(&[element], || {
                     call_value(callback, this_arg, &[element, index_value(index), receiver])
                 });
@@ -32824,12 +32849,18 @@ extern "C" fn array_for_each(
             let this_arg = unsafe { argument(argc, argv, 1) };
             for index in 0..length {
                 // A hole is skipped, not visited as `undefined` (D-282).
-                if element_is_hole(receiver, index) {
-                    continue;
-                }
-                let element = match indexed_get_checked(receiver, index) {
-                    Ok(element) => element,
-                    Err(thrown) => return thrown,
+                // A present element of the array's own store is the whole answer (D-476).
+                let element = match fastpath::present_element(receiver, index) {
+                    Some(element) => element,
+                    None => {
+                        if element_is_hole(receiver, index) {
+                            continue;
+                        }
+                        match indexed_get_checked(receiver, index) {
+                            Ok(element) => element,
+                            Err(thrown) => return thrown,
+                        }
+                    }
                 };
                 let outcome =
                     call_value(callback, this_arg, &[element, index_value(index), receiver]);
@@ -32904,14 +32935,19 @@ extern "C" fn array_reduce(
             };
             for index in start..length {
                 // A hole is not folded (D-282).
-                if element_is_hole(receiver, index) {
-                    continue;
-                }
-                let element =
-                    match with_rooted(&[accumulator], || indexed_get_checked(receiver, index)) {
-                        Ok(element) => element,
-                        Err(thrown) => return thrown,
-                    };
+                // A present element of the array's own store is the whole answer (D-476).
+                let element = match fastpath::present_element(receiver, index) {
+                    Some(element) => element,
+                    None => {
+                        if element_is_hole(receiver, index) {
+                            continue;
+                        }
+                        match with_rooted(&[accumulator], || indexed_get_checked(receiver, index)) {
+                            Ok(element) => element,
+                            Err(thrown) => return thrown,
+                        }
+                    }
+                };
                 accumulator = with_rooted(&[accumulator, element], || {
                     call_value(
                         callback,
@@ -32955,7 +32991,7 @@ extern "C" fn array_push(
         if let Some((array, count)) = plain_array(object)
             && count == at
             && at + argc as usize <= DENSE_ELEMENT_LIMIT
-            && chain_free_of_indices(object)
+            && fastpath::chain_free_of_indices_cached(object)
         {
             with_runtime(|runtime| {
                 for position in 0..argc as usize {
@@ -33517,7 +33553,7 @@ extern "C" fn array_unshift(
             if let Some((array, count)) = packed_array(object)
                 && count == length
                 && length + added <= DENSE_ELEMENT_LIMIT
-                && chain_free_of_indices(object)
+                && fastpath::chain_free_of_indices_cached(object)
             {
                 with_runtime(|runtime| {
                     // Grown first, then moved from the back, so nothing is overwritten before it
@@ -33671,12 +33707,18 @@ fn quantify(this_value: u64, argc: u64, argv: *const u64, want_all: bool) -> u64
             let this_arg = unsafe { argument(argc, argv, 1) };
             for index in 0..length {
                 // A hole is skipped — `every` passes over it and `some` never sees it (D-282).
-                if element_is_hole(receiver, index) {
-                    continue;
-                }
-                let element = match indexed_get_checked(receiver, index) {
-                    Ok(element) => element,
-                    Err(thrown) => return thrown,
+                // A present element of the array's own store is the whole answer (D-476).
+                let element = match fastpath::present_element(receiver, index) {
+                    Some(element) => element,
+                    None => {
+                        if element_is_hole(receiver, index) {
+                            continue;
+                        }
+                        match indexed_get_checked(receiver, index) {
+                            Ok(element) => element,
+                            Err(thrown) => return thrown,
+                        }
+                    }
                 };
                 let verdict =
                     call_value(callback, this_arg, &[element, index_value(index), receiver]);
@@ -33749,7 +33791,7 @@ extern "C" fn array_fill(
             && proxy_parts(object).is_none()
             && own_slot(object, ELEMENT_RULES).is_none()
             && is_extensible(object)
-            && chain_free_of_indices(object)
+            && fastpath::chain_free_of_indices_cached(object)
         {
             with_runtime(|runtime| {
                 for index in start..end {

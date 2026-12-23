@@ -4,21 +4,48 @@
 //!   is one call that allocates the object already at the shape `{l, r}` with every slot present;
 //!   generated code then writes the values straight into the body. Before, it was an empty object
 //!   and one `crisol_property_define` per property, each a lookup and a transition.
+//! - **Plain arrays answered by header.** Whether an array is one whose elements a built-in may read
+//!   and write raw (no element rules, extensible, no pinned or recorded length) depends only on its
+//!   shape and flags, so it is remembered per masked header word; and whether nothing up a chain
+//!   holds an index is remembered per prototype and prototype epoch.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
+use crisol_gc::GcRef;
+use crisol_gc::cell::{DELETED, EXOTIC, PROTO_EPOCH, raw};
 use crisol_value::{ShapeId, Value};
 
-use super::{Runtime, named_key, with_runtime};
+use super::{
+    ELEMENT_RULES, FIXED_LENGTH, NOT_EXTENSIBLE, Runtime, SPARSE_LENGTH, handle_of, named_key,
+    with_runtime,
+};
 
 /// How many literal shapes a runtime remembers (a power of two).
 const LITERAL_SHAPES: usize = 64;
 
-/// The per-runtime memo of literal shapes: by the address of a literal's key table (interned text in
-/// the program's data, never freed), the shape the literal ends at. Per runtime because shape
-/// numbers are (D-469).
+/// How many array headers a runtime remembers the plainness of (a power of two).
+const PLAIN_HEADERS: usize = 64;
+
+/// The array is plain: no element rules, extensible, no fixed or recorded length (see
+/// `plain_array`).
+const PLAIN: u8 = 1;
+/// Its shape names no index-like key.
+const NO_INDEX_KEYS: u8 = 2;
+/// The entry holds an answer.
+const KNOWN: u8 = 4;
+
+/// The per-runtime memos of this module (D-476). Per runtime, not per thread, because shape numbers
+/// are per runtime (D-469) and a thread may outlive one.
 #[derive(Debug, Default)]
-pub(super) struct LiteralShapes(RefCell<Vec<(usize, Option<ShapeId>)>>);
+pub(super) struct FastCaches {
+    /// By the address of a literal's key table (interned text in the program's data, never freed),
+    /// the shape the literal ends at.
+    literal: RefCell<Vec<(usize, Option<ShapeId>)>>,
+    /// By masked header word, what [`PLAIN`] and [`NO_INDEX_KEYS`] say of an object with it.
+    plain: RefCell<Vec<(u64, u8)>>,
+    /// The last prototype found to have no index anywhere up its chain, and the epoch then.
+    chain: Cell<(u64, u64)>,
+}
 
 /// The names a literal's key table spells: `<length>:<bytes>` per key, in order (D-476). `None` for a
 /// malformed table, which the compiler never makes.
@@ -42,7 +69,7 @@ impl Runtime {
     fn literal_shape(&self, table: &'static [u8]) -> Option<ShapeId> {
         let address = table.as_ptr() as usize;
         let at = (address.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) & (LITERAL_SHAPES - 1);
-        if let Ok(memo) = self.literal_shapes.0.try_borrow()
+        if let Ok(memo) = self.fast.literal.try_borrow()
             && let Some((seen, Some(shape))) = memo.get(at)
             && *seen == address
         {
@@ -70,7 +97,7 @@ impl Runtime {
             }
             shape
         };
-        if let Ok(mut memo) = self.literal_shapes.0.try_borrow_mut() {
+        if let Ok(mut memo) = self.fast.literal.try_borrow_mut() {
             if memo.is_empty() {
                 memo.resize(LITERAL_SHAPES, (0, None));
             }
@@ -78,6 +105,105 @@ impl Runtime {
         }
         Some(shape)
     }
+}
+
+/// What the header cache knows of `handle`, whose masked header is `word`: [`PLAIN`] and
+/// [`NO_INDEX_KEYS`]. Computed on a miss from the same questions `plain_array` asks.
+fn header_flags(runtime: &Runtime, handle: GcRef, word: u64) -> u8 {
+    let at = (word.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize & (PLAIN_HEADERS - 1);
+    if let Ok(memo) = runtime.fast.plain.try_borrow()
+        && let Some((seen, flags)) = memo.get(at)
+        && *seen == word
+        && flags & KNOWN != 0
+    {
+        return *flags;
+    }
+    // A tombstone makes a slot's presence a per-object question; a proxy is never plain.
+    if word & (DELETED | EXOTIC) != 0 {
+        return KNOWN;
+    }
+    let Some(shape) = runtime.heap.shape_of(handle) else {
+        return KNOWN;
+    };
+    let mut flags = KNOWN;
+    if [ELEMENT_RULES, NOT_EXTENSIBLE, FIXED_LENGTH, SPARSE_LENGTH]
+        .into_iter()
+        .all(|slot| runtime.hidden_slot(shape, slot).is_none())
+    {
+        flags |= PLAIN;
+    }
+    if super::shape_free_of_indices(runtime, shape) {
+        flags |= NO_INDEX_KEYS;
+    }
+    if let Ok(mut memo) = runtime.fast.plain.try_borrow_mut() {
+        if memo.is_empty() {
+            memo.resize(PLAIN_HEADERS, (0, 0));
+        }
+        memo[at] = (word, flags);
+    }
+    flags
+}
+
+/// `plain_array`'s answer when the header cache can give it (D-476): the array and its element
+/// count when `object` is an array whose shape and flags make it plain. `None` means "ask the long
+/// way", not "not plain".
+pub(super) fn plain_array_by_header(object: u64) -> Option<(GcRef, usize)> {
+    let packed = Value::from_bits(object).as_address()?.get();
+    // SAFETY: a value the program holds names a cell of this thread's heap, or none.
+    let word = unsafe { raw::cache_word(packed) }?;
+    // SAFETY: as above.
+    let count = unsafe { raw::element_count(packed) }?;
+    let handle = handle_of(object)?;
+    with_runtime(|runtime| header_flags(runtime, handle, word) & PLAIN != 0)
+        .then_some((handle, count))
+}
+
+/// Whether `handle`'s shape names no index-like key, answered through the header cache.
+pub(super) fn free_of_index_keys(handle: GcRef) -> Option<bool> {
+    let packed = handle.to_address().get();
+    // SAFETY: a handle the runtime holds names a cell of this thread's heap, or none.
+    let word = unsafe { raw::cache_word(packed) }?;
+    Some(with_runtime(|runtime| {
+        header_flags(runtime, handle, word) & NO_INDEX_KEYS != 0
+    }))
+}
+
+/// `chain_free_of_indices` remembered (D-476): a chain found free of indices stays so until the
+/// prototype epoch moves — every object on a chain past the receiver is a prototype, and anything
+/// that could put an index on one (a property, an element, a new prototype, becoming exotic) moves
+/// the epoch.
+pub(super) fn chain_free_of_indices_cached(object: u64) -> bool {
+    let Some(packed) = Value::from_bits(object).as_address().map(|address| address.get()) else {
+        return false;
+    };
+    // SAFETY: a value the program holds names a cell of this thread's heap, or none.
+    let Some(prototype) = (unsafe { raw::prototype_word(packed) }) else {
+        return false;
+    };
+    let epoch = PROTO_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let known = with_runtime(|runtime| runtime.fast.chain.get() == (prototype, epoch));
+    if known {
+        return true;
+    }
+    let free = super::chain_free_of_indices(object);
+    if free {
+        with_runtime(|runtime| runtime.fast.chain.set((prototype, epoch)));
+    }
+    free
+}
+
+/// The element at `index` of `object` when it is present in its own element store — the whole of
+/// `HasProperty` and `Get` for it, as `indexed_get` reads it. `None` for a hole, an index past the
+/// store, or anything without one: the caller takes the general path.
+#[inline]
+pub(super) fn present_element(object: u64, index: usize) -> Option<u64> {
+    if Value::from_bits(object).kind() != crisol_value::Kind::Object {
+        return None;
+    }
+    let packed = Value::from_bits(object).as_address()?.get();
+    // SAFETY: a value the program holds names a cell of this thread's heap, or none.
+    let element = unsafe { raw::element(packed, index) }?;
+    (!element.is_empty()).then(|| element.to_bits())
 }
 
 /// `{ k1: …, kN: … }` of plain data properties (D-476): a fresh ordinary object inheriting from
@@ -117,7 +243,7 @@ pub unsafe extern "C" fn crisol_create_literal(table: *const u8, length: u64) ->
 /// `values` must point to `count` readable words.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn crisol_literal_fill(object: u64, values: *const u64, count: u64) {
-    let Some(handle) = super::handle_of(object) else {
+    let Some(handle) = handle_of(object) else {
         return;
     };
     // SAFETY: the caller's promise.
