@@ -657,6 +657,32 @@ impl Heap {
         }
     }
 
+    /// Where property `slot` of `handle` lives, and `handle`'s cell, for a cache generated code
+    /// reads the slot through (D-479) — flagging the cell [`PROTO`] first, so that from now on
+    /// every change that could move the slot or change what it means (a property added or
+    /// deleted, an attribute changed, the object made exotic) moves the prototype epoch, which
+    /// the cache records. A value written into the slot moves nothing; the cache reads it fresh.
+    ///
+    /// The address stays valid while the epoch has not moved: a body slot is in the cell, which
+    /// never moves, and an overflow slot's storage is reallocated only by a transition, which
+    /// moves the epoch for a flagged cell.
+    #[must_use]
+    pub fn watched_slot(&self, handle: GcRef, slot: u32) -> Option<(usize, usize)> {
+        with_cell_mut!(self, handle, |cell| {
+            cell.set_flag(PROTO, true);
+            let slot = slot as usize;
+            let address = if slot < cell.inline_slots() {
+                std::ptr::from_ref(&cell.body[slot]).expose_provenance()
+            } else {
+                let at = slot.checked_sub(cell.slot_room())?;
+                let overflow = &cell.ext()?.overflow;
+                (at < overflow.len()).then(|| overflow[at..].as_ptr().expose_provenance())?
+            };
+            Some((std::ptr::from_ref(cell).expose_provenance(), address))
+        })
+        .flatten()
+    }
+
     /// Whether the property in `slot` has been deleted.
     #[must_use]
     pub fn is_deleted(&self, handle: GcRef, slot: u32) -> bool {

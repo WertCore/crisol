@@ -108,6 +108,8 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_computed_define_accessor,
         crisol_property_load,
         crisol_property_load_ic,
+        crisol_global_load_ic,
+        crisol_namespace_load_ic,
         crisol_property_store_ic,
         crisol_property_store_ic_strict,
         crisol_closure_capture,
@@ -233,6 +235,11 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
     table.push((
         "crisol_proto_epoch",
         std::ptr::from_ref(&crisol_gc::cell::PROTO_EPOCH).cast::<u8>(),
+    ));
+    // The built-ins a call computes inline (D-479).
+    table.push((
+        "crisol_intrinsic_ids",
+        super::INTRINSIC_IDS.as_ptr().cast::<u8>(),
     ));
     // And the realm gate a direct call checks (D-463), which run-time code's calls check too (D-478).
     table.push((

@@ -22,6 +22,7 @@
 #![doc(html_root_url = "https://docs.rs/crisol-opt/0.0.0")]
 
 mod fact;
+mod program;
 mod transfer;
 
 use std::collections::HashMap;
@@ -29,6 +30,7 @@ use std::collections::HashMap;
 use crisol_ir::{Constant, Function, Op, Terminator, Type, UnaryOp, ValueId};
 
 pub use fact::Fact;
+pub use program::{Options, Program, Special, direct_callee, fits, optimize_program};
 
 /// How codegen keeps a slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +50,16 @@ pub struct Facts {
     pub values: Vec<Option<Fact>>,
     /// Each slot's representation; a slot not listed is [`SlotRepr::Boxed`].
     pub slots: HashMap<u32, SlotRepr>,
+    /// Values that are *probably* a closure of a known function, by value index (D-479): every
+    /// store the program makes into the cell they were read from stores one, but the cell can be
+    /// written where this cannot see (through the global object, say). A call through one is
+    /// guarded on the callee's function.
+    pub hints: HashMap<u32, u32>,
+    /// Each block the typer visited, by index (D-479). Only meaningful when `gave_up` is false.
+    pub reached: Vec<bool>,
+    /// The typer hit its pass cap and answers nothing (D-479): every value has no fact, which
+    /// must never be read as "unreached" — nothing about this function may be specialised on.
+    pub gave_up: bool,
 }
 
 impl Facts {
@@ -91,9 +103,26 @@ type State = Vec<SlotState>;
 /// Types `function`, rewrites what that proves, and answers the facts codegen needs.
 #[must_use]
 pub fn optimize(function: &mut Function) -> Facts {
-    let facts = infer(function);
+    let facts = infer(function, &Context::default());
     rewrite(function, &facts);
     facts
+}
+
+/// What a call of a known function answers, by function index and argument facts (D-479).
+pub(crate) type Returns<'a> = &'a dyn Fn(u32, &[Fact]) -> Option<Fact>;
+
+/// What the typer of one function is told from outside it (D-479): facts about its parameters
+/// (for a specialised entry, which only proven call sites reach), about values read out of cells
+/// the whole program proved, and about what a known callee returns.
+#[derive(Default)]
+pub(crate) struct Context<'a> {
+    /// Each parameter's fact, by position, for a specialised entry; `None` for the generic entry,
+    /// whose parameters are whatever a caller passed.
+    pub params: Option<&'a [Fact]>,
+    /// What the whole-program cell analysis found about `cell.load` results.
+    pub cells: Option<&'a program::CellFacts>,
+    /// What a call of a known function answers when it does not throw, by function index.
+    pub returns: Option<Returns<'a>>,
 }
 
 /// Every slot a function's prologue fills from outside — parameters, `this`, captures and the
@@ -187,7 +216,7 @@ fn back_edges(function: &Function) -> std::collections::HashSet<(usize, usize)> 
     back
 }
 
-fn infer(function: &Function) -> Facts {
+pub(crate) fn infer(function: &Function, context: &Context<'_>) -> Facts {
     let slots = slot_count(function);
     let mut values: Vec<Option<Fact>> = vec![None; function.values as usize];
     // Where each value is defined, for the branch refinement and the exception folding.
@@ -206,6 +235,14 @@ fn infer(function: &Function) -> Facts {
             fact: Fact::UNKNOWN,
             alias: None,
         };
+    }
+    if let Some(params) = context.params {
+        for (slot, fact) in function.parameters.iter().zip(params) {
+            entry_state[*slot as usize] = SlotState {
+                fact: *fact,
+                alias: None,
+            };
+        }
     }
     let back = back_edges(function);
     let order = reverse_postorder(function);
@@ -226,6 +263,9 @@ fn infer(function: &Function) -> Facts {
             return Facts {
                 values: vec![None; function.values as usize],
                 slots: HashMap::new(),
+                hints: HashMap::new(),
+                reached: vec![true; function.blocks.len()],
+                gave_up: true,
             };
         }
         let mut changed = false;
@@ -239,6 +279,7 @@ fn infer(function: &Function) -> Facts {
                 state,
                 &defined,
                 &back,
+                context,
                 &mut values,
                 &mut states,
             );
@@ -251,8 +292,22 @@ fn infer(function: &Function) -> Facts {
     let mut facts = Facts {
         values,
         slots: HashMap::new(),
+        hints: HashMap::new(),
+        reached: states.iter().map(Option::is_some).collect(),
+        gave_up: false,
     };
-    facts.slots = slot_representations(function, &facts);
+    facts.slots = slot_representations(function, &facts, context.params);
+    if let Some(cells) = context.cells {
+        for (value, function) in &cells.hinted {
+            // A proven fact makes the hint moot; one never reached is no call.
+            if facts
+                .fact(*value)
+                .is_some_and(|fact| fact.function.is_none())
+            {
+                facts.hints.insert(value.index(), *function);
+            }
+        }
+    }
     facts
 }
 
@@ -292,12 +347,17 @@ fn reverse_postorder(function: &Function) -> Vec<usize> {
 
 /// Runs one block from its entry state, joins what it computes into `values` and what it passes
 /// into its successors' parameters and entry states. Answers whether anything changed.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the pass's shared tables, borrowed separately from what it writes"
+)]
 fn visit(
     function: &Function,
     index: usize,
     mut state: State,
     defined: &HashMap<ValueId, (usize, usize)>,
     back: &std::collections::HashSet<(usize, usize)>,
+    context: &Context<'_>,
     values: &mut [Option<Fact>],
     states: &mut [Option<State>],
 ) -> bool {
@@ -311,15 +371,21 @@ fn visit(
     }
     for instruction in &block.instructions {
         if let Some(result) = instruction.result {
-            let fact = {
+            let known = context
+                .cells
+                .and_then(|cells| cells.proven.get(&result).copied());
+            let fact = if let Some(known) = known {
+                known
+            } else {
                 let operand =
                     |value: ValueId| values[value.index() as usize].unwrap_or(Fact::UNKNOWN);
+                let none = |_: u32, _: &[Fact]| None;
                 transfer::result(
                     &instruction.op,
                     instruction.ty,
                     &operand,
                     &|slot| state[slot as usize].fact,
-                    &|_| None,
+                    context.returns.unwrap_or(&none),
                 )
             };
             let old = values[result.index() as usize];
@@ -414,30 +480,47 @@ fn visit(
 
 /// A slot is an int32 register when every store into it is an int32, a float register when
 /// every store is a number. Prologue slots arrive boxed and stay so.
-fn slot_representations(function: &Function, facts: &Facts) -> HashMap<u32, SlotRepr> {
+fn slot_representations(
+    function: &Function,
+    facts: &Facts,
+    params: Option<&[Fact]>,
+) -> HashMap<u32, SlotRepr> {
     let mut reprs: HashMap<u32, SlotRepr> = HashMap::new();
+    let mut note = |slot: u32, fact: Fact| {
+        let here = if fact.is_int32() {
+            SlotRepr::Int32
+        } else if fact.is_number() {
+            SlotRepr::Float
+        } else {
+            SlotRepr::Boxed
+        };
+        let entry = reprs.entry(slot).or_insert(here);
+        *entry = match (*entry, here) {
+            (SlotRepr::Boxed, _) | (_, SlotRepr::Boxed) => SlotRepr::Boxed,
+            (SlotRepr::Float, _) | (_, SlotRepr::Float) => SlotRepr::Float,
+            _ => SlotRepr::Int32,
+        };
+    };
     for block in &function.blocks {
         for instruction in &block.instructions {
             if let Op::Store { slot, value } = instruction.op {
-                let fact = facts.fact(value).unwrap_or(Fact::UNKNOWN);
-                let here = if fact.is_int32() {
-                    SlotRepr::Int32
-                } else if fact.is_number() {
-                    SlotRepr::Float
-                } else {
-                    SlotRepr::Boxed
-                };
-                let entry = reprs.entry(slot).or_insert(here);
-                *entry = match (*entry, here) {
-                    (SlotRepr::Boxed, _) | (_, SlotRepr::Boxed) => SlotRepr::Boxed,
-                    (SlotRepr::Float, _) | (_, SlotRepr::Float) => SlotRepr::Float,
-                    _ => SlotRepr::Int32,
-                };
+                note(slot, facts.fact(value).unwrap_or(Fact::UNKNOWN));
             }
         }
     }
+    // A specialised entry's parameters arrive with the facts its callers proved (D-479): each is
+    // a store of that fact, so a number parameter can live in a register.
+    let mut arriving = Vec::new();
+    if let Some(params) = params {
+        for (slot, fact) in function.parameters.iter().zip(params) {
+            note(*slot, *fact);
+            arriving.push(*slot);
+        }
+    }
     for slot in prologue_slots(function) {
-        reprs.remove(&slot);
+        if !arriving.contains(&slot) {
+            reprs.remove(&slot);
+        }
     }
     reprs.retain(|_, repr| *repr != SlotRepr::Boxed);
     reprs
@@ -445,7 +528,7 @@ fn slot_representations(function: &Function, facts: &Facts) -> HashMap<u32, Slot
 
 /// Writes the facts back: sharper types where the frontend said `unknown`, and the exception
 /// checks that cannot fire folded away.
-fn rewrite(function: &mut Function, facts: &Facts) {
+pub(crate) fn rewrite(function: &mut Function, facts: &Facts) {
     let fact = |value: ValueId| facts.fact(value).unwrap_or(Fact::UNKNOWN);
     // What each value's operation is, for the exception folding.
     let mut ops: HashMap<ValueId, Op> = HashMap::new();
