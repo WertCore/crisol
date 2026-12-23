@@ -11034,6 +11034,76 @@ fn a_function_past_the_pass_cap_is_not_specialised() {
     check("pass-cap-not-specialised", &source, "s50|string,0|number");
 }
 
+/// **A global read through its watched slot sees every change** (D-479): a value written, a global
+/// deleted, one turned into an accessor, and the global object growing past its body.
+#[test]
+fn global_reads_through_watched_slots_follow_every_change() {
+    check(
+        "global-reads-through-watched-slots",
+        r#"var r = [];
+globalThis.g = 1; globalThis.h = 2; globalThis.k = 3;
+for (var i = 0; i < 4; i++) {
+  r.push(typeof Math, g, h);
+  try { r.push(k); } catch (e) { r.push(e.constructor.name); }
+  if (i == 0) Math = 5;
+  if (i == 1) { g = "x"; delete globalThis.k; }
+  if (i == 2) Object.defineProperty(globalThis, "h", { get() { return "got"; }, configurable: true });
+}
+var s = 0;
+for (var j = 0; j < 300; j++) { globalThis["v" + j] = j; s += g.length + v0 + globalThis["v" + j]; }
+for (var j = 0; j < 300; j++) { s += eval("v" + j); }
+return r.join() + "|" + s;"#,
+        "object,1,2,3,number,1,2,3,number,x,2,ReferenceError,number,x,got,ReferenceError|90000",
+    );
+}
+
+/// **A member of a namespace global read through its watched slot sees every change** (D-479):
+/// `Math.imul` replaced, `Math.max` deleted, `Math.sqrt` made a getter, `Math` itself replaced,
+/// and a namespace growing past its body.
+#[test]
+fn namespace_members_through_watched_slots_follow_every_change() {
+    check(
+        "namespace-members-through-watched-slots",
+        r#"var r = [], s = 0;
+for (var i = 0; i < 6; i++) {
+  r.push(Math.imul(i + 3, 7), (typeof Math.max == "function" ? Math.max(i, 2) : "none"), typeof Math.sqrt);
+  if (i == 1) Math.imul = function (a, b) { return -1; };
+  if (i == 2) delete Math.max;
+  if (i == 3) Object.defineProperty(Math, "sqrt", { get() { return 1; }, configurable: true });
+  if (i == 4) { Math = { imul: (a, b) => a + b, max: () => "m", sqrt: 0 }; }
+}
+for (var j = 0; j < 200; j++) { JSON["p" + j] = j; s += JSON["p" + j] + typeof JSON.stringify; }
+return r.join() + "|" + s.length;"#,
+        "21,2,function,28,2,function,-1,2,function,-1,none,function,-1,none,number,15,m,number|2091",
+    );
+}
+
+/// **`Math` intrinsics computed inline match the built-ins** (D-479) on `-0`, `NaN`, the
+/// infinities, int32 edges and halves, and a callee that is not the built-in — replaced, bound,
+/// or the built-in held by another object — takes the call.
+#[test]
+fn math_intrinsics_match_the_builtins() {
+    check(
+        "math-intrinsics-inline",
+        r#"var r = [];
+var vals = [0, -0, 1.5, -1.5, 2.5, -2.5, 1e300, -1e-300, NaN, Infinity, -Infinity, 2147483647, -2147483648, 0.49999999999999994];
+for (var i = 0; i < vals.length; i++) {
+  var x = vals[i] * 1, y = vals[(i + 3) % vals.length] * 1;
+  r.push([Math.sqrt(x), Math.floor(x), Math.ceil(x), Math.trunc(x), Math.abs(x), Math.min(x, y), Math.max(x, y)].map(v => Object.is(v, -0) ? "-0" : String(v)).join(" "));
+}
+var h = 1;
+for (var j = 0; j < 1000; j++) { h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) + j | 0; }
+r.push(h, Math.imul(2147483647, 2147483647), Math.max(1, 2, 3), Math.min(1), Math.abs(-2147483648));
+var o = { imul: Math.imul, sqrt: function (v) { return "mine" + v; } };
+r.push(o.imul(3, 4), o.sqrt(4), [1, 4, 9].map(Math.sqrt).join());
+var bound = Math.sqrt.bind(null); var q = { sqrt: bound }; r.push(q.sqrt(16));
+Math.floor = function (v) { return "patched"; }; r.push(Math.floor(1.5));
+r.push(-Math.sqrt(-1), Object.is(0 * -Math.sqrt(-1), NaN));
+return r.join("|");"#,
+        "0 0 0 0 0 -1.5 0|-0 -0 -0 -0 0 -0 2.5|1.224744871391589 1 2 1 1.5 -2.5 1.5|NaN -2 -1 -1 1.5 -1.5 1e+300|1.5811388300841898 2 3 2 2.5 -1e-300 2.5|NaN -3 -2 -2 2.5 NaN NaN|1e+150 1e+300 1e+300 1e+300 1e+300 1e+300 Infinity|NaN -1 -0 -0 1e-300 -Infinity -1e-300|NaN NaN NaN NaN NaN NaN NaN|Infinity Infinity Infinity Infinity Infinity -2147483648 Infinity|NaN -Infinity -Infinity -Infinity Infinity -Infinity 0.49999999999999994|46340.950001051984 2147483647 2147483647 2147483647 2147483647 0 2147483647|NaN -2147483648 -2147483648 -2147483648 2147483648 -2147483648 -0|0.7071067811865475 0 1 0 0.49999999999999994 0.49999999999999994 1.5|-645061972|1|3|1|2147483648|12|mine4|1,2,3|4|patched|NaN|true",
+    );
+}
+
 /// **A rest parameter is gathered from the call, not from `arguments`** — a real `Array` that
 /// replacing `Array.prototype.slice` cannot reach — and an arrow's rest works the same way.
 #[test]

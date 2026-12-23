@@ -238,6 +238,40 @@ const CREATE_STRING_SYMBOL: &str = "crisol_create_string";
 const CREATE_BIGINT_SYMBOL: &str = "crisol_create_bigint";
 const TRUTHY_SYMBOL: &str = "crisol_truthy";
 const GLOBAL_LOAD_SYMBOL: &str = "crisol_global_load";
+/// `crisol_global_load_ic`, in `crisol-abi`'s `SYMBOLS` (D-479).
+const GLOBAL_LOAD_IC_SYMBOL: &str = "crisol_global_load_ic";
+/// The words of a global read's site record: the global object's cell, the epoch, the slot's
+/// address (`crisol_abi::ic::GLOBAL_SITE_WORDS`).
+const GLOBAL_SITE_WORDS: usize = 3;
+/// `crisol_namespace_load_ic`, in `crisol-abi`'s `SYMBOLS` (D-479).
+const NAMESPACE_LOAD_IC_SYMBOL: &str = "crisol_namespace_load_ic";
+/// The globals whose members are read through a watched slot (D-479): built-in namespaces whose
+/// properties a program reads in loops and practically never adds to.
+/// `crisol_intrinsic_ids`, in `crisol-abi`'s `SYMBOLS` (D-479).
+const INTRINSIC_IDS_SYMBOL: &str = "crisol_intrinsic_ids";
+/// The built-ins a call computes inline (D-479), in the order of `crisol_abi::INTRINSICS`, which
+/// `crisol_intrinsic_ids` follows.
+const INTRINSICS: [&str; 8] = [
+    "imul", "sqrt", "floor", "ceil", "trunc", "abs", "min", "max",
+];
+
+/// Values `function` reads as a property named like an intrinsic, with the intrinsic's position.
+fn intrinsic_callees(function: &Function) -> HashMap<u32, usize> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|instruction| match &instruction.op {
+            Op::PropertyLoad { key, .. } => {
+                let position = INTRINSICS.iter().position(|name| *name == key.as_str())?;
+                Some((instruction.result?.index(), position))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+const NAMESPACE_GLOBALS: &[&str] = &["Math", "JSON", "Reflect", "Atomics", "Number", "Object"];
 const DELETE_SYMBOL: &str = "crisol_delete";
 const SET_PROTOTYPE_SYMBOL: &str = "crisol_set_prototype";
 const NAME_CLOSURE_SYMBOL: &str = "crisol_name_closure";
@@ -941,6 +975,17 @@ struct Caches<F, D> {
     element_store: F,
     /// The same, in strict code.
     element_store_strict: F,
+    /// `crisol_global_load_ic(name, length, site) -> value` — a global read's miss (D-479).
+    global_load: F,
+    /// `crisol_multi_realm`, set once a second realm exists: a global read's record then never
+    /// hits (D-479).
+    realms: D,
+    /// `crisol_namespace_load_ic(object, key, length, site) -> value` — a namespace member
+    /// read's miss (D-479).
+    namespace_load: F,
+    /// `crisol_intrinsic_ids`: the internal-0 word of each built-in a call computes inline
+    /// (D-479), in [`INTRINSICS`] order.
+    intrinsics: D,
 }
 
 /// Declares the inline-cache imports in `module`.
@@ -1038,6 +1083,25 @@ fn declare_caches<M: cranelift_module::Module>(
                 signature
             })
             .map_err(backend)?,
+        global_load: module
+            .declare_function(GLOBAL_LOAD_IC_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(pointer));
+                signature.params.push(AbiParam::new(types::I64));
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        realms: module
+            .declare_data(MULTI_REALM_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+        namespace_load: module
+            .declare_function(NAMESPACE_LOAD_IC_SYMBOL, Linkage::Import, &load)
+            .map_err(backend)?,
+        intrinsics: module
+            .declare_data(INTRINSIC_IDS_SYMBOL, Linkage::Import, false, false)
+            .map_err(backend)?,
     })
 }
 
@@ -1052,15 +1116,38 @@ fn caches_in_func<M: cranelift_module::Module>(
     func: &mut cranelift_codegen::ir::Function,
 ) -> Result<CachesInFunc, CodegenError> {
     let mut sites = HashMap::new();
+    let mut namespace = std::collections::HashSet::new();
+    // The values a function reads out of a namespace global — `Math`, `JSON`, … (D-479).
+    let namespaces: std::collections::HashSet<u32> = function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|instruction| match &instruction.op {
+            Op::GlobalLoad { name } if NAMESPACE_GLOBALS.contains(&name.as_str()) => {
+                instruction.result.map(|result| result.index())
+            }
+            _ => None,
+        })
+        .collect();
     for block in &function.blocks {
         for instruction in &block.instructions {
-            let bytes = match instruction.op {
+            let bytes = match &instruction.op {
+                // A member of a namespace global — `Math.imul` — reads through a watched slot
+                // (D-479); `length` and `prototype`-like keys take the ordinary cache.
+                Op::PropertyLoad { object, key }
+                    if namespaces.contains(&object.index()) && key.as_str() != "length" =>
+                {
+                    namespace.insert(std::ptr::from_ref(instruction) as usize);
+                    8 * GLOBAL_SITE_WORDS
+                }
                 Op::PropertyLoad { .. } | Op::PropertyStore { .. } => {
                     crisol_gc::cell::IC_SITE_BYTES
                 }
                 // An element store's site (D-476): its first word is the header of a receiver
                 // whose present elements may be overwritten in place.
                 Op::ComputedStore { .. } => fast::ELEMENT_SITE_BYTES,
+                // A global read's site (D-479).
+                Op::GlobalLoad { .. } => 8 * GLOBAL_SITE_WORDS,
                 _ => continue,
             };
             let mut description = cranelift_module::DataDescription::new();
@@ -1097,8 +1184,14 @@ fn caches_in_func<M: cranelift_module::Module>(
             literal_fill: module.declare_func_in_func(caches.literal_fill, func),
             element_store: module.declare_func_in_func(caches.element_store, func),
             element_store_strict: module.declare_func_in_func(caches.element_store_strict, func),
+            global_load: module.declare_func_in_func(caches.global_load, func),
+            realms: module.declare_data_in_func(caches.realms, func),
+            namespace_load: module.declare_func_in_func(caches.namespace_load, func),
+            intrinsics: module.declare_data_in_func(caches.intrinsics, func),
         },
         sites,
+        namespace,
+        intrinsics: intrinsic_callees(function),
         fusion: closure_fusion(function),
     })
 }
@@ -1183,6 +1276,12 @@ struct CachesInFunc {
     helpers: Caches<cranelift_codegen::ir::FuncRef, cranelift_codegen::ir::GlobalValue>,
     /// Each named load's and store's site record, by the instruction's address.
     sites: HashMap<usize, cranelift_codegen::ir::GlobalValue>,
+    /// The named loads whose site is a watched-slot record: members of a namespace global
+    /// (D-479), by the instruction's address.
+    namespace: std::collections::HashSet<usize>,
+    /// Values read as a property named like an intrinsic (`x.imul`), by IR value: the position in
+    /// [`INTRINSICS`] (D-479).
+    intrinsics: HashMap<u32, usize>,
     /// The closures made and named in one call (D-478).
     fusion: Fusion,
 }
@@ -2922,11 +3021,32 @@ impl Lowering<'_> {
             .bitcast(types::F64, MemFlagsData::new(), value)
     }
 
-    /// Re-boxes an `f64`. Also just a bitcast.
+    /// Re-boxes an `f64`: its bits, with any NaN made the canonical one (D-479).
+    ///
+    /// **A NaN's payload is not ours to keep.** Arithmetic can make a NaN with any sign and payload
+    /// (`fneg` flips the sign; x86 makes the negative default NaN; an operand's payload can
+    /// propagate), and a NaN-boxed value's tags are NaN payloads: a raw NaN could read back as an
+    /// object or a string. One compare and a select, on a path that already did float arithmetic.
     ///
     /// Named `box_*` rather than `from_*` because these take `self` — clippy is right that a
     /// `from_` taking a receiver reads as a conversion *of* the receiver.
     fn box_f64(&mut self, value: ClifValue) -> ClifValue {
+        use cranelift_codegen::ir::condcodes::FloatCC;
+        let bits = self
+            .builder
+            .ins()
+            .bitcast(types::I64, MemFlagsData::new(), value);
+        let nan = self.builder.ins().fcmp(FloatCC::Unordered, value, value);
+        #[expect(clippy::cast_possible_wrap, reason = "a bit pattern")]
+        let canonical = self.builder.ins().iconst(
+            types::I64,
+            crisol_value::Value::number(f64::NAN).to_bits() as i64,
+        );
+        self.builder.ins().select(nan, canonical, bits)
+    }
+
+    /// Boxes an `f64` that cannot be a NaN — one converted from an integer: just its bits.
+    fn box_f64_exact(&mut self, value: ClifValue) -> ClifValue {
         self.builder
             .ins()
             .bitcast(types::I64, MemFlagsData::new(), value)
@@ -3408,6 +3528,9 @@ impl Lowering<'_> {
                 this_value,
                 args,
             } => {
+                if let Some(result) = self.intrinsic_call(*callee, *this_value, args) {
+                    return Ok(Some(result));
+                }
                 if let Some(result) = self.direct_call(*callee, *this_value, args) {
                     return Ok(Some(result));
                 }
@@ -3840,12 +3963,21 @@ impl Lowering<'_> {
                 Some(self.builder.inst_results(call)[0])
             }
             Op::GlobalLoad { name } => {
-                let (pointer, length) = self.key_operands(name)?;
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.objects.global_load, &[pointer, length]);
-                Some(self.builder.inst_results(call)[0])
+                let site = self
+                    .caches
+                    .sites
+                    .get(&(std::ptr::from_ref(instruction) as usize))
+                    .copied();
+                if let Some(site) = site {
+                    Some(self.watched_load(None, name, site)?)
+                } else {
+                    let (pointer, length) = self.key_operands(name)?;
+                    let call = self
+                        .builder
+                        .ins()
+                        .call(self.objects.global_load, &[pointer, length]);
+                    Some(self.builder.inst_results(call)[0])
+                }
             }
             Op::GlobalStore {
                 name,
@@ -4075,6 +4207,16 @@ impl Lowering<'_> {
                     &[object, key, getter, setter],
                 );
                 Some(self.builder.inst_results(call)[0])
+            }
+            Op::PropertyLoad { object, key }
+                if self
+                    .caches
+                    .namespace
+                    .contains(&(std::ptr::from_ref(instruction) as usize)) =>
+            {
+                let object = self.value(*object);
+                let site = self.caches.sites[&(std::ptr::from_ref(instruction) as usize)];
+                Some(self.watched_load(Some(object), key, site)?)
             }
             Op::PropertyLoad { object, key }
                 if self
