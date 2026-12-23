@@ -10912,6 +10912,35 @@ fn sloppy_arguments_are_mapped_to_the_parameters() {
     );
 }
 
+/// **Specialised entries keep JavaScript's semantics** (D-479): a function whose calls all pass
+/// int32 or number arguments is also compiled with an unboxed entry its known callers call
+/// directly. Overflow, `-0`, a missing or non-number argument, an exception, a generator caller,
+/// and a global function replaced through `globalThis` mid-loop all behave as with the generic
+/// entry.
+#[test]
+fn specialised_entries_keep_the_semantics() {
+    check(
+        "specialised-entries",
+        "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } \
+         function add(a, b) { return a + b; } function neg(a) { return -a; } \
+         function mul(a, b) { return a * b; } function inc(x) { return x + 1; } \
+         function three(a, b, c) { return [a, b, c].join(\"-\"); } \
+         function who() { return typeof this; } \
+         function thrower(x) { if (x > 2) throw new Error(\"e\" + x); return x + 1; } \
+         function* gen(n) { for (let i = 0; i < n; i++) yield mul(i, i); } \
+         function k(x) { return x + 1; } \
+         var s = 0, msg; \
+         try { for (var i = 0; i < 5; i++) s += thrower(i); } catch (e) { msg = s + \":\" + e.message; } \
+         var out = []; \
+         for (var j = 0; j < 3; j++) { out.push(k(j)); \
+         if (j == 0) globalThis.k = function (x) { return x * 10; }; } \
+         return [fib(20), add(2147483647, 1), add(-2147483648, -1), 1 / neg(0), 1 / mul(-1, 0), \
+         Object.is(mul(0, -5), -0), inc(1), inc(\"s\"), inc(1.5), inc(), three(1), \
+         three(1, 2, 3, 4), who(), msg, [...gen(4)].join(), out.join()].join(\"|\");",
+        "6765|2147483648|-2147483649|-Infinity|-Infinity|true|2|s1|2.5|NaN|1--|1-2-3|object|6:e3|0,1,4,9|1,10,20",
+    );
+}
+
 /// **A rest parameter is gathered from the call, not from `arguments`** — a real `Array` that
 /// replacing `Array.prototype.slice` cannot reach — and an arrow's rest works the same way.
 #[test]

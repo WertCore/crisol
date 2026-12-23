@@ -46,6 +46,18 @@ impl Repr {
     }
 }
 
+/// How a specialised entry (D-479) receives a parameter with this fact: an int32 as an `i32`,
+/// any other number as an `f64`, anything else boxed.
+pub(crate) fn abi_repr(fact: Fact) -> Repr {
+    if fact.is_int32() {
+        Repr::Int32
+    } else if fact.is_number() {
+        Repr::Float
+    } else {
+        Repr::Boxed
+    }
+}
+
 /// 2^63: the first magnitude whose `ToInt32` the saturating conversion cannot answer.
 const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
 
@@ -122,6 +134,35 @@ impl Lowering<'_> {
                 let boxed = self.value(id);
                 self.as_f64(boxed)
             }
+        }
+    }
+
+    /// `id` in representation `repr`, which its fact must admit: an `i32` for an int32, an `f64`
+    /// for a number.
+    pub(crate) fn value_as(&mut self, id: ValueId, repr: Repr) -> ClifValue {
+        match repr {
+            Repr::Int32 => self.int32_of(id),
+            Repr::Float => self.f64_of(id),
+            Repr::Boxed | Repr::Condition => self.value(id),
+        }
+    }
+
+    /// `value`, held in `from`, as `to` — for a value whose fact admits `to`.
+    pub(crate) fn convert(&mut self, value: ClifValue, from: Repr, to: Repr) -> ClifValue {
+        match (from, to) {
+            (Repr::Int32, Repr::Float) => self.builder.ins().fcvt_from_sint(types::F64, value),
+            (Repr::Int32, Repr::Boxed) => {
+                let float = self.builder.ins().fcvt_from_sint(types::F64, value);
+                self.box_f64(float)
+            }
+            (Repr::Float, Repr::Boxed) => self.box_f64(value),
+            (Repr::Float, Repr::Int32) => self.builder.ins().fcvt_to_sint_sat(types::I32, value),
+            (Repr::Boxed, Repr::Float) => self.as_f64(value),
+            (Repr::Boxed, Repr::Int32) => {
+                let float = self.as_f64(value);
+                self.builder.ins().fcvt_to_sint_sat(types::I32, float)
+            }
+            _ => value,
         }
     }
 

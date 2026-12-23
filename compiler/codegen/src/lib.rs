@@ -1618,6 +1618,9 @@ pub struct Cranelift {
     /// Whether sloppy functions record their activations (D-450): see
     /// [`Cranelift::set_call_tracking`].
     track_calls: bool,
+    /// Each specialised entry (D-479), by the function index it specialises: its symbol and the
+    /// facts its parameters arrive with.
+    special: HashMap<u32, (cranelift_module::FuncId, Vec<crisol_opt::Fact>)>,
 }
 
 impl std::fmt::Debug for Cranelift {
@@ -1734,7 +1737,52 @@ impl Cranelift {
             functions: Vec::new(),
             sources: Vec::new(),
             track_calls: false,
+            special: HashMap::new(),
         })
+    }
+
+    /// Declares the specialised entry of `function` (D-479), whose parameters arrive with the
+    /// facts `params` — an int32 as an `i32`, any other number as an `f64`, anything else boxed —
+    /// after the closure and `this`. Every specialised entry is declared before any function is
+    /// compiled, so a call site can reach one compiled later.
+    ///
+    /// # Errors
+    ///
+    /// [`CodegenError::Backend`] when the module refuses the declaration.
+    pub fn declare_specialised(
+        &mut self,
+        function: &Function,
+        params: &[crisol_opt::Fact],
+    ) -> Result<(), CodegenError> {
+        let signature = self.special_signature(params);
+        let id = self
+            .module
+            .declare_function(
+                &format!("{}_special", symbol_name(function)),
+                Linkage::Local,
+                &signature,
+            )
+            .map_err(|error| CodegenError::Backend {
+                message: error.to_string(),
+            })?;
+        self.special
+            .insert(function.id.index(), (id, params.to_vec()));
+        Ok(())
+    }
+
+    /// A specialised entry's signature: closure, `this`, then each parameter in its
+    /// representation; a boxed result.
+    fn special_signature(&self, params: &[crisol_opt::Fact]) -> cranelift_codegen::ir::Signature {
+        let mut signature = self.module.make_signature();
+        signature.params.push(AbiParam::new(types::I64));
+        signature.params.push(AbiParam::new(types::I64));
+        for param in params {
+            signature
+                .params
+                .push(AbiParam::new(numeric::abi_repr(*param).clif_type()));
+        }
+        signature.returns.push(AbiParam::new(types::I64));
+        signature
     }
 
     /// Makes every sloppy ordinary function compiled from now on record its activation — its
@@ -1901,9 +1949,44 @@ impl Cranelift {
         function: &Function,
         facts: Option<&crisol_opt::Facts>,
     ) -> Result<Report, CodegenError> {
-        let mut signature = self.module.make_signature();
-        push_fixed_params(&mut signature, self.module.target_config().pointer_type());
-        signature.returns.push(AbiParam::new(types::I64));
+        self.compile_entry(function, facts, None)
+    }
+
+    /// Compiles the specialised entry [`Cranelift::declare_specialised`] declared for `function`
+    /// (D-479), from the IR and facts the typer found for it with its parameters' facts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::compile`], and [`CodegenError::Backend`] for an entry never declared.
+    pub fn compile_specialised(
+        &mut self,
+        function: &Function,
+        facts: &crisol_opt::Facts,
+    ) -> Result<Report, CodegenError> {
+        let params = self
+            .special
+            .get(&function.id.index())
+            .map(|(_, params)| params.clone())
+            .ok_or_else(|| CodegenError::Backend {
+                message: format!("{}: no specialised entry declared", function.name),
+            })?;
+        self.compile_entry(function, Some(facts), Some(&params))
+    }
+
+    fn compile_entry(
+        &mut self,
+        function: &Function,
+        facts: Option<&crisol_opt::Facts>,
+        special: Option<&[crisol_opt::Fact]>,
+    ) -> Result<Report, CodegenError> {
+        let signature = if let Some(params) = special {
+            self.special_signature(params)
+        } else {
+            let mut signature = self.module.make_signature();
+            push_fixed_params(&mut signature, self.module.target_config().pointer_type());
+            signature.returns.push(AbiParam::new(types::I64));
+            signature
+        };
 
         // **`Hidden`, not `Export`** — the stack map table holds a relocated pointer to each
         // function, and `row.function + code_offset` must equal the *return address* the collector
@@ -1916,12 +1999,15 @@ impl Cranelift {
         // `Hidden` keeps the symbol visible to the static linker (the C entry shim calls
         // `crisol_program` by name) but non-preemptible and out of the dynamic table, so the
         // relocation resolves to the real entry on every format.
-        let id = self
-            .module
-            .declare_function(&symbol_name(function), Linkage::Hidden, &signature)
-            .map_err(|error| CodegenError::Backend {
-                message: error.to_string(),
-            })?;
+        let id = if special.is_some() {
+            self.special[&function.id.index()].0
+        } else {
+            self.module
+                .declare_function(&symbol_name(function), Linkage::Hidden, &signature)
+                .map_err(|error| CodegenError::Backend {
+                    message: error.to_string(),
+                })?
+        };
 
         let mut context = cranelift_codegen::Context::new();
         context.func.signature = signature;
@@ -2196,6 +2282,22 @@ impl Cranelift {
                 })
                 .collect(),
         };
+        // The specialised entries this function's calls can reach directly (D-479).
+        let mut direct_entries = HashMap::new();
+        if let Some(facts) = facts {
+            for block in &function.blocks {
+                for instruction in &block.instructions {
+                    if let Op::Call { callee, .. } = &instruction.op
+                        && let Some((target, _)) = crisol_opt::direct_callee(facts, *callee)
+                        && let Some((entry, params)) = self.special.get(&target)
+                        && !direct_entries.contains_key(&target)
+                    {
+                        let entry = self.module.declare_func_in_func(*entry, &mut context.func);
+                        direct_entries.insert(target, (entry, params.clone()));
+                    }
+                }
+            }
+        }
         let pointer = frontend_config.pointer_type();
         // Every indirect call goes through this one signature. That it is the *same* signature
         // every compiled function is defined with is the whole point of the convention — the
@@ -2228,6 +2330,8 @@ impl Cranelift {
             facts,
             unboxed: HashMap::new(),
             reference_slots: std::collections::HashSet::new(),
+            direct_entries,
+            special,
         };
         lowering.lower(function)?;
         // `finalize` needs the target's frontend config in this version — it is what decides
@@ -2250,9 +2354,12 @@ impl Cranelift {
             .map_err(|error| CodegenError::Backend {
                 message: error.to_string(),
             })?;
-        self.functions.push((function.id.index(), id));
-        if let Some(source) = &function.source {
-            self.sources.push((function.id.index(), source.clone()));
+        // Only the generic entry is in the function table a closure's calls index.
+        if special.is_none() {
+            self.functions.push((function.id.index(), id));
+            if let Some(source) = &function.source {
+                self.sources.push((function.id.index(), source.clone()));
+            }
         }
         let safepoints = read_safepoints(&context);
         // `map.span` is the size of the stack region the safepoint's offsets are measured within —
@@ -2349,6 +2456,11 @@ struct Lowering<'a> {
     /// Slots that can hold a reference: filled by the prologue, or stored a value of a type that
     /// can be one. Only these are in the stack maps (D-475).
     reference_slots: std::collections::HashSet<u32>,
+    /// The specialised entries (D-479) this function's calls can reach, by function index: each
+    /// one's reference and the facts its parameters must satisfy.
+    direct_entries: HashMap<u32, (cranelift_codegen::ir::FuncRef, Vec<crisol_opt::Fact>)>,
+    /// When this is a specialised entry: its parameters' facts, which say how each arrives.
+    special: Option<&'a [crisol_opt::Fact]>,
 }
 
 impl Lowering<'_> {
@@ -2431,8 +2543,12 @@ impl Lowering<'_> {
         self.builder.switch_to_block(prologue);
         self.stack_guard();
 
-        // The five fixed operands arrive as block parameters; everything else is unpacked.
+        // The five fixed operands arrive as block parameters; everything else is unpacked. A
+        // specialised entry (D-479) takes the closure, `this` and its parameters instead.
         let incoming: Vec<ClifValue> = self.builder.block_params(prologue).to_vec();
+        if let Some(params) = self.special {
+            return self.specialised_prologue(function, &incoming, params);
+        }
         let closure = incoming[0];
         // A generator's outer stub reads its own closure again at `MakeGenerator`, after
         // allocations, so the collector has to see it there. So does a function with a **rest
@@ -2579,7 +2695,65 @@ impl Lowering<'_> {
             let variable = self.variable(*slot);
             self.builder.def_var(variable, value);
         }
+        self.body(function)
+    }
 
+    /// The prologue of a specialised entry (D-479): the closure and `this` as the generic entry
+    /// binds them, each parameter from its register in the representation its fact chose, no
+    /// `new.target` (a plain call's is `undefined`), and the captures. The function has no
+    /// `arguments`, rest parameter or activation record — the typer specialises no other kind.
+    fn specialised_prologue(
+        &mut self,
+        function: &Function,
+        incoming: &[ClifValue],
+        params: &[crisol_opt::Fact],
+    ) -> Result<(), CodegenError> {
+        let closure = incoming[0];
+        self.closure = Some(closure);
+        self.track_calls = false;
+        if let Some(slot) = function.this_slot {
+            let read = function.blocks.iter().any(|block| {
+                block.instructions.iter().any(
+                    |instruction| matches!(instruction.op, Op::Load { slot: read } if read == slot),
+                )
+            });
+            let this_value = if function.sloppy_this && read {
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.objects.sloppy_this, &[incoming[1]]);
+                self.builder.inst_results(call)[0]
+            } else {
+                incoming[1]
+            };
+            let variable = self.variable(slot);
+            self.builder.def_var(variable, this_value);
+        }
+        if let Some(slot) = function.new_target_slot {
+            let undefined = self.undefined();
+            let variable = self.variable(slot);
+            self.builder.def_var(variable, undefined);
+        }
+        for (index, slot) in function.parameters.iter().enumerate() {
+            let from = params
+                .get(index)
+                .map_or(numeric::Repr::Boxed, |fact| numeric::abi_repr(*fact));
+            let value = incoming[2 + index];
+            let to = self.slot_repr(*slot);
+            let converted = self.convert(value, from, to);
+            let variable = self.variable(*slot);
+            self.builder.def_var(variable, converted);
+        }
+        let captured = self.read_captures(closure, function.captures.len());
+        for (slot, value) in function.captures.iter().zip(captured) {
+            let variable = self.variable(*slot);
+            self.builder.def_var(variable, value);
+        }
+        self.body(function)
+    }
+
+    /// Jumps from the prologue to the entry block and lowers every block.
+    fn body(&mut self, function: &Function) -> Result<(), CodegenError> {
         let entry = self.block(function.entry.index());
         self.builder.ins().jump(entry, &[]);
 
@@ -3234,6 +3408,9 @@ impl Lowering<'_> {
                 this_value,
                 args,
             } => {
+                if let Some(result) = self.direct_call(*callee, *this_value, args) {
+                    return Ok(Some(result));
+                }
                 let callee = self.value(*callee);
                 let this_value = self.value(*this_value);
 
@@ -4000,6 +4177,125 @@ impl Lowering<'_> {
         let argc = i64::try_from(args.len()).unwrap_or(i64::MAX);
         let argc = self.builder.ins().iconst(types::I64, argc);
         (argv, argc)
+    }
+
+    /// A call of a function with a specialised entry (D-479), straight to that entry with the
+    /// arguments in registers, when the typer knows the function the callee is a closure of (or
+    /// guesses it, which the call checks) and the arguments fit the entry's parameter facts.
+    /// Anything else — a guess that is wrong, a second realm, whose calls switch realms through
+    /// the runtime — takes the uniform call. `None` when the call has no such entry.
+    fn direct_call(
+        &mut self,
+        callee_id: crisol_ir::ValueId,
+        this_id: crisol_ir::ValueId,
+        args: &[crisol_ir::ValueId],
+    ) -> Option<ClifValue> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        use crisol_gc::cell::INTERNAL_ZERO_OFFSET;
+        const OBJECT_TAG: u64 = 0x7FFC_8000_0000_0000;
+        let facts = self.facts?;
+        let (target, guessed) = crisol_opt::direct_callee(facts, callee_id)?;
+        let (entry, params) = self.direct_entries.get(&target).cloned()?;
+        let passed: Vec<crisol_opt::Fact> = args
+            .iter()
+            .map(|arg| facts.fact(*arg).unwrap_or(crisol_opt::Fact::UNKNOWN))
+            .collect();
+        if !crisol_opt::fits(&params, &passed) {
+            return None;
+        }
+        let (table, realms, base) = self.direct?;
+        if base != 0 {
+            return None;
+        }
+        let callee = self.value(callee_id);
+        let this_value = self.value(this_id);
+        let flags = MemFlagsData::trusted();
+
+        let fast = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        self.builder.set_cold_block(slow);
+
+        // A guess is checked as `closure_code` reads a callee: an object, in a chunk, a compiled
+        // closure with its internals in the body, whose internal 0 is this function's index.
+        if guessed {
+            let tagged = self.builder.create_block();
+            let found = self.builder.create_block();
+            let function = self.builder.create_block();
+            let tag = self.builder.ins().ushr_imm_u(callee, 47);
+            let is_object = self
+                .builder
+                .ins()
+                .icmp_imm_u(IntCC::Equal, tag, (OBJECT_TAG >> 47) as i64);
+            self.builder.ins().brif(is_object, tagged, &[], slow, &[]);
+
+            self.builder.switch_to_block(tagged);
+            let (chunk, cell) = self.chunk_and_cell(callee);
+            self.builder.ins().brif(chunk, found, &[], slow, &[]);
+
+            self.builder.switch_to_block(found);
+            let header = self.builder.ins().load(types::I64, flags, cell, 0);
+            let layout = self.builder.ins().ushr_imm_u(header, 40);
+            let layout = self.builder.ins().band_imm_u(layout, 0x8F);
+            let less = self.builder.ins().iadd_imm_s(layout, -0x81);
+            let inline = self
+                .builder
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, less, 5);
+            self.builder.ins().brif(inline, function, &[], slow, &[]);
+
+            self.builder.switch_to_block(function);
+            let word = self
+                .builder
+                .ins()
+                .load(types::I64, flags, cell, INTERNAL_ZERO_OFFSET as i32);
+            #[expect(clippy::cast_possible_wrap, reason = "a bit pattern")]
+            let expected = crisol_value::Value::number(f64::from(target)).to_bits() as i64;
+            let same = self.builder.ins().icmp_imm_s(IntCC::Equal, word, expected);
+            let realm = self.builder.create_block();
+            self.builder.ins().brif(same, realm, &[], slow, &[]);
+            self.builder.switch_to_block(realm);
+        }
+        // One realm: a second one's closures switch realms through the runtime's call path.
+        let realm_flag = self.builder.ins().symbol_value(self.pointer, realms);
+        let realm_flag = self.builder.ins().uload8(types::I64, flags, realm_flag, 0);
+        self.builder
+            .ins()
+            .brif(realm_flag, slow, &[], fast, &[]);
+
+        self.builder.switch_to_block(fast);
+        let mut operands = vec![callee, this_value];
+        for (position, param) in params.iter().enumerate() {
+            let repr = numeric::abi_repr(*param);
+            let value = match args.get(position) {
+                Some(arg) => self.value_as(*arg, repr),
+                None => self.undefined(),
+            };
+            operands.push(value);
+        }
+        let call = self.builder.ins().call(entry, &operands);
+        let result = self.builder.inst_results(call)[0];
+        self.builder
+            .ins()
+            .jump(join, &[cranelift_codegen::ir::BlockArg::Value(result)]);
+
+        self.builder.switch_to_block(slow);
+        let (argv, argc) = self.build_arguments(args);
+        let undefined = self.undefined();
+        let code = self.closure_code(callee, table, realms, base);
+        let call = self.builder.ins().call_indirect(
+            self.uniform,
+            code,
+            &[callee, this_value, undefined, argc, argv],
+        );
+        let result = self.builder.inst_results(call)[0];
+        self.builder
+            .ins()
+            .jump(join, &[cranelift_codegen::ir::BlockArg::Value(result)]);
+
+        self.builder.switch_to_block(join);
+        Some(self.builder.block_params(join)[0])
     }
 
     /// Calls whatever `callee` names, through the uniform convention.
@@ -5028,6 +5324,8 @@ impl Jit {
             facts: None,
             unboxed: HashMap::new(),
             reference_slots: std::collections::HashSet::new(),
+            direct_entries: HashMap::new(),
+            special: None,
         };
         lowering.lower(function)?;
         lowering.builder.finalize(frontend_config);
