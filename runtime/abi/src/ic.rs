@@ -315,6 +315,37 @@ impl Site {
 const _: () = assert!(size_of::<Site>() == IC_SITE_BYTES);
 const _: () = assert!(std::mem::offset_of!(Site, chain) == IC_CHAIN_OFFSET);
 
+/// Fills a store site's add record, which generated code reads to add the property inline
+/// (D-480, `crisol-codegen`'s `add_store`), after the runtime added property `slot` to the receiver
+/// `handle` whose masked header was `word` — when the transition was one generated code can
+/// repeat: only the shape and the body's slot count changed, the new slot is the next body word,
+/// the receiver is no prototype (whose change would have moved the epoch), and nothing unusual is
+/// flagged before or after. The record has the chain record's layout and the same gate.
+fn record_add(
+    site: &Site,
+    heap: &crisol_gc::Heap,
+    handle: GcRef,
+    word: u64,
+    slot: u32,
+    prototype: u64,
+    epoch: u64,
+) {
+    const UNUSUAL: u64 =
+        crisol_gc::cell::PROTO | crisol_gc::cell::TEXT | DELETED | ACCESSOR | READONLY | EXOTIC;
+    /// What a plain transition changes: the shape and the body's slot count.
+    const MOVES: u64 = crisol_gc::cell::SHAPE_MASK | 0b111 << 44;
+    let (Some(after), Some(offset)) = (
+        heap.cache_word(handle),
+        heap.inline_slot_offset(handle, slot),
+    ) else {
+        return;
+    };
+    if word & UNUSUAL != 0 || after & UNUSUAL != 0 || (word ^ after) & !MOVES != 0 {
+        return;
+    }
+    site.set_chain(word, prototype, epoch, after, u64::from(offset));
+}
+
 /// The packed handle of an object-tagged value.
 #[inline]
 fn object_handle(object: u64) -> Option<u64> {
@@ -673,7 +704,13 @@ unsafe fn store_hit(site: &Channel, packed: u64, value: Value) -> bool {
     // SAFETY: the caller's promise, for each raw access.
     unsafe {
         match site.kind {
-            OWN => raw::store_slot(packed, site.slot, value),
+            OWN => {
+                let stored = raw::store_slot(packed, site.slot, value);
+                if stored {
+                    super::inline_alloc::store_barrier(packed, value);
+                }
+                stored
+            }
             ADD => {
                 if raw::prototype_word(packed) != Some(site.prototype)
                     || PROTO_EPOCH.load(Ordering::Relaxed) != site.epoch
@@ -761,10 +798,126 @@ fn store_and_fill(site: &Site, packed: u64, bytes: &[u8], value: Value) -> bool 
                         epoch,
                         shape: u64::from(shape.index()),
                     });
+                    record_add(site, heap, handle, word, slot, prototype, epoch);
                 }
                 true
             }
             None => false,
         }
     })
+}
+
+/// The words of a global read's site record generated code reads (D-479): the global object's
+/// cell address (zero: empty), the prototype epoch when it was filled, and the address of the
+/// property's slot. A hit is the one-runtime gate, the one-realm flag, the epoch, then one load.
+pub const GLOBAL_SITE_WORDS: usize = 3;
+
+/// `crisol_global_load` through a site record (D-479): reads the global as the general path
+/// does, then — while this is the process's one runtime and its one realm, and the global is an
+/// own data property in a slot — records where the slot lives, so generated code reads it with
+/// no call while nothing about the global object's properties has changed. The global object is
+/// flagged as a prototype for that ([`crisol_gc::Heap::watched_slot`]): every change that could
+/// move or reinterpret the slot then moves the epoch the record holds.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes of UTF-8, and `site` to a zeroed or previously
+/// filled record of three words, or be null.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_global_load_ic(
+    name: *const u8,
+    length: u64,
+    site: *const AtomicU64,
+) -> u64 {
+    // SAFETY: the caller's promise.
+    let value = unsafe { super::crisol_global_load(name, length) };
+    if site.is_null() || !super::sole_runtime() || multi_realm() {
+        return value;
+    }
+    // SAFETY: the caller's promise.
+    let Some(text) = (unsafe { super::key_text(name, length) }) else {
+        return value;
+    };
+    let found = with_runtime(|runtime| {
+        let globals = super::GLOBALS.with(std::cell::Cell::get)?;
+        let Some(Own::Slot(slot)) = own_data(runtime, globals, text.as_bytes()) else {
+            return None;
+        };
+        let attributes = runtime.heap.attributes_of(globals, slot);
+        if attributes.accessor || runtime.heap.is_deleted(globals, slot) {
+            return None;
+        }
+        let (cell, address) = runtime.heap.watched_slot(globals, slot)?;
+        // The value just read must be the one the slot holds: no getter ran in between.
+        // SAFETY: an address `watched_slot` answered for a live slot of the global object.
+        let held = unsafe { std::ptr::with_exposed_provenance::<u64>(address).read() };
+        (held == value).then_some((cell, address))
+    });
+    if let Some((cell, address)) = found {
+        // SAFETY: the caller's promise: three words, written only by this one thread (one runtime).
+        let words = unsafe { std::slice::from_raw_parts(site, GLOBAL_SITE_WORDS) };
+        words[0].store(0, Ordering::Relaxed);
+        words[1].store(PROTO_EPOCH.load(Ordering::Relaxed), Ordering::Relaxed);
+        words[2].store(address as u64, Ordering::Relaxed);
+        words[0].store(cell as u64, Ordering::Relaxed);
+    }
+    value
+}
+
+/// A member of a namespace global — `Math.imul` — through a watched-slot record (D-479): the
+/// general load, then, on the same terms as [`crisol_global_load_ic`], the receiver's bits, the
+/// epoch and the address of the slot holding the property, with the receiver flagged so that any
+/// change that could move the slot or change what it means moves the epoch.
+///
+/// # Safety
+///
+/// `key` must point to `length` readable bytes of UTF-8, and `site` to a zeroed or previously
+/// filled record of three words, or be null.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_namespace_load_ic(
+    object: u64,
+    key: *const u8,
+    length: u64,
+    site: *const AtomicU64,
+) -> u64 {
+    // SAFETY: the caller's promise.
+    let value = unsafe { crisol_property_load(object, key, length) };
+    if site.is_null() || !super::sole_runtime() || multi_realm() {
+        return value;
+    }
+    let Some(handle) = object_handle(object)
+        .and_then(Address::new)
+        .map(GcRef::from_address)
+    else {
+        return value;
+    };
+    // SAFETY: the caller's promise.
+    let Some(text) = (unsafe { super::key_text(key, length) }) else {
+        return value;
+    };
+    let found = with_runtime(|runtime| {
+        let Some(Own::Slot(slot)) = own_data(runtime, handle, text.as_bytes()) else {
+            return None;
+        };
+        if runtime.heap.attributes_of(handle, slot).accessor
+            || runtime.heap.is_deleted(handle, slot)
+        {
+            return None;
+        }
+        let (_, address) = runtime.heap.watched_slot(handle, slot)?;
+        // SAFETY: an address `watched_slot` answered for a live slot of the receiver.
+        let held = unsafe { std::ptr::with_exposed_provenance::<u64>(address).read() };
+        (held == value).then_some(address)
+    });
+    if let Some(address) = found {
+        // SAFETY: the caller's promise: three words, written only by this one thread (one runtime).
+        let words = unsafe { std::slice::from_raw_parts(site, GLOBAL_SITE_WORDS) };
+        words[0].store(0, Ordering::Relaxed);
+        words[1].store(PROTO_EPOCH.load(Ordering::Relaxed), Ordering::Relaxed);
+        words[2].store(address as u64, Ordering::Relaxed);
+        words[0].store(object, Ordering::Relaxed);
+    }
+    value
 }

@@ -72,10 +72,21 @@ const PROGRAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(400)
 /// its full hour, and reads as broken infrastructure rather than as the bug it is. A timeout
 /// turns the worst failure a test run can have into an ordinary one with a name attached.
 fn execute(name: &str, binary: &Path, stress: bool) -> String {
+    // `CRISOL_ACCEPTANCE_GC_STRESS=inline` runs the stress half of every case in the
+    // inline-allocation stress mode instead (D-480).
+    let mode = std::env::var("CRISOL_ACCEPTANCE_GC_STRESS")
+        .ok()
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or_else(|| "1".to_owned());
+    execute_with(name, binary, stress.then_some(mode.as_str()))
+}
+
+/// [`execute`] with `CRISOL_GC_STRESS` set to `stress`, when there is one.
+fn execute_with(name: &str, binary: &Path, stress: Option<&str>) -> String {
     let mut command = Command::new(binary);
     command.env("CRISOL_MAX_MEMORY", TEST_MEMORY_MIB);
-    if stress {
-        command.env("CRISOL_GC_STRESS", "1");
+    if let Some(mode) = stress {
+        command.env("CRISOL_GC_STRESS", mode);
     }
     let mut child = command
         .stdout(std::process::Stdio::piped())
@@ -96,7 +107,11 @@ fn execute(name: &str, binary: &Path, stress: bool) -> String {
                     panic!(
                         "{name} did not finish within {}s{}",
                         PROGRAM_TIMEOUT.as_secs(),
-                        if stress { " under GC stress" } else { "" }
+                        if stress.is_some() {
+                            " under GC stress"
+                        } else {
+                            ""
+                        }
                     );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -110,7 +125,11 @@ fn execute(name: &str, binary: &Path, stress: bool) -> String {
         output.status.success(),
         "{name} exited with {:?}{}: {}",
         output.status.code(),
-        if stress { " under GC stress" } else { "" },
+        if stress.is_some() {
+            " under GC stress"
+        } else {
+            ""
+        },
         String::from_utf8_lossy(&output.stderr).trim()
     );
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
@@ -152,6 +171,31 @@ fn check(name: &str, source: &str, expected: &str) {
     // scratch directory per case — a compiled binary each — and they accumulated across every
     // run until the disk filled, which took out several test262 runs and a virtual machine
     // before anyone connected the two.
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// [`check`], then a third run in the inline-allocation stress mode (`CRISOL_GC_STRESS=inline`,
+/// D-480): plain stress hands generated code no run of free cells, so it never executes inline
+/// allocation; this mode hands out a few cells at a time, so inline objects, the run's flush and
+/// its refill all meet collections.
+fn check_inline_stress(name: &str, source: &str, expected: &str) {
+    check(name, source, expected);
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let directory = std::env::temp_dir().join(format!("crisol-acceptance-{name}-inline"));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a working directory");
+    let file = directory.join("main.js");
+    std::fs::write(&file, source).expect("write the source");
+    let binary = directory.join("main");
+    crisol::build::build(&file, &binary, &runtime)
+        .unwrap_or_else(|error| panic!("{name} should build: {error}"));
+    assert_eq!(
+        execute_with(name, &binary, Some("inline")),
+        expected,
+        "{name} under inline GC stress: {source}"
+    );
     let _ = std::fs::remove_dir_all(&directory);
 }
 
@@ -10835,8 +10879,8 @@ fn arguments_callee_depends_on_strictness() {
 /// **A sloppy function's `arguments` is mapped to its parameters** (D-399): a write to either is
 /// seen through the other until `delete`, an accessor or `writable: false` ends the mapping, which
 /// leaves the parameter holding its last value. A parameter past the arguments passed is never
-/// mapped, and none of it moves `length`. Strict functions, and (conservatively) functions holding a
-/// nested function or arrow, keep the unmapped object.
+/// mapped, and none of it moves `length`. Strict functions keep the unmapped object; a closure over
+/// a parameter of a mapped function reads and writes it through the object (D-479).
 #[test]
 fn sloppy_arguments_are_mapped_to_the_parameters() {
     check(
@@ -10889,8 +10933,218 @@ fn sloppy_arguments_are_mapped_to_the_parameters() {
          function nm(a) { var g = function () { return a; }; arguments[0] = 9; return g(); } \
          return [st(1), ar(1), cl(1), df(1), up(1), nm(1)].join();",
         // A closure that names no parameter keeps the mapping (D-446): `ar` and `cl` see the write.
-        // One that names a parameter still makes the function unmapped (D-399's deferral).
-        "1,9,9,1,4,1",
+        // One that names a parameter now sees it too, through the captured object (D-479).
+        "1,9,9,1,4,9",
+    );
+    check(
+        "arguments-mapped-through-closures",
+        "function f(a) { const g = () => a; arguments[0] = 9; return g(); } \
+         function h(a, b) { var set = function (v) { a = v; }; set(5); \
+         return arguments[0] + \",\" + a + \",\" + b; } \
+         function k(a) { function inner() { return function () { return a; }; } \
+         arguments[0] = \"x\"; return inner()(); } \
+         function m(a) { delete arguments[0]; const g = () => a; arguments[0] = 7; a = 3; \
+         return g() + \",\" + arguments[0]; } \
+         function n(a) { const g = (a) => a; arguments[0] = 4; return g(2) + \",\" + a; } \
+         function p(a) { const g = () => { a++; return a; }; g(); g(); return arguments[0]; } \
+         function q(a) { \"use strict\"; const g = () => a; arguments[0] = 9; return g(); } \
+         function s(a) { const g = () => a; return g() + \",\" + arguments.length; } \
+         function t(a) { var o = { get x() { return a; }, set x(v) { a = v; } }; o.x = 42; \
+         return arguments[0] + \":\" + o.x; } \
+         return [f(1), h(1, 2), k(1), m(1), n(1), p(10), q(1), s(), t(0)].join(\"|\");",
+        "9|5,5,2|x|3,7|2,4|12|1|undefined,0|42:42",
+    );
+}
+
+/// **Specialised entries keep JavaScript's semantics** (D-479): a function whose calls all pass
+/// int32 or number arguments is also compiled with an unboxed entry its known callers call
+/// directly. Overflow, `-0`, a missing or non-number argument, an exception, a generator caller,
+/// and a global function replaced through `globalThis` mid-loop all behave as with the generic
+/// entry.
+#[test]
+fn specialised_entries_keep_the_semantics() {
+    check(
+        "specialised-entries",
+        "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } \
+         function add(a, b) { return a + b; } function neg(a) { return -a; } \
+         function mul(a, b) { return a * b; } function inc(x) { return x + 1; } \
+         function three(a, b, c) { return [a, b, c].join(\"-\"); } \
+         function who() { return typeof this; } \
+         function thrower(x) { if (x > 2) throw new Error(\"e\" + x); return x + 1; } \
+         function* gen(n) { for (let i = 0; i < n; i++) yield mul(i, i); } \
+         function k(x) { return x + 1; } \
+         var s = 0, msg; \
+         try { for (var i = 0; i < 5; i++) s += thrower(i); } catch (e) { msg = s + \":\" + e.message; } \
+         var out = []; \
+         for (var j = 0; j < 3; j++) { out.push(k(j)); \
+         if (j == 0) globalThis.k = function (x) { return x * 10; }; } \
+         return [fib(20), add(2147483647, 1), add(-2147483648, -1), 1 / neg(0), 1 / mul(-1, 0), \
+         Object.is(mul(0, -5), -0), inc(1), inc(\"s\"), inc(1.5), inc(), three(1), \
+         three(1, 2, 3, 4), who(), msg, [...gen(4)].join(), out.join()].join(\"|\");",
+        "6765|2147483648|-2147483649|-Infinity|-Infinity|true|2|s1|2.5|NaN|1--|1-2-3|object|6:e3|0,1,4,9|1,10,20",
+    );
+}
+
+/// **A named function expression's own name is shared only while it is lowered** (D-479): left
+/// in the by-name shared set, it made a generator's parameter of the same name, read after the
+/// expression, be read as a heap cell — in the body but not the stub.
+#[test]
+fn a_function_expression_name_does_not_share_an_outer_binding() {
+    check(
+        "function-expression-name-generators",
+        r#"var out = [];
+function* gen(f) { const h = function f() { return f; }; yield f; yield typeof h(); yield h() === h; }
+out.push([...gen(5)].join());
+function* gen2(f) { const h = function f() { f = 3; return f; }; yield f; yield typeof h(); }
+out.push([...gen2(6)].join());
+async function af(f) { const h = function f() { return f; }; await 0; return f + ":" + (h() === h); }
+async function* ag(f) { const h = function f() { return f; }; yield f; yield h() === h; }
+function* gen3(f) { const h = function f() { return f; }; f = 9; yield f; yield h() === h; }
+out.push([...gen3(1)].join());
+af(7).then(v => { out.push(v); return (async () => { const r = []; for await (const x of ag(8)) r.push(x); return r.join(); })(); })
+  .then(v => { out.push(v); print(out.join("|")); });
+return 0;"#,
+        "5,function,true|6,function|9,true|7:true|8,true\n0",
+    );
+}
+
+/// **An `accessor` initialiser is a closure boundary** like a field's (D-479): it runs in the
+/// constructor or the static initialiser, so a reassigned enclosing local it names is shared.
+#[test]
+fn accessor_initialisers_capture_like_fields() {
+    check(
+        "accessor-initialiser-captures",
+        r#"function mk() {
+  let n = 1;
+  class C { accessor x = n + ":" + typeof C; static accessor y = n * 10 + ":" + typeof C; }
+  n = 2;
+  const c = new C();
+  return [c.x, C.y].join();
+}
+function mk2() {
+  let k = 0;
+  class D { accessor v = () => ++k; static accessor w = () => k; }
+  const d = new D(); d.v(); d.v();
+  return k + "," + D.w() + "," + (k = 5, D.w());
+}
+return mk() + "|" + mk2();"#,
+        "2:function,10:function|2,2,5",
+    );
+}
+
+/// **A closure over a parameter of a sloppy generator or async function** goes through its
+/// mapped `arguments` too (D-479): the body keeps the object under the hidden name a closure
+/// captures, and a name that does not resolve refuses the program rather than read `undefined`.
+#[test]
+fn generator_closures_over_mapped_parameters() {
+    check(
+        "generator-mapped-closures",
+        r#"var out = [];
+function* g1(a) { const r = () => a; arguments[0] = 9; yield r(); const w = v => { a = v; }; w(4); yield arguments[0] + "," + a; }
+out.push([...g1(1)].join("/"));
+function* g2(a, b) { yield arguments[1]; const s = () => { b = "q"; }; s(); yield arguments[1] + b; }
+out.push([...g2(1, 2)].join("/"));
+async function a1(a) { const r = () => a; await 0; arguments[0] = 7; const w = v => { a = v; }; const x = r(); w(3); return x + "," + arguments[0]; }
+async function* ag1(a) { const r = () => a; arguments[0] = 8; yield r(); await 0; const w = v => { a = v; }; w(6); yield arguments[0]; }
+a1(1).then(v => { out.push(v); return (async () => { const z = []; for await (const x of ag1(1)) z.push(x); return z.join("/"); })(); })
+  .then(v => { out.push(v); print(out.join("|")); });
+return 0;"#,
+        "9/4,4|2/qq|7,3|8/6\n0",
+    );
+}
+
+/// **A function the typer gives up on is never specialised** (D-479): at the pass cap it knows
+/// nothing, which once read as "every block unreached" and gave `f` a specialised entry
+/// answering `never` though it returns a string.
+#[test]
+fn a_function_past_the_pass_cap_is_not_specialised() {
+    let count = 150;
+    let declarations = (0..count)
+        .map(|i| format!("a{i} = 0"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let shifts = (1..count)
+        .rev()
+        .map(|i| format!("a{i} = a{};", i - 1))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let last = count - 1;
+    let source = format!(
+        "function f(k) {{ var {declarations}; for (var i = 0; i < k; i++) {{ {shifts} \
+         a0 = \"s\" + i; }} return a{last}; }} \
+         function g(k) {{ var r = f(k); return r + \"|\" + typeof r; }} \
+         return g(200) + \",\" + g(3);"
+    );
+    check("pass-cap-not-specialised", &source, "s50|string,0|number");
+}
+
+/// **A global read through its watched slot sees every change** (D-479): a value written, a global
+/// deleted, one turned into an accessor, and the global object growing past its body.
+#[test]
+fn global_reads_through_watched_slots_follow_every_change() {
+    check(
+        "global-reads-through-watched-slots",
+        r#"var r = [];
+globalThis.g = 1; globalThis.h = 2; globalThis.k = 3;
+for (var i = 0; i < 4; i++) {
+  r.push(typeof Math, g, h);
+  try { r.push(k); } catch (e) { r.push(e.constructor.name); }
+  if (i == 0) Math = 5;
+  if (i == 1) { g = "x"; delete globalThis.k; }
+  if (i == 2) Object.defineProperty(globalThis, "h", { get() { return "got"; }, configurable: true });
+}
+var s = 0;
+for (var j = 0; j < 300; j++) { globalThis["v" + j] = j; s += g.length + v0 + globalThis["v" + j]; }
+for (var j = 0; j < 300; j++) { s += eval("v" + j); }
+return r.join() + "|" + s;"#,
+        "object,1,2,3,number,1,2,3,number,x,2,ReferenceError,number,x,got,ReferenceError|90000",
+    );
+}
+
+/// **A member of a namespace global read through its watched slot sees every change** (D-479):
+/// `Math.imul` replaced, `Math.max` deleted, `Math.sqrt` made a getter, `Math` itself replaced,
+/// and a namespace growing past its body.
+#[test]
+fn namespace_members_through_watched_slots_follow_every_change() {
+    check(
+        "namespace-members-through-watched-slots",
+        r#"var r = [], s = 0;
+for (var i = 0; i < 6; i++) {
+  r.push(Math.imul(i + 3, 7), (typeof Math.max == "function" ? Math.max(i, 2) : "none"), typeof Math.sqrt);
+  if (i == 1) Math.imul = function (a, b) { return -1; };
+  if (i == 2) delete Math.max;
+  if (i == 3) Object.defineProperty(Math, "sqrt", { get() { return 1; }, configurable: true });
+  if (i == 4) { Math = { imul: (a, b) => a + b, max: () => "m", sqrt: 0 }; }
+}
+for (var j = 0; j < 200; j++) { JSON["p" + j] = j; s += JSON["p" + j] + typeof JSON.stringify; }
+return r.join() + "|" + s.length;"#,
+        "21,2,function,28,2,function,-1,2,function,-1,none,function,-1,none,number,15,m,number|2091",
+    );
+}
+
+/// **`Math` intrinsics computed inline match the built-ins** (D-479) on `-0`, `NaN`, the
+/// infinities, int32 edges and halves, and a callee that is not the built-in — replaced, bound,
+/// or the built-in held by another object — takes the call.
+#[test]
+fn math_intrinsics_match_the_builtins() {
+    check(
+        "math-intrinsics-inline",
+        r#"var r = [];
+var vals = [0, -0, 1.5, -1.5, 2.5, -2.5, 1e300, -1e-300, NaN, Infinity, -Infinity, 2147483647, -2147483648, 0.49999999999999994];
+for (var i = 0; i < vals.length; i++) {
+  var x = vals[i] * 1, y = vals[(i + 3) % vals.length] * 1;
+  r.push([Math.sqrt(x), Math.floor(x), Math.ceil(x), Math.trunc(x), Math.abs(x), Math.min(x, y), Math.max(x, y)].map(v => Object.is(v, -0) ? "-0" : String(v)).join(" "));
+}
+var h = 1;
+for (var j = 0; j < 1000; j++) { h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) + j | 0; }
+r.push(h, Math.imul(2147483647, 2147483647), Math.max(1, 2, 3), Math.min(1), Math.abs(-2147483648));
+var o = { imul: Math.imul, sqrt: function (v) { return "mine" + v; } };
+r.push(o.imul(3, 4), o.sqrt(4), [1, 4, 9].map(Math.sqrt).join());
+var bound = Math.sqrt.bind(null); var q = { sqrt: bound }; r.push(q.sqrt(16));
+Math.floor = function (v) { return "patched"; }; r.push(Math.floor(1.5));
+r.push(-Math.sqrt(-1), Object.is(0 * -Math.sqrt(-1), NaN));
+return r.join("|");"#,
+        "0 0 0 0 0 -1.5 0|-0 -0 -0 -0 0 -0 2.5|1.224744871391589 1 2 1 1.5 -2.5 1.5|NaN -2 -1 -1 1.5 -1.5 1e+300|1.5811388300841898 2 3 2 2.5 -1e-300 2.5|NaN -3 -2 -2 2.5 NaN NaN|1e+150 1e+300 1e+300 1e+300 1e+300 1e+300 Infinity|NaN -1 -0 -0 1e-300 -Infinity -1e-300|NaN NaN NaN NaN NaN NaN NaN|Infinity Infinity Infinity Infinity Infinity -2147483648 Infinity|NaN -Infinity -Infinity -Infinity Infinity -Infinity 0.49999999999999994|46340.950001051984 2147483647 2147483647 2147483647 2147483647 0 2147483647|NaN -2147483648 -2147483648 -2147483648 2147483648 -2147483648 -0|0.7071067811865475 0 1 0 0.49999999999999994 0.49999999999999994 1.5|-645061972|1|3|1|2147483648|12|mine4|1,2,3|4|patched|NaN|true",
     );
 }
 
@@ -22081,5 +22335,188 @@ var px = new Proxy({ x: 1 }, { get: function (t, k) { return "trap:" + String(k)
 var big = {}; for (var z = 0; z < 40; z++) kput(big, "k" + z, z); var tot = 0; for (var z2 = 0; z2 < 40; z2++) tot += kget(big, "k" + z2); out.push(tot);
 return out.join(",");"#,
         r#"p,1,p,1,p,1,q,2,own,q,,3,swapped,4,getter,deep,qm,deep,qm,deep,qm,A,A,CA,A,A,A,CA,A,A2,CA2,[object Object],1,2,mine,e,e,,1,2,undefined,undefined,undefined,[object Object],1,2,undefined,undefined,undefined,[object Object],1,2,undefined,undefined,undefined,[object Object],11,11,true,set3,g,undefined,2,1,2,n,2,undefined,undefined,2,trap:x,780"#,
+    );
+}
+
+/// D-480: object literals, closures and cells made inline from a site's run of free cells
+/// read back exactly as the runtime-made ones, through young and whole-heap collections.
+#[test]
+fn inline_allocation_matches_the_runtime() {
+    check_inline_stress(
+        "inline-alloc",
+        r#"function mk(i) { return { a: i, b: [i], c: null }; }
+let s = 0, keep = [];
+for (let i = 0; i < 20000; i++) { const o = mk(i); s += o.a + o.b[0]; if (i % 1000 === 0) keep.push(o); }
+let x = 0; const f = () => x++; for (let i = 0; i < 10; i++) f();
+const e = {}; e.z = 1;
+return [s, keep.length, keep[5].a, x, Object.getPrototypeOf(e) === Object.prototype, JSON.stringify(keep[3]), Object.keys({p:1,q:2,r:3,s:4,t:5}).join()].join(" ");"#,
+        r#"399980000 20 5000 10 true {"a":3000,"b":[3000],"c":null} p,q,r,s,t"#,
+    );
+}
+
+/// D-480: an array literal made in one call keeps its holes, and an index getter on
+/// `Array.prototype` still answers for one.
+#[test]
+fn one_call_array_literals_keep_holes_and_prototype_getters() {
+    check_inline_stress(
+        "inline-arrays",
+        r#"const objs = [];
+for (let i = 0; i < 3000; i++) objs.push({ i });
+const arrs = [];
+for (let i = 0; i < 3000; i++) arrs.push([objs[i], "s" + i, , i * 1.5, [i, { k: i }]]);
+let s = 0;
+for (const a of arrs) s += a[0].i + a[3] + a[4][1].k + (2 in a ? 1 : 0) + a.length;
+Object.defineProperty(Array.prototype, 0, { get() { return "proto"; }, configurable: true });
+const t = [7];
+return [s, arrs[17][1], arrs[5].length, JSON.stringify(arrs[3]), t[0], [ , 2][0], Object.keys([1,,3]).join()].join(" ");"#,
+        r#"15759750 s17 5 [{"i":3},"s3",null,4.5,[3,{"k":3}]] 7 proto 0,2"#,
+    );
+}
+
+/// D-480: an old object stored a young one through every store path — own and keyed stores,
+/// closure cells, element writes, `setPrototypeOf`, Map, `new` receivers — keeps it alive
+/// across young collections (the write barrier and remembered set).
+#[test]
+fn old_containers_keep_young_values_through_every_store_path() {
+    check_inline_stress(
+        "write-barriers",
+        r#"// Old containers receiving young values through every store path.
+const holder = { a: null, b: null };
+const arr = [0, 0, 0, 0];
+const big = { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0 };
+let captured = null;
+const set = (v) => { captured = v; };
+const keys = ["x", "y"];
+const bag = { x: null, y: null };
+const proto = {};
+const objs = [];
+const m = new Map();
+class P { constructor(v) { this.v = v; } }
+let junk = 0;
+for (let i = 0; i < 3000; i++) {
+  for (let j = 0; j < 30; j++) junk += [j, { j }].length;   // churn: young collections
+  holder.a = { i };
+  holder.b = "s" + i;
+  arr[i & 3] = { i };
+  big.p6 = { i };
+  set({ i });
+  bag[keys[i & 1]] = { i };
+  const o = Object.create(proto);
+  if (i % 100 === 0) { objs.push(o); Object.setPrototypeOf(o, { i }); }
+  m.set(i & 15, { i });
+  arr.push({ i }); arr.length = 4;
+  const p = new P({ i });
+  if (i % 500 === 0) objs.push(p);
+}
+let s = holder.a.i + holder.b.length + arr[0].i + arr[3].i + big.p6.i + captured.i + bag.x.i + bag.y.i + m.get(3).i;
+for (const o of objs) s += (Object.getPrototypeOf(o).i | 0) + (o.v ? o.v.i : 0);
+return String(s) + " " + junk;"#,
+        r#"74989 180000"#,
+    );
+}
+
+/// D-480: inline add transitions and `new` receivers stop applying when a setter or read-only
+/// property appears on the prototype, the receiver stops being extensible, or `F.prototype`
+/// is replaced.
+#[test]
+fn inline_add_transitions_and_receivers_see_prototype_changes() {
+    check_inline_stress(
+        "inline-add",
+        r#""use strict";
+const out = [];
+function P(x, y) { this.x = x; this.y = y; }
+let s = 0;
+for (let i = 0; i < 3000; i++) { const p = new P(i, { i }); s += p.x + p.y.i; }
+out.push(s);
+// setter appears on the prototype after the add record is filled
+let hits = 0;
+for (let i = 0; i < 10; i++) {
+  if (i === 5) Object.defineProperty(P.prototype, "y", { set(v) { hits++; }, get() { return 7; }, configurable: true });
+  const p = new P(1, 2); out.push(p.y);
+}
+out.push(hits);
+delete P.prototype.y;
+// non-extensible receiver
+function Q() { this.a = 1; }
+const frozen = []; 
+for (let i = 0; i < 5; i++) { const o = {}; if (i > 2) Object.preventExtensions(o); try { Q.call(o); frozen.push(o.a); } catch (e) { frozen.push(e.constructor.name); } }
+out.push(frozen.join());
+// prototype replaced on the constructor
+function R() { this.k = 1; }
+for (let i = 0; i < 6; i++) { if (i === 3) R.prototype = { tag: "new" }; const r = new R(); out.push(r.tag || "old"); }
+R.prototype = 5; out.push(Object.getPrototypeOf(new R()) === Object.prototype);
+// different shapes through one site
+function S(o, v) { o.z = v; return o; }
+for (const o of [{}, { a: 1 }, { a: 1, b: 2 }, { a: 1, b: 2, c: 3, d: 4 }, { a: 1, b: 2, c: 3, d: 4, e: 5 }, []]) out.push(JSON.stringify(S(o, 9)));
+// readonly on proto
+const base = {}; Object.defineProperty(base, "w", { value: 1, writable: false });
+function W() { this.w = 2; }
+W.prototype = base;
+try { new W(); out.push("nothrow"); } catch (e) { out.push(e.constructor.name); }
+// class with fields and super
+class A { constructor() { this.p = 1; } }
+class B extends A { constructor() { super(); this.q = { r: 2 }; } }
+let t = 0; for (let i = 0; i < 2000; i++) { const b = new B(); t += b.p + b.q.r; } out.push(t, new B() instanceof A);
+// bound and proxy constructors
+const BP = P.bind(null, 3); out.push(new BP(4).y);
+const PP = new Proxy(P, {}); out.push(new PP(5, 6).x);
+return out.join(" ");"#,
+        r#"8997000 2 2 2 2 2 7 7 7 7 7 5 1,1,1,TypeError,TypeError old old old new new new true {"z":9} {"a":1,"z":9} {"a":1,"b":2,"z":9} {"a":1,"b":2,"c":3,"d":4,"z":9} {"a":1,"b":2,"c":3,"d":4,"e":5,"z":9} [] TypeError 6000 true 4 5"#,
+    );
+}
+
+/// D-480: an inline `new` site whose `F.prototype` was replaced by a fresh object flags that
+/// object `PROTO` (by taking the slow path once), so a later change to its parent or a setter
+/// added to it invalidates the chain-load and add-transition caches built on it.
+#[test]
+fn an_inline_new_site_flags_a_replaced_prototype() {
+    check_inline_stress(
+        "inline-new-proto",
+        r#"function F() { this.a = 1; }
+function make() { return new F(); }
+let out = [];
+for (let i = 0; i < 50; i++) make();
+const fresh = {};
+F.prototype = fresh;
+function readX(o) { return o.x; }
+function addY(o, v) { o.y = v; return o.y; }
+function addZ(o, v) { o.z = v; return o.z; }
+for (let i = 0; i < 200; i++) {
+  const o = make();
+  readX(o);
+  addY(o, i);
+  addZ(o, i);
+}
+out.push(String(Object.getPrototypeOf(make()) === fresh));
+const parent = { x: "from-parent" };
+Object.setPrototypeOf(fresh, parent);
+out.push(String(readX(make())));
+let seen = "none";
+Object.defineProperty(fresh, "y", { set(v) { seen = "setter:" + v; }, get() { return "getter"; }, configurable: true });
+const o1 = make();
+out.push(String(addY(o1, 7)));
+out.push(seen);
+out.push(String(Object.prototype.hasOwnProperty.call(o1, "y")));
+Object.defineProperty(parent, "z", { value: "ro", writable: false });
+const o2 = make();
+out.push(String(addZ(o2, 9)));
+out.push(String(Object.prototype.hasOwnProperty.call(o2, "z")));
+fresh.x = "own-on-proto";
+out.push(String(readX(make())));
+// Second round: replace again with an object made by a literal site that was already inline.
+function lit() { return { q: 1 }; }
+for (let i = 0; i < 50; i++) lit();
+const second = lit();
+F.prototype = second;
+for (let i = 0; i < 200; i++) { const o = make(); readX(o); addY(o, i); }
+Object.setPrototypeOf(second, { x: "second-parent" });
+out.push(String(readX(make())));
+Object.defineProperty(second, "y", { set(v) { seen = "second:" + v; } });
+const o3 = make();
+addY(o3, 3);
+out.push(seen);
+out.push(String(Object.prototype.hasOwnProperty.call(o3, "y")));
+return out.join(",");"#,
+        r#"true,from-parent,getter,setter:7,false,ro,false,own-on-proto,second-parent,second:3,false"#,
     );
 }

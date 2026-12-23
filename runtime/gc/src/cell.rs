@@ -82,8 +82,8 @@ pub const CLOSURE: u64 = 1 << 47;
 pub const CLOSURE_CAPTURES_AT: usize = 2;
 /// The bits of a header [`CELL_VARIABLE_HEADER`] is compared under: the shape's local number (not
 /// the table's space, D-469 — a value in a frame is always of the running thread's heap), the flags
-/// and the layout; not the space, the mark bit (clear while code runs) or the generation (D-478).
-pub const CELL_VARIABLE_MASK: u64 = 0x0000_FFFF_00FF_FFFF;
+/// and the layout; not the space, the mark bit (set on an old cell, D-480) or the generation (D-478).
+pub const CELL_VARIABLE_MASK: u64 = 0x0000_FFFF_00FF_FFFF & !MARKED;
 /// The header of a captured variable's cell (D-478) under [`CELL_VARIABLE_MASK`]: live, at the
 /// reserved cell shape, no flag set — so its one property is a plain writable data property — and
 /// that property's slot in body word 0. Any object with this header holds `value` there, which is
@@ -234,14 +234,52 @@ impl Elements {
             .then(|| unsafe { std::slice::from_raw_parts(self.data, self.length) })
     }
 
-    /// Takes the store out, leaving none.
+    /// Takes the store out, leaving none. A buffer kept for reuse ([`Elements::retain`]) is freed.
     pub(crate) fn take(&mut self) -> Option<Vec<Value>> {
         let had = std::mem::take(self);
         let had = std::mem::ManuallyDrop::new(had);
+        if !had.array {
+            if had.capacity > 0 {
+                // SAFETY: a kept buffer's parts, with nothing in it, handed back exactly once.
+                drop(unsafe { Vec::from_raw_parts(had.data, 0, had.capacity) });
+            }
+            return None;
+        }
         // SAFETY: the parts of the `Vec` `set` took apart, handed back exactly once — `had` is not
         // dropped, and `self` no longer names them.
-        had.array
-            .then(|| unsafe { Vec::from_raw_parts(had.data, had.length, had.capacity) })
+        Some(unsafe { Vec::from_raw_parts(had.data, had.length, had.capacity) })
+    }
+
+    /// The largest buffer a recycled record keeps (D-480).
+    const RETAIN_CAPACITY: usize = 8;
+
+    /// Stops being an element store but keeps a small buffer for the next one (D-480): no element
+    /// store (`array` false, length zero, as generated code and [`Elements::get`] read it), the
+    /// allocation kept in `data` and `capacity`. A larger one is freed.
+    fn retain(&mut self) {
+        if self.array && self.capacity <= Self::RETAIN_CAPACITY {
+            // Values need no dropping.
+            self.array = false;
+            self.length = 0;
+        } else {
+            drop(self.take());
+        }
+    }
+
+    /// Makes this the element store holding exactly `values`, in a kept buffer when it is large
+    /// enough (D-480).
+    pub(crate) fn set_from(&mut self, values: impl ExactSizeIterator<Item = Value>) {
+        let count = values.len();
+        if !self.array && self.capacity >= count && self.capacity > 0 {
+            for (index, value) in values.enumerate() {
+                // SAFETY: within the kept allocation's capacity.
+                unsafe { self.data.add(index).write(value) };
+            }
+            self.length = count;
+            self.array = true;
+        } else {
+            self.set(Some(values.collect()));
+        }
     }
 
     /// Replaces the store, dropping any it had.
@@ -305,6 +343,56 @@ pub(crate) struct Ext {
         reason = "boxed so the many records without one stay small (D-478)"
     )]
     pub(crate) deleted: Option<Box<HashSet<u32>>>,
+}
+
+/// Emptied out-of-line records of freed cells (D-480): a short-lived array is a cell, an [`Ext`]
+/// and its elements, and recycling the record saves one allocation and one free of each pair.
+/// Bounded, so it holds at most [`EXT_POOL_LIMIT`] records (64 KiB) however many die at once.
+#[derive(Debug, Default)]
+#[expect(
+    clippy::vec_box,
+    reason = "a cell holds its record by address, so a record is reused in place, boxed (D-480)"
+)]
+pub(crate) struct ExtPool(std::cell::RefCell<Vec<Box<Ext>>>);
+
+/// The most records an [`ExtPool`] keeps.
+const EXT_POOL_LIMIT: usize = 512;
+
+impl ExtPool {
+    /// An empty record: a recycled one, or a new one.
+    #[inline]
+    fn take(&self) -> *mut Ext {
+        let recycled = self.0.borrow_mut().pop();
+        Box::into_raw(recycled.unwrap_or_default())
+    }
+
+    /// Takes back `ext`, a record a freed cell owned, emptying it.
+    fn give(&self, ext: *mut Ext) {
+        // SAFETY: a `Box<Ext>` the freed cell owned, handed over exactly once.
+        let mut ext = unsafe { Box::from_raw(ext) };
+        let mut pool = self.0.borrow_mut();
+        if pool.len() < EXT_POOL_LIMIT {
+            // Emptied in place, field by field; the exhaustive pattern makes a new field a
+            // compile error here rather than state a recycled record carries over.
+            let Ext {
+                elements,
+                overflow,
+                internals,
+                text,
+                bytes,
+                attributes,
+                deleted,
+            } = &mut *ext;
+            elements.retain();
+            *overflow = Vec::new();
+            *internals = Vec::new();
+            *text = None;
+            *bytes = None;
+            *attributes = None;
+            *deleted = None;
+            pool.push(ext);
+        }
+    }
 }
 
 // Every object with more properties than its body holds, and every array, has one: the two maps
@@ -439,13 +527,24 @@ impl Cell {
         unsafe { self.ext.as_mut() }
     }
 
-    /// The out-of-line part, made if the cell had none.
-    pub(crate) fn ext_or_make(&mut self) -> &mut Ext {
+    /// The out-of-line part, made if the cell had none — a record from `pool` when it has one
+    /// (D-480).
+    #[inline]
+    pub(crate) fn ext_or_make_from(&mut self, pool: &ExtPool) -> &mut Ext {
         if self.ext.is_null() {
-            self.ext = Box::into_raw(Box::default());
+            self.ext = pool.take();
         }
-        // SAFETY: just made non-null, and owned by this cell.
+        // SAFETY: non-null now, and owned by this cell.
         unsafe { &mut *self.ext }
+    }
+
+    /// [`Cell::empty`], giving the cell's out-of-line record, emptied, to `pool` (D-480).
+    pub(crate) fn empty_into(&mut self, pool: &ExtPool) {
+        if !self.ext.is_null() {
+            pool.give(self.ext);
+            self.ext = std::ptr::null_mut();
+        }
+        self.empty();
     }
 
     /// How many property slots the object has.
@@ -735,7 +834,7 @@ impl Cell {
 
     /// Turns a rope into a flat string holding `text`: its internals go, so the halves are no
     /// longer reachable through it.
-    pub(crate) fn finish_rope(&mut self, text: Box<str>) {
+    pub(crate) fn finish_rope(&mut self, text: Box<str>, pool: &ExtPool) {
         debug_assert!(self.is_rope());
         let units = (self.body[1] >> TEXT_UNITS_SHIFT) & UNITS_UNKNOWN;
         self.header &= !INTERNALS_MASK;
@@ -752,7 +851,7 @@ impl Cell {
             self.body[1] = text_lengths(length, units);
             self.set_flag(TEXT, true);
         } else {
-            self.ext_or_make().text = Some(text);
+            self.ext_or_make_from(pool).text = Some(text);
         }
     }
 
@@ -868,6 +967,61 @@ pub mod raw {
         let cell = unsafe { cell(packed)? };
         // SAFETY: a live cell, only read.
         Some(unsafe { (*cell).prototype })
+    }
+
+    /// Whether the cell `packed` names is old — marked, to the generational collector (D-480).
+    /// `false` for no cell.
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn is_old(packed: u64) -> bool {
+        // SAFETY: the caller's promise; a live cell's header, only read.
+        unsafe { cell(packed) }.is_some_and(|cell| unsafe { (*cell).header } & super::MARKED != 0)
+    }
+
+    /// Whether a store of `value` into the cell `packed` names needs [`crate::Heap::write_barrier`]
+    /// (D-480): the cell is old (marked) and `value` names a live young (unmarked) cell.
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn needs_barrier(packed: u64, value: Value) -> bool {
+        // SAFETY: the caller's promise.
+        let Some(cell) = (unsafe { cell(packed) }) else {
+            return false;
+        };
+        // SAFETY: a live cell, only read.
+        if unsafe { (*cell).header } & super::MARKED == 0 {
+            return false;
+        }
+        let Some(address) = value.as_address() else {
+            return false;
+        };
+        let target = crate::GcRef::from_address(address);
+        cell_address(target.slot()).is_some_and(|target| {
+            // SAFETY: a registered chunk's cell; only its header is read.
+            let header = unsafe { (*target).header };
+            header & (super::LIVE | super::MARKED) == super::LIVE
+        })
+    }
+
+    /// Whether the cell keeps anything out of line (D-480).
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn has_ext(packed: u64) -> Option<bool> {
+        // SAFETY: the caller's promise.
+        let cell = unsafe { cell(packed)? };
+        // SAFETY: a live cell, only read.
+        Some(!unsafe { (*cell).ext }.is_null())
     }
 
     /// Property slot `slot`.

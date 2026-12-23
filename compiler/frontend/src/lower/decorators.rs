@@ -499,6 +499,7 @@ impl Lowering {
                 finalizers: Vec::new(),
                 labels: Vec::new(),
                 predeclared: std::collections::HashSet::new(),
+                mapped_aliases: HashMap::new(),
                 returns_this: false,
             }],
         );
@@ -694,6 +695,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            mapped_aliases: HashMap::new(),
             returns_this: false,
         });
         let this_slot = self.declare("this");

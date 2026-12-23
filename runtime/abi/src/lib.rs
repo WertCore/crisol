@@ -99,6 +99,7 @@ mod fastpath;
 mod frames;
 mod global_lexical;
 mod ic;
+mod inline_alloc;
 #[cfg(feature = "intl")]
 mod intl;
 mod legacy_regexp;
@@ -131,7 +132,14 @@ pub use frames::{
     FixedRate, FrameSource, HostFrames, animation_frame_clock, crisol_enable_animation_frames,
     run_animation_frame, set_frame_source,
 };
-pub use ic::{crisol_property_load_ic, crisol_property_store_ic, crisol_property_store_ic_strict};
+pub use ic::{
+    crisol_global_load_ic, crisol_namespace_load_ic, crisol_property_load_ic,
+    crisol_property_store_ic, crisol_property_store_ic_strict,
+};
+pub use inline_alloc::{
+    crisol_construct_this_at, crisol_create_array_of, crisol_create_cell_at,
+    crisol_create_literal_at, crisol_write_barrier,
+};
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
 pub use stack::{STACK_LIMIT, STACK_SPAN, crisol_stack_overflow};
 pub use timers::{Turn, crisol_enable_timers, crisol_run_event_loop, event_loop_turn};
@@ -193,6 +201,13 @@ pub const SYMBOLS: &[&str] = &[
     // An object literal at its final shape (D-476).
     "crisol_create_literal",
     "crisol_literal_fill",
+    // Allocation in generated code: the run of free cells and the sites' slow paths (D-480).
+    "crisol_alloc_free",
+    "crisol_create_literal_at",
+    "crisol_create_cell_at",
+    "crisol_create_array_of",
+    "crisol_write_barrier",
+    "crisol_construct_this_at",
     "crisol_computed_store_ic",
     "crisol_computed_store_strict_ic",
     "crisol_property_store",
@@ -200,6 +215,9 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_load",
     // The inline caches' miss paths and the chunk directory generated code reads (D-463).
     "crisol_property_load_ic",
+    "crisol_global_load_ic",
+    "crisol_namespace_load_ic",
+    "crisol_intrinsic_ids",
     "crisol_property_store_ic",
     "crisol_property_store_ic_strict",
     "crisol_cell_chunks",
@@ -2232,6 +2250,10 @@ static SOLE_RUNTIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 /// How many runtimes this process has made — see [`SOLE_RUNTIME`].
 static RUNTIMES_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The run of free cells `CRISOL_GC_STRESS=inline` hands generated code at each refill (D-480):
+/// small, so at most this many inline allocations happen between two collections.
+const STRESS_INLINE_RUN: usize = 4;
 
 /// Whether this process has made exactly one runtime — see [`SOLE_RUNTIME`].
 #[inline]
@@ -22217,6 +22239,59 @@ fn copy_data_properties(object: u64, source: u64, excluded: &[PropertyKey]) -> u
     }
 }
 
+/// The `Math` functions generated code computes inline (D-479), in the order of
+/// [`INTRINSIC_IDS`] — part of the contract with `crisol-codegen`, which names them by position.
+pub const INTRINSICS: [&str; 8] = [
+    "imul", "sqrt", "floor", "ceil", "trunc", "abs", "min", "max",
+];
+
+/// Whether two strings are equal, in a constant.
+const fn same_text(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// The internal-0 word of the built-in `Math[name]`: its index among every native, encoded as
+/// `native_function` does.
+const fn math_native_id(name: &str) -> u64 {
+    let mut index = 0;
+    while index < NAMESPACE_NATIVES.len() {
+        let (object, method, _) = NAMESPACE_NATIVES[index];
+        if same_text(object, "Math") && same_text(method, name) {
+            #[expect(clippy::cast_precision_loss, reason = "a few hundred natives")]
+            let encoded = -((NATIVES.len() + GLOBAL_NATIVES.len() + index) as f64 + 1.0);
+            return encoded.to_bits();
+        }
+        index += 1;
+    }
+    panic!("an intrinsic that is not a Math native");
+}
+
+/// The internal-0 word of each built-in in [`INTRINSICS`] (D-479). A call whose callee carries
+/// one of these runs that built-in's code — whichever object holds it, in whichever realm — so
+/// generated code checks the callee's word against this table and, on a match, computes the
+/// result inline instead of calling.
+#[unsafe(export_name = "crisol_intrinsic_ids")]
+pub static INTRINSIC_IDS: [u64; 8] = {
+    let mut ids = [0; 8];
+    let mut at = 0;
+    while at < INTRINSICS.len() {
+        ids[at] = math_native_id(INTRINSICS[at]);
+        at += 1;
+    }
+    ids
+};
+
 const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Object", "keys", object_keys),
     ("Object", "getOwnPropertyNames", object_own_names),
@@ -26832,6 +26907,11 @@ impl Runtime {
         let made = RUNTIMES_MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         SOLE_RUNTIME.store(made == 0, std::sync::atomic::Ordering::SeqCst);
         let heap = Heap::new();
+        // The first runtime's heap hands generated code a run of free cells (D-480); the gate
+        // generated code checks first is the one this store sets.
+        if made == 0 {
+            heap.own_inline_allocation();
+        }
         // ROADMAP §3.1 asks for a stress mode, and for compiled code it is the only way to
         // test rooting at all: a missing root normally shows up as a use-after-free under
         // memory pressure, far from the code that caused it. Collecting on every allocation
@@ -26840,8 +26920,16 @@ impl Runtime {
         // An environment variable rather than a build feature, so the *shipped* binary can be
         // run under it — a stress mode that needs a recompile tests a different program from
         // the one that has the bug.
-        if std::env::var_os("CRISOL_GC_STRESS").is_some() {
-            heap.set_stress(true);
+        //
+        // `CRISOL_GC_STRESS=inline` (D-480) still hands generated code a run of
+        // `STRESS_INLINE_RUN` cells, so inline allocation, the run's flush and its refill happen
+        // between collections too; any other value hands out none.
+        if let Some(mode) = std::env::var_os("CRISOL_GC_STRESS") {
+            if mode == "inline" {
+                heap.set_stress_inline(STRESS_INLINE_RUN);
+            } else {
+                heap.set_stress(true);
+            }
         }
         // SAFETY: collections here are triggered by allocation, and an allocation site is a
         // safepoint — which is exactly what `install_compiled_roots` asks its caller to
@@ -27023,6 +27111,8 @@ impl Runtime {
             realms.push(RealmRecord::EMPTY);
             u32::try_from(realms.len() - 1).ok()
         })?;
+        // A site's record names the program realm's `%Object.prototype%` (D-480).
+        self.heap.release_inline_allocation();
         MULTI_REALM.store(true, std::sync::atomic::Ordering::Relaxed);
         RealmRecord::EMPTY.install();
         CURRENT_REALM.with(|current| current.set(realm));

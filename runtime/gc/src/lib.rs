@@ -10,6 +10,7 @@
 pub mod cell;
 mod handle;
 mod heap;
+pub mod inline;
 pub mod memory;
 mod shared;
 

@@ -70,10 +70,14 @@ impl Lowering<'_> {
     /// `undefined`; the first five values are then stored into the body, the rest through
     /// `crisol_literal_fill`.
     ///
-    /// **Why the stores need no rooting.** The values are SSA values used *after* the allocating
-    /// call, so they are live across it and in its stack map; nothing between the call and the
-    /// stores allocates; and the collector neither moves cells nor runs concurrently, so the fresh
-    /// object needs no barrier — it is reached from this frame like any call result.
+    /// **Why the stores need no rooting and no barrier.** The values are SSA values used *after*
+    /// the allocating call, so they are live across it and in its stack map; nothing between the
+    /// call and the stores allocates. The barrier (D-480) is for a store into an old cell, and this
+    /// one is young: `crisol_create_literal` allocates exactly one cell, any collection it causes
+    /// runs before that allocation, and a freshly allocated cell is unmarked and in the young log
+    /// until the next collection — which cannot come before these stores. A helper that allocated
+    /// more than once could hand back a cell a collection in its later allocations promoted; a
+    /// store into such a cell needs the barrier (closure captures, `Op::CreateClosure`).
     pub(super) fn create_literal(
         &mut self,
         keys: &[crisol_value::PropertyKey],
@@ -285,6 +289,7 @@ impl Lowering<'_> {
 
         self.builder.switch_to_block(hit);
         self.builder.ins().store(flags, value, address, 0);
+        self.write_barrier(header, object, value);
         let undefined = self.undefined();
         self.builder.ins().jump(join, &[BlockArg::Value(undefined)]);
 
@@ -414,5 +419,93 @@ impl Lowering<'_> {
         let address = self.builder.ins().iadd(holder, offset);
         let value = self.builder.ins().load(types::I64, flags, address, 0);
         self.builder.ins().jump(join, &[BlockArg::Value(value)]);
+    }
+
+    /// A read through a watched-slot record (D-479): a global (`receiver` is `None`) or a member
+    /// of a namespace global. While the process has one runtime and one realm, the prototype epoch
+    /// is the one the record was filled under, and (for a member) the receiver is the object the
+    /// record names, the property is an own data property in the slot whose address the record
+    /// holds — one load, no call, so no safepoint. Anything else calls the runtime, which reads
+    /// it the general way and fills the record.
+    pub(super) fn watched_load(
+        &mut self,
+        receiver: Option<ClifValue>,
+        name: &crisol_value::PropertyKey,
+        site: GlobalValue,
+    ) -> Result<ClifValue, CodegenError> {
+        let flags = MemFlagsData::trusted();
+        let one_realm = self.builder.create_block();
+        let filled = self.builder.create_block();
+        let current = self.builder.create_block();
+        let hit = self.builder.create_block();
+        let miss = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        self.builder.set_cold_block(miss);
+
+        let sole_address = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.sole);
+        let sole = self.builder.ins().load(types::I8, flags, sole_address, 0);
+        self.builder.ins().brif(sole, one_realm, &[], miss, &[]);
+
+        self.builder.switch_to_block(one_realm);
+        let realms = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.realms);
+        let realms = self.builder.ins().load(types::I8, flags, realms, 0);
+        self.builder.ins().brif(realms, miss, &[], filled, &[]);
+
+        self.builder.switch_to_block(filled);
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let first = self.builder.ins().load(types::I64, flags, record, 0);
+        match receiver {
+            // The global object's cell: any non-zero word is a filled record.
+            None => {
+                self.builder.ins().brif(first, current, &[], miss, &[]);
+            }
+            // The receiver itself, by its bits, generation included: a cell reused for another
+            // object never matches.
+            Some(receiver) => {
+                let same = self.builder.ins().icmp(IntCC::Equal, first, receiver);
+                self.builder.ins().brif(same, current, &[], miss, &[]);
+            }
+        }
+
+        self.builder.switch_to_block(current);
+        let epoch_address = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.epoch);
+        let epoch = self.builder.ins().load(types::I64, flags, epoch_address, 0);
+        let recorded = self.builder.ins().load(types::I64, flags, record, 8);
+        let same = self.builder.ins().icmp(IntCC::Equal, epoch, recorded);
+        self.builder.ins().brif(same, hit, &[], miss, &[]);
+
+        self.builder.switch_to_block(hit);
+        let address = self.builder.ins().load(types::I64, flags, record, 16);
+        let value = self.builder.ins().load(types::I64, flags, address, 0);
+        self.builder.ins().jump(join, &[BlockArg::Value(value)]);
+
+        self.builder.switch_to_block(miss);
+        let (pointer, length) = self.key_operands(name)?;
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let call = match receiver {
+            None => self
+                .builder
+                .ins()
+                .call(self.caches.helpers.global_load, &[pointer, length, record]),
+            Some(receiver) => self.builder.ins().call(
+                self.caches.helpers.namespace_load,
+                &[receiver, pointer, length, record],
+            ),
+        };
+        let result = self.builder.inst_results(call)[0];
+        self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+
+        self.builder.switch_to_block(join);
+        Ok(self.builder.block_params(join)[0])
     }
 }
