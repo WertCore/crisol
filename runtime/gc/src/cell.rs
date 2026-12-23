@@ -534,8 +534,23 @@ impl Cell {
 /// The bytes of one inline-cache site record in a program's data (D-463): the first word is the
 /// masked header an own body-slot hit compares, the second that slot's byte offset. The rest
 /// belong to the runtime.
-/// Three words, then four entries of six for the runtime (D-470).
-pub const IC_SITE_BYTES: usize = 216;
+/// Three words, four entries of six for the runtime (D-470), then the chain record generated code
+/// reads (D-476, [`IC_CHAIN_OFFSET`]).
+pub const IC_SITE_BYTES: usize = 256;
+
+/// Where, in a site record, the chain record starts (D-476): five words generated code reads for a
+/// load found up the prototype chain — the receiver's masked header, its prototype word, the
+/// [`PROTO_EPOCH`] then, the holder's cell address, and the holder's masked header with the
+/// property's byte offset in the top sixteen bits. Written only while one runtime has ever existed,
+/// so no other thread writes it while one reads.
+pub const IC_CHAIN_OFFSET: usize = 216;
+
+/// The address of a handle's cell, for a chain record (D-476): where generated code reads the
+/// holder.
+#[must_use]
+pub fn cell_address_of(handle: crate::GcRef) -> Option<usize> {
+    cell_address(handle.slot()).map(|pointer| pointer as usize)
+}
 
 /// Reads and writes through a packed handle without a `Heap` — the runtime's inline-cache paths,
 /// which run before anything has looked up the thread's runtime (D-463).

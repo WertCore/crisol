@@ -12,7 +12,7 @@
 use std::cell::{Cell, RefCell};
 
 use crisol_gc::GcRef;
-use crisol_gc::cell::{ACCESSOR, CLOSURE, DELETED, EXOTIC, PROTO_EPOCH, raw};
+use crisol_gc::cell::{ACCESSOR, CLOSURE, DELETED, EXOTIC, PROTO_EPOCH, READONLY, raw};
 use crisol_value::{ShapeId, Value};
 
 use super::{
@@ -47,7 +47,22 @@ pub(super) struct FastCaches {
     chain: Cell<(u64, u64)>,
     /// By a closure's masked header word, the slot of its `prototype` ([`NO_SLOT`]: none).
     prototype_slots: RefCell<Vec<(u64, u32)>>,
+    /// By a string key's value bits and a receiver's masked header word, the receiver's own data
+    /// slot under that key and whether it is writable — the keyed cache of `o[k]` (D-476).
+    keyed: RefCell<Vec<KeyedSlot>>,
 }
+
+/// One [`FastCaches::keyed`] entry.
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyedSlot {
+    key: u64,
+    word: u64,
+    slot: u32,
+    writable: bool,
+}
+
+/// How many keyed entries [`FastCaches::keyed`] holds (a power of two).
+const KEYED_SLOTS: usize = 256;
 
 /// How many closure headers [`FastCaches::prototype_slots`] remembers (a power of two).
 const PROTOTYPE_SLOTS: usize = 64;
@@ -488,4 +503,80 @@ pub(super) fn construct_receiver(callee: u64) -> Option<u64> {
         runtime.heap.set_prototype(object.handle(), Some(parent));
         Some(object.to_value().to_bits())
     })
+}
+
+/// The own data slot `object[key]` names when `key` is a string and `object` an ordinary object
+/// with the property in its shape (D-476) — the question every `o[k]` with a string `k` asked by
+/// spelling `k` out, making a key of it and walking the shape. Remembered by the string's value
+/// bits (a string never changes, and a freed one's bits are not reused while the generation
+/// differs) and the receiver's masked header (its shape and flags). Answers what the named inline
+/// cache answers for `o.k`: only for a header with no tombstone, accessor or exotic flag, and only
+/// for an own property the shape has — never `length`, an index or a typed array's numeric key.
+fn keyed_slot(object: u64, key: u64) -> Option<(u64, KeyedSlot)> {
+    if Value::from_bits(key).kind() != crisol_value::Kind::String
+        || Value::from_bits(object).kind() != crisol_value::Kind::Object
+    {
+        return None;
+    }
+    let packed = Value::from_bits(object).as_address()?.get();
+    // SAFETY: a value the program holds names a cell of this thread's heap, or none.
+    let word = unsafe { raw::cache_word(packed) }?;
+    if word & (DELETED | ACCESSOR | EXOTIC) != 0 {
+        return None;
+    }
+    let at = ((key ^ word.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize
+        & (KEYED_SLOTS - 1);
+    with_runtime(|runtime| {
+        if let Ok(memo) = runtime.fast.keyed.try_borrow()
+            && let Some(entry) = memo.get(at)
+            && entry.key == key
+            && entry.word == word
+        {
+            return Some((packed, *entry));
+        }
+        let handle = handle_of(object)?;
+        let name = GcRef::from_address(Value::from_bits(key).as_address()?);
+        let slot = runtime.heap.with_text(name, |text| {
+            match super::own_data(runtime, handle, text.as_bytes()) {
+                Some(super::Own::Slot(slot)) => Some(slot),
+                _ => None,
+            }
+        })??;
+        // `own_data` answers `Slot` for an accessor too; the header flag rules every one out.
+        let attributes = runtime.heap.attributes_of(handle, slot);
+        if attributes.accessor {
+            return None;
+        }
+        let entry = KeyedSlot {
+            key,
+            word,
+            slot,
+            writable: attributes.writable && word & READONLY == 0,
+        };
+        if let Ok(mut memo) = runtime.fast.keyed.try_borrow_mut() {
+            if memo.is_empty() {
+                memo.resize(KEYED_SLOTS, KeyedSlot::default());
+            }
+            memo[at] = entry;
+        }
+        Some((packed, entry))
+    })
+}
+
+/// `object[key]` for a string `key` naming an own data property of an ordinary object (D-476), or
+/// `None` for the general path.
+pub(super) fn keyed_load(object: u64, key: u64) -> Option<u64> {
+    let (packed, entry) = keyed_slot(object, key)?;
+    // SAFETY: `packed` names a live cell of this thread's heap — `keyed_slot` read its header.
+    unsafe { raw::load_slot(packed, entry.slot) }.map(Value::to_bits)
+}
+
+/// `object[key] = value` for a string `key` naming an own writable data property of an ordinary
+/// object (D-476): whether it was stored. `false` leaves the whole store to the general path.
+pub(super) fn keyed_store(object: u64, key: u64, value: u64) -> bool {
+    let Some((packed, entry)) = keyed_slot(object, key) else {
+        return false;
+    };
+    // SAFETY: as in `keyed_load`; no `Heap::with_*` body is running here.
+    entry.writable && unsafe { raw::store_slot(packed, entry.slot, Value::from_bits(value)) }
 }

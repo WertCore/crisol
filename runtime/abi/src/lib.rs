@@ -203,6 +203,9 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_store_ic",
     "crisol_property_store_ic_strict",
     "crisol_cell_chunks",
+    // The chain records' gate and epoch (D-476).
+    "crisol_sole_runtime",
+    "crisol_proto_epoch",
     // The stack guard's span (D-472).
     "crisol_stack_span",
     "crisol_multi_realm",
@@ -2187,6 +2190,22 @@ thread_local! {
     /// the entry for the current realm is stale until it is switched away from, because the cells
     /// themselves are its authoritative copy.
     static REALMS: RefCell<Vec<RealmRecord>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether this process has made exactly one runtime (D-476): the gate on the inline-cache chain
+/// records generated code reads, which span several words and so may only be written while no
+/// other thread can be reading them. Cleared for good by a second runtime, before it runs anything.
+// Exported: generated code reads it before a chain record.
+#[unsafe(export_name = "crisol_sole_runtime")]
+static SOLE_RUNTIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How many runtimes this process has made — see [`SOLE_RUNTIME`].
+static RUNTIMES_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether this process has made exactly one runtime — see [`SOLE_RUNTIME`].
+#[inline]
+fn sole_runtime() -> bool {
+    SOLE_RUNTIME.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a second realm exists — see [`MULTI_REALM`].
@@ -26584,6 +26603,10 @@ const OWN_SLOTS: usize = 1024;
 
 impl Runtime {
     fn new() -> Self {
+        // The first runtime may use the chain records; a second turns them off for good, before
+        // its thread runs any code (D-476).
+        let made = RUNTIMES_MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SOLE_RUNTIME.store(made == 0, std::sync::atomic::Ordering::SeqCst);
         let heap = Heap::new();
         // ROADMAP §3.1 asks for a stress mode, and for compiled code it is the only way to
         // test rooting at all: a missing root normally shows up as a use-after-free under
@@ -34619,6 +34642,10 @@ fn instantiate_table(template: &TableTemplate) -> u64 {
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_computed_load(object: u64, key: u64) -> u64 {
+    // A string key naming an own data property, from the keyed cache (D-476).
+    if let Some(value) = fastpath::keyed_load(object, key) {
+        return value;
+    }
     // **An object key is converted with `ToPropertyKey` first**, as the store does: `x[new
     // String("0")]` reads element 0 rather than `undefined`. Nullish receivers raise before the
     // conversion runs, as `GetValue`'s `ToObject` does.
@@ -34710,6 +34737,10 @@ pub extern "C" fn crisol_computed_store_strict(object: u64, key: u64, value: u64
 
 /// The body of both computed stores, specialised on strictness at compile time (D-385).
 fn computed_store<const STRICT: bool>(object: u64, key: u64, value: u64) -> u64 {
+    // A string key naming an own writable data property, from the keyed cache (D-476).
+    if fastpath::keyed_store(object, key, value) {
+        return Value::UNDEFINED.to_bits();
+    }
     if Value::from_bits(object).kind() != crisol_value::Kind::Object {
         // `ToPropertyKey` runs before the write is refused, so a key whose `toString` throws
         // reports that instead.

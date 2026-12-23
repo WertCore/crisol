@@ -16,7 +16,9 @@
 //! epoch moves whenever an object serving as a prototype changes in a way a lookup could see.
 
 use crisol_gc::GcRef;
-use crisol_gc::cell::{ACCESSOR, DELETED, EXOTIC, IC_SITE_BYTES, PROTO_EPOCH, READONLY, raw};
+use crisol_gc::cell::{
+    ACCESSOR, DELETED, EXOTIC, IC_CHAIN_OFFSET, IC_SITE_BYTES, PROTO_EPOCH, READONLY, raw,
+};
 use crisol_value::{Address, ShapeId, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -72,6 +74,8 @@ pub struct Site {
     /// [`REGISTERED`], and in the bits above it the next entry to replace when all are in use.
     meta: AtomicU64,
     entries: [Entry; WAYS],
+    /// The chain record generated code reads (D-476): see `crisol_gc::cell::IC_CHAIN_OFFSET`.
+    chain: [AtomicU64; 5],
 }
 
 /// One entry, read out of a [`Site`] consistently.
@@ -179,6 +183,7 @@ impl Site {
     /// Empties both channels, waiting out a writer midway rather than skipping as `publish` does.
     fn clear(&self) {
         self.own.store(0, Ordering::Relaxed);
+        self.chain[0].store(0, Ordering::Relaxed);
         let Some(before) = self.lock(true) else {
             return;
         };
@@ -187,6 +192,22 @@ impl Site {
             entry.expect.store(0, Ordering::Relaxed);
         }
         self.seq.store(before + 2, Ordering::Release);
+    }
+
+    /// Fills the chain record generated code reads (D-476) — only while this is the one runtime
+    /// the process has made, so the five words are never read while another thread writes them.
+    /// The receiver's header goes last: until it is written no receiver matches.
+    fn set_chain(&self, word: u64, prototype: u64, epoch: u64, holder: u64, holder_word: u64) {
+        if !super::sole_runtime() {
+            return;
+        }
+        self.register();
+        self.chain[0].store(0, Ordering::Relaxed);
+        self.chain[1].store(prototype, Ordering::Relaxed);
+        self.chain[2].store(epoch, Ordering::Relaxed);
+        self.chain[3].store(holder, Ordering::Relaxed);
+        self.chain[4].store(holder_word, Ordering::Relaxed);
+        self.chain[0].store(word, Ordering::Relaxed);
     }
 
     /// The generated-code channel's word: the header it expects, or zero.
@@ -292,6 +313,7 @@ impl Site {
 }
 
 const _: () = assert!(size_of::<Site>() == IC_SITE_BYTES);
+const _: () = assert!(std::mem::offset_of!(Site, chain) == IC_CHAIN_OFFSET);
 
 /// The packed handle of an object-tagged value.
 #[inline]
@@ -505,15 +527,34 @@ fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
                             } else {
                                 CHAIN
                             };
+                            let epoch = PROTO_EPOCH.load(Ordering::Relaxed);
                             site.publish(Channel {
                                 expect: word,
                                 kind,
                                 slot,
                                 prototype: first.to_address().get(),
                                 holder: object.to_address().get(),
-                                epoch: PROTO_EPOCH.load(Ordering::Relaxed),
+                                epoch,
                                 shape: 0,
                             });
+                            // A data property in the holder's body is generated code's to read
+                            // (D-476): the holder's header and the slot's offset, its address, and
+                            // the chain it was found through.
+                            if kind == CHAIN
+                                && site.chain[0].load(Ordering::Relaxed) == 0
+                                && let Some(offset) = heap.inline_slot_offset(object, slot)
+                                && let Some(holder_word) = heap.cache_word(object)
+                                && holder_word & (DELETED | ACCESSOR | EXOTIC) == 0
+                                && let Some(address) = crisol_gc::cell::cell_address_of(object)
+                            {
+                                site.set_chain(
+                                    word,
+                                    first.to_address().get(),
+                                    epoch,
+                                    address as u64,
+                                    holder_word | u64::from(offset) << 48,
+                                );
+                            }
                             return;
                         }
                         None => return,

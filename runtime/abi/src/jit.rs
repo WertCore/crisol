@@ -202,6 +202,15 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         "crisol_cell_chunks",
         crisol_gc::cell::CELL_CHUNKS.as_ptr().cast::<u8>(),
     ));
+    // The chain records' gate and the prototype epoch (D-476).
+    table.push((
+        "crisol_sole_runtime",
+        std::ptr::from_ref(&super::SOLE_RUNTIME).cast::<u8>(),
+    ));
+    table.push((
+        "crisol_proto_epoch",
+        std::ptr::from_ref(&crisol_gc::cell::PROTO_EPOCH).cast::<u8>(),
+    ));
     // And the realm gate a direct call checks (D-463) — listed so the table answers every name
     // `crisol_codegen::runtime_symbols` declares, even though run-time code keeps the old call.
     table.push((

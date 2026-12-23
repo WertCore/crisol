@@ -905,6 +905,10 @@ struct Caches<F, D> {
     store_strict: F,
     /// `crisol_cell_chunks`, the directory of cell chunks.
     chunks: D,
+    /// `crisol_sole_runtime`, the gate on the chain records (D-476).
+    sole: D,
+    /// `crisol_proto_epoch`, what a chain record was filled under (D-476).
+    epoch: D,
     /// `crisol_create_literal(table, length) -> object` — an object literal at its final shape
     /// (D-476).
     create_literal: F,
@@ -949,6 +953,12 @@ fn declare_caches<M: cranelift_module::Module>(
             .map_err(backend)?,
         chunks: module
             .declare_data(CELL_CHUNKS_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+        sole: module
+            .declare_data(fast::SOLE_RUNTIME_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+        epoch: module
+            .declare_data(fast::PROTO_EPOCH_SYMBOL, Linkage::Import, true, false)
             .map_err(backend)?,
         create_literal: module
             .declare_function(fast::CREATE_LITERAL_SYMBOL, Linkage::Import, &{
@@ -1037,6 +1047,8 @@ fn caches_in_func<M: cranelift_module::Module>(
             store: module.declare_func_in_func(caches.store, func),
             store_strict: module.declare_func_in_func(caches.store_strict, func),
             chunks: module.declare_data_in_func(caches.chunks, func),
+            sole: module.declare_data_in_func(caches.sole, func),
+            epoch: module.declare_data_in_func(caches.epoch, func),
             create_literal: module.declare_func_in_func(caches.create_literal, func),
             literal_fill: module.declare_func_in_func(caches.literal_fill, func),
             element_store: module.declare_func_in_func(caches.element_store, func),
@@ -1433,6 +1445,8 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         fast::LITERAL_FILL_SYMBOL,
         fast::ELEMENT_STORE_SYMBOL,
         fast::ELEMENT_STORE_STRICT_SYMBOL,
+        fast::SOLE_RUNTIME_SYMBOL,
+        fast::PROTO_EPOCH_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -3857,7 +3871,16 @@ impl Lowering<'_> {
         let word = self.builder.ins().load(types::I64, flags, record, 0);
         let expected = self.builder.ins().band_imm_u(word, 0xFFFF_FFFF_FFFF);
         let same = self.builder.ins().icmp(IntCC::Equal, masked, expected);
-        self.builder.ins().brif(same, hit, &[], miss, &[]);
+        // A load not found in the receiver's body may be found up its chain: the site's chain
+        // record is tried before the call (D-476). `length` sites answer from elements instead.
+        if store.is_none() && key.as_str() != "length" {
+            let chain = self.builder.create_block();
+            self.builder.ins().brif(same, hit, &[], chain, &[]);
+            self.builder.switch_to_block(chain);
+            self.chain_load(cell, masked, site, join, miss);
+        } else {
+            self.builder.ins().brif(same, hit, &[], miss, &[]);
+        }
 
         self.builder.switch_to_block(hit);
         let hit_result = match store {

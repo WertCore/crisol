@@ -7,7 +7,8 @@ use cranelift_codegen::ir::{
     BlockArg, GlobalValue, InstBuilder, MemFlagsData, Value as ClifValue, types,
 };
 use crisol_gc::cell::{
-    BODY_OFFSET, BODY_WORDS, CACHE_MASK, CELL_BYTES, CHUNK_BITS, CHUNK_CELLS,
+    BODY_OFFSET, BODY_WORDS, CACHE_MASK, CELL_BYTES, CHUNK_BITS, CHUNK_CELLS, IC_CHAIN_OFFSET,
+    PROTOTYPE_OFFSET,
     ELEMENTS_ARRAY_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_LENGTH_OFFSET,
 };
 
@@ -25,6 +26,11 @@ pub(super) const ELEMENT_STORE_STRICT_SYMBOL: &str = "crisol_computed_store_stri
 /// An element store's site: an inline-cache record, of which generated code reads only the first
 /// word — the masked header of a receiver whose present elements may be overwritten in place.
 pub(super) const ELEMENT_SITE_BYTES: usize = crisol_gc::cell::IC_SITE_BYTES;
+
+/// `crisol_sole_runtime`: whether the process has made one runtime only (D-476).
+pub(super) const SOLE_RUNTIME_SYMBOL: &str = "crisol_sole_runtime";
+/// `crisol_proto_epoch`: what moves when any prototype changes.
+pub(super) const PROTO_EPOCH_SYMBOL: &str = "crisol_proto_epoch";
 
 /// The handle bits of an object value: its slot.
 const SLOT_MASK: i64 = 0x7FFF_FFFF;
@@ -336,5 +342,84 @@ impl Lowering<'_> {
         self.builder
             .ins()
             .bitcast(types::I64, MemFlagsData::new(), number)
+    }
+
+    /// A named load found up the prototype chain, read from the site's chain record (D-476): the
+    /// receiver's masked header `masked` and prototype word, and the prototype epoch, as when the
+    /// record was filled — so the chain is the one the runtime walked — then the holder's masked
+    /// header, so the property is still in the body slot recorded. A hit jumps to `join` with the
+    /// value; anything else, or a process with more than one runtime, goes to `miss`.
+    ///
+    /// The V8 shape of a prototype-chain load: map check, prototype validity, constant holder.
+    pub(super) fn chain_load(
+        &mut self,
+        cell: ClifValue,
+        masked: ClifValue,
+        site: GlobalValue,
+        join: cranelift_codegen::ir::Block,
+        miss: cranelift_codegen::ir::Block,
+    ) {
+        let flags = MemFlagsData::trusted();
+        let chain = |name: usize| i32::try_from(IC_CHAIN_OFFSET + 8 * name).unwrap_or(i32::MAX);
+        let gated = self.builder.create_block();
+        let same_header = self.builder.create_block();
+        let same_chain = self.builder.create_block();
+        let same_epoch = self.builder.create_block();
+        let same_holder = self.builder.create_block();
+
+        let sole_address = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.sole);
+        let sole = self.builder.ins().load(types::I8, flags, sole_address, 0);
+        self.builder.ins().brif(sole, gated, &[], miss, &[]);
+
+        self.builder.switch_to_block(gated);
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let expected = self.builder.ins().load(types::I64, flags, record, chain(0));
+        let same = self.builder.ins().icmp(IntCC::Equal, masked, expected);
+        self.builder.ins().brif(same, same_header, &[], miss, &[]);
+
+        self.builder.switch_to_block(same_header);
+        let prototype = self.builder.ins().load(
+            types::I64,
+            flags,
+            cell,
+            i32::try_from(PROTOTYPE_OFFSET).unwrap_or(i32::MAX),
+        );
+        let recorded = self.builder.ins().load(types::I64, flags, record, chain(1));
+        let same = self.builder.ins().icmp(IntCC::Equal, prototype, recorded);
+        self.builder.ins().brif(same, same_chain, &[], miss, &[]);
+
+        self.builder.switch_to_block(same_chain);
+        let epoch_address = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.epoch);
+        let epoch = self.builder.ins().load(types::I64, flags, epoch_address, 0);
+        let recorded = self.builder.ins().load(types::I64, flags, record, chain(2));
+        let same = self.builder.ins().icmp(IntCC::Equal, epoch, recorded);
+        self.builder.ins().brif(same, same_epoch, &[], miss, &[]);
+
+        self.builder.switch_to_block(same_epoch);
+        let holder = self.builder.ins().load(types::I64, flags, record, chain(3));
+        let holder_word = self.builder.ins().load(types::I64, flags, record, chain(4));
+        let header = self.builder.ins().load(types::I64, flags, holder, 0);
+        let holder_masked = self.builder.ins().band_imm_u(header, CACHE_MASK as i64);
+        let holder_expected = self
+            .builder
+            .ins()
+            .band_imm_u(holder_word, 0xFFFF_FFFF_FFFF);
+        let same = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, holder_masked, holder_expected);
+        self.builder.ins().brif(same, same_holder, &[], miss, &[]);
+
+        self.builder.switch_to_block(same_holder);
+        let offset = self.builder.ins().ushr_imm_u(holder_word, 48);
+        let address = self.builder.ins().iadd(holder, offset);
+        let value = self.builder.ins().load(types::I64, flags, address, 0);
+        self.builder.ins().jump(join, &[BlockArg::Value(value)]);
     }
 }

@@ -22034,3 +22034,52 @@ return out.join(",");"#,
         r#"true,1,true,t,true,true,true,true,true,true,true,3,true,9,1,1,true,0,1,2,true,5,x,y,3,a,true,2,4,4,false,100000,99999,100000,145,true,30-10-20,6,2"#,
     );
 }
+
+/// Loads found up the prototype chain through a site's chain record, and string-keyed loads and
+/// stores through the keyed cache (D-476), answer as the general path does: a method replaced, a
+/// prototype swapped, a shadowing own property, a property deleted or turned into a getter, a
+/// holder past its body, polymorphic class hierarchies; read-only, accessor, deleted and frozen
+/// properties, `length`, index and typed-array keys, and proxies.
+#[test]
+fn chain_records_and_keyed_access_match_the_general_path() {
+    check(
+        "chain-keyed",
+        r#"var out = [];
+function call(o) { return o.m(); }
+function read(o) { return o.v; }
+function P() {} P.prototype.m = function () { return "p"; }; P.prototype.v = 1;
+var a = new P(), b = new P();
+for (var i = 0; i < 3; i++) out.push(call(a), read(b));
+P.prototype.m = function () { return "q"; }; out.push(call(a));
+P.prototype.v = 2; out.push(read(a));
+a.m = function () { return "own"; }; out.push(call(a), call(b));
+delete P.prototype.v; out.push(read(b));
+P.prototype.v = 3; out.push(read(b));
+Object.setPrototypeOf(b, { m: function () { return "swapped"; }, v: 4 }); out.push(call(b), read(b));
+Object.defineProperty(P.prototype, "v", { get: function () { return "getter"; }, configurable: true }); out.push(read(new P()));
+function Q() {} Q.prototype = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, v: "deep", m: function () { return "qm"; } };
+var q = new Q(); for (var j = 0; j < 3; j++) out.push(read(q), call(q));
+class A { m() { return "A"; } } class B extends A {} class C extends B { m() { return "C" + super.m(); } }
+var objs = [new A(), new B(), new C(), new B()]; for (var k = 0; k < 8; k++) out.push(call(objs[k & 3]));
+A.prototype.m = function () { return "A2"; }; out.push(call(objs[1]), call(objs[2]));
+function str(o) { return o.toString(); } out.push(str({}), str([1, 2]), str({ toString: function () { return "mine"; } }));
+Object.prototype.extra = "e"; function ex(o) { return o.extra; } out.push(ex({}), ex([]));
+delete Object.prototype.extra; out.push(ex({}));
+var bag = { x: 1, y: 2 }; var keys = ["x", "y", "z", "length", "0", "__proto__"];
+function kget(o, k) { return o[k]; } function kput(o, k, v) { o[k] = v; }
+for (var r = 0; r < 3; r++) for (var n = 0; n < keys.length; n++) out.push(String(kget(bag, keys[n])));
+kput(bag, "x", 10); kput(bag, "x", 11); out.push(bag.x);
+Object.defineProperty(bag, "x", { writable: false }); kput(bag, "x", 12); out.push(bag.x);
+var strictThrew = false; try { (function () { "use strict"; bag["x"] = 13; })(); } catch (e) { strictThrew = e instanceof TypeError; } out.push(strictThrew);
+var acc = { v: 1 }; kput(acc, "v", 2); Object.defineProperty(acc, "v", { set: function (x) { out.push("set" + x); }, get: function () { return "g"; } });
+kput(acc, "v", 3); out.push(kget(acc, "v"));
+var del = { p: 1, q: 2 }; kget(del, "p"); delete del.p; out.push(String(kget(del, "p")), kget(del, "q"));
+var fr = Object.freeze({ f: 1 }); kput(fr, "f", 2); out.push(kget(fr, "f"));
+var arr = [1, 2]; arr.name = "n"; out.push(kget(arr, "length"), kget(arr, "name"), kget(arr, "1"));
+var ta = new Uint8Array(2); out.push(String(kget(ta, "Infinity")), String(kget(ta, "-0")), kget(ta, "length"));
+var px = new Proxy({ x: 1 }, { get: function (t, k) { return "trap:" + String(k); } }); out.push(kget(px, "x"));
+var big = {}; for (var z = 0; z < 40; z++) kput(big, "k" + z, z); var tot = 0; for (var z2 = 0; z2 < 40; z2++) tot += kget(big, "k" + z2); out.push(tot);
+return out.join(",");"#,
+        r#"p,1,p,1,p,1,q,2,own,q,,3,swapped,4,getter,deep,qm,deep,qm,deep,qm,A,A,CA,A,A,A,CA,A,A2,CA2,[object Object],1,2,mine,e,e,,1,2,undefined,undefined,undefined,[object Object],1,2,undefined,undefined,undefined,[object Object],1,2,undefined,undefined,undefined,[object Object],11,11,true,set3,g,undefined,2,1,2,n,2,undefined,undefined,2,trap:x,780"#,
+    );
+}
