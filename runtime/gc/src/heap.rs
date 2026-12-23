@@ -156,10 +156,11 @@ const fn unusual(attributes: Attributes) -> u64 {
 /// The least old generation a whole-heap collection waits for (D-439, D-480).
 const MIN_GROW_AT: usize = 1 << 16;
 
-/// The young generation's size, in cells, at which the next allocation collects it (D-480): 4 MiB
-/// of cells. Small enough to stay in the caches and bound the heap at what lives plus this; large
-/// enough that most young objects are dead by then, so a young collection touches few.
-pub const NURSERY_CELLS: usize = 1 << 16;
+/// The young generation's size, in cells, at which the next allocation collects it (D-480): 512 KiB
+/// of cells, about a core's L2. Small enough to stay in the caches and keep peak RSS at what lives
+/// plus little; large enough that most young objects are dead by then. 4 MiB (65 536 cells) was no
+/// faster on any bench program and peaked 2–11 MiB higher on all but `arrays`.
+pub const NURSERY_CELLS: usize = 1 << 13;
 
 /// How long the remembered set may grow before it is rid of repeats (D-480).
 const REMEMBERED_DEDUP: usize = 1 << 16;
@@ -1426,8 +1427,12 @@ impl Heap {
         if crate::memory::collection_due() {
             return Some(true);
         }
-        (self.young.borrow().len() >= NURSERY_CELLS)
-            .then(|| self.old.get() >= self.grow_at.get().max(MIN_GROW_AT))
+        let young = self.young.borrow().len();
+        // The whole heap — old and young — is held to the bound a whole-heap collector alone had
+        // (twice what survived the last one), not the old generation alone: that let a heap grow
+        // a nursery past it, and promoted garbage with it (`json` peaked 16 → 27 MiB).
+        (young >= NURSERY_CELLS)
+            .then(|| self.old.get().saturating_add(young) >= self.grow_at.get().max(MIN_GROW_AT))
     }
 
     /// Runs the collection [`Heap::collection_due`] asked for.
