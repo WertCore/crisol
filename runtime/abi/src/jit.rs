@@ -33,7 +33,12 @@ use crisol_value::Value;
 ///
 /// Far above any program's function count, and exactly representable in the `f64` a closure keeps its
 /// index in. Indices below it name the program's own functions; from it upwards, [`code`]'s table.
-pub const JIT_FUNCTION_BASE: u32 = 1 << 24;
+pub const JIT_FUNCTION_BASE: u32 = crisol_codegen::JIT_FUNCTION_BASE;
+
+/// How many run-time-compiled functions [`TABLE`] holds — the ones generated code calls without
+/// asking the runtime for their code (D-478). Functions past it still run, through
+/// `crisol_closure_code`.
+const TABLE_ROWS: usize = 4096;
 
 thread_local! {
     /// The JIT, made on first use. The runtime is per-thread, and so is the code it compiles.
@@ -41,6 +46,12 @@ thread_local! {
     /// Every run-time-compiled function's entry, indexed by its function index minus
     /// [`JIT_FUNCTION_BASE`].
     static CODE: RefCell<Vec<*const u8>> = const { RefCell::new(Vec::new()) };
+    /// The first [`TABLE_ROWS`] of `CODE` as generated code reads them (D-478): the count, then the
+    /// entries — the program's function table's layout. Allocated once at its full size, so the
+    /// address the JIT was given never moves; made with the JIT and dropped with the thread, as
+    /// the code that reads it is.
+    static TABLE: Box<[std::cell::Cell<u64>]> =
+        std::iter::repeat_with(|| std::cell::Cell::new(0)).take(TABLE_ROWS + 1).collect();
     /// The realm each run-time-compiled function was compiled in, parallel to `CODE` (D-400): a
     /// closure over one belongs to that realm, so `new other.Function()` makes a function of
     /// `other`'s realm. Filled only once a later realm compiles something; an index past its end
@@ -200,11 +211,15 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         "crisol_cell_chunks",
         crisol_gc::cell::CELL_CHUNKS.as_ptr().cast::<u8>(),
     ));
-    // And the realm gate a direct call checks (D-463) — listed so the table answers every name
-    // `crisol_codegen::runtime_symbols` declares, even though run-time code keeps the old call.
+    // And the realm gate a direct call checks (D-463), which run-time code's calls check too (D-478).
     table.push((
         "crisol_multi_realm",
         std::ptr::from_ref(&super::MULTI_REALM).cast::<u8>(),
+    ));
+    // And this thread's table of run-time code, which a call reads its callee's code from (D-478).
+    table.push((
+        crisol_codegen::JIT_FUNCTION_TABLE_SYMBOL,
+        TABLE.with(|table| table.as_ptr().cast::<u8>()),
     ));
     table
 }
@@ -299,8 +314,17 @@ fn compile(lowered: &crisol_frontend::Lowered) -> Result<*const u8, Refusal> {
         }
     });
     CODE.with(|code| {
-        code.borrow_mut()
-            .extend(compiled.iter().map(|function| function.address));
+        let mut code = code.borrow_mut();
+        let first = code.len();
+        code.extend(compiled.iter().map(|function| function.address));
+        TABLE.with(|table| {
+            let rows = code.len().min(TABLE_ROWS);
+            for (entry, address) in table[1..].iter().zip(&code[..rows]).skip(first) {
+                entry.set(address.expose_provenance() as u64);
+            }
+            // Entries first, then the count that admits them.
+            table[0].set(rows as u64);
+        });
     });
     // Each function's `[[SourceText]]`, for `Function.prototype.toString` (D-431).
     for (offset, function) in (0u32..).zip(&lowered.functions) {

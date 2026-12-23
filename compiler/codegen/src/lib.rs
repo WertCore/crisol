@@ -360,6 +360,15 @@ const UNARY_SYMBOLS: &[(crisol_ir::UnaryOp, &str)] = &[
 /// The symbol holding the addresses of the program's compiled functions.
 pub const FUNCTION_TABLE_SYMBOL: &str = "crisol_functions";
 
+/// The first function index a closure over code compiled at run time carries (D-381): far above
+/// any program's function count, and exact in the `f64` a closure keeps its index in.
+pub const JIT_FUNCTION_BASE: u32 = 1 << 24;
+
+/// The symbol a JIT resolves to its thread's table of run-time-compiled functions (D-478): laid out
+/// as [`FUNCTION_TABLE_SYMBOL`] is — the count, then the entries — indexed from
+/// [`JIT_FUNCTION_BASE`], so run-time code calls run-time closures without `crisol_closure_code`.
+pub const JIT_FUNCTION_TABLE_SYMBOL: &str = "crisol_jit_functions";
+
 /// Set in `crisol_create_closure`'s capture count for a closure without `[[Construct]]` (D-428);
 /// the runtime's `CLOSURE_NON_CONSTRUCTOR` is the same bit.
 const NON_CONSTRUCTOR_FLAG: i64 = 1 << 32;
@@ -1478,6 +1487,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         PROPERTY_STORE_IC_STRICT_SYMBOL,
         CELL_CHUNKS_SYMBOL,
         MULTI_REALM_SYMBOL,
+        JIT_FUNCTION_TABLE_SYMBOL,
         CREATE_NAMED_CLOSURE_SYMBOL,
         CREATE_CELL_SYMBOL,
     ]);
@@ -1857,6 +1867,7 @@ impl Backend for Cranelift {
                 .declare_data_in_func(self.direct.0, &mut context.func),
             self.module
                 .declare_data_in_func(self.direct.1, &mut context.func),
+            0,
         ));
         let objects = ObjectHelpers {
             create: self
@@ -2204,11 +2215,13 @@ struct Lowering<'a> {
     ),
     /// The inline caches' imports and site records (D-463).
     caches: CachesInFunc,
-    /// The function table and the multi-realm flag, when calls read a closure's code directly
-    /// (ahead of time only: code compiled at run time calls `crisol_closure_code`).
+    /// The function table and the multi-realm flag, when calls read a closure's code directly,
+    /// and the function index the table's first entry has: zero for the program's table,
+    /// [`JIT_FUNCTION_BASE`] for the thread's table of run-time code (D-478).
     direct: Option<(
         cranelift_codegen::ir::GlobalValue,
         cranelift_codegen::ir::GlobalValue,
+        u32,
     )>,
     /// The target's pointer type, for materialising those addresses.
     pointer: cranelift_codegen::ir::Type,
@@ -3837,7 +3850,7 @@ impl Lowering<'_> {
         argv: ClifValue,
     ) -> ClifValue {
         let code = match self.direct {
-            Some((table, realms)) => self.closure_code(callee, table, realms),
+            Some((table, realms, base)) => self.closure_code(callee, table, realms, base),
             None => {
                 let code = self.builder.ins().call(self.objects.code, &[callee]);
                 self.builder.inst_results(code)[0]
@@ -3972,6 +3985,7 @@ impl Lowering<'_> {
         callee: ClifValue,
         table: cranelift_codegen::ir::GlobalValue,
         realms: cranelift_codegen::ir::GlobalValue,
+        base: u32,
     ) -> ClifValue {
         use cranelift_codegen::ir::condcodes::IntCC;
         use crisol_gc::cell::{CELL_BYTES, CHUNK_BITS, CHUNK_CELLS, INTERNAL_ZERO_OFFSET};
@@ -4054,7 +4068,11 @@ impl Lowering<'_> {
             .builder
             .ins()
             .bitcast(types::F64, MemFlagsData::new(), word);
-        let row = self.builder.ins().fcvt_to_uint_sat(types::I64, number);
+        let mut row = self.builder.ins().fcvt_to_uint_sat(types::I64, number);
+        if base != 0 {
+            // An index below the table's first wraps past every count, to the slow path.
+            row = self.builder.ins().iadd_imm_s(row, -i64::from(base));
+        }
         let rows = self.builder.ins().symbol_value(self.pointer, table);
         let count = self.builder.ins().load(types::I64, flags, rows, 0);
         let within = self.builder.ins().icmp(IntCC::UnsignedLessThan, row, count);
@@ -4317,6 +4335,9 @@ pub struct Jit {
     caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
     /// Inline-cache site records made so far, which names the next.
     sites: u64,
+    /// The thread's table of run-time-compiled functions and the multi-realm flag, which calls
+    /// read directly (D-478).
+    direct: (cranelift_module::DataId, cranelift_module::DataId),
     compiled: HashMap<String, *const u8>,
     /// How many units [`Jit::compile_unit`] has compiled, which keeps their symbols distinct: every
     /// unit has a function 0, and the module outlives all of them.
@@ -4395,10 +4416,22 @@ impl Jit {
         let objects = declare_object_helpers(&mut module)?;
         let stack_limit = declare_stack_limit(&mut module)?;
         let caches = declare_caches(&mut module)?;
+        let backend = |error: cranelift_module::ModuleError| CodegenError::Backend {
+            message: error.to_string(),
+        };
+        let direct = (
+            module
+                .declare_data(JIT_FUNCTION_TABLE_SYMBOL, Linkage::Import, false, false)
+                .map_err(backend)?,
+            module
+                .declare_data(MULTI_REALM_SYMBOL, Linkage::Import, true, false)
+                .map_err(backend)?,
+        );
 
         Ok(Self {
             caches,
             sites: 0,
+            direct,
             module,
             context: FunctionBuilderContext::new(),
             helpers,
@@ -4763,6 +4796,13 @@ impl Jit {
         push_fixed_params(&mut uniform, pointer);
         uniform.returns.push(AbiParam::new(types::I64));
         let uniform = context.func.import_signature(uniform);
+        let direct = Some((
+            self.module
+                .declare_data_in_func(self.direct.0, &mut context.func),
+            self.module
+                .declare_data_in_func(self.direct.1, &mut context.func),
+            JIT_FUNCTION_BASE,
+        ));
         let builder = FunctionBuilder::new(&mut context.func, &mut self.context);
         let mut lowering = Lowering {
             builder,
@@ -4777,7 +4817,7 @@ impl Jit {
             keys,
             stack_limit,
             caches,
-            direct: None,
+            direct,
             pointer,
             uniform,
             function_base,
