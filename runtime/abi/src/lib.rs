@@ -95,6 +95,7 @@ mod base64;
 mod disposable;
 mod dom;
 mod extensions;
+mod fastpath;
 mod frames;
 mod global_lexical;
 mod ic;
@@ -121,6 +122,10 @@ pub use extensions::{
     crisol_enable_abstract_module_source, crisol_enable_function_bind, crisol_enable_has_instance,
     crisol_enable_host_gc, crisol_enable_json, crisol_enable_legacy_regexp,
     crisol_enable_regexp_rewrite, crisol_enable_sum_precise, crisol_enable_weak_collections,
+};
+pub use fastpath::{
+    crisol_computed_store_ic, crisol_computed_store_strict_ic, crisol_create_literal,
+    crisol_literal_fill,
 };
 pub use frames::{
     FixedRate, FrameSource, HostFrames, animation_frame_clock, crisol_enable_animation_frames,
@@ -185,6 +190,11 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_unsigned_shift_right",
     "crisol_instanceof",
     "crisol_create_object",
+    // An object literal at its final shape (D-476).
+    "crisol_create_literal",
+    "crisol_literal_fill",
+    "crisol_computed_store_ic",
+    "crisol_computed_store_strict_ic",
     "crisol_property_store",
     "crisol_define_accessor",
     "crisol_property_load",
@@ -193,6 +203,9 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_store_ic",
     "crisol_property_store_ic_strict",
     "crisol_cell_chunks",
+    // The chain records' gate and epoch (D-476).
+    "crisol_sole_runtime",
+    "crisol_proto_epoch",
     // The stack guard's span (D-472).
     "crisol_stack_span",
     "crisol_multi_realm",
@@ -2190,6 +2203,22 @@ thread_local! {
     static REALMS: RefCell<Vec<RealmRecord>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether this process has made exactly one runtime (D-476): the gate on the inline-cache chain
+/// records generated code reads, which span several words and so may only be written while no
+/// other thread can be reading them. Cleared for good by a second runtime, before it runs anything.
+// Exported: generated code reads it before a chain record.
+#[unsafe(export_name = "crisol_sole_runtime")]
+static SOLE_RUNTIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// How many runtimes this process has made — see [`SOLE_RUNTIME`].
+static RUNTIMES_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether this process has made exactly one runtime — see [`SOLE_RUNTIME`].
+#[inline]
+fn sole_runtime() -> bool {
+    SOLE_RUNTIME.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether a second realm exists — see [`MULTI_REALM`].
 #[inline]
 fn multi_realm() -> bool {
@@ -3006,11 +3035,13 @@ fn sort_indexed_properties(
         }
         let mut items: Vec<u64> = (0..count).map(|index| element_at(holder, index)).collect();
         let mut failure: Option<u64> = None;
+        // The comparator's code, resolved once for the whole sort (D-476).
+        let callee = fastpath::Callee::new(comparator);
         let mut before = |left: u64, right: u64| -> bool {
             if failure.is_some() {
                 return false;
             }
-            match sort_compare(left, right, comparator) {
+            match sort_compare(left, right, comparator, &callee) {
                 Ok(order) => order < 0.0,
                 Err(thrown) => {
                     failure = Some(thrown);
@@ -3028,7 +3059,12 @@ fn sort_indexed_properties(
 
 /// `SortCompare(x, y)`: `undefined` after everything, then the comparator's answer through
 /// `ToNumber` (`NaN` is `+0`), or else the two `ToString`s by UTF-16 code units.
-fn sort_compare(left: u64, right: u64, comparator: u64) -> Result<f64, u64> {
+fn sort_compare(
+    left: u64,
+    right: u64,
+    comparator: u64,
+    callee: &fastpath::Callee,
+) -> Result<f64, u64> {
     let left_undefined = Value::from_bits(left).is_undefined();
     let right_undefined = Value::from_bits(right).is_undefined();
     match (left_undefined, right_undefined) {
@@ -3038,7 +3074,7 @@ fn sort_compare(left: u64, right: u64, comparator: u64) -> Result<f64, u64> {
         (false, false) => {}
     }
     if !Value::from_bits(comparator).is_undefined() {
-        let verdict = call_value(comparator, Value::UNDEFINED.to_bits(), &[left, right]);
+        let verdict = callee.call(Value::UNDEFINED.to_bits(), &[left, right]);
         if Value::from_bits(verdict).is_exception() {
             return Err(verdict);
         }
@@ -3643,6 +3679,8 @@ fn find_last_with(this_value: u64, argc: u64, argv: *const u64, want_index: bool
             if !is_callable(callback) {
                 return raise("a callback must be a function", "TypeError");
             }
+            // Resolved once, not per element (D-476).
+            let callee = fastpath::Callee::new(callback);
             // SAFETY: as above.
             let this_arg = unsafe { argument(argc, argv, 1) };
             for index in (0..length).rev() {
@@ -3650,8 +3688,7 @@ fn find_last_with(this_value: u64, argc: u64, argv: *const u64, want_index: bool
                     Ok(element) => element,
                     Err(thrown) => return thrown,
                 };
-                let verdict =
-                    call_value(callback, this_arg, &[element, index_value(index), receiver]);
+                let verdict = callee.call(this_arg, &[element, index_value(index), receiver]);
                 if Value::from_bits(verdict).is_exception() {
                     return verdict;
                 }
@@ -26520,31 +26557,7 @@ unsafe fn argument(argc: u64, argv: *const u64, index: usize) -> u64 {
 /// compiled call site uses, so a native calling `f` and compiled code calling `f` go to the
 /// same place by construction.
 fn call_value(callee: u64, this_value: u64, args: &[u64]) -> u64 {
-    // Every call the runtime makes on the program's behalf — a callback, a getter, a trap, a
-    // bound function's target, a generator's body — so a native recursion through calls is bounded
-    // as compiled recursion is (D-435).
-    if stack::exhausted() {
-        return stack::overflow();
-    }
-    let code = crisol_closure_code(callee);
-    if code.is_null() {
-        return Value::UNDEFINED.to_bits();
-    }
-    // The convention requires at least one readable slot even for no arguments.
-    let mut slots = args.to_vec();
-    if slots.is_empty() {
-        slots.push(Value::UNDEFINED.to_bits());
-    }
-    // SAFETY: `code` came from `crisol_closure_code`, which returns either a compiled function
-    // or `crisol_not_a_function` — both have exactly this signature.
-    let function: Native = unsafe { std::mem::transmute::<*const u8, Native>(code) };
-    function(
-        callee,
-        this_value,
-        Value::UNDEFINED.to_bits(),
-        args.len() as u64,
-        slots.as_ptr(),
-    )
+    fastpath::Callee::new(callee).call(this_value, args)
 }
 
 /// The heap and shape table a compiled program allocates into.
@@ -26567,6 +26580,8 @@ pub struct Runtime {
     /// [`Runtime::hidden_slot`]'s cache (D-474): by an internal slot's name address and a shape,
     /// where that slot is in the shape (or that it is not).
     hidden_slots: RefCell<Vec<Option<HiddenSlot>>>,
+    /// The memos of the allocation and array fast paths (D-476).
+    fast: fastpath::FastCaches,
 }
 
 /// One remembered internal-slot lookup (D-474): the shape, the slot name's address and length,
@@ -26598,6 +26613,10 @@ const OWN_SLOTS: usize = 1024;
 
 impl Runtime {
     fn new() -> Self {
+        // The first runtime may use the chain records; a second turns them off for good, before
+        // its thread runs any code (D-476).
+        let made = RUNTIMES_MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        SOLE_RUNTIME.store(made == 0, std::sync::atomic::Ordering::SeqCst);
         let heap = Heap::new();
         // ROADMAP §3.1 asks for a stress mode, and for compiled code it is the only way to
         // test rooting at all: a missing root normally shows up as a use-after-free under
@@ -26628,6 +26647,7 @@ impl Runtime {
             shapes: RefCell::new(shapes),
             own_slots: RefCell::new(Vec::new()),
             hidden_slots: RefCell::new(Vec::new()),
+            fast: fastpath::FastCaches::default(),
         };
         runtime.build_intrinsics();
         // The program's own `$262` carries `global` and `evalScript` too, as a created realm's
@@ -30595,6 +30615,10 @@ const PROTOTYPE_CHAIN_LIMIT: usize = 1000;
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_construct_this(callee: u64) -> u64 {
+    // A compiled constructor with an object `prototype`, without the general path's questions.
+    if let Some(receiver) = fastpath::construct_receiver(callee) {
+        return receiver;
+    }
     if !is_constructor(callee) {
         return raise("is not a constructor", "TypeError");
     }
@@ -31597,11 +31621,13 @@ fn nullish_access(object: u64) -> u64 {
 fn with_rooted<R>(values: &[u64], body: impl FnOnce() -> R) -> R {
     with_runtime(|runtime| {
         let scope = runtime.heap.scope();
-        let _roots: Vec<_> = values
-            .iter()
-            .filter_map(|value| Value::from_bits(*value).as_address())
-            .map(|address| scope.root(GcRef::from_address(address)))
-            .collect();
+        // Each root lives until the scope drops, which truncates the root list; the handles need
+        // no list of their own here — collecting them was an allocation per call (D-476).
+        for value in values {
+            if let Some(address) = Value::from_bits(*value).as_address() {
+                let _ = scope.root(GcRef::from_address(address));
+            }
+        }
         body()
     })
 }
@@ -31783,6 +31809,10 @@ fn species_create(original: u64, length: f64) -> Result<u64, u64> {
 /// proxy, no per-element rules, extensible, a writable `length`, and no length recorded past the
 /// dense part. Holes are still possible and are the caller's to check.
 fn plain_array(object: u64) -> Option<(GcRef, usize)> {
+    // An array whose shape and flags make it plain, from one cache probe (D-476).
+    if let Some(found) = fastpath::plain_array_by_header(object) {
+        return Some(found);
+    }
     let (handle, count) = elements_of(object)?;
     if proxy_parts(object).is_some()
         || own_slot(object, ELEMENT_RULES).is_some()
@@ -31880,12 +31910,7 @@ fn create_index_or_throw(target: u64, index: usize, value: u64) -> Result<(), u6
         && ((index < count && element_present(handle, index))
             // A shape with no index-named key cannot hold this one (D-462): the probe that spelled
             // the index out and walked the shape is only for the rare array that has one.
-            || with_runtime(|runtime| {
-                runtime
-                    .heap
-                    .shape_of(handle)
-                    .is_some_and(|shape| shape_free_of_indices(runtime, shape))
-            })
+            || fastpath::free_of_index_keys(handle).unwrap_or(false)
             || own_property(target, &number_text(index_as_f64(index))).is_none())
     {
         with_runtime(|runtime| {
@@ -32044,6 +32069,10 @@ fn delete_index_or_throw(object: u64, index: usize) -> Result<(), u64> {
 
 /// `HasProperty(object, index)`, with a throwing `has` trap propagating.
 fn has_index(object: u64, index: usize) -> Result<bool, u64> {
+    // One raw read for the common case (D-476).
+    if fastpath::present_element(object, index).is_some() {
+        return Ok(true);
+    }
     if let Some((array, length)) = elements_of(object)
         && index < length
         && element_present(array, index)
@@ -32621,6 +32650,10 @@ fn coerce_number_strict(bits: u64) -> Result<f64, u64> {
 
 /// The element at `index` of an array-like.
 fn indexed_get(value: u64, index: usize) -> u64 {
+    // One raw read for the common case (D-476).
+    if let Some(element) = fastpath::present_element(value, index) {
+        return element;
+    }
     // The fast path is a present dense element. A hole — or an index past the dense part — is a
     // full `Get`: an accessor stored by name, or an index inherited from `Array.prototype` /
     // `Object.prototype`, answers it, where reading the hole straight gave `undefined`.
@@ -32879,6 +32912,8 @@ extern "C" fn array_map(
         if !is_callable(callback) {
             return Err(raise("a callback must be a function", "TypeError"));
         }
+        // Resolved once, not per element (D-476).
+        let callee = fastpath::Callee::new(callback);
         // Before a single element is read, so a throwing species lookup leaves the callback
         // uncalled.
         let result = species_create(receiver, index_as_f64(length))?;
@@ -32887,12 +32922,18 @@ extern "C" fn array_map(
         with_rooted(&[result], || {
             for index in 0..length {
                 // A hole is preserved, not mapped (D-282).
-                if !has_index(receiver, index)? {
-                    continue;
-                }
-                let element = indexed_get_checked(receiver, index)?;
+                // A present element of the array's own store is the whole answer (D-476).
+                let element = match fastpath::present_element(receiver, index) {
+                    Some(element) => element,
+                    None => {
+                        if !has_index(receiver, index)? {
+                            continue;
+                        }
+                        indexed_get_checked(receiver, index)?
+                    }
+                };
                 let mapped = with_rooted(&[element], || {
-                    call_value(callback, this_arg, &[element, index_value(index), receiver])
+                    callee.call(this_arg, &[element, index_value(index), receiver])
                 });
                 if Value::from_bits(mapped).is_exception() {
                     return Err(mapped);
@@ -32926,6 +32967,8 @@ extern "C" fn array_filter(
         if !is_callable(callback) {
             return Err(raise("a callback must be a function", "TypeError"));
         }
+        // Resolved once, not per element (D-476).
+        let callee = fastpath::Callee::new(callback);
         let result = species_create(receiver, 0.0)?;
         // SAFETY: as above.
         let this_arg = unsafe { argument(argc, argv, 1) };
@@ -32933,12 +32976,18 @@ extern "C" fn array_filter(
             let mut kept = 0;
             for index in 0..length {
                 // A hole is skipped — never tested, never kept (D-282).
-                if !has_index(receiver, index)? {
-                    continue;
-                }
-                let element = indexed_get_checked(receiver, index)?;
+                // A present element of the array's own store is the whole answer (D-476).
+                let element = match fastpath::present_element(receiver, index) {
+                    Some(element) => element,
+                    None => {
+                        if !has_index(receiver, index)? {
+                            continue;
+                        }
+                        indexed_get_checked(receiver, index)?
+                    }
+                };
                 let verdict = with_rooted(&[element], || {
-                    call_value(callback, this_arg, &[element, index_value(index), receiver])
+                    callee.call(this_arg, &[element, index_value(index), receiver])
                 });
                 if Value::from_bits(verdict).is_exception() {
                     return Err(verdict);
@@ -32978,19 +33027,26 @@ extern "C" fn array_for_each(
             if !is_callable(callback) {
                 return raise("a callback must be a function", "TypeError");
             }
+            // Resolved once, not per element (D-476).
+            let callee = fastpath::Callee::new(callback);
             // SAFETY: as above.
             let this_arg = unsafe { argument(argc, argv, 1) };
             for index in 0..length {
                 // A hole is skipped, not visited as `undefined` (D-282).
-                if element_is_hole(receiver, index) {
-                    continue;
-                }
-                let element = match indexed_get_checked(receiver, index) {
-                    Ok(element) => element,
-                    Err(thrown) => return thrown,
+                // A present element of the array's own store is the whole answer (D-476).
+                let element = match fastpath::present_element(receiver, index) {
+                    Some(element) => element,
+                    None => {
+                        if element_is_hole(receiver, index) {
+                            continue;
+                        }
+                        match indexed_get_checked(receiver, index) {
+                            Ok(element) => element,
+                            Err(thrown) => return thrown,
+                        }
+                    }
                 };
-                let outcome =
-                    call_value(callback, this_arg, &[element, index_value(index), receiver]);
+                let outcome = callee.call(this_arg, &[element, index_value(index), receiver]);
                 if Value::from_bits(outcome).is_exception() {
                     return outcome;
                 }
@@ -33030,6 +33086,8 @@ extern "C" fn array_reduce(
             if !is_callable(callback) {
                 return raise("a callback must be a function", "TypeError");
             }
+            // Resolved once, not per element (D-476).
+            let callee = fastpath::Callee::new(callback);
             let (mut accumulator, start) = if argc >= 2 {
                 // SAFETY: as above.
                 (unsafe { argument(argc, argv, 1) }, 0)
@@ -33062,17 +33120,21 @@ extern "C" fn array_reduce(
             };
             for index in start..length {
                 // A hole is not folded (D-282).
-                if element_is_hole(receiver, index) {
-                    continue;
-                }
-                let element =
-                    match with_rooted(&[accumulator], || indexed_get_checked(receiver, index)) {
-                        Ok(element) => element,
-                        Err(thrown) => return thrown,
-                    };
+                // A present element of the array's own store is the whole answer (D-476).
+                let element = match fastpath::present_element(receiver, index) {
+                    Some(element) => element,
+                    None => {
+                        if element_is_hole(receiver, index) {
+                            continue;
+                        }
+                        match with_rooted(&[accumulator], || indexed_get_checked(receiver, index)) {
+                            Ok(element) => element,
+                            Err(thrown) => return thrown,
+                        }
+                    }
+                };
                 accumulator = with_rooted(&[accumulator, element], || {
-                    call_value(
-                        callback,
+                    callee.call(
                         Value::UNDEFINED.to_bits(),
                         &[accumulator, element, index_value(index), receiver],
                     )
@@ -33094,6 +33156,12 @@ extern "C" fn array_push(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // **A plain array is appended to raw** (D-476): its length is its element count, nothing up
+    // its chain has an index, and the writes allocate no cell — so there is nothing to root and no
+    // `length` to read the long way. What the general path below does for one, without the setup.
+    if let Some(pushed) = fastpath::push_plain(this_value, argc, argv) {
+        return pushed;
+    }
     let object = match object_receiver(this_value) {
         Ok(object) => object,
         Err(thrown) => return thrown,
@@ -33113,7 +33181,7 @@ extern "C" fn array_push(
         if let Some((array, count)) = plain_array(object)
             && count == at
             && at + argc as usize <= DENSE_ELEMENT_LIMIT
-            && chain_free_of_indices(object)
+            && fastpath::chain_free_of_indices_cached(object)
         {
             with_runtime(|runtime| {
                 for position in 0..argc as usize {
@@ -33675,7 +33743,7 @@ extern "C" fn array_unshift(
             if let Some((array, count)) = packed_array(object)
                 && count == length
                 && length + added <= DENSE_ELEMENT_LIMIT
-                && chain_free_of_indices(object)
+                && fastpath::chain_free_of_indices_cached(object)
             {
                 with_runtime(|runtime| {
                     // Grown first, then moved from the back, so nothing is overwritten before it
@@ -33735,6 +33803,8 @@ fn find_with(this_value: u64, argc: u64, argv: *const u64, want_index: bool) -> 
             if !is_callable(callback) {
                 return raise("a callback must be a function", "TypeError");
             }
+            // Resolved once, not per element (D-476).
+            let callee = fastpath::Callee::new(callback);
             // SAFETY: as above.
             let this_arg = unsafe { argument(argc, argv, 1) };
             for index in 0..length {
@@ -33744,8 +33814,7 @@ fn find_with(this_value: u64, argc: u64, argv: *const u64, want_index: bool) -> 
                     Ok(element) => element,
                     Err(thrown) => return thrown,
                 };
-                let verdict =
-                    call_value(callback, this_arg, &[element, index_value(index), receiver]);
+                let verdict = callee.call(this_arg, &[element, index_value(index), receiver]);
                 if Value::from_bits(verdict).is_exception() {
                     return verdict;
                 }
@@ -33825,19 +33894,26 @@ fn quantify(this_value: u64, argc: u64, argv: *const u64, want_all: bool) -> u64
             if !is_callable(callback) {
                 return raise("a callback must be a function", "TypeError");
             }
+            // Resolved once, not per element (D-476).
+            let callee = fastpath::Callee::new(callback);
             // SAFETY: as above.
             let this_arg = unsafe { argument(argc, argv, 1) };
             for index in 0..length {
                 // A hole is skipped — `every` passes over it and `some` never sees it (D-282).
-                if element_is_hole(receiver, index) {
-                    continue;
-                }
-                let element = match indexed_get_checked(receiver, index) {
-                    Ok(element) => element,
-                    Err(thrown) => return thrown,
+                // A present element of the array's own store is the whole answer (D-476).
+                let element = match fastpath::present_element(receiver, index) {
+                    Some(element) => element,
+                    None => {
+                        if element_is_hole(receiver, index) {
+                            continue;
+                        }
+                        match indexed_get_checked(receiver, index) {
+                            Ok(element) => element,
+                            Err(thrown) => return thrown,
+                        }
+                    }
                 };
-                let verdict =
-                    call_value(callback, this_arg, &[element, index_value(index), receiver]);
+                let verdict = callee.call(this_arg, &[element, index_value(index), receiver]);
                 if Value::from_bits(verdict).is_exception() {
                     return verdict;
                 }
@@ -33907,7 +33983,7 @@ extern "C" fn array_fill(
             && proxy_parts(object).is_none()
             && own_slot(object, ELEMENT_RULES).is_none()
             && is_extensible(object)
-            && chain_free_of_indices(object)
+            && fastpath::chain_free_of_indices_cached(object)
         {
             with_runtime(|runtime| {
                 for index in start..end {
@@ -34749,6 +34825,10 @@ fn instantiate_table(template: &TableTemplate) -> u64 {
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_computed_load(object: u64, key: u64) -> u64 {
+    // A string key naming an own data property, from the keyed cache (D-476).
+    if let Some(value) = fastpath::keyed_load(object, key) {
+        return value;
+    }
     // **An object key is converted with `ToPropertyKey` first**, as the store does: `x[new
     // String("0")]` reads element 0 rather than `undefined`. Nullish receivers raise before the
     // conversion runs, as `GetValue`'s `ToObject` does.
@@ -34846,6 +34926,10 @@ pub extern "C" fn crisol_computed_store_strict(object: u64, key: u64, value: u64
 
 /// The body of both computed stores, specialised on strictness at compile time (D-385).
 fn computed_store<const STRICT: bool>(object: u64, key: u64, value: u64) -> u64 {
+    // A string key naming an own writable data property, from the keyed cache (D-476).
+    if fastpath::keyed_store(object, key, value) {
+        return Value::UNDEFINED.to_bits();
+    }
     if Value::from_bits(object).kind() != crisol_value::Kind::Object {
         // `ToPropertyKey` runs before the write is refused, so a key whose `toString` throws
         // reports that instead.

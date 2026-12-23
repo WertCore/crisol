@@ -16530,6 +16530,36 @@ impl Lowering {
         // Recovering the precise shape needs either shape transitions modelled in the IR or
         // types attached to program points rather than to values. Both are M12's problem, and
         // both are better than guessing now.
+        // Plain `name: value` literals are made at their final shape in one operation (D-476).
+        if let Some(names) = plain_literal_names(object)
+            && !(self.scope().generator.is_some() && self.object_may_yield(object))
+        {
+            let mut values = Vec::with_capacity(names.len());
+            for (property, name) in object.properties.iter().zip(&names) {
+                let ObjectPropertyKind::ObjectProperty(property) = property else {
+                    unreachable!("plain_literal_names admits only plain properties");
+                };
+                let value = if is_anonymous_definition(&property.value) {
+                    self.named_value(&property.value, name)
+                } else {
+                    self.expression(&property.value)
+                };
+                if let Some(arity) = anonymous_function_arity(&property.value) {
+                    let name_value =
+                        self.emit(Type::String, Op::Const(Constant::String(name.clone())));
+                    let length =
+                        self.emit(Type::Number, Op::Const(Constant::Number(f64::from(arity))));
+                    self.emit_effect(Op::NameClosure {
+                        closure: value,
+                        name: name_value,
+                        length,
+                    });
+                }
+                values.push(value);
+            }
+            let keys = names.iter().map(|name| PropertyKey::new(name)).collect();
+            return self.emit(Type::Object(None), Op::CreateLiteral { keys, values });
+        }
         let shape = crisol_value::ShapeId::from_index(0);
         let result = self.emit(Type::Object(None), Op::CreateObject { shape });
         // The literal is its methods' home object, so their `super` is its prototype (D-430).
@@ -17164,6 +17194,45 @@ fn accessor_label(accessor: &oxc_ast::ast::AccessorProperty<'_>) -> String {
             .map(|name| name.to_string())
             .unwrap_or_default(),
     }
+}
+
+/// The names of an object literal made only of plain data properties (D-476) — `name: value` or the
+/// shorthand `name` — each an ordinary name given once, or `None` for any other literal.
+///
+/// Ordinary means what the runtime's own-property fast path treats as a plain named slot: it starts
+/// with a letter, `_` or `$` (so it is no index and no canonical numeric string), and it is not
+/// `__proto__` (whose `name: value` form sets the prototype) or `length`. Methods, accessors,
+/// computed keys, spreads and repeated names keep the general lowering.
+fn plain_literal_names(object: &oxc_ast::ast::ObjectExpression<'_>) -> Option<Vec<String>> {
+    const MOST: usize = 64;
+    if object.properties.is_empty() || object.properties.len() > MOST {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::with_capacity(object.properties.len());
+    for property in &object.properties {
+        let ObjectPropertyKind::ObjectProperty(property) = property else {
+            return None;
+        };
+        if property.method || property.computed || property.kind != oxc_ast::ast::PropertyKind::Init
+        {
+            return None;
+        }
+        let name = match &property.key {
+            Key::StaticIdentifier(identifier) => identifier.name.as_str(),
+            Key::StringLiteral(literal) if !needs_computed_key(literal) => literal.value.as_str(),
+            _ => return None,
+        };
+        let ordinary = name
+            .bytes()
+            .next()
+            .is_some_and(|first| first.is_ascii_alphabetic() || first == b'_' || first == b'$')
+            && !matches!(name, "__proto__" | "length" | "Infinity" | "NaN");
+        if !ordinary || names.iter().any(|seen| seen == name) {
+            return None;
+        }
+        names.push(name.to_owned());
+    }
+    Some(names)
 }
 
 /// Whether an object literal's property is a method or an accessor — a function with a home object.

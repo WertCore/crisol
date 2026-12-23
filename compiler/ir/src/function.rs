@@ -1041,6 +1041,19 @@ pub enum Op {
         /// Its initial shape.
         shape: ShapeId,
     },
+    /// Allocates an object literal whose properties are all plain `name: value` data properties
+    /// with distinct, ordinary names (D-476): the object is made at its final shape, with every
+    /// value in its slot, instead of empty and then grown by one [`Op::PropertyDefine`] each.
+    ///
+    /// Equivalent to `CreateObject` followed by the defines because nothing can observe the
+    /// object before the literal is complete: the values are evaluated first, in source order, and
+    /// none of them can refer to the object being built.
+    CreateLiteral {
+        /// The property names, in source order (which is also the shape's order).
+        keys: Vec<PropertyKey>,
+        /// Their values, one per key.
+        values: Vec<ValueId>,
+    },
     /// Allocates an array.
     CreateArray {
         /// Its initial elements.
@@ -1128,6 +1141,19 @@ pub enum Op {
         /// The operand.
         operand: ValueId,
     },
+}
+
+/// The key table an [`Op::CreateLiteral`] hands the runtime (D-476): `<byte length>:<name>` per
+/// key, in order — one interned text, whose address the runtime remembers the literal's shape by.
+#[must_use]
+pub fn literal_key_table(keys: &[PropertyKey]) -> String {
+    let mut table = String::new();
+    for key in keys {
+        table.push_str(&key.as_str().len().to_string());
+        table.push(':');
+        table.push_str(key.as_str());
+    }
+    table
 }
 
 impl Op {
@@ -1220,6 +1246,7 @@ impl Op {
                 | Self::ObjectRest { .. }
                 | Self::Construct { .. }
                 | Self::CreateObject { .. }
+                | Self::CreateLiteral { .. }
                 | Self::CreateArray { .. }
                 | Self::CreateConstantArray { .. }
                 | Self::Closure { .. }
@@ -1362,7 +1389,10 @@ impl Op {
                 receiver,
                 ..
             } => vec![*base, *key, *value, *receiver],
-            Self::CreateArray { elements } => elements.clone(),
+            Self::CreateArray { elements }
+            | Self::CreateLiteral {
+                values: elements, ..
+            } => elements.clone(),
             Self::Construct { callee, args } => {
                 let mut all = vec![*callee];
                 all.extend(args);
@@ -1508,7 +1538,10 @@ impl Op {
                 receiver,
                 ..
             } => vec![base, key, value, receiver],
-            Self::CreateArray { elements } => elements.iter_mut().collect(),
+            Self::CreateArray { elements }
+            | Self::CreateLiteral {
+                values: elements, ..
+            } => elements.iter_mut().collect(),
             Self::Construct { callee, args } => {
                 let mut all = vec![callee];
                 all.extend(args.iter_mut());

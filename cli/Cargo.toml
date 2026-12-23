@@ -25,6 +25,7 @@ crisol-codegen.workspace = true
 crisol-dom.workspace = true
 crisol-frontend.workspace = true
 crisol-ir.workspace = true
+crisol-opt.workspace = true
 crisol-value.workspace = true
 crisol-render-wgpu.workspace = true
 clap.workspace = true

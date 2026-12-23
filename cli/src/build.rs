@@ -865,8 +865,12 @@ fn compile_and_link(
     let track_calls = needs_call_tracking(lowered, dynamic_code);
     backend.set_call_tracking(track_calls);
     for function in &lowered.functions {
+        // The typer (D-475) works on a copy: the build's other questions read the IR as lowered.
+        let mut function = function.clone();
+        let facts = crisol_opt::optimize(&mut function);
+        let function = &function;
         backend
-            .compile(function)
+            .compile_with_facts(function, Some(&facts))
             .map_err(|error| BuildError::Codegen {
                 message: format!("{}: {error}", function.name),
             })?;

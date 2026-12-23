@@ -27,12 +27,16 @@
 
 use std::collections::HashMap;
 
+mod fast;
+
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Value as ClifValue, types};
 use cranelift_codegen::settings::{self, Configurable as _};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{Linkage, Module as _};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use crisol_ir::{BinaryOp, CompareOp, Constant, Function, Op, Terminator};
+
+mod numeric;
 
 /// Why a function could not be compiled.
 ///
@@ -924,6 +928,19 @@ struct Caches<F, D> {
     create_named_closure: F,
     /// `crisol_create_cell() -> cell`: a captured variable's cell (D-478).
     create_cell: F,
+    /// `crisol_sole_runtime`, the gate on the chain records (D-476).
+    sole: D,
+    /// `crisol_proto_epoch`, what a chain record was filled under (D-476).
+    epoch: D,
+    /// `crisol_create_literal(table, length) -> object` — an object literal at its final shape
+    /// (D-476).
+    create_literal: F,
+    /// `crisol_literal_fill(object, values, count)` — a literal's slots past the body (D-476).
+    literal_fill: F,
+    /// `crisol_computed_store_ic(object, key, value, site)` — an element store's miss (D-476).
+    element_store: F,
+    /// The same, in strict code.
+    element_store_strict: F,
 }
 
 /// Declares the inline-cache imports in `module`.
@@ -979,11 +996,54 @@ fn declare_caches<M: cranelift_module::Module>(
                 .declare_function(CREATE_CELL_SYMBOL, Linkage::Import, &signature)
                 .map_err(backend)?
         },
+        sole: module
+            .declare_data(fast::SOLE_RUNTIME_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+        epoch: module
+            .declare_data(fast::PROTO_EPOCH_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+        create_literal: module
+            .declare_function(fast::CREATE_LITERAL_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(pointer));
+                signature.params.push(AbiParam::new(types::I64));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        literal_fill: module
+            .declare_function(fast::LITERAL_FILL_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(types::I64));
+                signature.params.push(AbiParam::new(pointer));
+                signature.params.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        element_store: module
+            .declare_function(fast::ELEMENT_STORE_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.extend([AbiParam::new(types::I64); 3]);
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        element_store_strict: module
+            .declare_function(fast::ELEMENT_STORE_STRICT_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.extend([AbiParam::new(types::I64); 3]);
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
     })
 }
 
 /// [`declare_caches`]'s imports, resolved into `func`, and a site record for every named
-/// property load and store `function` makes, keyed by the instruction (D-463).
+/// property load and store and every computed store `function` makes, keyed by the instruction
+/// (D-463, D-476).
 fn caches_in_func<M: cranelift_module::Module>(
     module: &mut M,
     caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
@@ -994,15 +1054,18 @@ fn caches_in_func<M: cranelift_module::Module>(
     let mut sites = HashMap::new();
     for block in &function.blocks {
         for instruction in &block.instructions {
-            if !matches!(
-                instruction.op,
-                Op::PropertyLoad { .. } | Op::PropertyStore { .. }
-            ) {
-                continue;
-            }
+            let bytes = match instruction.op {
+                Op::PropertyLoad { .. } | Op::PropertyStore { .. } => {
+                    crisol_gc::cell::IC_SITE_BYTES
+                }
+                // An element store's site (D-476): its first word is the header of a receiver
+                // whose present elements may be overwritten in place.
+                Op::ComputedStore { .. } => fast::ELEMENT_SITE_BYTES,
+                _ => continue,
+            };
             let mut description = cranelift_module::DataDescription::new();
             description.set_align(8);
-            description.define_zeroinit(crisol_gc::cell::IC_SITE_BYTES);
+            description.define_zeroinit(bytes);
             let id = module
                 .declare_data(&format!("crisol_ic_{made}"), Linkage::Local, true, false)
                 .map_err(|error| CodegenError::Backend {
@@ -1028,6 +1091,12 @@ fn caches_in_func<M: cranelift_module::Module>(
             chunks: module.declare_data_in_func(caches.chunks, func),
             create_named_closure: module.declare_func_in_func(caches.create_named_closure, func),
             create_cell: module.declare_func_in_func(caches.create_cell, func),
+            sole: module.declare_data_in_func(caches.sole, func),
+            epoch: module.declare_data_in_func(caches.epoch, func),
+            create_literal: module.declare_func_in_func(caches.create_literal, func),
+            literal_fill: module.declare_func_in_func(caches.literal_fill, func),
+            element_store: module.declare_func_in_func(caches.element_store, func),
+            element_store_strict: module.declare_func_in_func(caches.element_store_strict, func),
         },
         sites,
         fusion: closure_fusion(function),
@@ -1207,6 +1276,14 @@ fn keys_of(function: &Function) -> Vec<String> {
                         if seen.insert(text.as_str()) {
                             keys.push(text.clone());
                         }
+                    }
+                    continue;
+                }
+                // An object literal's key table (D-476), likewise.
+                Op::CreateLiteral { keys: names, .. } => {
+                    let table = crisol_ir::literal_key_table(names);
+                    if !seen.contains(table.as_str()) && tables.insert(table.clone()) {
+                        keys.push(table);
                     }
                     continue;
                 }
@@ -1490,6 +1567,12 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         JIT_FUNCTION_TABLE_SYMBOL,
         CREATE_NAMED_CLOSURE_SYMBOL,
         CREATE_CELL_SYMBOL,
+        fast::CREATE_LITERAL_SYMBOL,
+        fast::LITERAL_FILL_SYMBOL,
+        fast::ELEMENT_STORE_SYMBOL,
+        fast::ELEMENT_STORE_STRICT_SYMBOL,
+        fast::SOLE_RUNTIME_SYMBOL,
+        fast::PROTO_EPOCH_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -1797,6 +1880,27 @@ impl Cranelift {
 
 impl Backend for Cranelift {
     fn compile(&mut self, function: &Function) -> Result<Report, CodegenError> {
+        self.compile_with_facts(function, None)
+    }
+
+    fn finish(self) -> Result<Vec<u8>, CodegenError> {
+        self.finish_module()
+    }
+}
+
+impl Cranelift {
+    /// [`Backend::compile`] with what the typer (`crisol_opt`, D-475) found in `function`: its
+    /// int32 and number values get native registers and its number-only slots leave the stack
+    /// maps. `None` compiles exactly as [`Backend::compile`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::compile`].
+    pub fn compile_with_facts(
+        &mut self,
+        function: &Function,
+        facts: Option<&crisol_opt::Facts>,
+    ) -> Result<Report, CodegenError> {
         let mut signature = self.module.make_signature();
         push_fixed_params(&mut signature, self.module.target_config().pointer_type());
         signature.returns.push(AbiParam::new(types::I64));
@@ -2121,6 +2225,9 @@ impl Backend for Cranelift {
             // registers is indexed exactly that way.
             function_base: 0,
             track_calls: self.track_calls,
+            facts,
+            unboxed: HashMap::new(),
+            reference_slots: std::collections::HashSet::new(),
         };
         lowering.lower(function)?;
         // `finalize` needs the target's frontend config in this version — it is what decides
@@ -2164,7 +2271,7 @@ impl Backend for Cranelift {
         })
     }
 
-    fn finish(mut self) -> Result<Vec<u8>, CodegenError> {
+    fn finish_module(mut self) -> Result<Vec<u8>, CodegenError> {
         self.emit_stack_map_table()?;
         self.emit_function_table()?;
         // Only a program that wrote a function has source text to keep (D-431); the entry point
@@ -2233,6 +2340,15 @@ struct Lowering<'a> {
     function_base: u32,
     /// Record each sloppy function's activation for `f.caller`/`f.arguments` (D-450).
     track_calls: bool,
+    /// What the typer found (D-475), when the function went through it.
+    facts: Option<&'a crisol_opt::Facts>,
+    /// IR values that also exist unboxed — an `i32` or an `f64` — beside their boxed form in
+    /// `values` (D-475). The boxed form of a value defined unboxed is a conversion Cranelift drops
+    /// when nothing uses it.
+    unboxed: HashMap<u32, (numeric::Repr, ClifValue)>,
+    /// Slots that can hold a reference: filled by the prologue, or stored a value of a type that
+    /// can be one. Only these are in the stack maps (D-475).
+    reference_slots: std::collections::HashSet<u32>,
 }
 
 impl Lowering<'_> {
@@ -2294,6 +2410,7 @@ impl Lowering<'_> {
     }
 
     fn lower(&mut self, function: &Function) -> Result<(), CodegenError> {
+        self.prepare(function);
         // Every IR block gets a Cranelift block up front, because a jump may target a block
         // that has not been lowered yet.
         for index in 0..function.blocks.len() {
@@ -2578,8 +2695,15 @@ impl Lowering<'_> {
         if let Some(variable) = self.slots.get(&slot) {
             return *variable;
         }
-        // Cranelift hands out the variable; it is not constructed from the slot number.
-        let variable = self.builder.declare_var(types::I64);
+        // Cranelift hands out the variable; it is not constructed from the slot number. A slot
+        // the typer proved holds only int32s or only numbers is an `i32` or `f64` variable, and
+        // in no stack map: it never holds a reference (D-475).
+        let repr = self.slot_repr(slot);
+        let variable = self.builder.declare_var(repr.clif_type());
+        if repr != numeric::Repr::Boxed || !self.reference_slots.contains(&slot) {
+            self.slots.insert(slot, variable);
+            return variable;
+        }
         // **Every slot is declared as needing a stack map**, because any of them may hold a
         // reference and nothing here knows which. That sounds conservative and is not: a
         // NaN-boxed value carries its own tag (D-53), so the collector reads each slot and
@@ -2663,12 +2787,34 @@ impl Lowering<'_> {
         // collection during an allocation would miss live references (§3.1).
         if let Some(safepoint) = &instruction.safepoint {
             for live in &safepoint.live {
+                // A value proved a number or a boolean is never a reference (D-475).
+                if self
+                    .types
+                    .get(&live.index())
+                    .is_some_and(|ty| !may_hold_a_reference(*ty))
+                {
+                    continue;
+                }
                 if let Some(value) = self.values.get(&live.index()).copied() {
                     self.builder.declare_value_needs_stack_map(value);
                 }
             }
         }
 
+        let produced = if let Some(produced) = self.numeric(instruction) {
+            produced
+        } else {
+            self.general(instruction)?
+        };
+        self.record(instruction, produced);
+        Ok(())
+    }
+
+    /// The lowering of every operation [`Lowering::numeric`] did not take.
+    fn general(
+        &mut self,
+        instruction: &crisol_ir::Instruction,
+    ) -> Result<Option<ClifValue>, CodegenError> {
         let produced = match &instruction.op {
             Op::Const(Constant::Number(number)) => {
                 let bits = crisol_value::Value::number(*number).to_bits();
@@ -3445,11 +3591,23 @@ impl Lowering<'_> {
             Op::ComputedLoad { object, key } => {
                 let object = self.value(*object);
                 let key = self.value(*key);
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.objects.computed_load, &[object, key]);
-                Some(self.builder.inst_results(call)[0])
+                Some(self.element_load(object, key))
+            }
+            Op::ComputedStore {
+                object,
+                key,
+                value,
+                strict,
+            } if self
+                .caches
+                .sites
+                .contains_key(&(std::ptr::from_ref(instruction) as usize)) =>
+            {
+                let object = self.value(*object);
+                let key = self.value(*key);
+                let value = self.value(*value);
+                let site = self.caches.sites[&(std::ptr::from_ref(instruction) as usize)];
+                Some(self.element_store(object, key, value, *strict, site))
             }
             Op::ComputedStore {
                 object,
@@ -3595,6 +3753,7 @@ impl Lowering<'_> {
                 let value = self.value(*value);
                 Some(self.cell_access(cell, Some(value))?)
             }
+            Op::CreateLiteral { keys, values } => Some(self.create_literal(keys, values)?),
             Op::CreateObject { .. } => {
                 // No shape argument: an object literal is empty until its first property is
                 // stored, and the lowering says so by allocating at the root shape and then
@@ -3769,7 +3928,11 @@ impl Lowering<'_> {
                 });
             }
         };
+        Ok(produced)
+    }
 
+    /// Records what an instruction produced: its boxed value, its type, and its stack-map need.
+    fn record(&mut self, instruction: &crisol_ir::Instruction, produced: Option<ClifValue>) {
         if let (Some(result), Some(id)) = (produced, instruction.result) {
             // A value that may hold a reference has to be in the stack map too, not only the
             // slots. `[{v: 1}]` never stores the object in a slot — it is an SSA value used
@@ -3782,7 +3945,6 @@ impl Lowering<'_> {
             self.values.insert(id.index(), result);
             self.types.insert(id.index(), instruction.ty);
         }
-        Ok(())
     }
 
     /// Boxed `undefined`, which several lowerings need.
@@ -4167,14 +4329,45 @@ impl Lowering<'_> {
         let word = self.builder.ins().load(types::I64, flags, record, 0);
         let expected = self.builder.ins().band_imm_u(word, 0xFFFF_FFFF_FFFF);
         let same = self.builder.ins().icmp(IntCC::Equal, masked, expected);
-        self.builder.ins().brif(same, hit, &[], miss, &[]);
+        // A load not found in the receiver's body may be found up its chain: the site's chain
+        // record is tried before the call (D-476). `length` sites answer from elements instead.
+        if store.is_none() && key.as_str() != "length" {
+            let chain = self.builder.create_block();
+            self.builder.ins().brif(same, hit, &[], chain, &[]);
+            self.builder.switch_to_block(chain);
+            self.chain_load(cell, masked, site, join, miss);
+        } else {
+            self.builder.ins().brif(same, hit, &[], miss, &[]);
+        }
 
         self.builder.switch_to_block(hit);
-        let offset = self.builder.ins().ushr_imm_u(word, 48);
-        let address = self.builder.ins().iadd(cell, offset);
         let hit_result = match store {
-            None => self.builder.ins().load(types::I64, flags, address, 0),
+            // A `length` site's word describes an object answering from its element store
+            // (D-476): the run's count, as a number.
+            // A function's `length` is an own slot instead (D-478): its record carries the slot's
+            // byte offset, where an element-store record carries 0 (the header).
+            None if key.as_str() == "length" => {
+                let offset = self.builder.ins().ushr_imm_u(word, 48);
+                let slot = self.builder.create_block();
+                let elements = self.builder.create_block();
+                self.builder.ins().brif(offset, slot, &[], elements, &[]);
+                self.builder.switch_to_block(slot);
+                let address = self.builder.ins().iadd(cell, offset);
+                let value = self.builder.ins().load(types::I64, flags, address, 0);
+                self.builder
+                    .ins()
+                    .jump(join, &[cranelift_codegen::ir::BlockArg::Value(value)]);
+                self.builder.switch_to_block(elements);
+                self.element_length(cell, miss)
+            }
+            None => {
+                let offset = self.builder.ins().ushr_imm_u(word, 48);
+                let address = self.builder.ins().iadd(cell, offset);
+                self.builder.ins().load(types::I64, flags, address, 0)
+            }
             Some((value, _)) => {
+                let offset = self.builder.ins().ushr_imm_u(word, 48);
+                let address = self.builder.ins().iadd(cell, offset);
                 self.builder.ins().store(flags, value, address, 0);
                 self.undefined()
             }
@@ -4254,6 +4447,16 @@ impl Lowering<'_> {
                 else_block,
                 ..
             } => {
+                if let Some(is_true) = self.raw_condition(*condition) {
+                    // A native comparison's own condition, or a number's truth: no boxed boolean
+                    // and no call (D-475).
+                    let then_clif = self.block(then_block.index());
+                    let else_clif = self.block(else_block.index());
+                    self.builder
+                        .ins()
+                        .brif(is_true, then_clif, &[], else_clif, &[]);
+                    return Ok(());
+                }
                 let known_boolean = self.is_boolean(*condition);
                 let condition = self.value(*condition);
                 // A bit comparison against boxed `true` is right **only** when the IR has
@@ -4822,6 +5025,9 @@ impl Jit {
             uniform,
             function_base,
             track_calls: self.track_calls,
+            facts: None,
+            unboxed: HashMap::new(),
+            reference_slots: std::collections::HashSet::new(),
         };
         lowering.lower(function)?;
         lowering.builder.finalize(frontend_config);

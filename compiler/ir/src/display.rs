@@ -309,6 +309,14 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             let elements: Vec<String> = elements.iter().map(ToString::to_string).collect();
             write!(f, "array [{}]", elements.join(", "))
         }
+        Op::CreateLiteral { keys, values } => {
+            let fields: Vec<String> = keys
+                .iter()
+                .zip(values)
+                .map(|(key, value)| format!("{:?}: {value}", key.as_str()))
+                .collect();
+            write!(f, "literal {{{}}}", fields.join(", "))
+        }
         Op::CreateConstantArray { elements } => {
             write!(f, "array.table ")?;
             table(f, elements)

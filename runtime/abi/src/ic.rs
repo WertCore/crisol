@@ -17,7 +17,7 @@
 
 use crisol_gc::GcRef;
 use crisol_gc::cell::{
-    ACCESSOR, CLOSURE, DELETED, EXOTIC, IC_SITE_BYTES, PROTO_EPOCH, READONLY, raw,
+    ACCESSOR, CLOSURE, DELETED, EXOTIC, IC_CHAIN_OFFSET, IC_SITE_BYTES, PROTO_EPOCH, READONLY, raw,
 };
 use crisol_value::{Address, ShapeId, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -74,6 +74,8 @@ pub struct Site {
     /// [`REGISTERED`], and in the bits above it the next entry to replace when all are in use.
     meta: AtomicU64,
     entries: [Entry; WAYS],
+    /// The chain record generated code reads (D-476): see `crisol_gc::cell::IC_CHAIN_OFFSET`.
+    chain: [AtomicU64; 5],
 }
 
 /// One entry, read out of a [`Site`] consistently.
@@ -93,6 +95,14 @@ struct Channel {
     epoch: u64,
     /// The shape the receiver moves to (`ADD`).
     shape: u64,
+}
+
+impl Channel {
+    /// Whether the entry describes the receiver's prototype chain, and so holds only for the
+    /// prototype it was filled with.
+    const fn reads_chain(&self) -> bool {
+        matches!(self.kind, CHAIN | GETTER | ADD)
+    }
 }
 
 /// Set in a site's `meta` once its address is in [`SITES`].
@@ -117,6 +127,22 @@ pub(super) fn forget_all() {
         let site = unsafe { &*std::ptr::with_exposed_provenance::<Site>(*address) };
         site.clear();
     }
+}
+
+/// Fills an element store's site (D-476), whose only word generated code reads is the first: the
+/// masked header of receivers whose present elements may be overwritten in place. Registered first,
+/// so [`forget_all`] clears it once the header's shape number is handed to another runtime.
+///
+/// # Safety
+///
+/// `site` must be null or point to a site record generated code passed in.
+pub(super) unsafe fn fill_element(site: *const Site, word: u64) {
+    // SAFETY: the caller's contract.
+    let Some(site) = (unsafe { site.as_ref() }) else {
+        return;
+    };
+    site.register();
+    site.own.store(word, Ordering::Relaxed);
 }
 
 impl Site {
@@ -157,6 +183,7 @@ impl Site {
     /// Empties both channels, waiting out a writer midway rather than skipping as `publish` does.
     fn clear(&self) {
         self.own.store(0, Ordering::Relaxed);
+        self.chain[0].store(0, Ordering::Relaxed);
         let Some(before) = self.lock(true) else {
             return;
         };
@@ -165,6 +192,22 @@ impl Site {
             entry.expect.store(0, Ordering::Relaxed);
         }
         self.seq.store(before + 2, Ordering::Release);
+    }
+
+    /// Fills the chain record generated code reads (D-476) — only while this is the one runtime
+    /// the process has made, so the five words are never read while another thread writes them.
+    /// The receiver's header goes last: until it is written no receiver matches.
+    fn set_chain(&self, word: u64, prototype: u64, epoch: u64, holder: u64, holder_word: u64) {
+        if !super::sole_runtime() {
+            return;
+        }
+        self.register();
+        self.chain[0].store(0, Ordering::Relaxed);
+        self.chain[1].store(prototype, Ordering::Relaxed);
+        self.chain[2].store(epoch, Ordering::Relaxed);
+        self.chain[3].store(holder, Ordering::Relaxed);
+        self.chain[4].store(holder_word, Ordering::Relaxed);
+        self.chain[0].store(word, Ordering::Relaxed);
     }
 
     /// The generated-code channel's word: the header it expects, or zero.
@@ -179,30 +222,37 @@ impl Site {
             .store(word | u64::from(offset) << 48, Ordering::Relaxed);
     }
 
-    /// The entry for a receiver whose masked header is `word`, if there is one and no writer is
-    /// midway.
+    /// The entry for a receiver whose masked header is `word` and whose prototype word is
+    /// `prototype`, if there is one and no writer is midway.
+    ///
+    /// **An entry that depends on the chain also matches on the prototype** (D-476): instances of
+    /// `Rect` and of `Square extends Rect` built by the same constructor share a header but not a
+    /// prototype, and keyed by the header alone their `area` entries replaced each other on every
+    /// call of a polymorphic `this.area()`. Own and `length` entries do not look at the chain.
     ///
     /// A sequence-lock read: `seq` with acquire, the entry's fields, an acquire fence, `seq` again
     /// — so on a weakly ordered CPU (aarch64) it either sees one whole fill or discards what it read.
-    fn channel(&self, word: u64) -> Option<Channel> {
+    fn channel(&self, word: u64, prototype: u64) -> Option<Channel> {
         let before = self.seq.load(Ordering::Acquire);
         if before & 1 != 0 {
             return None;
         }
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.expect.load(Ordering::Relaxed) == word)?;
-        let kind_slot = entry.kind_slot.load(Ordering::Relaxed);
-        let channel = Channel {
-            expect: word,
-            kind: (kind_slot & 0xFFFF) as u32,
-            slot: (kind_slot >> 32) as u32,
-            prototype: entry.prototype.load(Ordering::Relaxed),
-            holder: entry.holder.load(Ordering::Relaxed),
-            epoch: entry.epoch.load(Ordering::Relaxed),
-            shape: entry.shape.load(Ordering::Relaxed),
-        };
+        let channel = self.entries.iter().find_map(|entry| {
+            if entry.expect.load(Ordering::Relaxed) != word {
+                return None;
+            }
+            let kind_slot = entry.kind_slot.load(Ordering::Relaxed);
+            let channel = Channel {
+                expect: word,
+                kind: (kind_slot & 0xFFFF) as u32,
+                slot: (kind_slot >> 32) as u32,
+                prototype: entry.prototype.load(Ordering::Relaxed),
+                holder: entry.holder.load(Ordering::Relaxed),
+                epoch: entry.epoch.load(Ordering::Relaxed),
+                shape: entry.shape.load(Ordering::Relaxed),
+            };
+            (!channel.reads_chain() || channel.prototype == prototype).then_some(channel)
+        })?;
         std::sync::atomic::fence(Ordering::Acquire);
         (channel.kind != NONE && self.seq.load(Ordering::Relaxed) == before).then_some(channel)
     }
@@ -214,10 +264,15 @@ impl Site {
         let Some(before) = self.lock(false) else {
             return;
         };
+        // The entry for the same receiver header — and, for a chain entry, the same prototype.
         let way = self
             .entries
             .iter()
-            .position(|entry| entry.expect.load(Ordering::Relaxed) == channel.expect)
+            .position(|entry| {
+                entry.expect.load(Ordering::Relaxed) == channel.expect
+                    && (!channel.reads_chain()
+                        || entry.prototype.load(Ordering::Relaxed) == channel.prototype)
+            })
             .or_else(|| {
                 self.entries
                     .iter()
@@ -258,6 +313,7 @@ impl Site {
 }
 
 const _: () = assert!(size_of::<Site>() == IC_SITE_BYTES);
+const _: () = assert!(std::mem::offset_of!(Site, chain) == IC_CHAIN_OFFSET);
 
 /// The packed handle of an object-tagged value.
 #[inline]
@@ -364,7 +420,9 @@ pub unsafe extern "C" fn crisol_property_load_ic(
     if let Some(packed) = receiver
         // SAFETY: an object or string value in a compiled frame names a cell of this thread's heap.
         && let Some(word) = unsafe { raw::cache_word(packed) }
-        && let Some(channel) = site.channel(word)
+        // SAFETY: as above.
+        && let Some(prototype) = unsafe { raw::prototype_word(packed) }
+        && let Some(channel) = site.channel(word, prototype)
     {
         if channel.kind == GETTER {
             if let Some(result) = getter_hit(&channel, packed, object) {
@@ -433,6 +491,12 @@ fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
                     kind: LENGTH,
                     ..Channel::default()
                 });
+                // Generated code reads a `length` site's own word as this entry (D-476): the
+                // header alone, the count read from the element store it checks is there.
+                let current = site.own_word();
+                if current == 0 || current == word {
+                    site.set_own(word, 0);
+                }
             } else if word & CLOSURE != 0
                 && word & (DELETED | ACCESSOR | EXOTIC) == 0
                 && heap.element_count(handle).is_none()
@@ -475,15 +539,34 @@ fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
                             } else {
                                 CHAIN
                             };
+                            let epoch = PROTO_EPOCH.load(Ordering::Relaxed);
                             site.publish(Channel {
                                 expect: word,
                                 kind,
                                 slot,
                                 prototype: first.to_address().get(),
                                 holder: object.to_address().get(),
-                                epoch: PROTO_EPOCH.load(Ordering::Relaxed),
+                                epoch,
                                 shape: 0,
                             });
+                            // A data property in the holder's body is generated code's to read
+                            // (D-476): the holder's header and the slot's offset, its address, and
+                            // the chain it was found through.
+                            if kind == CHAIN
+                                && site.chain[0].load(Ordering::Relaxed) == 0
+                                && let Some(offset) = heap.inline_slot_offset(object, slot)
+                                && let Some(holder_word) = heap.cache_word(object)
+                                && holder_word & (DELETED | ACCESSOR | EXOTIC) == 0
+                                && let Some(address) = crisol_gc::cell::cell_address_of(object)
+                            {
+                                site.set_chain(
+                                    word,
+                                    first.to_address().get(),
+                                    epoch,
+                                    address as u64,
+                                    holder_word | u64::from(offset) << 48,
+                                );
+                            }
                             return;
                         }
                         None => return,
@@ -548,7 +631,9 @@ unsafe fn store_ic<const STRICT: bool>(
     if let Some(packed) = receiver
         // SAFETY: an object value in a compiled frame names a cell of this thread's heap.
         && let Some(word) = unsafe { raw::cache_word(packed) }
-        && let Some(channel) = site.channel(word)
+        // SAFETY: as above.
+        && let Some(prototype) = unsafe { raw::prototype_word(packed) }
+        && let Some(channel) = site.channel(word, prototype)
         // SAFETY: as above.
         && unsafe { store_hit(&channel, packed, Value::from_bits(value)) }
     {

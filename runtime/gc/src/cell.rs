@@ -141,16 +141,123 @@ pub struct Cell {
 }
 
 const _: () = assert!(size_of::<Cell>() == CELL_BYTES);
+const _: () = assert!(std::mem::offset_of!(Ext, elements) == 0);
+const _: () = assert!(std::mem::offset_of!(Elements, data) == ELEMENTS_DATA_OFFSET);
+const _: () = assert!(std::mem::offset_of!(Elements, length) == ELEMENTS_LENGTH_OFFSET);
+const _: () = assert!(std::mem::offset_of!(Elements, array) == ELEMENTS_ARRAY_OFFSET);
+const _: () = assert!(size_of::<bool>() == 1);
+const _: () = assert!(size_of::<Value>() == 8);
+
+/// The byte offset, in a cell's external record, of the element store's first element's address
+/// (D-476).
+pub const ELEMENTS_DATA_OFFSET: usize = 0;
+/// The byte offset, in a cell's external record, of the element store's length: zero for a cell
+/// with no store.
+pub const ELEMENTS_LENGTH_OFFSET: usize = 8;
+/// The byte offset, in a cell's external record, of the byte saying whether the cell has an element
+/// store at all.
+pub const ELEMENTS_ARRAY_OFFSET: usize = 24;
+
+/// A cell's indexed elements, laid out for generated code (D-476): the address of the first
+/// element and the count, at fixed offsets at the very start of [`Ext`], so an indexed read is a
+/// bounds compare and a load. Owns a `Vec<Value>`'s allocation, taken apart; "no element store" is
+/// `array: false` with a length of zero, so a bounds check alone refuses it.
+#[repr(C)]
+pub(crate) struct Elements {
+    data: *mut Value,
+    length: usize,
+    capacity: usize,
+    array: bool,
+}
+
+impl Default for Elements {
+    fn default() -> Self {
+        Self {
+            data: std::ptr::NonNull::dangling().as_ptr(),
+            length: 0,
+            capacity: 0,
+            array: false,
+        }
+    }
+}
+
+impl std::fmt::Debug for Elements {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Elements").field(&self.get()).finish()
+    }
+}
+
+impl Drop for Elements {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+impl Elements {
+    /// The store, if the cell has one.
+    #[inline]
+    pub(crate) fn get(&self) -> Option<&[Value]> {
+        // SAFETY: `data`, `length` and `capacity` are the parts of a `Vec<Value>` this owns (or a
+        // dangling pointer with nothing in it), so `length` values are initialised there.
+        self.array
+            .then(|| unsafe { std::slice::from_raw_parts(self.data, self.length) })
+    }
+
+    /// Takes the store out, leaving none.
+    pub(crate) fn take(&mut self) -> Option<Vec<Value>> {
+        let had = std::mem::take(self);
+        let had = std::mem::ManuallyDrop::new(had);
+        // SAFETY: the parts of the `Vec` `set` took apart, handed back exactly once — `had` is not
+        // dropped, and `self` no longer names them.
+        had.array
+            .then(|| unsafe { Vec::from_raw_parts(had.data, had.length, had.capacity) })
+    }
+
+    /// Replaces the store, dropping any it had.
+    pub(crate) fn set(&mut self, elements: Option<Vec<Value>>) {
+        drop(self.take());
+        if let Some(elements) = elements {
+            let mut elements = std::mem::ManuallyDrop::new(elements);
+            self.data = elements.as_mut_ptr();
+            self.length = elements.len();
+            self.capacity = elements.capacity();
+            self.array = true;
+        }
+    }
+
+    /// Runs `body` over the store as a `Vec`, if there is one, and keeps what it leaves.
+    pub(crate) fn with_vec<R>(&mut self, body: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
+        let mut elements = self.take()?;
+        let result = body(&mut elements);
+        self.set(Some(elements));
+        Some(result)
+    }
+
+    /// Writes element `index` in place, if the store has it.
+    #[inline]
+    pub(crate) fn put(&mut self, index: usize, value: Value) -> bool {
+        if !self.array || index >= self.length {
+            return false;
+        }
+        // SAFETY: in bounds of the initialised part of the owned allocation.
+        unsafe { *self.data.add(index) = value };
+        true
+    }
+}
 
 /// What a cell keeps out of line, allocated only when it needs any of it.
+///
+/// `repr(C)` with the element store first: generated code reads its address and length at
+/// [`ELEMENTS_DATA_OFFSET`] and [`ELEMENTS_LENGTH_OFFSET`] (D-476).
+#[repr(C)]
 #[derive(Debug, Default)]
 pub(crate) struct Ext {
+    /// Indexed elements, for an array.
+    pub(crate) elements: Elements,
     /// Property slots past the body's room, in order.
     pub(crate) overflow: Vec<Value>,
     /// The internals, when [`INTERNALS_OUT`] says they are here.
     pub(crate) internals: Vec<Value>,
-    /// Indexed elements, for an array.
-    pub(crate) elements: Option<Vec<Value>>,
     /// A string's text when it could not go in the body.
     pub(crate) text: Option<Box<str>>,
     /// The byte store.
@@ -170,8 +277,9 @@ pub(crate) struct Ext {
 }
 
 // Every object with more properties than its body holds, and every array, has one: the two maps
-// few objects need are boxed so the rest do not carry 80 bytes of empty tables (D-478).
-const _: () = assert!(size_of::<Ext>() == 120);
+// few objects need are boxed so the rest do not carry 80 bytes of empty tables (D-478). 128 with
+// D-476's fixed-layout element store, whose `array` flag takes a word of its own.
+const _: () = assert!(size_of::<Ext>() == 128);
 
 /// The layout of one chunk's memory.
 fn chunk_layout() -> Layout {
@@ -471,7 +579,7 @@ impl Cell {
             for value in ext.overflow.iter().chain(&ext.internals) {
                 push(out, *value);
             }
-            for value in ext.elements.iter().flatten() {
+            for value in ext.elements.get().into_iter().flatten() {
                 push(out, *value);
             }
         }
@@ -493,8 +601,23 @@ impl Cell {
 /// The bytes of one inline-cache site record in a program's data (D-463): the first word is the
 /// masked header an own body-slot hit compares, the second that slot's byte offset. The rest
 /// belong to the runtime.
-/// Three words, then four entries of six for the runtime (D-470).
-pub const IC_SITE_BYTES: usize = 216;
+/// Three words, four entries of six for the runtime (D-470), then the chain record generated code
+/// reads (D-476, [`IC_CHAIN_OFFSET`]).
+pub const IC_SITE_BYTES: usize = 256;
+
+/// Where, in a site record, the chain record starts (D-476): five words generated code reads for a
+/// load found up the prototype chain — the receiver's masked header, its prototype word, the
+/// [`PROTO_EPOCH`] then, the holder's cell address, and the holder's masked header with the
+/// property's byte offset in the top sixteen bits. Written only while one runtime has ever existed,
+/// so no other thread writes it while one reads.
+pub const IC_CHAIN_OFFSET: usize = 216;
+
+/// The address of a handle's cell, for a chain record (D-476): where generated code reads the
+/// holder.
+#[must_use]
+pub fn cell_address_of(handle: crate::GcRef) -> Option<usize> {
+    cell_address(handle.slot()).map(|pointer| pointer as usize)
+}
 
 /// Reads and writes through a packed handle without a `Heap` — the runtime's inline-cache paths,
 /// which run before anything has looked up the thread's runtime (D-463).
@@ -571,7 +694,7 @@ pub mod raw {
         // SAFETY: the caller's promise.
         let cell = unsafe { cell(packed)? };
         // SAFETY: a live cell, only read.
-        unsafe { (*cell).ext() }?.elements.as_ref().map(Vec::len)
+        unsafe { (*cell).ext() }?.elements.get().map(<[Value]>::len)
     }
 
     /// Element `index`, if the object has an element store that long.
@@ -587,7 +710,7 @@ pub mod raw {
         // SAFETY: a live cell, only read.
         unsafe { (*cell).ext() }?
             .elements
-            .as_ref()?
+            .get()?
             .get(index)
             .copied()
     }

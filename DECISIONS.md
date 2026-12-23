@@ -16155,3 +16155,234 @@ from the runtime's startup, so link-on-use cannot drop them.
 - Found, not fixed (fails identically on `715c616`): in sloppy code a mapped `arguments` write does
   not reach a parameter that a closure captures — `function f(a) { const g = () => a;
   arguments[0] = 9; return g(); } f(1)` answers 1, Node 9.
+
+## D-476
+
+**Objects, arrays and allocation take the short way, as V8's fast paths do: object literals made at
+their final shape, element loads and stores and array `length` inline in generated code,
+prototype-chain loads inline through a per-site chain record, a keyed cache for `o[k]` with a string
+`k`, `new` of a compiled constructor without the general questions, and the array built-ins'
+per-element work cut to a raw read and a direct call. Release wall time against `715c616`:
+`alloc` 4.24 → 1.98 s, `arrays` 3.06 → 1.48, `objects` 4.40 → 1.75, `calls` 5.49 → 4.81 —
+geometric mean against Node.js 0.11x → 0.15x — with every output identical, peak RSS unchanged and
+hello world's binary no larger.**
+
+Status: Accepted. Branch `m20-inline-objects`, one commit per step.
+
+*Method.* `bench/run.py --runs 3` (median wall time, round-robin with Node.js; QuickJS replaced by a
+shim, so its column is Node's), release builds under the release lock, macOS arm64, the machine
+shared with two other agents (load average 8–40), so only runs taken together are compared. Section
+micro-benchmarks (`trees`, `chain`, `shapes`, `arrcb`, `foreach`, `grid`, `recs`, `vec`, `bag`)
+isolated each phase; `bench/profile.py` with `CRISOL_KEEP_SYMBOLS=1` found where the time went.
+
+### Where the time went (base `715c616`)
+
+- **alloc**: `crisol_property_define` 50% — an object literal was an empty object plus one define
+  per property, each a shape transition through the general path.
+- **objects**: `crisol_property_load_ic` misses — the generated cache holds one own body slot, so
+  every method (found up the chain) was a call; the runtime channel's chain entries, keyed by the
+  receiver's header alone, evicted each other when `Rect` and `Square` instances (one constructor,
+  one header, two prototypes) met at `this.area()`; `new` spent 25% in `allocate_receiver_reading`
+  (a `prototype` key interned and looked up per construction); `bag[k]` spelled `k` out and walked
+  the shape on every access.
+- **arrays**: `call_value` allocated a `Vec` per callback call and resolved the callee's code per
+  element; `with_rooted` allocated a `Vec` per call; every element read went through `plain_array`'s
+  hidden-slot questions; `a[i]`, `a[i] = v` and `a.length` were all runtime calls.
+
+### What changed
+
+1. **Object literals at their final shape** (`Op::CreateLiteral`, `crisol_create_literal`). A
+   literal of 1–64 plain `name: value` properties (no computed key, accessor, method, spread,
+   `__proto__`, numeric-looking key or duplicate) is one call that allocates the object at the shape
+   its keys end at — memoised by the address of the interned key table — followed by direct stores
+   of the first five values into the body (`crisol_literal_fill` for the rest). The values are SSA
+   values used after the call, so they are in its stack map; nothing allocates between the call and
+   the stores; the collector neither moves nor runs concurrently, so no barrier.
+2. **Chain entries keyed by prototype too** (`ic.rs`). `CHAIN`, `GETTER` and `ADD` entries match only
+   a receiver with the prototype they were filled for, so polymorphic `this.area()` keeps one entry
+   per class instead of thrashing.
+3. **Runtime array fast paths** (`fastpath.rs`). A per-runtime cache by masked header answers "is
+   this a plain array" (no element rules, not sealed, no pinned or sparse length, no proxy) in one
+   probe; a one-entry cache answers "no index up this prototype chain" keyed by prototype word and
+   `PROTO_EPOCH`; `map`, `filter`, `forEach`, `some`, `every`, `reduce`, `indexOf` and friends read a
+   present element raw; `call_value` passes up to six arguments from the stack. The element store
+   became `#[repr(C)] Elements { data, length, capacity, array }` at the start of `Ext`, so
+   generated code can find it at fixed offsets; `make_array`, `replace_elements` and a growing
+   `set_element` bump the epoch when the cell is a prototype.
+4. **Inline element access** (`fast.rs`). `o[k]` with `k` a non-negative integral number below the
+   element count and the element not a hole is two loads and a bounds check — exactly what
+   `crisol_computed_load` answers first for any object with an element store. `o[k] = v` keeps a
+   per-site word: the masked header of a receiver the runtime found to have no element rules and to
+   be no proxy or typed array; on a header match an existing element is overwritten in place (the
+   store `crisol_computed_store` itself makes for a present, ordinary element). `a.length` at a
+   `length` site whose header the runtime recorded reads the element count from the store, after
+   checking the store exists.
+5. **Construct, push and callbacks** (`fastpath.rs`). `new F` for a compiled constructor (the
+   `CLOSURE` header bit, no accessor or tombstone, `is_constructor_itself`) whose `prototype` slot —
+   memoised by header — holds an object allocates the receiver directly. `push` onto a plain array
+   with an index-free chain appends raw. Callback built-ins resolve the callee's code once
+   (`fastpath::Callee`), and `with_rooted` roots without collecting the handles into a `Vec`.
+6. **Prototype-chain loads inline, and a keyed cache.** Each site record grew a five-word chain
+   record (`IC_CHAIN_OFFSET`, `IC_SITE_BYTES` 216 → 256): the receiver's masked header, its
+   prototype word, `PROTO_EPOCH`, the holder's cell address, and the holder's masked header with the
+   slot's body offset. Generated code checks all of them and loads the holder's slot — V8's map
+   check plus prototype validity plus constant holder. The record spans several words, so it is
+   written and read only while the process has made one runtime (`crisol_sole_runtime`, cleared for
+   good by a second one before it runs code); a worker program keeps the runtime channel. `o[k]`
+   and `o[k] = v` with a string `k` naming an own data property of an ordinary object are answered
+   from a per-runtime cache keyed by the string's value bits and the receiver's masked header (no
+   tombstone, accessor or exotic flag; writable, and no `READONLY` flag, for a store).
+
+### Measurements (release, wall seconds, median of 3; Node.js v22.15.0; D-476 at `fd7a47e`)
+
+| program | base | D-476 | Node.js | base vs Node | D-476 vs Node | RSS MiB base → D-476 |
+|---|---:|---:|---:|---:|---:|---:|
+| hello | 0.006 | 0.004 | 0.033 | 6.4x | 7.3x | 3.2 → 3.2 |
+| alloc | 4.240 | 1.980 | 0.239 | 0.06x | 0.12x | 50.5 → 49.5 |
+| arrays | 3.063 | 1.484 | 0.535 | 0.18x | 0.36x | 12.8 → 13.5 |
+| calls | 5.488 | 4.812 | 0.300 | 0.05x | 0.06x | 13.5 → 13.1 |
+| collections | 5.520 | 5.448 | 0.942 | 0.17x | 0.17x | 15.1 → 14.8 |
+| json | 1.977 | 1.682 | 0.775 | 0.40x | 0.46x | 17.3 → 17.4 |
+| numeric | 3.052 | 2.307 | 0.221 | 0.08x | 0.10x | 11.4 → 11.3 |
+| objects | 4.403 | 1.752 | 0.237 | 0.05x | 0.14x | 8.2 → 8.1 |
+| regexp | 1.926 | 1.543 | 0.398 | 0.21x | 0.26x | 13.5 → 13.3 |
+| strings | 5.221 | 4.814 | 0.275 | 0.05x | 0.06x | 16.1 → 15.8 |
+
+Geometric mean against Node.js 0.11x → 0.15x. Hello world's binary as `bench/run.py` reports it,
+2475 KiB (base) and 2233 KiB (D-476), peak RSS 3.2 MiB both.
+
+Sections: `trees` (literals) 2.19 → 1.06 s, `chain` 1.44 → 0.94, `shapes` 1.39 → 0.69, `arrcb`
+1.49 → 0.92, `foreach` 0.87 → 0.70, `grid` 0.88 → 0.64, `recs` 1.06 → 0.60, `vec` 1.44 → 1.15,
+`bag` 1.15 → 0.96 (each pair run together).
+
+### Soundness
+
+Every fast path answers what the general path answers for the case it takes and declines the rest:
+holes reach the prototype; accessor, read-only and frozen elements and properties, sealed and
+non-extensible arrays, pinned `length`, typed arrays, proxies, `arguments`, array-likes and
+subclasses all take the general path or are refused by the header they carry. Acceptance tests
+`object_literals_at_their_final_shape_match_the_general_path`,
+`inline_element_access_matches_the_general_path`,
+`construct_push_and_callbacks_match_the_general_path` and
+`chain_records_and_keyed_access_match_the_general_path` compare against Node.js output, with and
+without GC stress. The keyed cache spells a string key as `key_of` does — a string beginning with
+U+FDD0 names a property under an escaped spelling (D-395), which the workspace suite caught.
+
+Gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -D warnings`,
+`cargo doc --workspace --no-deps` with `-D warnings`, `cargo test --workspace --all-features`
+(1,744 passed after the corpus IR snapshot was updated to show `literal {…}`), the differential
+run with 300 generated programs (363 programs, 0 divergences), and test262 filtered to the areas
+touched — `Array.prototype` `map`/`filter`/`forEach`/`reduce`/`some`/`every`/`find*`/`push`/`sort`/
+`indexOf`, `Array/length`, `language/expressions/{object,new,property-accessors,assignment}`,
+`Object.freeze`/`seal`, `TypedArray.prototype.map`, `language/arguments-object`: 1,980 of 1,980
+passed; class subclassing, `Reflect.construct`, `Function.prototype.bind`, `Array.prototype`
+`pop`/`includes`, proxy `get`/`set` traps and `Object.get/setPrototypeOf`: 260 of 260.
+
+### Not done
+
+- **Inlining** of small known callees and of `map`/`forEach`/`reduce` callbacks into loops: the
+  closure layout and direct calls are D-478's, landing first; inlining should build on its
+  representation.
+- **Escape analysis / scalar replacement**: not started.
+- **Inline allocation** (bump pointer in generated code) and **inline `ADD` transitions**: the heap's
+  free-list allocator and the shape tree would need a generated-code view first.
+- **Polymorphic inline caches in generated code** beyond one own word and one chain record: misses
+  still go to the runtime channel (four ways).
+- `calls`, `numeric` and `strings` are dominated by closure capture, numeric helpers and string
+  building, which other entries own.
+
+## D-475
+
+**M20's core: a flow-sensitive typer in a new `crisol-opt` pass, number representation selection
+in codegen, and stack maps narrowed to reference-typed slots. `numeric.js` uses about 32% less CPU.
+Every other program is the same or faster. No program got slower.**
+
+Status: Accepted (first half of M20; interprocedural specialisation is left over, see below).
+
+*Design.*
+- **Typer** (`compiler/opt`: `fact.rs`, `transfer.rs`, `lib.rs`). Each value gets a `Fact`: an IR
+  type plus, for numbers, an integer range that excludes `-0`. It works like TurboFan's typer,
+  adapted to locals that live in slots (D-59): an abstract state per block tracks each slot's
+  fact and the SSA value it equals. Comparisons narrow a slot on each branch edge through that
+  alias, so `i < n` bounds a loop counter. Back edges (found by DFS) widen a growing bound to the
+  int32 limit and then to plain number. Only back edges widen, so an inner loop head does not
+  destroy an outer loop's ranges. The fixpoint runs whole passes in reverse postorder until no
+  block entry state and no value fact changes. It is not a worklist: the lead's review of the
+  first commit found that a worklist re-queuing only branch targets leaves a block that only
+  *uses* a value whose fact grew with a stale fact. That can mistype a value as unboxed, or drop
+  a reference from a stack map. `a_grown_fact_reaches_every_use_d475` fails on the old code. A
+  pass cap falls back to no facts.
+- **Rules.** `+` on two numbers adds ranges; it gives a string if either side is a string.
+  `- * / % **` give a number when *either* side is a number: the other side is converted by
+  ToNumeric, and BigInt mixing throws. Bitwise operators give int32, with masks and constant
+  shifts narrowing the range; `>>>` gives uint32. `++`/`--` add ±1. `-` on an integer range keeps
+  `-0` out by requiring the range to exclude 0. `ToNumber` gives a number. The result fact is
+  written back where the frontend said `unknown`. An `is-exception` of an operation that cannot
+  throw on its operand facts becomes `false`, and the branch on it becomes a jump.
+- **Representation selection** (`compiler/codegen/src/numeric.rs`). A slot whose stores are all
+  int32 is kept as an `i32` Cranelift variable. One whose stores are all numbers is an `f64`.
+  Neither is ever in a stack map. Prologue slots stay boxed. Typed arithmetic is emitted inline:
+  - int32 `+ - *` when the result range is int32, so it cannot overflow;
+  - `urem` for non-negative ranges;
+  - `f64` arithmetic otherwise;
+  - `icmp`/`fcmp` for comparisons. These produce a raw condition that a branch consumes without
+    boxing a boolean.
+  ToInt32 is inline: `fcvt_to_sint_sat` to i64 under an `|x| < 2^63` check, with a cold call to
+  the runtime outside that. Untyped `+ - * < ...`, `++`/`--`, `!` and branch truthiness speculate
+  on tag tests. The fast path is the number code above, and the cold path is the unchanged runtime
+  helper, so valueOf/getters/proxies/BigInt/strings behave as before.
+- **Stack maps.** A slot is declared to need a stack map only if it is a prologue slot or ever
+  receives a value whose type may be a reference. Safepoint liveness skips SSA values with
+  non-reference types. Codegen tests that relied on numbers being in stack maps now use an
+  `unknown` parameter.
+- **Wiring.** `crisol build` runs `crisol_opt::optimize` per function and passes the facts to
+  `Cranelift::compile_with_facts`. The JIT path (`compile`) passes no facts and is unchanged.
+
+*Measured* (macOS arm64, release, CPU seconds, min of 5 interleaved runs; base is `715c616`).
+The machine was shared and loaded, so compare the two columns, not the absolute numbers:
+
+| program | base | D-475 | change |
+|---|---:|---:|---:|
+| numeric | 2.522 | 1.738 | -31% |
+| arrays | 2.655 | 2.462 | -7% |
+| strings | 4.133 | 3.860 | -7% |
+| calls | 4.321 | 4.069 | -6% |
+| collections | 4.832 | 4.514 | -7% |
+| objects | 3.415 | 3.238 | -5% |
+| alloc | 3.353 | 3.330 | flat |
+| json | 1.532 | 1.503 | flat |
+| regexp | 1.512 | 1.493 | flat |
+
+`bench/run.py` with Node 22 on the same loaded machine gives a geometric mean of 0.11x Node,
+against 0.10x at the base. numeric is at 0.10x Node, against 0.07x. Hello world is unchanged:
+2,533,752 bytes and 3.2 MiB peak RSS.
+
+*Verified.*
+- `cargo test --workspace --all-features` with `CRISOL_REQUIRE_BUILD=1`: all pass, including the
+  707 acceptance programs.
+- New `cli/tests/types.rs` (7 programs, each also run under `CRISOL_GC_STRESS`) covers:
+  - int32 wrap and overflow to double;
+  - `-0`;
+  - ToInt32 edge values;
+  - untyped operators with valueOf/strings/BigInt;
+  - truthiness of every type;
+  - number and reference slots in one loop;
+  - an operand held across a conditional while its slot is overwritten.
+- `compiler/opt/tests/infer.rs`: 8 tests.
+- Differential harness: 363 programs (300 generated), 0 divergences.
+- Filtered test262 over `language/expressions/` (every arithmetic, bitwise, comparison,
+  equality, logical, update and unary operator, plus `conditional` and `compound-assignment`) and
+  `language/statements/{for,while,do-while,if}`: 2054 of 2054 pass.
+
+*Not done.*
+- **Interprocedural specialisation** (unboxed-argument entries for functions whose every call
+  site is known, direct calls to a known callee, return facts). `Fact` already carries a
+  closure's function id, and `transfer::result` takes a return-fact oracle, but neither is used
+  yet. The hot recursive case (`fib` in `calls.js`) reaches its callee through a captured-variable
+  cell. D-478 is changing that layout, so this should land after D-478 merges and can then see
+  the callee.
+- Captured variables are treated as opaque boxed values, as agreed with D-478.
+- `Math.*` results and the `Math` global load (about 18% of `numeric.js`) are untouched. So are
+  array element types (`computed_load`/`store`). The latter belongs to the arrays agent.
+- No type feedback, so a function's parameters stay `unknown`. Speculation inside the function
+  covers some of that.
