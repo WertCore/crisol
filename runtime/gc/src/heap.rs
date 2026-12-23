@@ -128,6 +128,11 @@ pub struct Heap {
     /// The attributes shapes fix for their objects (D-478), shared with the runtime's shape table:
     /// what an object without a map of its own has. `None` until the runtime installs it.
     fixed: std::cell::OnceCell<FixedAttributes>,
+    /// Moves whenever some object's property changes attributes or is deleted or revived (D-477):
+    /// the two changes to what a slot means that need not change the object's masked header. A
+    /// cache keyed by the header that also remembers "this slot is a data property" is valid only
+    /// while this has not moved.
+    layout_epoch: Cell<u64>,
 }
 
 /// The summary flags one property's attributes call for.
@@ -158,6 +163,7 @@ impl Default for Heap {
             #[cfg(debug_assertions)]
             readers: Cell::new(0),
             fixed: std::cell::OnceCell::new(),
+            layout_epoch: Cell::new(0),
         }
     }
 }
@@ -469,9 +475,14 @@ impl Heap {
     /// bit pattern is the worst case for a precise collector, which would read it as a
     /// reference and follow it.
     pub fn transition(&self, handle: GcRef, shape: ShapeId, slots: usize) -> bool {
+        self.flatten(handle);
         with_cell_mut!(self, handle, |cell| {
             let count = cell.slot_count();
             if slots < count {
+                return false;
+            }
+            if cell.is_rope() {
+                // Its internals are where the slots go; flattened by the caller below.
                 return false;
             }
             if let Some(text) = cell.take_inline_text() {
@@ -545,8 +556,17 @@ impl Heap {
         .unwrap_or(Attributes::DATA)
     }
 
+    /// A count of attribute changes and deletions on any object (D-477): unchanged means no slot
+    /// has changed from data to accessor, or been deleted, since it was last read.
+    #[inline]
+    #[must_use]
+    pub fn layout_epoch(&self) -> u64 {
+        self.layout_epoch.get()
+    }
+
     /// Sets what the property in `slot` permits.
     pub fn set_attributes(&self, handle: GcRef, slot: u32, attributes: Attributes) -> bool {
+        self.layout_epoch.set(self.layout_epoch.get().wrapping_add(1));
         with_cell_mut!(self, handle, |cell| {
             if cell.ext().and_then(|ext| ext.attributes.as_ref()).is_none() {
                 if self
@@ -634,6 +654,7 @@ impl Heap {
     /// Re-assigning a deleted property revives it: the shape still names the slot, so the
     /// tombstone is the only thing that made it absent.
     pub fn set_deleted(&self, handle: GcRef, slot: u32, deleted: bool) -> bool {
+        self.layout_epoch.set(self.layout_epoch.get().wrapping_add(1));
         with_cell_mut!(self, handle, |cell| {
             if cell.has(PROTO) {
                 bump_epoch();
@@ -660,21 +681,32 @@ impl Heap {
     /// Turns `handle` into a string holding `text`.
     ///
     /// Separate from allocation for the same reason `make_array` is: the cell is allocated
-    /// first so it is rooted, and only then filled.
+    /// first so it is rooted, and only then filled. A short text is copied into the cell's body
+    /// and needs no allocation (D-477).
     pub fn make_string(&self, handle: GcRef, text: &str) -> bool {
-        self.make_string_owned(handle, text.into())
+        with_cell_mut!(self, handle, |cell| {
+            Self::clear_string(cell);
+            if text.len() <= crate::cell::SHORT_TEXT_BYTES
+                && cell.text_fits(text)
+                && cell.inline_internals() == 0
+            {
+                cell.put_short_text(text);
+            } else if cell.text_fits(text) {
+                cell.put_inline_text(text.into());
+            } else {
+                cell.ext_or_make().text = Some(text.into());
+            }
+            true
+        })
+        .unwrap_or(false)
     }
 
     /// [`Heap::make_string`] taking the text's own allocation, so a builder's buffer becomes the
     /// cell's text without a copy (D-474).
     pub fn make_string_owned(&self, handle: GcRef, text: Box<str>) -> bool {
         with_cell_mut!(self, handle, |cell| {
-            drop(cell.take_inline_text());
-            if let Some(ext) = cell.ext_mut() {
-                ext.text = None;
-            }
-            if cell.inline_slots() == 0 && cell.inline_internals() <= 3 && !cell.has(INTERNALS_OUT)
-            {
+            Self::clear_string(cell);
+            if cell.text_fits(&text) {
                 cell.put_inline_text(text);
             } else {
                 cell.ext_or_make().text = Some(text);
@@ -682,6 +714,130 @@ impl Heap {
             true
         })
         .unwrap_or(false)
+    }
+
+    /// Drops whatever text, rope or WTF-8 a cell held, before it is given new contents.
+    fn clear_string(cell: &mut CellData) {
+        if cell.is_rope() {
+            cell.finish_rope(Box::default());
+        }
+        cell.drop_inline_text();
+        if let Some(ext) = cell.ext_mut() {
+            ext.text = None;
+            ext.bytes = None;
+        }
+    }
+
+    /// Turns `handle` — allocated with no slots and two internals — into a rope (D-477): the string
+    /// `left` followed by the string `right`, both well-formed, written out only when something
+    /// reads it. `bytes` and `units` are the two's lengths added.
+    pub fn make_rope(
+        &self,
+        handle: GcRef,
+        left: Value,
+        right: Value,
+        bytes: usize,
+        units: usize,
+    ) -> bool {
+        with_cell_mut!(self, handle, |cell| {
+            if cell.inline_slots() != 0
+                || cell.has(INTERNALS_OUT)
+                || cell.inline_internals() != 2
+                || cell.has(TEXT)
+                || u32::try_from(bytes).is_err()
+            {
+                return false;
+            }
+            cell.make_rope(left, right, bytes, units);
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// The byte and UTF-16 lengths of a **well-formed** string, without writing out a rope (D-477):
+    /// what `+` needs to decide whether to make one. `None` for a string with a lone surrogate, or
+    /// anything that is not a string.
+    #[must_use]
+    pub fn well_formed_lengths(&self, handle: GcRef) -> Option<(usize, usize)> {
+        let pointer = self.cell(handle)?;
+        // SAFETY: a live cell; no reference into it is held while this runs (the one word written
+        // is a count, not a reference).
+        let cell = unsafe { &mut *pointer };
+        if cell.is_rope() {
+            let bytes = cell.rope_bytes();
+            return Some((bytes, cell.inline_text_units()?));
+        }
+        if cell.has(TEXT) {
+            let bytes = cell.inline_text()?.len();
+            return Some((bytes, cell.inline_text_units()?));
+        }
+        let text = cell.ext()?.text.as_deref()?;
+        Some((
+            text.len(),
+            if text.is_ascii() {
+                text.len()
+            } else {
+                text.encode_utf16().count()
+            },
+        ))
+    }
+
+    /// Whether `handle` is a rope not yet written out (D-477).
+    #[must_use]
+    pub fn is_rope(&self, handle: GcRef) -> bool {
+        with_cell!(self, handle, |cell| cell.is_rope()).unwrap_or(false)
+    }
+
+    /// Writes out `handle`'s text if it is a rope (D-477), so every reader below sees a flat string.
+    ///
+    /// Walks the tree with a stack of its own — `s += c` in a loop builds a rope as deep as the loop
+    /// is long — and copies each flat leaf's bytes once. The halves are only read, and nothing on the
+    /// heap is allocated, so no collection can run and no text another reader holds moves: this is
+    /// safe to run while a `with_*` body holds some other string's text.
+    #[inline]
+    pub fn flatten(&self, handle: GcRef) {
+        if let Some(pointer) = self.cell(handle)
+            // SAFETY: a live cell, only read here.
+            && unsafe { (*pointer).is_rope() }
+        {
+            self.flatten_rope(pointer);
+        }
+    }
+
+    /// [`Heap::flatten`] for a cell known to be a rope.
+    #[inline(never)]
+    fn flatten_rope(&self, pointer: *mut CellData) {
+        // SAFETY: a live rope cell.
+        let (bytes, left, right) = unsafe {
+            let cell = &*pointer;
+            let (left, right) = cell.rope_parts().expect("a rope");
+            (cell.rope_bytes(), left, right)
+        };
+        let mut out = String::with_capacity(bytes);
+        let mut pending = vec![right, left];
+        while let Some(part) = pending.pop() {
+            let Some(child) = part
+                .as_address()
+                .map(GcRef::from_address)
+                .and_then(|handle| self.cell(handle))
+            else {
+                debug_assert!(false, "a rope's half is a live string");
+                continue;
+            };
+            // SAFETY: a live cell, only read; distinct from `pointer`, which is not written until the
+            // walk is done.
+            let child = unsafe { &*child };
+            if let Some((left, right)) = child.rope_parts() {
+                pending.push(right);
+                pending.push(left);
+            } else if let Some(text) = Self::text_of(child) {
+                out.push_str(text);
+            } else {
+                debug_assert!(false, "a rope's half is a well-formed string");
+            }
+        }
+        // SAFETY: a live rope cell; nothing refers into it now.
+        unsafe { (*pointer).finish_rope(out.into_boxed_str()) };
     }
 
     /// The well-formed text of a string cell, wherever it is kept.
@@ -695,6 +851,7 @@ impl Heap {
     /// Takes a closure rather than returning the text, so a caller cannot hold the text across an
     /// allocation that frees it.
     pub fn with_text<R>(&self, handle: GcRef, body: impl FnOnce(&str) -> R) -> Option<R> {
+        self.flatten(handle);
         self.reading(|| with_cell!(self, handle, |cell| Self::text_of(cell).map(body)).flatten())
     }
 
@@ -706,9 +863,8 @@ impl Heap {
     /// belongs in [`Heap::make_string`].
     pub fn make_wtf8_string(&self, handle: GcRef, bytes: &[u8]) -> bool {
         with_cell_mut!(self, handle, |cell| {
-            drop(cell.take_inline_text());
+            Self::clear_string(cell);
             let ext = cell.ext_or_make();
-            ext.text = None;
             ext.bytes = Some(bytes.into());
             true
         })
@@ -732,6 +888,7 @@ impl Heap {
     /// `str` to give. Only meaningful on a cell the value tags call a string — a BigInt keeps its
     /// digits in the same byte store.
     pub fn with_wtf8<R>(&self, handle: GcRef, body: impl FnOnce(&[u8], bool) -> R) -> Option<R> {
+        self.flatten(handle);
         self.reading(|| {
             with_cell!(self, handle, |cell| Self::wtf8_of(cell)
                 .map(|(bytes, well_formed)| body(bytes, well_formed)))
@@ -748,11 +905,24 @@ impl Heap {
         if left == right {
             return Some(true);
         }
+        // Two strings of different lengths differ, and neither needs writing out to see it.
+        if let (Some(a), Some(b)) = (self.rope_lengths(left), self.rope_lengths(right))
+            && a != b
+        {
+            return Some(false);
+        }
+        self.flatten(left);
+        self.flatten(right);
         let a = self.cell(left)?;
         let b = self.cell(right)?;
         // SAFETY: two live cells, only read.
         let (a, b) = unsafe { (&*a, &*b) };
         Some(Self::wtf8_of(a)? == Self::wtf8_of(b)?)
+    }
+
+    /// A rope's lengths word (D-477), or a flat text's when it is in the body; `None` otherwise.
+    fn rope_lengths(&self, handle: GcRef) -> Option<u64> {
+        with_cell!(self, handle, |cell| cell.lengths_word()).flatten().map(|word| word & 0xFFFF_FFFF)
     }
 
     /// The whole byte store of `handle`, if it has one, without copying it out.
