@@ -925,10 +925,10 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
     {
         return rope;
     }
-    if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
-        if let Some(bits) = join_plain(left, right) {
-            return bits;
-        }
+    if (left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String)
+        && let Some(bits) = join_plain(left, right)
+    {
+        return bits;
     }
     if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
         // **Both operands are rooted across the conversion.** `to_text` of an object allocates —
@@ -34477,13 +34477,29 @@ fn flat_natives() -> &'static [Native] {
         table.extend(TYPED_NATIVES.iter().copied());
         table.extend(GENERATOR_NATIVES.iter().map(|(_, function)| *function));
         table.extend(BIGINT_NATIVES.iter().map(|(_, function)| *function));
-        table.extend(ITERATOR_PROTOTYPE_NATIVES.iter().map(|(_, function)| *function));
-        table.extend(ITERATOR_HELPER_NATIVES.iter().map(|(_, function)| *function));
-        table.extend(ITERATOR_STATIC_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(
+            ITERATOR_PROTOTYPE_NATIVES
+                .iter()
+                .map(|(_, function)| *function),
+        );
+        table.extend(
+            ITERATOR_HELPER_NATIVES
+                .iter()
+                .map(|(_, function)| *function),
+        );
+        table.extend(
+            ITERATOR_STATIC_NATIVES
+                .iter()
+                .map(|(_, function)| *function),
+        );
         table.extend(ASYNC_ITERATOR_NATIVES.iter().map(|(_, function)| *function));
         table.extend(ASYNC_ITERATOR_INTERNAL_NATIVES.iter().copied());
         table.extend(REGEXP_GETTER_NATIVES.iter().map(|(_, function)| *function));
-        table.extend(COLLECTION_GETTER_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(
+            COLLECTION_GETTER_NATIVES
+                .iter()
+                .map(|(_, function)| *function),
+        );
         table.extend(DISPOSABLE_NATIVES.iter().copied());
         table.into_boxed_slice()
     })
@@ -37274,8 +37290,10 @@ fn default_array_iteration(value: u64) -> bool {
         let slots = with_runtime(|runtime| {
             let shapes = runtime.shapes.borrow();
             let values_slot = shapes.lookup(runtime.heap.shape_of(array_prototype)?, &key)?;
-            let next_slot =
-                shapes.lookup(runtime.heap.shape_of(iterator_prototype)?, &named_key("next"))?;
+            let next_slot = shapes.lookup(
+                runtime.heap.shape_of(iterator_prototype)?,
+                &named_key("next"),
+            )?;
             let deleted = runtime
                 .heap
                 .is_deleted(array_prototype, values_slot.index())

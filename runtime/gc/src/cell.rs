@@ -547,7 +547,9 @@ impl Cell {
             let pointer = std::ptr::with_exposed_provenance_mut::<u8>(first as usize);
             let length = (self.body[1] & 0xFFFF_FFFF) as usize;
             // SAFETY: the parts of the `Box<str>` `put_inline_text` stored, now no longer referenced.
-            unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, length) as *mut str) }
+            unsafe {
+                Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, length) as *mut str)
+            }
         };
         self.clear_inline_text();
         Some(taken)
@@ -597,9 +599,7 @@ impl Cell {
     /// internals and at most [`SHORT_TEXT_BYTES`] bytes.
     pub(crate) fn put_short_text(&mut self, text: &str) {
         debug_assert!(
-            self.text_fits(text)
-                && self.inline_internals() == 0
-                && text.len() <= SHORT_TEXT_BYTES
+            self.text_fits(text) && self.inline_internals() == 0 && text.len() <= SHORT_TEXT_BYTES
         );
         let units = if text.is_ascii() {
             text.len()
@@ -719,7 +719,6 @@ impl Cell {
             let length = text.len();
             let pointer = Box::into_raw(text).cast::<u8>();
             self.body[0] = pointer.expose_provenance() as u64;
-            #[expect(clippy::cast_possible_truncation, reason = "a field of a lengths word")]
             let units = (units != UNITS_UNKNOWN).then_some(units as usize);
             self.body[1] = text_lengths(length, units);
             self.set_flag(TEXT, true);

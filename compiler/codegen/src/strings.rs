@@ -1,7 +1,9 @@
 //! String fast paths in generated code (D-477): `s.length` of a primitive string read from its cell.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{Block, BlockArg, InstBuilder, MemFlagsData, Value as ClifValue, types};
+use cranelift_codegen::ir::{
+    Block, BlockArg, InstBuilder, MemFlagsData, Value as ClifValue, types,
+};
 use crisol_gc::cell::{
     BODY_OFFSET, CELL_BYTES, CHUNK_BITS, CHUNK_CELLS, SHORT_TEXT, TEXT, TEXT_UNITS_SHIFT,
     UNITS_UNKNOWN,

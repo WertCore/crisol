@@ -576,7 +576,8 @@ impl Heap {
 
     /// Sets what the property in `slot` permits.
     pub fn set_attributes(&self, handle: GcRef, slot: u32, attributes: Attributes) -> bool {
-        self.layout_epoch.set(self.layout_epoch.get().wrapping_add(1));
+        self.layout_epoch
+            .set(self.layout_epoch.get().wrapping_add(1));
         with_cell_mut!(self, handle, |cell| {
             if cell.ext().and_then(|ext| ext.attributes.as_ref()).is_none() {
                 if self
@@ -664,7 +665,8 @@ impl Heap {
     /// Re-assigning a deleted property revives it: the shape still names the slot, so the
     /// tombstone is the only thing that made it absent.
     pub fn set_deleted(&self, handle: GcRef, slot: u32, deleted: bool) -> bool {
-        self.layout_epoch.set(self.layout_epoch.get().wrapping_add(1));
+        self.layout_epoch
+            .set(self.layout_epoch.get().wrapping_add(1));
         with_cell_mut!(self, handle, |cell| {
             if cell.has(PROTO) {
                 bump_epoch();
@@ -932,7 +934,9 @@ impl Heap {
 
     /// A rope's lengths word (D-477), or a flat text's when it is in the body; `None` otherwise.
     fn rope_lengths(&self, handle: GcRef) -> Option<u64> {
-        with_cell!(self, handle, |cell| cell.lengths_word()).flatten().map(|word| word & 0xFFFF_FFFF)
+        with_cell!(self, handle, |cell| cell.lengths_word())
+            .flatten()
+            .map(|word| word & 0xFFFF_FFFF)
     }
 
     /// The whole byte store of `handle`, if it has one, without copying it out.

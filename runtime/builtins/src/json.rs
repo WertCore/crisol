@@ -344,7 +344,10 @@ enum Building<'a, V> {
 ///
 /// [`ParseError`] exactly where [`parse`] would report it. The sink may have been handed part of
 /// the document by then.
-pub fn parse_into<'a, S: JsonSink<'a>>(text: &'a str, sink: &mut S) -> Result<S::Value, ParseError> {
+pub fn parse_into<'a, S: JsonSink<'a>>(
+    text: &'a str,
+    sink: &mut S,
+) -> Result<S::Value, ParseError> {
     let mut parser = Parser {
         bytes: text.as_bytes(),
         text,
@@ -352,18 +355,18 @@ pub fn parse_into<'a, S: JsonSink<'a>>(text: &'a str, sink: &mut S) -> Result<S:
     };
     let mut open: Vec<Building<'a, S::Value>> = Vec::new();
     // Attaches a value just made to the innermost open container.
-    let attach = |sink: &mut S, open: &mut Vec<Building<'a, S::Value>>, value: S::Value| {
-        match open.last_mut() {
-            Some(Building::Array(array, index)) => {
-                sink.element(*array, *index, value);
-                *index += 1;
-            }
-            Some(Building::Object(object, key)) => {
-                let key = std::mem::take(key);
-                sink.member(*object, key, value);
-            }
-            None => {}
+    let attach = |sink: &mut S, open: &mut Vec<Building<'a, S::Value>>, value: S::Value| match open
+        .last_mut()
+    {
+        Some(Building::Array(array, index)) => {
+            sink.element(*array, *index, value);
+            *index += 1;
         }
+        Some(Building::Object(object, key)) => {
+            let key = std::mem::take(key);
+            sink.member(*object, key, value);
+        }
+        None => {}
     };
     let mut root = None;
     'value: loop {

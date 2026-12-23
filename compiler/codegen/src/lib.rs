@@ -4301,7 +4301,9 @@ impl Lowering<'_> {
         if store.is_none() && key.as_str() == "length" {
             // A primitive string's `length` from its cell (D-477).
             let primitive = self.builder.create_block();
-            self.builder.ins().brif(is_object, tagged, &[], primitive, &[]);
+            self.builder
+                .ins()
+                .brif(is_object, tagged, &[], primitive, &[]);
             self.builder.switch_to_block(primitive);
             self.string_length(object, join, miss);
         } else if store.is_none()
@@ -4310,7 +4312,9 @@ impl Lowering<'_> {
             // A primitive string's method load reads the same chain record an object's does
             // (D-477): its cell has a header and a prototype word like any object's.
             let primitive = self.builder.create_block();
-            self.builder.ins().brif(is_object, tagged, &[], primitive, &[]);
+            self.builder
+                .ins()
+                .brif(is_object, tagged, &[], primitive, &[]);
             self.builder.switch_to_block(primitive);
             self.string_receiver(object, realms, tagged, miss);
         } else {
