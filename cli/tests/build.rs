@@ -21874,3 +21874,212 @@ return out.join(",");
         r#"97,2,ab,98,2,bc,99,2,ca,patched1,98,x,é,55296,undefined,2,2,bc,2,k7_0.501e+219007199254740992NaN,1a,2b,next,1,next,2,next,x,z,{"a":1,"b":"B"},{"a":1,"b":2,"c":"C"},[/ 1,/ null,/ {/  "x": [/   2,/   null/  ]/ }/],"P",[{"a":3,"b":2},{"b":1,"a":2},{"__proto__":5}],-Infinity,123456789012346"#,
     );
 }
+
+/// Object literals made at their final shape in one step (D-476) answer what the property-by-property
+/// definition did: key order, attributes, inherited setters and read-only properties ignored, names
+/// given to anonymous functions, evaluation order, a throw midway, literals past the body's five
+/// slots, and the keys that keep the general path.
+#[test]
+fn object_literals_at_their_final_shape_match_the_general_path() {
+    check(
+        "literal-final-shape",
+        r#"const out = [];
+const o = { a: 1, b: "x", c: null };
+out.push(JSON.stringify(o), Object.keys(o).join("+"));
+const big = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: { x: 1 } };
+out.push(JSON.stringify(big));
+big.i = 9; delete big.c; out.push(JSON.stringify(big), big.h.x, big.g);
+const f = { fn: function () {}, ar: () => 1, cl: class {} };
+out.push(f.fn.name, f.ar.name, f.cl.name, f.ar.length);
+const s = { "quoted key": 1, $d: 2, _u: 3, "0x": 4 };
+out.push(Object.entries(s).join(";"));
+const calls = [];
+const order = { a: (calls.push("a"), 1), b: (calls.push("b"), 2) };
+out.push(calls.join(""), order.a + order.b);
+try { const t = { a: 1, b: (() => { throw new Error("boom"); })() }; out.push(t); } catch (e) { out.push(e.message); }
+Object.defineProperty(Object.prototype, "zz", { set(v) { out.push("setter!"); }, get() { return "inherited"; }, configurable: true });
+const z = { zz: 5 }; out.push(z.zz, Object.getOwnPropertyNames(z).join());
+delete Object.prototype.zz;
+Object.defineProperty(Object.prototype, "ro", { value: 1, writable: false, configurable: true });
+const r = { ro: 2 }; out.push(r.ro, Object.getOwnPropertyDescriptor(r, "ro").writable);
+delete Object.prototype.ro;
+const d = Object.getOwnPropertyDescriptor({ k: 1 }, "k"); out.push(d.writable, d.enumerable, d.configurable);
+function sum(p) { return p.x + p.y; }
+out.push(sum({ x: 1, y: 2 }) + sum({ x: 3, y: 4 }) + sum({ y: 5, x: 6 }));
+const arr = []; for (let i = 0; i < 3000; i++) arr.push({ i, sq: i * i, nm: "n" + i, a: [i], o: { i }, extra: i, more: { a: i, b: i, c: i, d: i, e: i, f: i } });
+let t = 0; for (const e of arr) t += e.sq + e.a[0] + e.o.i + e.extra + e.more.f + e.nm.length; out.push(t);
+out.push(Object.getPrototypeOf({ a: 1 }) === Object.prototype, Object.isExtensible({ a: 1 }));
+const fr = Object.freeze({ a: 1, b: 2 }); fr.a = 5; out.push(fr.a, Object.isFrozen(fr));
+const nested = { a: { b: { c: { d: 1 } } } }; out.push(nested.a.b.c.d);
+const shorthand = 7; const sh = { shorthand, other: shorthand * 2 }; out.push(sh.shorthand + sh.other);
+out.push(JSON.stringify({ length: 3, a: 1 }), JSON.stringify({ NaN: 1, Infinity: 2 }), JSON.stringify({ 1: "x", a: 2 }));
+out.push(JSON.stringify({ a: 1, a2: undefined }), "a2" in { a: 1, a2: undefined });
+return out.join(",");"#,
+        r#"{"a":1,"b":"x","c":null},a+b+c,{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":{"x":1}},{"a":1,"b":2,"d":4,"e":5,"f":6,"g":7,"h":{"x":1},"i":9},1,7,fn,ar,cl,0,quoted key,1;$d,2;_u,3;0x,4,ab,3,boom,5,zz,2,true,true,true,true,21,9013508390,true,true,1,true,1,21,{"length":3,"a":1},{"NaN":1,"Infinity":2},{"1":"x","a":2},{"a":1},true"#,
+    );
+}
+
+/// Element loads, element stores and `length` reads inline (D-476) answer as the general path does:
+/// holes reach the prototype, accessor and read-only elements are respected, frozen and sealed
+/// arrays refuse what they refuse, typed arrays convert, proxies trap, and one site sees many
+/// receivers.
+#[test]
+fn inline_element_access_matches_the_general_path() {
+    check(
+        "inline-elements",
+        r#"var out = [];
+function put(a, k, v) { a[k] = v; }
+function putStrict(a, k, v) { "use strict"; a[k] = v; }
+function get(a, k) { return a[k]; }
+function len(a) { return a.length; }
+var a = [1, 2, 3, , 5];
+for (var i = 0; i < 3; i++) put(a, 0, i);
+out.push(get(a, 0), get(a, 3), get(a, -0), get(a, 1.5), get(a, NaN), get(a, "1"));
+Array.prototype[3] = "proto";
+out.push(get(a, 3));
+put(a, 3, "own");
+out.push(get(a, 3));
+delete Array.prototype[3];
+var setterHits = 0;
+var b = [10, 20, 30];
+put(b, 1, 21); put(b, 1, 22);
+Object.defineProperty(b, 1, { set: function (v) { setterHits += v; }, get: function () { return "g"; } });
+put(b, 1, 5);
+out.push(get(b, 1), setterHits);
+var c = [1, 2, 3];
+put(c, 0, 9); put(c, 0, 8);
+Object.freeze(c);
+put(c, 0, 7);
+var threw = false;
+try { putStrict(c, 0, 6); } catch (e) { threw = e instanceof TypeError; }
+out.push(get(c, 0), threw);
+var d = [1, 2, 3];
+putStrict(d, 1, 4); putStrict(d, 1, 5);
+Object.defineProperty(d, 1, { writable: false });
+put(d, 1, 6);
+threw = false;
+try { putStrict(d, 1, 7); } catch (e) { threw = e instanceof TypeError; }
+out.push(get(d, 1), threw);
+var s = Object.seal([1, 2]);
+put(s, 0, 3); put(s, 0, 4); put(s, 5, 1);
+out.push(get(s, 0), len(s));
+var t = new Int8Array(4);
+put(t, 0, 300); put(t, 0, 200); put(t, 1.5, 1);
+out.push(get(t, 0), get(t, 1), len(t));
+function args() { put(arguments, 0, "x"); return arguments[0] + ":" + len(arguments); }
+out.push(args(1, 2));
+function mapped(p) { put(arguments, 0, "m"); put(arguments, 0, "n"); return p; }
+out.push(mapped(1), mapped(2));
+var e = [];
+for (var j = 0; j < 5; j++) { e.push(j); out.push(len(e)); }
+e.length = 2; out.push(len(e), get(e, 3));
+out.push(len({ length: 42 }), len("abc"), len(function (x, y) {}));
+var arrays = [[1, 2], [3, 4, 5], { 0: "o", length: 1 }, "str"];
+for (var k = 0; k < arrays.length; k++) { out.push(get(arrays[k], 0), len(arrays[k])); put(arrays[k], 0, "w" + k); out.push(get(arrays[k], 0)); }
+var big = [];
+put(big, 4294967294, "far"); out.push(len(big), get(big, 4294967294));
+var holes = [, , 3];
+put(holes, 0, "h"); out.push(get(holes, 0), get(holes, 1));
+var p = new Proxy([1, 2], { set: function (tt, kk, vv) { out.push("trap" + kk); tt[kk] = vv; return true; }, get: function (tt, kk) { return kk === "length" ? 99 : tt[kk]; } });
+put(p, 0, 1); put(p, 0, 2); out.push(get(p, 0), len(p));
+class Sub extends Array {}
+var sub = new Sub(); sub.push(1, 2);
+put(sub, 0, 5); put(sub, 0, 6); out.push(get(sub, 0), len(sub));
+var o = { a: 1 }; o[0] = "zero"; put(o, 0, "z1"); put(o, 0, "z2"); out.push(get(o, 0));
+Object.defineProperty(o, "0", { writable: false }); put(o, 0, "z3"); out.push(get(o, 0));
+var objs = []; for (var m = 0; m < 4; m++) objs.push([m, m]);
+for (var r = 0; r < 4; r++) { put(objs[r], 1, r * 10); out.push(get(objs[r], 1)); }
+return out.join(",");"#,
+        r#"2,,2,,,2,proto,own,g,5,8,true,5,true,4,2,-56,0,4,x:2,n,n,1,2,3,4,5,2,,42,3,2,1,2,w0,3,3,w1,o,1,w2,s,3,s,4294967295,far,h,,trap0,trap0,2,99,6,2,z2,z2,0,10,20,30"#,
+    );
+}
+
+/// `new` of a compiled constructor, `push` onto a plain array and the callback built-ins taken the
+/// short way (D-476) answer as the general path does: a primitive or replaced `prototype`, the
+/// functions that are not constructors, derived classes, bound functions and proxies, a setter up
+/// the chain, a frozen array or a pinned `length`, and an array-like.
+#[test]
+fn construct_push_and_callbacks_match_the_general_path() {
+    check(
+        "construct-push-callbacks",
+        r#"var out = [];
+function F(x) { this.x = x; }
+var a = new F(1); out.push(Object.getPrototypeOf(a) === F.prototype, a.x);
+F.prototype = 5; var b = new F(2); out.push(Object.getPrototypeOf(b) === Object.prototype);
+F.prototype = { tag: "t" }; var c = new F(3); out.push(c.tag);
+F.prototype = null; out.push(Object.getPrototypeOf(new F(4)) === Object.prototype);
+var arrow = () => 1; try { new arrow(); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+function* g() {} try { new g(); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+var m = { meth() {} }; try { new m.meth(); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+async function af() {} try { new af(); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+class A { constructor() { this.k = 1; } } class B extends A { constructor() { super(); this.j = 2; } }
+var bb = new B(); out.push(bb instanceof B, bb instanceof A, bb.k + bb.j);
+var Bound = F.bind(null, 9); F.prototype = { bound: true }; var bd = new Bound(); out.push(bd.bound, bd.x);
+function G() {} Object.defineProperty(G, "prototype", { value: { viaDefine: 1 } }); out.push(new G().viaDefine);
+function H() { return { other: 1 }; } out.push(new H().other);
+function Pr() {} var P = new Proxy(Pr, {}); out.push(Object.getPrototypeOf(new P()) === Pr.prototype);
+for (var i = 0; i < 3; i++) { function L() { this.i = i; } L.prototype.n = i; out.push(new L().n); }
+var frozen = Object.freeze([1]); try { frozen.push(2); out.push("no"); } catch (e) { out.push(e instanceof TypeError); }
+var hits = []; Object.defineProperty(Array.prototype, 3, { set: function (v) { hits.push(v); }, configurable: true });
+var arr = [0, 1, 2]; arr.push("x", "y"); out.push(arr.length, hits.join("|"), arr[4]);
+delete Array.prototype[3];
+var like = { length: 2 }; Array.prototype.push.call(like, "a"); out.push(like.length, like[2]);
+var fixed = [1, 2]; Object.defineProperty(fixed, "length", { writable: false }); try { fixed.push(3); out.push("no"); } catch (e) { out.push(e instanceof TypeError, fixed.length); }
+var holes = [1, , 3]; out.push(holes.push(4), holes.length, 1 in holes);
+var big = []; for (var j = 0; j < 100000; j++) big.push(j); out.push(big.length, big[99999], big.push());
+var cmp = 0; var s = [5, 1, 4].sort(function (p, q) { cmp++; return p - q; }); out.push(s.join(""), cmp > 0);
+out.push([3, 1, 2].map(function (v) { return v * this.k; }, { k: 10 }).join("-"));
+out.push([1, 2, 3].reduce(function (p, q) { return p + q; }), [1, 2, 3].filter(function (v) { return v & 1; }).length);
+return out.join(",");"#,
+        r#"true,1,true,t,true,true,true,true,true,true,true,3,true,9,1,1,true,0,1,2,true,5,x,y,3,a,true,2,4,4,false,100000,99999,100000,145,true,30-10-20,6,2"#,
+    );
+}
+
+/// Loads found up the prototype chain through a site's chain record, and string-keyed loads and
+/// stores through the keyed cache (D-476), answer as the general path does: a method replaced, a
+/// prototype swapped, a shadowing own property, a property deleted or turned into a getter, a
+/// holder past its body, polymorphic class hierarchies; read-only, accessor, deleted and frozen
+/// properties, `length`, index and typed-array keys, and proxies.
+#[test]
+fn chain_records_and_keyed_access_match_the_general_path() {
+    check(
+        "chain-keyed",
+        r#"var out = [];
+function call(o) { return o.m(); }
+function read(o) { return o.v; }
+function P() {} P.prototype.m = function () { return "p"; }; P.prototype.v = 1;
+var a = new P(), b = new P();
+for (var i = 0; i < 3; i++) out.push(call(a), read(b));
+P.prototype.m = function () { return "q"; }; out.push(call(a));
+P.prototype.v = 2; out.push(read(a));
+a.m = function () { return "own"; }; out.push(call(a), call(b));
+delete P.prototype.v; out.push(read(b));
+P.prototype.v = 3; out.push(read(b));
+Object.setPrototypeOf(b, { m: function () { return "swapped"; }, v: 4 }); out.push(call(b), read(b));
+Object.defineProperty(P.prototype, "v", { get: function () { return "getter"; }, configurable: true }); out.push(read(new P()));
+function Q() {} Q.prototype = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, v: "deep", m: function () { return "qm"; } };
+var q = new Q(); for (var j = 0; j < 3; j++) out.push(read(q), call(q));
+class A { m() { return "A"; } } class B extends A {} class C extends B { m() { return "C" + super.m(); } }
+var objs = [new A(), new B(), new C(), new B()]; for (var k = 0; k < 8; k++) out.push(call(objs[k & 3]));
+A.prototype.m = function () { return "A2"; }; out.push(call(objs[1]), call(objs[2]));
+function str(o) { return o.toString(); } out.push(str({}), str([1, 2]), str({ toString: function () { return "mine"; } }));
+Object.prototype.extra = "e"; function ex(o) { return o.extra; } out.push(ex({}), ex([]));
+delete Object.prototype.extra; out.push(ex({}));
+var bag = { x: 1, y: 2 }; var keys = ["x", "y", "z", "length", "0", "__proto__"];
+function kget(o, k) { return o[k]; } function kput(o, k, v) { o[k] = v; }
+for (var r = 0; r < 3; r++) for (var n = 0; n < keys.length; n++) out.push(String(kget(bag, keys[n])));
+kput(bag, "x", 10); kput(bag, "x", 11); out.push(bag.x);
+Object.defineProperty(bag, "x", { writable: false }); kput(bag, "x", 12); out.push(bag.x);
+var strictThrew = false; try { (function () { "use strict"; bag["x"] = 13; })(); } catch (e) { strictThrew = e instanceof TypeError; } out.push(strictThrew);
+var acc = { v: 1 }; kput(acc, "v", 2); Object.defineProperty(acc, "v", { set: function (x) { out.push("set" + x); }, get: function () { return "g"; } });
+kput(acc, "v", 3); out.push(kget(acc, "v"));
+var del = { p: 1, q: 2 }; kget(del, "p"); delete del.p; out.push(String(kget(del, "p")), kget(del, "q"));
+var fr = Object.freeze({ f: 1 }); kput(fr, "f", 2); out.push(kget(fr, "f"));
+var arr = [1, 2]; arr.name = "n"; out.push(kget(arr, "length"), kget(arr, "name"), kget(arr, "1"));
+var ta = new Uint8Array(2); out.push(String(kget(ta, "Infinity")), String(kget(ta, "-0")), kget(ta, "length"));
+var px = new Proxy({ x: 1 }, { get: function (t, k) { return "trap:" + String(k); } }); out.push(kget(px, "x"));
+var big = {}; for (var z = 0; z < 40; z++) kput(big, "k" + z, z); var tot = 0; for (var z2 = 0; z2 < 40; z2++) tot += kget(big, "k" + z2); out.push(tot);
+return out.join(",");"#,
+        r#"p,1,p,1,p,1,q,2,own,q,,3,swapped,4,getter,deep,qm,deep,qm,deep,qm,A,A,CA,A,A,A,CA,A,A2,CA2,[object Object],1,2,mine,e,e,,1,2,undefined,undefined,undefined,[object Object],1,2,undefined,undefined,undefined,[object Object],1,2,undefined,undefined,undefined,[object Object],11,11,true,set3,g,undefined,2,1,2,n,2,undefined,undefined,2,trap:x,780"#,
+    );
+}

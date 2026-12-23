@@ -16011,6 +16011,141 @@ getter or sticky flag takes the specification's path.
 vectors). Reusing one across calls needs an engine API change. `match_subject` still copies and
 classifies each new subject string.
 
+## D-476
+
+**Objects, arrays and allocation take the short way, as V8's fast paths do: object literals made at
+their final shape, element loads and stores and array `length` inline in generated code,
+prototype-chain loads inline through a per-site chain record, a keyed cache for `o[k]` with a string
+`k`, `new` of a compiled constructor without the general questions, and the array built-ins'
+per-element work cut to a raw read and a direct call. Release wall time against `715c616`:
+`alloc` 4.24 → 1.98 s, `arrays` 3.06 → 1.48, `objects` 4.40 → 1.75, `calls` 5.49 → 4.81 —
+geometric mean against Node.js 0.11x → 0.15x — with every output identical, peak RSS unchanged and
+hello world's binary no larger.**
+
+Status: Accepted. Branch `m20-inline-objects`, one commit per step.
+
+*Method.* `bench/run.py --runs 3` (median wall time, round-robin with Node.js; QuickJS replaced by a
+shim, so its column is Node's), release builds under the release lock, macOS arm64, the machine
+shared with two other agents (load average 8–40), so only runs taken together are compared. Section
+micro-benchmarks (`trees`, `chain`, `shapes`, `arrcb`, `foreach`, `grid`, `recs`, `vec`, `bag`)
+isolated each phase; `bench/profile.py` with `CRISOL_KEEP_SYMBOLS=1` found where the time went.
+
+### Where the time went (base `715c616`)
+
+- **alloc**: `crisol_property_define` 50% — an object literal was an empty object plus one define
+  per property, each a shape transition through the general path.
+- **objects**: `crisol_property_load_ic` misses — the generated cache holds one own body slot, so
+  every method (found up the chain) was a call; the runtime channel's chain entries, keyed by the
+  receiver's header alone, evicted each other when `Rect` and `Square` instances (one constructor,
+  one header, two prototypes) met at `this.area()`; `new` spent 25% in `allocate_receiver_reading`
+  (a `prototype` key interned and looked up per construction); `bag[k]` spelled `k` out and walked
+  the shape on every access.
+- **arrays**: `call_value` allocated a `Vec` per callback call and resolved the callee's code per
+  element; `with_rooted` allocated a `Vec` per call; every element read went through `plain_array`'s
+  hidden-slot questions; `a[i]`, `a[i] = v` and `a.length` were all runtime calls.
+
+### What changed
+
+1. **Object literals at their final shape** (`Op::CreateLiteral`, `crisol_create_literal`). A
+   literal of 1–64 plain `name: value` properties (no computed key, accessor, method, spread,
+   `__proto__`, numeric-looking key or duplicate) is one call that allocates the object at the shape
+   its keys end at — memoised by the address of the interned key table — followed by direct stores
+   of the first five values into the body (`crisol_literal_fill` for the rest). The values are SSA
+   values used after the call, so they are in its stack map; nothing allocates between the call and
+   the stores; the collector neither moves nor runs concurrently, so no barrier.
+2. **Chain entries keyed by prototype too** (`ic.rs`). `CHAIN`, `GETTER` and `ADD` entries match only
+   a receiver with the prototype they were filled for, so polymorphic `this.area()` keeps one entry
+   per class instead of thrashing.
+3. **Runtime array fast paths** (`fastpath.rs`). A per-runtime cache by masked header answers "is
+   this a plain array" (no element rules, not sealed, no pinned or sparse length, no proxy) in one
+   probe; a one-entry cache answers "no index up this prototype chain" keyed by prototype word and
+   `PROTO_EPOCH`; `map`, `filter`, `forEach`, `some`, `every`, `reduce`, `indexOf` and friends read a
+   present element raw; `call_value` passes up to six arguments from the stack. The element store
+   became `#[repr(C)] Elements { data, length, capacity, array }` at the start of `Ext`, so
+   generated code can find it at fixed offsets; `make_array`, `replace_elements` and a growing
+   `set_element` bump the epoch when the cell is a prototype.
+4. **Inline element access** (`fast.rs`). `o[k]` with `k` a non-negative integral number below the
+   element count and the element not a hole is two loads and a bounds check — exactly what
+   `crisol_computed_load` answers first for any object with an element store. `o[k] = v` keeps a
+   per-site word: the masked header of a receiver the runtime found to have no element rules and to
+   be no proxy or typed array; on a header match an existing element is overwritten in place (the
+   store `crisol_computed_store` itself makes for a present, ordinary element). `a.length` at a
+   `length` site whose header the runtime recorded reads the element count from the store, after
+   checking the store exists.
+5. **Construct, push and callbacks** (`fastpath.rs`). `new F` for a compiled constructor (the
+   `CLOSURE` header bit, no accessor or tombstone, `is_constructor_itself`) whose `prototype` slot —
+   memoised by header — holds an object allocates the receiver directly. `push` onto a plain array
+   with an index-free chain appends raw. Callback built-ins resolve the callee's code once
+   (`fastpath::Callee`), and `with_rooted` roots without collecting the handles into a `Vec`.
+6. **Prototype-chain loads inline, and a keyed cache.** Each site record grew a five-word chain
+   record (`IC_CHAIN_OFFSET`, `IC_SITE_BYTES` 216 → 256): the receiver's masked header, its
+   prototype word, `PROTO_EPOCH`, the holder's cell address, and the holder's masked header with the
+   slot's body offset. Generated code checks all of them and loads the holder's slot — V8's map
+   check plus prototype validity plus constant holder. The record spans several words, so it is
+   written and read only while the process has made one runtime (`crisol_sole_runtime`, cleared for
+   good by a second one before it runs code); a worker program keeps the runtime channel. `o[k]`
+   and `o[k] = v` with a string `k` naming an own data property of an ordinary object are answered
+   from a per-runtime cache keyed by the string's value bits and the receiver's masked header (no
+   tombstone, accessor or exotic flag; writable, and no `READONLY` flag, for a store).
+
+### Measurements (release, wall seconds, median of 3; Node.js v22.15.0; D-476 at `fd7a47e`)
+
+| program | base | D-476 | Node.js | base vs Node | D-476 vs Node | RSS MiB base → D-476 |
+|---|---:|---:|---:|---:|---:|---:|
+| hello | 0.006 | 0.004 | 0.033 | 6.4x | 7.3x | 3.2 → 3.2 |
+| alloc | 4.240 | 1.980 | 0.239 | 0.06x | 0.12x | 50.5 → 49.5 |
+| arrays | 3.063 | 1.484 | 0.535 | 0.18x | 0.36x | 12.8 → 13.5 |
+| calls | 5.488 | 4.812 | 0.300 | 0.05x | 0.06x | 13.5 → 13.1 |
+| collections | 5.520 | 5.448 | 0.942 | 0.17x | 0.17x | 15.1 → 14.8 |
+| json | 1.977 | 1.682 | 0.775 | 0.40x | 0.46x | 17.3 → 17.4 |
+| numeric | 3.052 | 2.307 | 0.221 | 0.08x | 0.10x | 11.4 → 11.3 |
+| objects | 4.403 | 1.752 | 0.237 | 0.05x | 0.14x | 8.2 → 8.1 |
+| regexp | 1.926 | 1.543 | 0.398 | 0.21x | 0.26x | 13.5 → 13.3 |
+| strings | 5.221 | 4.814 | 0.275 | 0.05x | 0.06x | 16.1 → 15.8 |
+
+Geometric mean against Node.js 0.11x → 0.15x. Hello world's binary as `bench/run.py` reports it,
+2475 KiB (base) and 2233 KiB (D-476), peak RSS 3.2 MiB both.
+
+Sections: `trees` (literals) 2.19 → 1.06 s, `chain` 1.44 → 0.94, `shapes` 1.39 → 0.69, `arrcb`
+1.49 → 0.92, `foreach` 0.87 → 0.70, `grid` 0.88 → 0.64, `recs` 1.06 → 0.60, `vec` 1.44 → 1.15,
+`bag` 1.15 → 0.96 (each pair run together).
+
+### Soundness
+
+Every fast path answers what the general path answers for the case it takes and declines the rest:
+holes reach the prototype; accessor, read-only and frozen elements and properties, sealed and
+non-extensible arrays, pinned `length`, typed arrays, proxies, `arguments`, array-likes and
+subclasses all take the general path or are refused by the header they carry. Acceptance tests
+`object_literals_at_their_final_shape_match_the_general_path`,
+`inline_element_access_matches_the_general_path`,
+`construct_push_and_callbacks_match_the_general_path` and
+`chain_records_and_keyed_access_match_the_general_path` compare against Node.js output, with and
+without GC stress. The keyed cache spells a string key as `key_of` does — a string beginning with
+U+FDD0 names a property under an escaped spelling (D-395), which the workspace suite caught.
+
+Gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -D warnings`,
+`cargo doc --workspace --no-deps` with `-D warnings`, `cargo test --workspace --all-features`
+(1,744 passed after the corpus IR snapshot was updated to show `literal {…}`), the differential
+run with 300 generated programs (363 programs, 0 divergences), and test262 filtered to the areas
+touched — `Array.prototype` `map`/`filter`/`forEach`/`reduce`/`some`/`every`/`find*`/`push`/`sort`/
+`indexOf`, `Array/length`, `language/expressions/{object,new,property-accessors,assignment}`,
+`Object.freeze`/`seal`, `TypedArray.prototype.map`, `language/arguments-object`: 1,980 of 1,980
+passed; class subclassing, `Reflect.construct`, `Function.prototype.bind`, `Array.prototype`
+`pop`/`includes`, proxy `get`/`set` traps and `Object.get/setPrototypeOf`: 260 of 260.
+
+### Not done
+
+- **Inlining** of small known callees and of `map`/`forEach`/`reduce` callbacks into loops: the
+  closure layout and direct calls are D-478's, landing first; inlining should build on its
+  representation.
+- **Escape analysis / scalar replacement**: not started.
+- **Inline allocation** (bump pointer in generated code) and **inline `ADD` transitions**: the heap's
+  free-list allocator and the shape tree would need a generated-code view first.
+- **Polymorphic inline caches in generated code** beyond one own word and one chain record: misses
+  still go to the runtime channel (four ways).
+- `calls`, `numeric` and `strings` are dominated by closure capture, numeric helpers and string
+  building, which other entries own.
+
 ## D-475
 
 **M20's core: a flow-sensitive typer in a new `crisol-opt` pass, number representation selection

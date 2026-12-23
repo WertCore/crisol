@@ -426,7 +426,10 @@ impl Heap {
             let inline = cell.inline_slots();
             let wanted = slots.min(room);
             for word in &mut cell.body[inline..wanted.max(inline)] {
-                *word = Value::UNDEFINED.to_bits();
+                // Volatile so the loop stays a few stores: as a plain loop it became a call to
+                // `memset_pattern16` for at most five words (D-476).
+                // SAFETY: a valid, exclusive reference to a body word.
+                unsafe { std::ptr::write_volatile(word, Value::UNDEFINED.to_bits()) };
             }
             cell.set_inline_slots(wanted.max(inline));
             if slots > room {
@@ -670,15 +673,21 @@ impl Heap {
         with_cell_mut!(self, handle, |cell| {
             // **A fresh array of a given length is all holes**, not `undefined` — `new Array(5)`
             // and `a.length = 5` both leave the slots absent (D-286).
-            cell.ext_or_make().elements = Some(vec![Value::EMPTY; length]);
+            if cell.has(PROTO) {
+                // See `replace_elements` (D-476).
+                bump_epoch();
+            }
+            cell.ext_or_make()
+                .elements
+                .set(Some(vec![Value::EMPTY; length]));
             true
         })
         .unwrap_or(false)
     }
 
     /// The elements of a cell, mutably.
-    fn elements_mut(cell: &mut CellData) -> Option<&mut Vec<Value>> {
-        cell.ext_mut()?.elements.as_mut()
+    fn elements_mut(cell: &mut CellData) -> Option<&mut crate::cell::Elements> {
+        cell.ext_mut().map(|ext| &mut ext.elements)
     }
 
     /// Shortens an array to `length`, keeping the elements that remain.
@@ -690,11 +699,15 @@ impl Heap {
             let Some(elements) = Self::elements_mut(cell) else {
                 return false;
             };
-            if length > elements.len() {
-                return false;
-            }
-            elements.truncate(length);
-            true
+            elements
+                .with_vec(|elements| {
+                    if length > elements.len() {
+                        return false;
+                    }
+                    elements.truncate(length);
+                    true
+                })
+                .unwrap_or(false)
         })
         .unwrap_or(false)
     }
@@ -704,8 +717,8 @@ impl Heap {
     pub fn element_count(&self, handle: GcRef) -> Option<usize> {
         with_cell!(self, handle, |cell| cell
             .ext()
-            .and_then(|ext| ext.elements.as_ref())
-            .map(Vec::len))
+            .and_then(|ext| ext.elements.get())
+            .map(<[Value]>::len))
         .flatten()
     }
 
@@ -714,7 +727,7 @@ impl Heap {
     pub fn element(&self, handle: GcRef, index: usize) -> Option<Value> {
         with_cell!(self, handle, |cell| cell
             .ext()
-            .and_then(|ext| ext.elements.as_ref())
+            .and_then(|ext| ext.elements.get())
             .and_then(|elements| elements.get(index).copied()))
         .flatten()
     }
@@ -728,7 +741,7 @@ impl Heap {
         self.reading(|| {
             with_cell!(self, handle, |cell| cell
                 .ext()
-                .and_then(|ext| ext.elements.as_deref())
+                .and_then(|ext| ext.elements.get())
                 .map(body))
             .flatten()
         })
@@ -747,7 +760,7 @@ impl Heap {
         self.reading(|| {
             with_cell!(self, handle, |cell| cell.ext().and_then(|ext| ext
                 .elements
-                .as_deref()
+                .get()
                 .map(|elements| body(elements, ext.bytes.as_deref()))))
             .flatten()
         })
@@ -770,7 +783,12 @@ impl Heap {
     /// Makes `handle` an array holding exactly `elements`, replacing any it had.
     pub fn replace_elements(&self, handle: GcRef, elements: Vec<Value>) -> bool {
         with_cell_mut!(self, handle, |cell| {
-            cell.ext_or_make().elements = Some(elements);
+            if cell.has(PROTO) {
+                // A prototype gaining elements can change what an inherited index answers
+                // (D-476): caches of "no index up this chain" go stale with the epoch.
+                bump_epoch();
+            }
+            cell.ext_or_make().elements.set(Some(elements));
             true
         })
         .unwrap_or(false)
@@ -783,14 +801,26 @@ impl Heap {
     /// (D-282).
     pub fn set_element(&self, handle: GcRef, index: usize, value: Value) -> bool {
         with_cell_mut!(self, handle, |cell| {
+            let proto = cell.has(PROTO);
             let Some(elements) = Self::elements_mut(cell) else {
                 return false;
             };
-            if index >= elements.len() {
-                elements.resize(index + 1, Value::EMPTY);
+            if elements.put(index, value) {
+                return true;
             }
-            elements[index] = value;
-            true
+            if proto {
+                // See `replace_elements` (D-476).
+                bump_epoch();
+            }
+            elements
+                .with_vec(|elements| {
+                    if index >= elements.len() {
+                        elements.resize(index + 1, Value::EMPTY);
+                    }
+                    elements[index] = value;
+                    true
+                })
+                .unwrap_or(false)
         })
         .unwrap_or(false)
     }
@@ -1139,7 +1169,13 @@ impl Heap {
         let cell = unsafe { &mut *cell };
         let generation = cell.generation();
         let undefined = Value::UNDEFINED.to_bits();
-        cell.body = [undefined; BODY_WORDS];
+        // Five plain stores: the array assignment compiled to a call to `memset_pattern16` (D-476).
+        let [first, second, third, fourth, fifth] = &mut cell.body;
+        *first = undefined;
+        *second = undefined;
+        *third = undefined;
+        *fourth = undefined;
+        *fifth = undefined;
         cell.prototype = NO_PROTOTYPE;
         cell.header = CellData::live_bits(generation) | u64::from(shape.index());
         if internals <= BODY_WORDS {
