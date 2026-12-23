@@ -3677,8 +3677,7 @@ fn find_last_with(this_value: u64, argc: u64, argv: *const u64, want_index: bool
                     Ok(element) => element,
                     Err(thrown) => return thrown,
                 };
-                let verdict =
-                    callee.call(this_arg, &[element, index_value(index), receiver]);
+                let verdict = callee.call(this_arg, &[element, index_value(index), receiver]);
                 if Value::from_bits(verdict).is_exception() {
                     return verdict;
                 }
@@ -32881,8 +32880,7 @@ extern "C" fn array_for_each(
                         }
                     }
                 };
-                let outcome =
-                    callee.call(this_arg, &[element, index_value(index), receiver]);
+                let outcome = callee.call(this_arg, &[element, index_value(index), receiver]);
                 if Value::from_bits(outcome).is_exception() {
                     return outcome;
                 }
@@ -33650,8 +33648,7 @@ fn find_with(this_value: u64, argc: u64, argv: *const u64, want_index: bool) -> 
                     Ok(element) => element,
                     Err(thrown) => return thrown,
                 };
-                let verdict =
-                    callee.call(this_arg, &[element, index_value(index), receiver]);
+                let verdict = callee.call(this_arg, &[element, index_value(index), receiver]);
                 if Value::from_bits(verdict).is_exception() {
                     return verdict;
                 }
@@ -33750,8 +33747,7 @@ fn quantify(this_value: u64, argc: u64, argv: *const u64, want_all: bool) -> u64
                         }
                     }
                 };
-                let verdict =
-                    callee.call(this_arg, &[element, index_value(index), receiver]);
+                let verdict = callee.call(this_arg, &[element, index_value(index), receiver]);
                 if Value::from_bits(verdict).is_exception() {
                     return verdict;
                 }

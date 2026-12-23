@@ -195,7 +195,10 @@ pub(super) fn free_of_index_keys(handle: GcRef) -> Option<bool> {
 /// that could put an index on one (a property, an element, a new prototype, becoming exotic) moves
 /// the epoch.
 pub(super) fn chain_free_of_indices_cached(object: u64) -> bool {
-    let Some(packed) = Value::from_bits(object).as_address().map(|address| address.get()) else {
+    let Some(packed) = Value::from_bits(object)
+        .as_address()
+        .map(|address| address.get())
+    else {
         return false;
     };
     // SAFETY: a value the program holds names a cell of this thread's heap, or none.
@@ -279,20 +282,6 @@ pub unsafe extern "C" fn crisol_literal_fill(object: u64, values: *const u64, co
             );
         }
     });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::literal_keys;
-
-    #[test]
-    fn key_tables_spell_their_keys() {
-        assert_eq!(literal_keys(b"1:l1:r"), Some(vec!["l", "r"]));
-        assert_eq!(literal_keys(b"3:a:b2:cd"), Some(vec!["a:b", "cd"]));
-        assert_eq!(literal_keys(b""), Some(vec![]));
-        assert_eq!(literal_keys(b"5:ab"), None);
-        assert_eq!(literal_keys(b"x:ab"), None);
-    }
 }
 
 /// The masked header to put in an element store's site before `object[key] = …` runs, when the
@@ -579,4 +568,18 @@ pub(super) fn keyed_store(object: u64, key: u64, value: u64) -> bool {
     };
     // SAFETY: as in `keyed_load`; no `Heap::with_*` body is running here.
     entry.writable && unsafe { raw::store_slot(packed, entry.slot, Value::from_bits(value)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::literal_keys;
+
+    #[test]
+    fn key_tables_spell_their_keys() {
+        assert_eq!(literal_keys(b"1:l1:r"), Some(vec!["l", "r"]));
+        assert_eq!(literal_keys(b"3:a:b2:cd"), Some(vec!["a:b", "cd"]));
+        assert_eq!(literal_keys(b""), Some(vec![]));
+        assert_eq!(literal_keys(b"5:ab"), None);
+        assert_eq!(literal_keys(b"x:ab"), None);
+    }
 }

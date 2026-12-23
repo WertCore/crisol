@@ -677,7 +677,9 @@ impl Heap {
                 // See `replace_elements` (D-476).
                 bump_epoch();
             }
-            cell.ext_or_make().elements.set(Some(vec![Value::EMPTY; length]));
+            cell.ext_or_make()
+                .elements
+                .set(Some(vec![Value::EMPTY; length]));
             true
         })
         .unwrap_or(false)

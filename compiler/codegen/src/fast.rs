@@ -7,9 +7,9 @@ use cranelift_codegen::ir::{
     BlockArg, GlobalValue, InstBuilder, MemFlagsData, Value as ClifValue, types,
 };
 use crisol_gc::cell::{
-    BODY_OFFSET, BODY_WORDS, CACHE_MASK, CELL_BYTES, CHUNK_BITS, CHUNK_CELLS, IC_CHAIN_OFFSET,
+    BODY_OFFSET, BODY_WORDS, CACHE_MASK, CELL_BYTES, CHUNK_BITS, CHUNK_CELLS,
+    ELEMENTS_ARRAY_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_LENGTH_OFFSET, IC_CHAIN_OFFSET,
     PROTOTYPE_OFFSET,
-    ELEMENTS_ARRAY_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_LENGTH_OFFSET,
 };
 
 use super::{CodegenError, Lowering};
@@ -113,11 +113,7 @@ impl Lowering<'_> {
 
     /// The cell of `object` if it is an object of this thread's heap, branching to `miss`
     /// otherwise: the tag, then a chunk directory entry that exists.
-    fn object_cell(
-        &mut self,
-        object: ClifValue,
-        miss: cranelift_codegen::ir::Block,
-    ) -> ClifValue {
+    fn object_cell(&mut self, object: ClifValue, miss: cranelift_codegen::ir::Block) -> ClifValue {
         let tagged = self.builder.create_block();
         let found = self.builder.create_block();
         let tag = self.builder.ins().ushr_imm_u(object, 47);
@@ -165,10 +161,10 @@ impl Lowering<'_> {
         let integral = self.builder.create_block();
         let stored = self.builder.create_block();
         let inside = self.builder.create_block();
-        let is_number = self
-            .builder
-            .ins()
-            .icmp_imm_u(IntCC::UnsignedLessThan, key, FINITE_LIMIT as i64);
+        let is_number =
+            self.builder
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThan, key, FINITE_LIMIT as i64);
         self.builder.ins().brif(is_number, numeric, &[], miss, &[]);
 
         self.builder.switch_to_block(numeric);
@@ -406,10 +402,7 @@ impl Lowering<'_> {
         let holder_word = self.builder.ins().load(types::I64, flags, record, chain(4));
         let header = self.builder.ins().load(types::I64, flags, holder, 0);
         let holder_masked = self.builder.ins().band_imm_u(header, CACHE_MASK as i64);
-        let holder_expected = self
-            .builder
-            .ins()
-            .band_imm_u(holder_word, 0xFFFF_FFFF_FFFF);
+        let holder_expected = self.builder.ins().band_imm_u(holder_word, 0xFFFF_FFFF_FFFF);
         let same = self
             .builder
             .ins()
