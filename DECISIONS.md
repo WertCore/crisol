@@ -16386,3 +16386,122 @@ against 0.10x at the base. numeric is at 0.10x Node, against 0.07x. Hello world 
   array element types (`computed_load`/`store`). The latter belongs to the arrays agent.
 - No type feedback, so a function's parameters stay `unknown`. Speculation inside the function
   covers some of that.
+
+## D-477
+
+**M20, strings/collections/JSON: short strings live in their cell, `+` makes ropes, `length` is
+read inline, and Map/Set, globals, built-in calls, `JSON.parse`/`stringify` and array `for-of`
+take cached fast paths. `strings` runs in 63% of its old time, `collections` 77%, `json` 63%.
+No program got slower. Peak RSS fell for `strings` (13.6→8.4 MiB) and `json` (16.2→12.6 MiB).**
+
+Status: Accepted (M20; regexp and the codegen-side leftovers below are not done).
+
+*Profile first* (`bench/profile.py`, base `22f1393`). In `strings`, `crisol_add` was 27% (each
+`+` allocated a `Box<str>` and the next `+=` reallocated it), `crisol_global_load` 16% (an
+attribute-map lookup on the global object per read), `closure_code` 8.5% (a linear walk over the
+chained native tables per built-in call) and GC 9%. In `collections`, finding the brand, the
+entries array and the size slot was repeated on every `get`/`set`. `json` was 61% `parse`
+(a `JsonValue` tree built then copied to the heap, then dropped).
+
+*Design.*
+- **String representation** (`runtime/gc/src/cell.rs`, `heap.rs`). A `TEXT` cell's body word 0
+  with bit 63 set (`SHORT_TEXT`) is a *lengths word* and the string's bytes, up to 32, sit in body
+  words 1–4: no allocation of its own. Otherwise word 0 is the `Box<str>` pointer and word 1 the
+  lengths word. The lengths word holds the byte length (low 32 bits) and the UTF-16 length (high
+  bits, `UNITS_UNKNOWN` until counted once; ASCII text knows it at creation). Lone-surrogate
+  (WTF-8) strings stay in `ext.bytes` as before. `take_inline_text`, `drop_inline_text`,
+  `clear_inline_text` keep `empty`/sweep/transition correct for both forms.
+- **Ropes** (V8's ConsString). `+` of two well-formed strings whose result passes 32 bytes makes a
+  cell with `TEXT` clear, body word 0 = `ROPE_MARK`, word 1 a lengths word, no slots and exactly
+  two inline internals (left, right). The collector traces them as ordinary internals, so no
+  tracing code changed. Every reader (`with_text`, `with_wtf8`, `same_string`, `transition`,
+  `text_of`…) calls `Heap::flatten` first, which writes the bytes out with an explicit stack (no
+  recursion for a left-deep `+=` chain of any length) and turns the cell into a plain string in
+  place, so a value's bits never change — the D-476 keyed cache and every `Value` holder stay
+  valid. `same_string` compares byte lengths before flattening. Ropes are never made from a
+  lone-surrogate string, so a seam can never join a surrogate pair.
+- **Inline `s.length`** (`compiler/codegen/src/strings.rs`, new; two branches in
+  `cached_access`). A primitive string's `length` reads the header's `TEXT` bit and the lengths
+  word through the chunk directory; unknown units, a rope or ext text go to the existing miss
+  path. A string receiver's method load uses the site's chain record (D-476) like an object's,
+  in a single-realm program only.
+- **Runtime string building.** `crisol_add` makes a rope or joins both sides through a per-thread
+  scratch buffer (no per-`+` `String` growth), and a result of up to 32 bytes is copied into the
+  cell. `new_string_owned` routes short text the same way.
+- **Global loads.** `crisol_global_load` keeps a 256-entry table keyed by the name's address:
+  the global object, its masked header, the heap's new `layout_epoch` (bumped by
+  `set_attributes` and `set_deleted`) and the slot. A hit reads the slot. Accessors, deletes and
+  attribute changes bump the epoch or the header, so they miss.
+- **Built-in calls.** `closure_code` reads internal 0 straight from the cell and indexes one flat
+  native table built once (`flat_natives`), in the same order as the chained tables it replaces.
+- **Map/Set.** `collection_view` remembers, per receiver shape (4 entries), the brand, entries and
+  size slots, and `get`/`set`/`has`/`delete` and Set `add`/`has`/`delete` count the size in place.
+  Compaction and forwarding (D-386) and the hash index (D-455) are unchanged; any shape not in the
+  view takes the old path.
+- **JSON.parse** (`runtime/builtins/src/json.rs`). New `JsonSink` trait and `parse_into`: the
+  parser hands each value to a sink as soon as it is made, and keys without escapes are borrowed
+  from the source. The runtime's `HeapSink` creates arrays and objects directly, defining members
+  through a transition cache keyed by the previous shape and the key. The first container is
+  rooted; the rest are reachable from it. Errors and positions are the old parser's.
+- **JSON.stringify.** Per shape, the enumerable own string keys with their key already escaped
+  and followed by `:`; whether a shape has only enumerable data properties (used when the object
+  has no attribute map); and per (shape, prototype) that no `toJSON` is found, valid while
+  `PROTO_EPOCH` and `layout_epoch` stand. The output buffer reserves the previous output's length.
+- **Array for-of.** `crisol_iterate_step` reads a present element below the element count before
+  any iteration-record lookup. `default_array_iteration` remembers the slots of
+  `Array.prototype[Symbol.iterator]` and `%ArrayIteratorPrototype%.next` under the two prototypes'
+  masked headers, then compares the two values, so replacing either is seen.
+
+No runtime symbol was added or removed.
+
+*Measured* (macOS arm64, `bench/run.py --runs 3`, wall seconds, median; base `22f1393` run
+back-to-back on the same machine, QuickJS column absent so Node stood in for it):
+
+| program | base | D-477 | change | vs Node base | vs Node now | RSS base | RSS now (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| strings | 3.041 | 1.906 | -37% | 0.05x | 0.10x | 13.6 | 8.4 |
+| collections | 3.052 | 2.350 | -23% | 0.21x | 0.27x | 12.8 | 12.8 |
+| json | 1.094 | 0.689 | -37% | 0.44x | 0.70x | 16.2 | 12.6 |
+| numeric | 0.883 | 0.641 | -27% | 0.16x | 0.25x | 7.3 | 7.4 |
+| regexp | 1.031 | 0.957 | -7% | 0.22x | 0.24x | 12.3 | 11.4 |
+| objects | 1.079 | 1.001 | -7% | 0.14x | 0.14x | 7.8 | 7.9 |
+| calls | 1.534 | 1.509 | flat | 0.13x | 0.13x | 7.7 | 7.7 |
+| alloc | 0.962 | 0.938 | flat | 0.17x | 0.18x | 46.4 | 46.3 |
+| arrays | 0.800 | 0.783 | flat | 0.43x | 0.46x | 8.2 | 7.9 |
+
+Geometric mean 0.18x → 0.23x Node. `numeric` gains from the global-load cache (`Math`). Hello
+world: 2,250 → 2,266 KiB binary, 3.0 MiB peak RSS both. Interleaved `user+sys` A/B runs agree
+(strings 6.0→3.7 s, collections 6.1→4.8 s, json 2.1→1.4 s on a loaded machine).
+
+*Verified.*
+- New `cli/tests/strings.rs`: three programs (short, boxed and rope strings with lone surrogates
+  at a seam; Map/Set; JSON and array `for-of`), expected outputs Node's, each run plainly and
+  under `CRISOL_GC_STRESS`.
+- `cargo test --workspace`: all pass but `deep_recursion_throws_a_range_error`'s
+  `recursion-native-chains` case (`p.x` through 300,000 trapless proxies answers instead of
+  throwing). The base `22f1393` release build prints the same `no,true,true`; it is not from
+  this change.
+- Differential harness: 363 programs (300 generated), 0 divergences.
+- Filtered test262 (`CRISOL_TEST262_SCOPE=all`) over `built-ins/{String,JSON,Map,Set,
+  MapIteratorPrototype,SetIteratorPrototype,ArrayIteratorPrototype}`, `Array/prototype/join`,
+  `language/expressions/{addition,template-literal}` and `language/statements/for-of`: 3017 of
+  3017 pass.
+- Filtered test262 over `built-ins/RegExp` and `String.prototype.{match,matchAll,replace,
+  replaceAll,split,search}`: 2289 of 2290. The one failure,
+  `RegExp/unicode_restricted_identity_escape_alpha.js` (`RegExp("\\A", "u")` does not throw),
+  fails the same way on the base build.
+
+*Not done.*
+- **RegExp** (0.24x Node): the engine (`regress` backtracking) is over a quarter of the profile;
+  D-473's per-exec executor reuse, `match_subject` copy and a non-global `replace` fast path are
+  still open.
+- **`JSON.parse` of a lone surrogate escape** (`"\ud800"`) throws a SyntaxError, before and after
+  this change; the sink takes `&str`. It needs a WTF-8 string path in `parse_into`.
+- Codegen-side: built-in calls still go through `crisol_closure_code` (7% self in `strings`);
+  global loads through the runtime call (5.6% self); `charCodeAt` is a runtime call. Direct
+  calls to known built-ins and an inline global cell belong with the specialise work.
+- `+` of a well-formed and a lone-surrogate string still copies; sliced strings (V8's
+  SlicedString) and a number-to-string cache were not needed by these profiles.
+- `for (const [k, v] of map)`: the Map iterator step (`collection_iterator_item`) and the
+  `[k, v]` destructuring's iterator open per entry were not given a fast path; they and
+  `locate_entry` are most of what is left of `collections`.
