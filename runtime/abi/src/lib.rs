@@ -131,7 +131,10 @@ pub use frames::{
     FixedRate, FrameSource, HostFrames, animation_frame_clock, crisol_enable_animation_frames,
     run_animation_frame, set_frame_source,
 };
-pub use ic::{crisol_property_load_ic, crisol_property_store_ic, crisol_property_store_ic_strict};
+pub use ic::{
+    crisol_global_load_ic, crisol_namespace_load_ic, crisol_property_load_ic,
+    crisol_property_store_ic, crisol_property_store_ic_strict,
+};
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
 pub use stack::{STACK_LIMIT, STACK_SPAN, crisol_stack_overflow};
 pub use timers::{Turn, crisol_enable_timers, crisol_run_event_loop, event_loop_turn};
@@ -200,6 +203,9 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_load",
     // The inline caches' miss paths and the chunk directory generated code reads (D-463).
     "crisol_property_load_ic",
+    "crisol_global_load_ic",
+    "crisol_namespace_load_ic",
+    "crisol_intrinsic_ids",
     "crisol_property_store_ic",
     "crisol_property_store_ic_strict",
     "crisol_cell_chunks",
@@ -22053,6 +22059,59 @@ fn copy_data_properties(object: u64, source: u64, excluded: &[PropertyKey]) -> u
         Err(thrown) => thrown,
     }
 }
+
+/// The `Math` functions generated code computes inline (D-479), in the order of
+/// [`INTRINSIC_IDS`] — part of the contract with `crisol-codegen`, which names them by position.
+pub const INTRINSICS: [&str; 8] = [
+    "imul", "sqrt", "floor", "ceil", "trunc", "abs", "min", "max",
+];
+
+/// Whether two strings are equal, in a constant.
+const fn same_text(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut at = 0;
+    while at < a.len() {
+        if a[at] != b[at] {
+            return false;
+        }
+        at += 1;
+    }
+    true
+}
+
+/// The internal-0 word of the built-in `Math[name]`: its index among every native, encoded as
+/// `native_function` does.
+const fn math_native_id(name: &str) -> u64 {
+    let mut index = 0;
+    while index < NAMESPACE_NATIVES.len() {
+        let (object, method, _) = NAMESPACE_NATIVES[index];
+        if same_text(object, "Math") && same_text(method, name) {
+            #[expect(clippy::cast_precision_loss, reason = "a few hundred natives")]
+            let encoded = -((NATIVES.len() + GLOBAL_NATIVES.len() + index) as f64 + 1.0);
+            return encoded.to_bits();
+        }
+        index += 1;
+    }
+    panic!("an intrinsic that is not a Math native");
+}
+
+/// The internal-0 word of each built-in in [`INTRINSICS`] (D-479). A call whose callee carries
+/// one of these runs that built-in's code — whichever object holds it, in whichever realm — so
+/// generated code checks the callee's word against this table and, on a match, computes the
+/// result inline instead of calling.
+#[unsafe(export_name = "crisol_intrinsic_ids")]
+pub static INTRINSIC_IDS: [u64; 8] = {
+    let mut ids = [0; 8];
+    let mut at = 0;
+    while at < INTRINSICS.len() {
+        ids[at] = math_native_id(INTRINSICS[at]);
+        at += 1;
+    }
+    ids
+};
 
 const NAMESPACE_NATIVES: &[(&str, &str, Native)] = &[
     ("Object", "keys", object_keys),

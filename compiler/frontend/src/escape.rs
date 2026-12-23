@@ -20,13 +20,15 @@
 //!
 //! # It over-approximates, on purpose
 //!
-//! The test is by **name**, not by binding: a name assigned anywhere and mentioned inside any
-//! function anywhere is boxed. Shadowing makes that too eager — `let n = 1; function f() { let
-//! n = 2; n = 3; }` boxes both `n`s although neither is shared.
+//! The answer is still a set of **names**: a name assigned anywhere and mentioned, inside some
+//! function, where that function does not bind it itself, is boxed everywhere it is bound. Since
+//! D-479 a mention resolved to the innermost function's own parameter or local no longer counts,
+//! so `function f() { let n = 2; n = 3; }` boxes nothing; two bindings of one name, one captured,
+//! still both get a cell. A program with `eval` or `with`, whose scopes are not fixed by its text,
+//! keeps the plain by-name rule.
 //!
 //! Being too eager costs a heap cell and an indirection. Being too clever costs correctness,
-//! and the failure is a program that silently reads a stale value. Real scope resolution is
-//! worth having later; guessing at it is not.
+//! and the failure is a program that silently reads a stale value.
 
 use std::collections::HashSet;
 
@@ -44,10 +46,14 @@ pub fn shared_variables(program: &Program<'_>) -> HashSet<String> {
     if pass.computed_eval {
         return pass.declared.union(&pass.assigned).cloned().collect();
     }
-    pass.assigned
-        .intersection(&pass.mentioned_inside_a_function)
-        .cloned()
-        .collect()
+    // A program whose scopes can change at run time (`eval`, `with`) keeps the plain by-name rule:
+    // a name mentioned anywhere inside a function counts (D-479).
+    let mentioned = if pass.dynamic_scope {
+        &pass.mentioned_anywhere_inside
+    } else {
+        &pass.mentioned_inside_a_function
+    };
+    pass.assigned.intersection(mentioned).cloned().collect()
 }
 
 /// Whether `program` can reach its **global object** (D-406) — so its top-level `var` and function
@@ -167,8 +173,21 @@ impl<'a> Visit<'a> for GlobalObserver {
 struct Escape {
     /// Names something writes to.
     assigned: HashSet<String>,
-    /// Names mentioned anywhere inside a function body.
+    /// Names mentioned inside a function body **where they are not bound by that function** — a
+    /// reference that resolves to a parameter or local of the innermost function containing it is
+    /// no capture, so it does not count (D-479). `for (let i …) xs.forEach(function (x, i) {…})`
+    /// no longer gives every top-level `i` a cell because a callback names its own parameter `i`.
     mentioned_inside_a_function: HashSet<String>,
+    /// Every name mentioned anywhere inside a function body — the by-name rule, kept for a program
+    /// whose scopes are dynamic.
+    mentioned_anywhere_inside: HashSet<String>,
+    /// The scopes enclosing the walk, innermost last: the names each binds, and whether it is a
+    /// function's own outermost scope, where resolving a reference from inside that function
+    /// stops (D-479).
+    scopes: Vec<(HashSet<String>, bool)>,
+    /// The program names `eval` or has a `with` statement, so a reference's binding is not fixed by
+    /// the source text: the by-name rule applies.
+    dynamic_scope: bool,
     /// How many function bodies deep the walk currently is.
     depth: u32,
     /// How many closures (functions, arrows, classes) the walk has entered so far.
@@ -225,6 +244,19 @@ impl Escape {
     }
 }
 
+/// The names a `for-in`/`for-of` head declares with `let`/`const`: a scope of the loop's own.
+fn loop_head_names(left: &ForStatementLeft<'_>) -> HashSet<String> {
+    let mut found = Vec::new();
+    if let ForStatementLeft::VariableDeclaration(declaration) = left
+        && !declaration.kind.is_var()
+    {
+        for declarator in &declaration.declarations {
+            crate::lower::collect_binding_names(&declarator.id, &mut found);
+        }
+    }
+    found.into_iter().collect()
+}
+
 /// Every identifier a destructuring assignment target mentions.
 #[derive(Default)]
 struct TargetNames(Vec<String>);
@@ -261,19 +293,197 @@ impl Escape {
     }
 }
 
+/// The names a statement list binds lexically: `let`, `const`, `class` and function declarations
+/// directly in it.
+fn lexical_names(statements: &[Statement<'_>]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for statement in statements {
+        match statement {
+            Statement::VariableDeclaration(declaration) if !declaration.kind.is_var() => {
+                for declarator in &declaration.declarations {
+                    let mut found = Vec::new();
+                    crate::lower::collect_binding_names(&declarator.id, &mut found);
+                    names.extend(found);
+                }
+            }
+            Statement::FunctionDeclaration(function) => {
+                if let Some(id) = &function.id {
+                    names.insert(id.name.to_string());
+                }
+            }
+            Statement::ClassDeclaration(class) => {
+                if let Some(id) = &class.id {
+                    names.insert(id.name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// The names `var` declarations bind anywhere in a function body's statements — inside blocks,
+/// loops, `try` and `switch`, never inside a nested function or class.
+fn var_names(statements: &[Statement<'_>], into: &mut HashSet<String>) {
+    for statement in statements {
+        var_names_of(statement, into);
+    }
+}
+
+fn var_names_of(statement: &Statement<'_>, into: &mut HashSet<String>) {
+    let mut declared = |declaration: &oxc_ast::ast::VariableDeclaration<'_>| {
+        if declaration.kind.is_var() {
+            for declarator in &declaration.declarations {
+                let mut found = Vec::new();
+                crate::lower::collect_binding_names(&declarator.id, &mut found);
+                into.extend(found);
+            }
+        }
+    };
+    match statement {
+        Statement::VariableDeclaration(declaration) => declared(declaration),
+        Statement::ForStatement(statement) => {
+            if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration)) =
+                &statement.init
+            {
+                declared(declaration);
+            }
+            var_names_of(&statement.body, into);
+        }
+        Statement::ForInStatement(statement) => {
+            if let ForStatementLeft::VariableDeclaration(declaration) = &statement.left {
+                declared(declaration);
+            }
+            var_names_of(&statement.body, into);
+        }
+        Statement::ForOfStatement(statement) => {
+            if let ForStatementLeft::VariableDeclaration(declaration) = &statement.left {
+                declared(declaration);
+            }
+            var_names_of(&statement.body, into);
+        }
+        Statement::BlockStatement(block) => var_names(&block.body, into),
+        Statement::IfStatement(statement) => {
+            var_names_of(&statement.consequent, into);
+            if let Some(alternate) = &statement.alternate {
+                var_names_of(alternate, into);
+            }
+        }
+        Statement::WhileStatement(statement) => var_names_of(&statement.body, into),
+        Statement::DoWhileStatement(statement) => var_names_of(&statement.body, into),
+        Statement::LabeledStatement(statement) => var_names_of(&statement.body, into),
+        Statement::WithStatement(statement) => var_names_of(&statement.body, into),
+        Statement::TryStatement(statement) => {
+            var_names(&statement.block.body, into);
+            if let Some(handler) = &statement.handler {
+                var_names(&handler.body.body, into);
+            }
+            if let Some(finalizer) = &statement.finalizer {
+                var_names(&finalizer.body, into);
+            }
+        }
+        Statement::SwitchStatement(statement) => {
+            for case in &statement.cases {
+                var_names(&case.consequent, into);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Escape {
+    /// Whether `name`, referenced here, is bound by the innermost function containing the
+    /// reference — its parameters, its locals, or a block inside it. Only a positive answer is
+    /// trusted; anything not found is treated as a capture.
+    fn bound_locally(&self, name: &str) -> bool {
+        for (names, boundary) in self.scopes.iter().rev() {
+            if names.contains(name) {
+                return true;
+            }
+            if *boundary {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Walks `walk` inside a scope binding `names`.
+    fn within(&mut self, names: HashSet<String>, boundary: bool, walk: impl FnOnce(&mut Self)) {
+        self.scopes.push((names, boundary));
+        walk(self);
+        self.scopes.pop();
+    }
+}
+
+/// The names a parameter list binds.
+fn parameter_names(params: &oxc_ast::ast::FormalParameters<'_>) -> HashSet<String> {
+    let mut found = Vec::new();
+    for param in &params.items {
+        crate::lower::collect_binding_names(&param.pattern, &mut found);
+    }
+    if let Some(rest) = &params.rest {
+        crate::lower::collect_binding_names(&rest.rest.argument, &mut found);
+    }
+    found.into_iter().collect()
+}
+
 impl<'a> Visit<'a> for Escape {
     fn visit_identifier_reference(&mut self, identifier: &IdentifierReference<'a>) {
-        if self.depth > 0 {
-            self.mentioned_inside_a_function
-                .insert(identifier.name.to_string());
+        if identifier.name == "eval" {
+            self.dynamic_scope = true;
         }
+        if self.depth > 0 {
+            self.mentioned_anywhere_inside
+                .insert(identifier.name.to_string());
+            if !self.bound_locally(identifier.name.as_str()) {
+                self.mentioned_inside_a_function
+                    .insert(identifier.name.to_string());
+            }
+        }
+    }
+
+    fn visit_with_statement(&mut self, statement: &oxc_ast::ast::WithStatement<'a>) {
+        self.dynamic_scope = true;
+        oxc_ast_visit::walk::walk_with_statement(self, statement);
     }
 
     fn visit_statements(&mut self, statements: &oxc_allocator::ArenaVec<'a, Statement<'a>>) {
         self.beside_function_declarations(statements);
         self.scope_starts.push(self.closures);
-        oxc_ast_visit::walk::walk_statements(self, statements);
+        self.within(lexical_names(statements), false, |this| {
+            oxc_ast_visit::walk::walk_statements(this, statements);
+        });
         self.scope_starts.pop();
+    }
+
+    fn visit_catch_clause(&mut self, clause: &oxc_ast::ast::CatchClause<'a>) {
+        let mut found = Vec::new();
+        if let Some(param) = &clause.param {
+            crate::lower::collect_binding_names(&param.pattern, &mut found);
+        }
+        self.within(found.into_iter().collect(), false, |this| {
+            oxc_ast_visit::walk::walk_catch_clause(this, clause);
+        });
+    }
+
+    /// **A class's own name is a binding its methods refer to**, bound only once the class value
+    /// exists — the same forward reference a function's name is, for the same reason. `class C {
+    /// m() { return C; } }` captures the name before the constructor is built, so counting the
+    /// class as an assignment to its name gives that name a cell and the capture sees the finished
+    /// class rather than the empty slot before it.
+    fn visit_class(&mut self, class: &oxc_ast::ast::Class<'a>) {
+        if let Some(id) = &class.id {
+            self.assigned.insert(id.name.to_string());
+        }
+        // A class's own name is bound inside it, for its heritage and members.
+        let names = class
+            .id
+            .iter()
+            .map(|id| id.name.to_string())
+            .collect::<HashSet<_>>();
+        self.within(names, false, |this| {
+            oxc_ast_visit::walk::walk_class(this, class);
+        });
     }
 
     /// **A `switch`'s cases share one lexical scope**, so a closure in an earlier case — or in a
@@ -284,31 +494,56 @@ impl<'a> Visit<'a> for Escape {
         for case in &switch.cases {
             self.beside_function_declarations(&case.consequent);
         }
+        let mut names = HashSet::new();
         for case in &switch.cases {
-            if let Some(test) = &case.test {
-                self.visit_expression(test);
-            }
-            for statement in &case.consequent {
-                self.visit_statement(statement);
-            }
+            names.extend(lexical_names(&case.consequent));
         }
+        self.within(names, false, |this| {
+            for case in &switch.cases {
+                if let Some(test) = &case.test {
+                    this.visit_expression(test);
+                }
+                for statement in &case.consequent {
+                    this.visit_statement(statement);
+                }
+            }
+        });
         self.scope_starts.pop();
     }
 
     fn visit_for_in_statement(&mut self, statement: &oxc_ast::ast::ForInStatement<'a>) {
         self.note_loop_head(&statement.left);
-        oxc_ast_visit::walk::walk_for_in_statement(self, statement);
+        let names = loop_head_names(&statement.left);
+        self.within(names, false, |this| {
+            oxc_ast_visit::walk::walk_for_in_statement(this, statement);
+        });
     }
 
     fn visit_for_of_statement(&mut self, statement: &oxc_ast::ast::ForOfStatement<'a>) {
         self.note_loop_head(&statement.left);
-        oxc_ast_visit::walk::walk_for_of_statement(self, statement);
+        let names = loop_head_names(&statement.left);
+        self.within(names, false, |this| {
+            oxc_ast_visit::walk::walk_for_of_statement(this, statement);
+        });
     }
 
     /// A `for (let …;;)` head is a scope of its own, entered before its initialiser runs.
     fn visit_for_statement(&mut self, statement: &oxc_ast::ast::ForStatement<'a>) {
         self.scope_starts.push(self.closures);
-        oxc_ast_visit::walk::walk_for_statement(self, statement);
+        let mut names = HashSet::new();
+        if let Some(oxc_ast::ast::ForStatementInit::VariableDeclaration(declaration)) =
+            &statement.init
+            && !declaration.kind.is_var()
+        {
+            for declarator in &declaration.declarations {
+                let mut found = Vec::new();
+                crate::lower::collect_binding_names(&declarator.id, &mut found);
+                names.extend(found);
+            }
+        }
+        self.within(names, false, |this| {
+            oxc_ast_visit::walk::walk_for_statement(this, statement);
+        });
         self.scope_starts.pop();
     }
 
@@ -405,19 +640,18 @@ impl<'a> Visit<'a> for Escape {
             self.assigned.insert(id.name.to_string());
         }
         self.closures += 1;
-        oxc_ast_visit::walk::walk_function(self, function, flags);
-    }
-
-    /// **A class's own name is a binding its methods refer to**, bound only once the class value
-    /// exists — the same forward reference a function's name is, for the same reason. `class C {
-    /// m() { return C; } }` captures the name before the constructor is built, so counting the
-    /// class as an assignment to its name gives that name a cell and the capture sees the finished
-    /// class rather than the empty slot before it.
-    fn visit_class(&mut self, class: &oxc_ast::ast::Class<'a>) {
-        if let Some(id) = &class.id {
-            self.assigned.insert(id.name.to_string());
+        // The function's own scope: its parameters, and a function expression's own name (a
+        // declaration's name is bound outside it). The body's locals are a scope inside this
+        // one, so a parameter default never resolves to a body `var`, which it cannot see.
+        let mut names = parameter_names(&function.params);
+        if function.r#type == oxc_ast::ast::FunctionType::FunctionExpression
+            && let Some(id) = &function.id
+        {
+            names.insert(id.name.to_string());
         }
-        oxc_ast_visit::walk::walk_class(self, class);
+        self.within(names, true, |this| {
+            oxc_ast_visit::walk::walk_function(this, function, flags);
+        });
     }
 
     /// **A parameter bound by a default or a pattern starts in its dead zone** (D-423), and a
@@ -469,7 +703,20 @@ impl<'a> Visit<'a> for Escape {
         // pass already trades for simplicity everywhere else.
         self.closures += 1;
         self.depth += 1;
-        oxc_ast_visit::walk::walk_property_definition(self, property);
+        self.within(HashSet::new(), true, |this| {
+            oxc_ast_visit::walk::walk_property_definition(this, property);
+        });
+        self.depth -= 1;
+    }
+
+    /// An `accessor x = …` initialiser runs in the constructor or the static initialiser exactly
+    /// as a field's does, so it gets the same closure boundary (D-479).
+    fn visit_accessor_property(&mut self, property: &oxc_ast::ast::AccessorProperty<'a>) {
+        self.closures += 1;
+        self.depth += 1;
+        self.within(HashSet::new(), true, |this| {
+            oxc_ast_visit::walk::walk_accessor_property(this, property);
+        });
         self.depth -= 1;
     }
 
@@ -477,7 +724,11 @@ impl<'a> Visit<'a> for Escape {
     fn visit_static_block(&mut self, block: &oxc_ast::ast::StaticBlock<'a>) {
         self.closures += 1;
         self.depth += 1;
-        oxc_ast_visit::walk::walk_static_block(self, block);
+        let mut names = HashSet::new();
+        var_names(&block.body, &mut names);
+        self.within(names, true, |this| {
+            oxc_ast_visit::walk::walk_static_block(this, block);
+        });
         self.depth -= 1;
     }
 
@@ -488,14 +739,20 @@ impl<'a> Visit<'a> for Escape {
         // A default parameter value — `function f(a = n) {}` — runs in the function too, which
         // `visit_formal_parameters` counts.
         self.depth += 1;
-        oxc_ast_visit::walk::walk_function_body(self, body);
+        let mut names = HashSet::new();
+        var_names(&body.statements, &mut names);
+        self.within(names, false, |this| {
+            oxc_ast_visit::walk::walk_function_body(this, body);
+        });
         self.depth -= 1;
     }
 
     fn visit_arrow_function_expression(&mut self, arrow: &ArrowFunctionExpression<'a>) {
         self.closures += 1;
         self.depth += 1;
-        oxc_ast_visit::walk::walk_arrow_function_expression(self, arrow);
+        self.within(parameter_names(&arrow.params), true, |this| {
+            oxc_ast_visit::walk::walk_arrow_function_expression(this, arrow);
+        });
         self.depth -= 1;
     }
 }

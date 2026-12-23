@@ -1732,9 +1732,11 @@ pub struct Function {
     /// with simple parameters gets `callee` set to itself.
     pub strict_arguments: bool,
     /// How many parameters the `arguments` object **maps** (D-399) — non-zero only for a sloppy,
-    /// plain function with a simple parameter list whose body names `arguments` and holds no nested
-    /// function. Such a function reads and writes its parameters through [`Op::ParamGet`] and
-    /// [`Op::ParamSet`], so `arguments[0] = 1` changes `a` and `a = 1` changes `arguments[0]`.
+    /// plain function with a simple parameter list whose body names `arguments` and holds no `with`
+    /// or direct `eval`. Such a function reads and writes its parameters through [`Op::ParamGet`]
+    /// and [`Op::ParamSet`], so `arguments[0] = 1` changes `a` and `a = 1` changes `arguments[0]`;
+    /// a nested function naming a parameter captures the `arguments` object and does the same
+    /// (D-479).
     /// Zero everywhere else: those functions keep their parameters in slots and get the unmapped
     /// object, exactly as before.
     pub mapped_parameters: u32,

@@ -10835,8 +10835,8 @@ fn arguments_callee_depends_on_strictness() {
 /// **A sloppy function's `arguments` is mapped to its parameters** (D-399): a write to either is
 /// seen through the other until `delete`, an accessor or `writable: false` ends the mapping, which
 /// leaves the parameter holding its last value. A parameter past the arguments passed is never
-/// mapped, and none of it moves `length`. Strict functions, and (conservatively) functions holding a
-/// nested function or arrow, keep the unmapped object.
+/// mapped, and none of it moves `length`. Strict functions keep the unmapped object; a closure over
+/// a parameter of a mapped function reads and writes it through the object (D-479).
 #[test]
 fn sloppy_arguments_are_mapped_to_the_parameters() {
     check(
@@ -10889,8 +10889,218 @@ fn sloppy_arguments_are_mapped_to_the_parameters() {
          function nm(a) { var g = function () { return a; }; arguments[0] = 9; return g(); } \
          return [st(1), ar(1), cl(1), df(1), up(1), nm(1)].join();",
         // A closure that names no parameter keeps the mapping (D-446): `ar` and `cl` see the write.
-        // One that names a parameter still makes the function unmapped (D-399's deferral).
-        "1,9,9,1,4,1",
+        // One that names a parameter now sees it too, through the captured object (D-479).
+        "1,9,9,1,4,9",
+    );
+    check(
+        "arguments-mapped-through-closures",
+        "function f(a) { const g = () => a; arguments[0] = 9; return g(); } \
+         function h(a, b) { var set = function (v) { a = v; }; set(5); \
+         return arguments[0] + \",\" + a + \",\" + b; } \
+         function k(a) { function inner() { return function () { return a; }; } \
+         arguments[0] = \"x\"; return inner()(); } \
+         function m(a) { delete arguments[0]; const g = () => a; arguments[0] = 7; a = 3; \
+         return g() + \",\" + arguments[0]; } \
+         function n(a) { const g = (a) => a; arguments[0] = 4; return g(2) + \",\" + a; } \
+         function p(a) { const g = () => { a++; return a; }; g(); g(); return arguments[0]; } \
+         function q(a) { \"use strict\"; const g = () => a; arguments[0] = 9; return g(); } \
+         function s(a) { const g = () => a; return g() + \",\" + arguments.length; } \
+         function t(a) { var o = { get x() { return a; }, set x(v) { a = v; } }; o.x = 42; \
+         return arguments[0] + \":\" + o.x; } \
+         return [f(1), h(1, 2), k(1), m(1), n(1), p(10), q(1), s(), t(0)].join(\"|\");",
+        "9|5,5,2|x|3,7|2,4|12|1|undefined,0|42:42",
+    );
+}
+
+/// **Specialised entries keep JavaScript's semantics** (D-479): a function whose calls all pass
+/// int32 or number arguments is also compiled with an unboxed entry its known callers call
+/// directly. Overflow, `-0`, a missing or non-number argument, an exception, a generator caller,
+/// and a global function replaced through `globalThis` mid-loop all behave as with the generic
+/// entry.
+#[test]
+fn specialised_entries_keep_the_semantics() {
+    check(
+        "specialised-entries",
+        "function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); } \
+         function add(a, b) { return a + b; } function neg(a) { return -a; } \
+         function mul(a, b) { return a * b; } function inc(x) { return x + 1; } \
+         function three(a, b, c) { return [a, b, c].join(\"-\"); } \
+         function who() { return typeof this; } \
+         function thrower(x) { if (x > 2) throw new Error(\"e\" + x); return x + 1; } \
+         function* gen(n) { for (let i = 0; i < n; i++) yield mul(i, i); } \
+         function k(x) { return x + 1; } \
+         var s = 0, msg; \
+         try { for (var i = 0; i < 5; i++) s += thrower(i); } catch (e) { msg = s + \":\" + e.message; } \
+         var out = []; \
+         for (var j = 0; j < 3; j++) { out.push(k(j)); \
+         if (j == 0) globalThis.k = function (x) { return x * 10; }; } \
+         return [fib(20), add(2147483647, 1), add(-2147483648, -1), 1 / neg(0), 1 / mul(-1, 0), \
+         Object.is(mul(0, -5), -0), inc(1), inc(\"s\"), inc(1.5), inc(), three(1), \
+         three(1, 2, 3, 4), who(), msg, [...gen(4)].join(), out.join()].join(\"|\");",
+        "6765|2147483648|-2147483649|-Infinity|-Infinity|true|2|s1|2.5|NaN|1--|1-2-3|object|6:e3|0,1,4,9|1,10,20",
+    );
+}
+
+/// **A named function expression's own name is shared only while it is lowered** (D-479): left
+/// in the by-name shared set, it made a generator's parameter of the same name, read after the
+/// expression, be read as a heap cell — in the body but not the stub.
+#[test]
+fn a_function_expression_name_does_not_share_an_outer_binding() {
+    check(
+        "function-expression-name-generators",
+        r#"var out = [];
+function* gen(f) { const h = function f() { return f; }; yield f; yield typeof h(); yield h() === h; }
+out.push([...gen(5)].join());
+function* gen2(f) { const h = function f() { f = 3; return f; }; yield f; yield typeof h(); }
+out.push([...gen2(6)].join());
+async function af(f) { const h = function f() { return f; }; await 0; return f + ":" + (h() === h); }
+async function* ag(f) { const h = function f() { return f; }; yield f; yield h() === h; }
+function* gen3(f) { const h = function f() { return f; }; f = 9; yield f; yield h() === h; }
+out.push([...gen3(1)].join());
+af(7).then(v => { out.push(v); return (async () => { const r = []; for await (const x of ag(8)) r.push(x); return r.join(); })(); })
+  .then(v => { out.push(v); print(out.join("|")); });
+return 0;"#,
+        "5,function,true|6,function|9,true|7:true|8,true\n0",
+    );
+}
+
+/// **An `accessor` initialiser is a closure boundary** like a field's (D-479): it runs in the
+/// constructor or the static initialiser, so a reassigned enclosing local it names is shared.
+#[test]
+fn accessor_initialisers_capture_like_fields() {
+    check(
+        "accessor-initialiser-captures",
+        r#"function mk() {
+  let n = 1;
+  class C { accessor x = n + ":" + typeof C; static accessor y = n * 10 + ":" + typeof C; }
+  n = 2;
+  const c = new C();
+  return [c.x, C.y].join();
+}
+function mk2() {
+  let k = 0;
+  class D { accessor v = () => ++k; static accessor w = () => k; }
+  const d = new D(); d.v(); d.v();
+  return k + "," + D.w() + "," + (k = 5, D.w());
+}
+return mk() + "|" + mk2();"#,
+        "2:function,10:function|2,2,5",
+    );
+}
+
+/// **A closure over a parameter of a sloppy generator or async function** goes through its
+/// mapped `arguments` too (D-479): the body keeps the object under the hidden name a closure
+/// captures, and a name that does not resolve refuses the program rather than read `undefined`.
+#[test]
+fn generator_closures_over_mapped_parameters() {
+    check(
+        "generator-mapped-closures",
+        r#"var out = [];
+function* g1(a) { const r = () => a; arguments[0] = 9; yield r(); const w = v => { a = v; }; w(4); yield arguments[0] + "," + a; }
+out.push([...g1(1)].join("/"));
+function* g2(a, b) { yield arguments[1]; const s = () => { b = "q"; }; s(); yield arguments[1] + b; }
+out.push([...g2(1, 2)].join("/"));
+async function a1(a) { const r = () => a; await 0; arguments[0] = 7; const w = v => { a = v; }; const x = r(); w(3); return x + "," + arguments[0]; }
+async function* ag1(a) { const r = () => a; arguments[0] = 8; yield r(); await 0; const w = v => { a = v; }; w(6); yield arguments[0]; }
+a1(1).then(v => { out.push(v); return (async () => { const z = []; for await (const x of ag1(1)) z.push(x); return z.join("/"); })(); })
+  .then(v => { out.push(v); print(out.join("|")); });
+return 0;"#,
+        "9/4,4|2/qq|7,3|8/6\n0",
+    );
+}
+
+/// **A function the typer gives up on is never specialised** (D-479): at the pass cap it knows
+/// nothing, which once read as "every block unreached" and gave `f` a specialised entry
+/// answering `never` though it returns a string.
+#[test]
+fn a_function_past_the_pass_cap_is_not_specialised() {
+    let count = 150;
+    let declarations = (0..count)
+        .map(|i| format!("a{i} = 0"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let shifts = (1..count)
+        .rev()
+        .map(|i| format!("a{i} = a{};", i - 1))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let last = count - 1;
+    let source = format!(
+        "function f(k) {{ var {declarations}; for (var i = 0; i < k; i++) {{ {shifts} \
+         a0 = \"s\" + i; }} return a{last}; }} \
+         function g(k) {{ var r = f(k); return r + \"|\" + typeof r; }} \
+         return g(200) + \",\" + g(3);"
+    );
+    check("pass-cap-not-specialised", &source, "s50|string,0|number");
+}
+
+/// **A global read through its watched slot sees every change** (D-479): a value written, a global
+/// deleted, one turned into an accessor, and the global object growing past its body.
+#[test]
+fn global_reads_through_watched_slots_follow_every_change() {
+    check(
+        "global-reads-through-watched-slots",
+        r#"var r = [];
+globalThis.g = 1; globalThis.h = 2; globalThis.k = 3;
+for (var i = 0; i < 4; i++) {
+  r.push(typeof Math, g, h);
+  try { r.push(k); } catch (e) { r.push(e.constructor.name); }
+  if (i == 0) Math = 5;
+  if (i == 1) { g = "x"; delete globalThis.k; }
+  if (i == 2) Object.defineProperty(globalThis, "h", { get() { return "got"; }, configurable: true });
+}
+var s = 0;
+for (var j = 0; j < 300; j++) { globalThis["v" + j] = j; s += g.length + v0 + globalThis["v" + j]; }
+for (var j = 0; j < 300; j++) { s += eval("v" + j); }
+return r.join() + "|" + s;"#,
+        "object,1,2,3,number,1,2,3,number,x,2,ReferenceError,number,x,got,ReferenceError|90000",
+    );
+}
+
+/// **A member of a namespace global read through its watched slot sees every change** (D-479):
+/// `Math.imul` replaced, `Math.max` deleted, `Math.sqrt` made a getter, `Math` itself replaced,
+/// and a namespace growing past its body.
+#[test]
+fn namespace_members_through_watched_slots_follow_every_change() {
+    check(
+        "namespace-members-through-watched-slots",
+        r#"var r = [], s = 0;
+for (var i = 0; i < 6; i++) {
+  r.push(Math.imul(i + 3, 7), (typeof Math.max == "function" ? Math.max(i, 2) : "none"), typeof Math.sqrt);
+  if (i == 1) Math.imul = function (a, b) { return -1; };
+  if (i == 2) delete Math.max;
+  if (i == 3) Object.defineProperty(Math, "sqrt", { get() { return 1; }, configurable: true });
+  if (i == 4) { Math = { imul: (a, b) => a + b, max: () => "m", sqrt: 0 }; }
+}
+for (var j = 0; j < 200; j++) { JSON["p" + j] = j; s += JSON["p" + j] + typeof JSON.stringify; }
+return r.join() + "|" + s.length;"#,
+        "21,2,function,28,2,function,-1,2,function,-1,none,function,-1,none,number,15,m,number|2091",
+    );
+}
+
+/// **`Math` intrinsics computed inline match the built-ins** (D-479) on `-0`, `NaN`, the
+/// infinities, int32 edges and halves, and a callee that is not the built-in — replaced, bound,
+/// or the built-in held by another object — takes the call.
+#[test]
+fn math_intrinsics_match_the_builtins() {
+    check(
+        "math-intrinsics-inline",
+        r#"var r = [];
+var vals = [0, -0, 1.5, -1.5, 2.5, -2.5, 1e300, -1e-300, NaN, Infinity, -Infinity, 2147483647, -2147483648, 0.49999999999999994];
+for (var i = 0; i < vals.length; i++) {
+  var x = vals[i] * 1, y = vals[(i + 3) % vals.length] * 1;
+  r.push([Math.sqrt(x), Math.floor(x), Math.ceil(x), Math.trunc(x), Math.abs(x), Math.min(x, y), Math.max(x, y)].map(v => Object.is(v, -0) ? "-0" : String(v)).join(" "));
+}
+var h = 1;
+for (var j = 0; j < 1000; j++) { h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d) + j | 0; }
+r.push(h, Math.imul(2147483647, 2147483647), Math.max(1, 2, 3), Math.min(1), Math.abs(-2147483648));
+var o = { imul: Math.imul, sqrt: function (v) { return "mine" + v; } };
+r.push(o.imul(3, 4), o.sqrt(4), [1, 4, 9].map(Math.sqrt).join());
+var bound = Math.sqrt.bind(null); var q = { sqrt: bound }; r.push(q.sqrt(16));
+Math.floor = function (v) { return "patched"; }; r.push(Math.floor(1.5));
+r.push(-Math.sqrt(-1), Object.is(0 * -Math.sqrt(-1), NaN));
+return r.join("|");"#,
+        "0 0 0 0 0 -1.5 0|-0 -0 -0 -0 0 -0 2.5|1.224744871391589 1 2 1 1.5 -2.5 1.5|NaN -2 -1 -1 1.5 -1.5 1e+300|1.5811388300841898 2 3 2 2.5 -1e-300 2.5|NaN -3 -2 -2 2.5 NaN NaN|1e+150 1e+300 1e+300 1e+300 1e+300 1e+300 Infinity|NaN -1 -0 -0 1e-300 -Infinity -1e-300|NaN NaN NaN NaN NaN NaN NaN|Infinity Infinity Infinity Infinity Infinity -2147483648 Infinity|NaN -Infinity -Infinity -Infinity Infinity -Infinity 0.49999999999999994|46340.950001051984 2147483647 2147483647 2147483647 2147483647 0 2147483647|NaN -2147483648 -2147483648 -2147483648 2147483648 -2147483648 -0|0.7071067811865475 0 1 0 0.49999999999999994 0.49999999999999994 1.5|-645061972|1|3|1|2147483648|12|mine4|1,2,3|4|patched|NaN|true",
     );
 }
 

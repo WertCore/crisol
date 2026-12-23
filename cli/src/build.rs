@@ -864,16 +864,29 @@ fn compile_and_link(
     // compiles its sloppy functions to record their activations.
     let track_calls = needs_call_tracking(lowered, dynamic_code);
     backend.set_call_tracking(track_calls);
-    for function in &lowered.functions {
-        // The typer (D-475) works on a copy: the build's other questions read the IR as lowered.
-        let mut function = function.clone();
-        let facts = crisol_opt::optimize(&mut function);
-        let function = &function;
+    // The typer (D-475) and interprocedural specialisation (D-479) work on copies: the build's
+    // other questions read the IR as lowered.
+    let program =
+        crisol_opt::optimize_program(&lowered.functions, crisol_opt::Options { track_calls });
+    let codegen = |name: &str, error: crisol_codegen::CodegenError| BuildError::Codegen {
+        message: format!("{name}: {error}"),
+    };
+    let mut special: Vec<&crisol_opt::Special> = program.special.values().collect();
+    special.sort_by_key(|entry| entry.function.id.index());
+    for entry in &special {
         backend
-            .compile_with_facts(function, Some(&facts))
-            .map_err(|error| BuildError::Codegen {
-                message: format!("{}: {error}", function.name),
-            })?;
+            .declare_specialised(&entry.function, &entry.params)
+            .map_err(|error| codegen(&entry.function.name, error))?;
+    }
+    for (function, facts) in &program.generic {
+        backend
+            .compile_with_facts(function, Some(facts))
+            .map_err(|error| codegen(&function.name, error))?;
+    }
+    for entry in special {
+        backend
+            .compile_specialised(&entry.function, &entry.facts)
+            .map_err(|error| codegen(&entry.function.name, error))?;
     }
     let object = backend.finish().map_err(|error| BuildError::Codegen {
         message: error.to_string(),

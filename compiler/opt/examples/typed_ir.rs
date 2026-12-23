@@ -1,21 +1,48 @@
-//! Prints a program's IR after the typer (D-475), with every integer range and slot
-//! representation it found: `cargo run -p crisol-opt --example typed_ir -- file.js`.
+//! Prints a program's IR after the typer (D-475) and interprocedural specialisation (D-479), with
+//! every integer range, slot representation, call hint and specialised entry it found:
+//! `cargo run -p crisol-opt --example typed_ir -- file.js`.
+
+fn print(function: &crisol_ir::Function, facts: &crisol_opt::Facts) {
+    println!("{function}");
+    for (index, fact) in facts.values.iter().enumerate() {
+        if let Some(fact) = fact {
+            if let Some(range) = fact.range {
+                println!("  v{index}: {range:?}");
+            }
+            if let Some(callee) = fact.function {
+                println!("  v{index}: closure of @{callee}");
+            }
+        }
+    }
+    for (value, callee) in &facts.hints {
+        println!("  v{value}: probably a closure of @{callee}");
+    }
+    for (slot, repr) in &facts.slots {
+        println!("  slot ${slot}: {repr:?}");
+    }
+}
 
 fn main() {
     let path = std::env::args().nth(1).expect("a file");
     let text = std::fs::read_to_string(path).expect("readable");
     let lowered = crisol_frontend::lower_program("crisol_program", &text).expect("parses");
-    for function in &lowered.functions {
-        let mut function = function.clone();
-        let facts = crisol_opt::optimize(&mut function);
-        println!("{function}");
-        for (index, fact) in facts.values.iter().enumerate() {
-            if let Some(range) = fact.and_then(|fact| fact.range) {
-                println!("  v{index}: {range:?}");
-            }
-        }
-        for (slot, repr) in &facts.slots {
-            println!("  slot ${slot}: {repr:?}");
+    let program = crisol_opt::optimize_program(&lowered.functions, crisol_opt::Options::default());
+    for (index, (function, facts)) in program.generic.iter().enumerate() {
+        print(function, facts);
+        if let Some(special) = u32::try_from(index)
+            .ok()
+            .and_then(|index| program.special.get(&index))
+        {
+            println!(
+                "specialised entry: params {:?} returns {:?}",
+                special
+                    .params
+                    .iter()
+                    .map(|fact| (fact.ty, fact.range, fact.function))
+                    .collect::<Vec<_>>(),
+                (special.returns.ty, special.returns.range)
+            );
+            print(&special.function, &special.facts);
         }
     }
 }

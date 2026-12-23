@@ -46,6 +46,18 @@ impl Repr {
     }
 }
 
+/// How a specialised entry (D-479) receives a parameter with this fact: an int32 as an `i32`,
+/// any other number as an `f64`, anything else boxed.
+pub(crate) fn abi_repr(fact: Fact) -> Repr {
+    if fact.is_int32() {
+        Repr::Int32
+    } else if fact.is_number() {
+        Repr::Float
+    } else {
+        Repr::Boxed
+    }
+}
+
 /// 2^63: the first magnitude whose `ToInt32` the saturating conversion cannot answer.
 const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
 
@@ -125,6 +137,35 @@ impl Lowering<'_> {
         }
     }
 
+    /// `id` in representation `repr`, which its fact must admit: an `i32` for an int32, an `f64`
+    /// for a number.
+    pub(crate) fn value_as(&mut self, id: ValueId, repr: Repr) -> ClifValue {
+        match repr {
+            Repr::Int32 => self.int32_of(id),
+            Repr::Float => self.f64_of(id),
+            Repr::Boxed | Repr::Condition => self.value(id),
+        }
+    }
+
+    /// `value`, held in `from`, as `to` — for a value whose fact admits `to`.
+    pub(crate) fn convert(&mut self, value: ClifValue, from: Repr, to: Repr) -> ClifValue {
+        match (from, to) {
+            (Repr::Int32, Repr::Float) => self.builder.ins().fcvt_from_sint(types::F64, value),
+            (Repr::Int32, Repr::Boxed) => {
+                let float = self.builder.ins().fcvt_from_sint(types::F64, value);
+                self.box_f64_exact(float)
+            }
+            (Repr::Float, Repr::Boxed) => self.box_f64(value),
+            (Repr::Float, Repr::Int32) => self.builder.ins().fcvt_to_sint_sat(types::I32, value),
+            (Repr::Boxed, Repr::Float) => self.as_f64(value),
+            (Repr::Boxed, Repr::Int32) => {
+                let float = self.as_f64(value);
+                self.builder.ins().fcvt_to_sint_sat(types::I32, float)
+            }
+            _ => value,
+        }
+    }
+
     /// `ToInt32(id)` for a number: the saturating conversion when the magnitude is below 2^63
     /// (where it is exact and its low 32 bits are the modular answer), else the runtime's `|`.
     fn int32_conversion(&mut self, id: ValueId) -> ClifValue {
@@ -168,7 +209,7 @@ impl Lowering<'_> {
             self.unboxed.insert(id.index(), (Repr::Int32, value));
         }
         let float = self.builder.ins().fcvt_from_sint(types::F64, value);
-        self.box_f64(float)
+        self.box_f64_exact(float)
     }
 
     /// Records an `f64` definition of `id` and answers its boxed form.
@@ -471,7 +512,7 @@ impl Lowering<'_> {
                     } else {
                         this.builder.ins().fcvt_from_sint(types::F64, value)
                     };
-                    (this.box_f64(float), Some(value))
+                    (this.box_f64_exact(float), Some(value))
                 } else {
                     let a = this.f64_of(left);
                     let b = this.f64_of(right);
@@ -782,6 +823,139 @@ impl Lowering<'_> {
         self.builder
             .ins()
             .fcmp(FloatCC::OrderedNotEqual, value, zero)
+    }
+
+    /// `Math.imul(a, b)`, `Math.sqrt(x)` and the rest of [`crate::INTRINSICS`] computed inline
+    /// (D-479), when the callee is read as a property of that name and the arguments the
+    /// intrinsic reads are numbers (int32s for `imul`).
+    ///
+    /// **Guarded on the code, not the object.** The callee must be a cell whose internal 0 is the
+    /// built-in's own (`crisol_intrinsic_ids`): any function carrying it runs that built-in's code,
+    /// whichever object holds it and in whichever realm, and none of these reads `this` or can
+    /// throw on numbers. A replaced `Math.sqrt`, a proxy, a bound function or anything else takes
+    /// the ordinary call. Arguments past the ones read are evaluated already and ignored, as the
+    /// built-in ignores them.
+    pub(crate) fn intrinsic_call(
+        &mut self,
+        callee_id: ValueId,
+        this_id: ValueId,
+        args: &[ValueId],
+    ) -> Option<ClifValue> {
+        let position = *self.caches.intrinsics.get(&callee_id.index())?;
+        let name = crate::INTRINSICS[position];
+        let reads = match name {
+            "imul" | "min" | "max" => 2,
+            _ => 1,
+        };
+        // `min`/`max` of other than two arguments fold more (or fewer) values: not inlined.
+        if args.len() < reads || (reads == 2 && name != "imul" && args.len() != 2) {
+            return None;
+        }
+        let wanted = |this: &Self, id: ValueId| {
+            if name == "imul" {
+                this.is_int32(id)
+            } else {
+                this.is_number(id)
+            }
+        };
+        if !args[..reads].iter().all(|arg| wanted(self, *arg)) {
+            return None;
+        }
+        let flags = cranelift_codegen::ir::MemFlagsData::trusted();
+        let callee = self.value(callee_id);
+        let tagged = self.builder.create_block();
+        let found = self.builder.create_block();
+        let inline = self.builder.create_block();
+        let fast = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        self.builder.set_cold_block(slow);
+
+        let tag = self.builder.ins().ushr_imm_u(callee, 47);
+        let is_object = self.builder.ins().icmp_imm_u(
+            IntCC::Equal,
+            tag,
+            (0x7FFC_8000_0000_0000_u64 >> 47) as i64,
+        );
+        self.builder.ins().brif(is_object, tagged, &[], slow, &[]);
+
+        self.builder.switch_to_block(tagged);
+        let (chunk, cell) = self.chunk_and_cell(callee);
+        self.builder.ins().brif(chunk, found, &[], slow, &[]);
+
+        // Internals in the body (a count of one to five, not out of line), so internal 0 is the
+        // body's last word.
+        self.builder.switch_to_block(found);
+        let header = self.builder.ins().load(types::I64, flags, cell, 0);
+        let layout = self.builder.ins().ushr_imm_u(header, 40);
+        let layout = self.builder.ins().band_imm_u(layout, 0xF);
+        let less = self.builder.ins().iadd_imm_s(layout, -1);
+        let in_body = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, less, 5);
+        self.builder.ins().brif(in_body, inline, &[], slow, &[]);
+
+        self.builder.switch_to_block(inline);
+        let word = self.builder.ins().load(
+            types::I64,
+            flags,
+            cell,
+            i32::try_from(crisol_gc::cell::INTERNAL_ZERO_OFFSET).unwrap_or(i32::MAX),
+        );
+        let table = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.intrinsics);
+        let expected = self.builder.ins().load(
+            types::I64,
+            flags,
+            table,
+            i32::try_from(8 * position).unwrap_or(i32::MAX),
+        );
+        let same = self.builder.ins().icmp(IntCC::Equal, word, expected);
+        self.builder.ins().brif(same, fast, &[], slow, &[]);
+
+        self.builder.switch_to_block(fast);
+        let result = if name == "imul" {
+            let a = self.int32_of(args[0]);
+            let b = self.int32_of(args[1]);
+            let product = self.builder.ins().imul(a, b);
+            let float = self.builder.ins().fcvt_from_sint(types::F64, product);
+            self.box_f64_exact(float)
+        } else {
+            let x = self.f64_of(args[0]);
+            let value = match name {
+                "sqrt" => self.builder.ins().sqrt(x),
+                "floor" => self.builder.ins().floor(x),
+                "ceil" => self.builder.ins().ceil(x),
+                "trunc" => self.builder.ins().trunc(x),
+                "abs" => self.builder.ins().fabs(x),
+                // IEEE 754-2019 minimum and maximum: a NaN operand gives NaN, and -0 is below +0,
+                // as `Math.min` and `Math.max` require.
+                "min" => {
+                    let y = self.f64_of(args[1]);
+                    self.builder.ins().fmin(x, y)
+                }
+                _ => {
+                    let y = self.f64_of(args[1]);
+                    self.builder.ins().fmax(x, y)
+                }
+            };
+            self.box_f64(value)
+        };
+        self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+
+        self.builder.switch_to_block(slow);
+        let this_value = self.value(this_id);
+        let (argv, argc) = self.build_arguments(args);
+        let undefined = self.undefined();
+        let called = self.call_through(callee, this_value, undefined, argc, argv);
+        self.builder.ins().jump(join, &[BlockArg::Value(called)]);
+
+        self.builder.switch_to_block(join);
+        Some(self.builder.block_params(join)[0])
     }
 }
 
