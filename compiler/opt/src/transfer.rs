@@ -16,8 +16,15 @@ pub(crate) fn result(
     stated: Type,
     operand: &dyn Fn(crisol_ir::ValueId) -> Fact,
     slot: &dyn Fn(u32) -> Fact,
+    returns: &dyn Fn(u32) -> Option<Fact>,
 ) -> Fact {
     let fact = match op {
+        Op::Closure { function, .. } => Fact::closure(function.index()),
+        // A call of a known function whose specialised entry answers a known fact (D-475).
+        Op::Call { callee, .. } => operand(*callee)
+            .function
+            .and_then(returns)
+            .unwrap_or_else(|| Fact::of(stated)),
         Op::Const(Constant::Number(number)) => Fact::constant(*number),
         Op::Const(constant) => Fact::of(constant.type_of()),
         Op::Load { slot: index } => slot(*index),

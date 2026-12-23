@@ -208,127 +208,43 @@ fn infer(function: &Function) -> Facts {
         };
     }
     let back = back_edges(function);
+    let order = reverse_postorder(function);
     let mut states: Vec<Option<State>> = vec![None; function.blocks.len()];
     states[function.entry.index() as usize] = Some(entry_state);
-    let mut work = vec![function.entry.index() as usize];
-    let mut queued = vec![false; function.blocks.len()];
-    queued[function.entry.index() as usize] = true;
 
-    while let Some(index) = work.pop() {
-        queued[index] = false;
-        let Some(mut state) = states[index].clone() else {
-            continue;
-        };
-        let block = &function.blocks[index];
-        for (param, ty) in &block.params {
-            if values[param.index() as usize].is_none() {
-                values[param.index() as usize] = Some(Fact::of(*ty));
-            }
-        }
-        for instruction in &block.instructions {
-            let operand = |value: ValueId| values[value.index() as usize].unwrap_or(Fact::UNKNOWN);
-            if let Some(result) = instruction.result {
-                let fact = transfer::result(&instruction.op, instruction.ty, &operand, &|slot| {
-                    state[slot as usize].fact
-                });
-                let slot_fact = &mut values[result.index() as usize];
-                *slot_fact = Some(slot_fact.map_or(fact, |old| old.join(fact)));
-                // The slot now equals this load's value: a comparison of it narrows the slot.
-                if let Op::Load { slot } = instruction.op {
-                    state[slot as usize].alias = Some(result);
-                }
-            }
-            if let Op::Store { slot, value } = instruction.op {
-                state[slot as usize] = SlotState {
-                    fact: values[value.index() as usize].unwrap_or(Fact::UNKNOWN),
-                    alias: Some(value),
-                };
-            }
-        }
-        // Each edge with the state it carries.
-        let mut edges: Vec<(usize, State, Vec<ValueId>, Vec<Type>)> = Vec::new();
-        match &block.terminator {
-            Terminator::Jump { target, args } => {
-                edges.push((target.index() as usize, state, args.clone(), Vec::new()));
-            }
-            Terminator::Branch {
-                condition,
-                then_block,
-                then_args,
-                else_block,
-                else_args,
-            } => {
-                let mut then_state = state.clone();
-                let mut else_state = state;
-                if let Some(&(b, i)) = defined.get(condition)
-                    && let Op::Compare { op, left, right } = function.blocks[b].instructions[i].op
-                {
-                    let fact_of =
-                        |value: ValueId| values[value.index() as usize].unwrap_or(Fact::UNKNOWN);
-                    let (lf, rf) = (fact_of(left), fact_of(right));
-                    for (state, holds) in [(&mut then_state, true), (&mut else_state, false)] {
-                        for slot in state.iter_mut() {
-                            let refined = if slot.alias == Some(left) {
-                                transfer::refine(op, holds, slot.fact.join(lf), rf)
-                            } else if slot.alias == Some(right) {
-                                transfer::refine(transfer::flip(op), holds, slot.fact.join(rf), lf)
-                            } else {
-                                None
-                            };
-                            if let Some((lo, hi)) = refined {
-                                slot.fact = Fact::int(lo, hi);
-                            }
-                        }
-                    }
-                }
-                edges.push((
-                    then_block.index() as usize,
-                    then_state,
-                    then_args.clone(),
-                    Vec::new(),
-                ));
-                edges.push((
-                    else_block.index() as usize,
-                    else_state,
-                    else_args.clone(),
-                    Vec::new(),
-                ));
-            }
-            Terminator::Return(_) | Terminator::Throw(_) => {}
-        }
-        for (target, state, args, _) in edges {
-            // Block parameters take the join of what every edge passes.
-            for ((param, ty), arg) in function.blocks[target].params.iter().zip(&args) {
-                let incoming = values[arg.index() as usize]
-                    .unwrap_or(Fact::UNKNOWN)
-                    .under(*ty);
-                let slot = &mut values[param.index() as usize];
-                let next = slot.map_or(incoming, |old| {
-                    if back.contains(&(index, target)) {
-                        old.widen(incoming)
-                    } else {
-                        old.join(incoming)
-                    }
-                });
-                if Some(next) != *slot {
-                    *slot = Some(next);
-                    if !queued[target] {
-                        queued[target] = true;
-                        work.push(target);
-                    }
-                }
-            }
-            let changed = match &mut states[target] {
-                Some(existing) => join_state(existing, &state, back.contains(&(index, target))),
-                none @ None => {
-                    *none = Some(state);
-                    true
-                }
+    // Whole passes over the reachable blocks in reverse postorder until neither a block's entry
+    // state nor any value's fact changes. A worklist that re-queued only branch targets would
+    // leave a block that merely *uses* a value whose fact grew with a stale, too-narrow fact
+    // (a mistyped unboxed value, or a reference missing from a stack map), so every pass revisits
+    // every block. Facts only grow, and every cycle runs through a back edge, which widens; the
+    // pass cap is a backstop that falls back to knowing nothing, which is always sound.
+    let limit = 64 + 4 * function.blocks.len();
+    let mut passes = 0;
+    loop {
+        passes += 1;
+        if passes > limit {
+            return Facts {
+                values: vec![None; function.values as usize],
+                slots: HashMap::new(),
             };
-            if changed && !queued[target] {
-                queued[target] = true;
-                work.push(target);
-            }
+        }
+        let mut changed = false;
+        for &index in &order {
+            let Some(state) = states[index].clone() else {
+                continue;
+            };
+            changed |= visit(
+                function,
+                index,
+                state,
+                &defined,
+                &back,
+                &mut values,
+                &mut states,
+            );
+        }
+        if !changed {
+            break;
         }
     }
 
@@ -338,6 +254,162 @@ fn infer(function: &Function) -> Facts {
     };
     facts.slots = slot_representations(function, &facts);
     facts
+}
+
+/// Blocks reachable from the entry, in reverse postorder: every block after the blocks that
+/// dominate it, so one pass sees each value's definition before its uses.
+fn reverse_postorder(function: &Function) -> Vec<usize> {
+    let count = function.blocks.len();
+    let mut seen = vec![false; count];
+    let mut post = Vec::with_capacity(count);
+    let entry = function.entry.index() as usize;
+    let successors = |block: usize| -> Vec<usize> {
+        function.blocks[block]
+            .terminator
+            .successors()
+            .iter()
+            .map(|b| b.index() as usize)
+            .collect()
+    };
+    seen[entry] = true;
+    let mut stack: Vec<(usize, Vec<usize>)> = vec![(entry, successors(entry))];
+    while let Some((block, pending)) = stack.last_mut() {
+        let block = *block;
+        if let Some(next) = pending.pop() {
+            if !seen[next] {
+                seen[next] = true;
+                let following = successors(next);
+                stack.push((next, following));
+            }
+        } else {
+            post.push(block);
+            stack.pop();
+        }
+    }
+    post.reverse();
+    post
+}
+
+/// Runs one block from its entry state, joins what it computes into `values` and what it passes
+/// into its successors' parameters and entry states. Answers whether anything changed.
+fn visit(
+    function: &Function,
+    index: usize,
+    mut state: State,
+    defined: &HashMap<ValueId, (usize, usize)>,
+    back: &std::collections::HashSet<(usize, usize)>,
+    values: &mut [Option<Fact>],
+    states: &mut [Option<State>],
+) -> bool {
+    let mut changed = false;
+    let block = &function.blocks[index];
+    for (param, ty) in &block.params {
+        if values[param.index() as usize].is_none() {
+            values[param.index() as usize] = Some(Fact::of(*ty));
+            changed = true;
+        }
+    }
+    for instruction in &block.instructions {
+        if let Some(result) = instruction.result {
+            let fact = {
+                let operand =
+                    |value: ValueId| values[value.index() as usize].unwrap_or(Fact::UNKNOWN);
+                transfer::result(
+                    &instruction.op,
+                    instruction.ty,
+                    &operand,
+                    &|slot| state[slot as usize].fact,
+                    &|_| None,
+                )
+            };
+            let old = values[result.index() as usize];
+            let next = old.map_or(fact, |old| old.join(fact));
+            if old != Some(next) {
+                values[result.index() as usize] = Some(next);
+                changed = true;
+            }
+            // The slot now equals this load's value: a comparison of it narrows the slot.
+            if let Op::Load { slot } = instruction.op {
+                state[slot as usize].alias = Some(result);
+            }
+        }
+        if let Op::Store { slot, value } = instruction.op {
+            state[slot as usize] = SlotState {
+                fact: values[value.index() as usize].unwrap_or(Fact::UNKNOWN),
+                alias: Some(value),
+            };
+        }
+    }
+    // Each edge with the state it carries.
+    let mut edges: Vec<(usize, State, &[ValueId])> = Vec::new();
+    match &block.terminator {
+        Terminator::Jump { target, args } => {
+            edges.push((target.index() as usize, state, args));
+        }
+        Terminator::Branch {
+            condition,
+            then_block,
+            then_args,
+            else_block,
+            else_args,
+        } => {
+            let mut then_state = state.clone();
+            let mut else_state = state;
+            if let Some(&(b, i)) = defined.get(condition)
+                && let Op::Compare { op, left, right } = function.blocks[b].instructions[i].op
+            {
+                let fact_of =
+                    |value: ValueId| values[value.index() as usize].unwrap_or(Fact::UNKNOWN);
+                let (lf, rf) = (fact_of(left), fact_of(right));
+                for (state, holds) in [(&mut then_state, true), (&mut else_state, false)] {
+                    for slot in state.iter_mut() {
+                        let refined = if slot.alias == Some(left) {
+                            transfer::refine(op, holds, slot.fact.join(lf), rf)
+                        } else if slot.alias == Some(right) {
+                            transfer::refine(transfer::flip(op), holds, slot.fact.join(rf), lf)
+                        } else {
+                            None
+                        };
+                        if let Some((lo, hi)) = refined {
+                            slot.fact = Fact::int(lo, hi);
+                        }
+                    }
+                }
+            }
+            edges.push((then_block.index() as usize, then_state, then_args));
+            edges.push((else_block.index() as usize, else_state, else_args));
+        }
+        Terminator::Return(_) | Terminator::Throw(_) => {}
+    }
+    for (target, state, args) in edges {
+        let widen = back.contains(&(index, target));
+        // Block parameters take the join of what every edge passes.
+        for ((param, ty), arg) in function.blocks[target].params.iter().zip(args) {
+            let incoming = values[arg.index() as usize]
+                .unwrap_or(Fact::UNKNOWN)
+                .under(*ty);
+            let old = values[param.index() as usize];
+            let next = old.map_or(incoming, |old| {
+                if widen {
+                    old.widen(incoming)
+                } else {
+                    old.join(incoming)
+                }
+            });
+            if Some(next) != old {
+                values[param.index() as usize] = Some(next);
+                changed = true;
+            }
+        }
+        changed |= match &mut states[target] {
+            Some(existing) => join_state(existing, &state, widen),
+            none @ None => {
+                *none = Some(state);
+                true
+            }
+        };
+    }
+    changed
 }
 
 /// A slot is an int32 register when every store into it is an int32, a float register when

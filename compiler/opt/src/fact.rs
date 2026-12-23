@@ -23,6 +23,10 @@ pub struct Fact {
     pub ty: Type,
     /// For a number: an integer range, or `None` for any double. Always `None` otherwise.
     pub range: Option<(i64, i64)>,
+    /// For an object: the function every value here is a closure of, when one is known — what
+    /// lets a call through it go straight to that function's code (D-475). Always `None`
+    /// otherwise.
+    pub function: Option<u32>,
 }
 
 impl Fact {
@@ -30,24 +34,41 @@ impl Fact {
     pub const UNKNOWN: Self = Self {
         ty: Type::Unknown,
         range: None,
+        function: None,
     };
     /// Some double.
     pub const NUMBER: Self = Self {
         ty: Type::Number,
         range: None,
+        function: None,
     };
     /// A boolean.
     pub const BOOL: Self = Self {
         ty: Type::Bool,
         range: None,
+        function: None,
     };
     /// Any int32.
     pub const INT32: Self = Self::int(I32_MIN, I32_MAX);
 
+    /// A closure of function `id`.
+    #[must_use]
+    pub const fn closure(id: u32) -> Self {
+        Self {
+            ty: Type::Object(None),
+            range: None,
+            function: Some(id),
+        }
+    }
+
     /// What a type alone says.
     #[must_use]
     pub const fn of(ty: Type) -> Self {
-        Self { ty, range: None }
+        Self {
+            ty,
+            range: None,
+            function: None,
+        }
     }
 
     /// An integer in `[lo, hi]`, or a plain number when that is out of the tracked span.
@@ -59,6 +80,7 @@ impl Fact {
             Self {
                 ty: Type::Number,
                 range: Some((lo, hi)),
+                function: None,
             }
         }
     }
@@ -103,7 +125,15 @@ impl Fact {
             (Type::Number, Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
             _ => None,
         };
-        Self { ty, range }
+        let function = match (ty, self.function, other.function) {
+            (Type::Object(_), Some(a), Some(b)) if a == b => Some(a),
+            _ => None,
+        };
+        Self {
+            ty,
+            range,
+            function,
+        }
     }
 
     /// [`Fact::join`] at a loop head: a bound that grew jumps to the int32 limit, then to

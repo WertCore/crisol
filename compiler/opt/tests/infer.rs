@@ -139,3 +139,86 @@ fn a_folded_check_becomes_a_jump() {
     });
     assert_eq!(branches_on_constants.count(), 0);
 }
+
+/// A value whose fact grows on a later visit of its block must reach every block that uses it,
+/// even one whose entry state does not change (the lead's review of D-475): here `sum` feeds a
+/// block whose state is identical on every visit, and the loop later passes a string around.
+///
+/// ```text
+/// bb0:            v0 = 0;          jump bb1(v0)
+/// bb1(p):         v1 = p + p;      v2 = true;  branch v2 -> bb3, bb2
+/// bb2:            v3 = v1 + v1;    return v3
+/// bb3:            v4 = "s";        jump bb1(v4)
+/// ```
+#[test]
+fn a_grown_fact_reaches_every_use_d475() {
+    use crisol_ir::{BinaryOp, Block, BlockId, Constant, Instruction, Safepoint};
+    let mut function = Function::new("grown");
+    let (v0, p, v1, v2, v3, v4) = (
+        function.value(),
+        function.value(),
+        function.value(),
+        function.value(),
+        function.value(),
+        function.value(),
+    );
+    let constant = |result, constant, ty| Instruction {
+        result: Some(result),
+        ty,
+        op: Op::Const(constant),
+        safepoint: None,
+    };
+    let add = |result, left, right| Instruction {
+        result: Some(result),
+        ty: Type::Unknown,
+        op: Op::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        },
+        safepoint: Some(Safepoint::default()),
+    };
+    let b1 = function.block(Block {
+        params: vec![(p, Type::Unknown)],
+        instructions: vec![
+            add(v1, p, p),
+            constant(v2, Constant::Bool(true), Type::Bool),
+        ],
+        terminator: Terminator::Return(None),
+    });
+    let b2 = function.block(Block {
+        params: Vec::new(),
+        instructions: vec![add(v3, v1, v1)],
+        terminator: Terminator::Return(Some(v3)),
+    });
+    let b3 = function.block(Block {
+        params: Vec::new(),
+        instructions: vec![constant(v4, Constant::String("s".into()), Type::String)],
+        terminator: Terminator::Jump {
+            target: b1,
+            args: vec![v4],
+        },
+    });
+    function.get_mut(b1).expect("bb1").terminator = Terminator::Branch {
+        condition: v2,
+        then_block: b3,
+        then_args: Vec::new(),
+        else_block: b2,
+        else_args: Vec::new(),
+    };
+    let entry = function.get_mut(BlockId::ENTRY).expect("entry");
+    entry.instructions = vec![constant(v0, Constant::Number(0.0), Type::Number)];
+    entry.terminator = Terminator::Jump {
+        target: b1,
+        args: vec![v0],
+    };
+
+    let facts = optimize(&mut function);
+    for value in [p, v1, v3] {
+        let fact = facts.fact(value).expect("reached");
+        assert!(
+            !fact.is_number(),
+            "{value:?} can hold a string, but is typed {fact:?}"
+        );
+    }
+}

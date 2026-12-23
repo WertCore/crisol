@@ -154,3 +154,20 @@ fn numbers_and_references_share_loops_under_stress_d475() {
         "134550,45299.353,v0v50v100v150v200v250",
     );
 }
+
+#[test]
+fn an_operand_held_across_a_conditional_keeps_its_late_type_d475() {
+    // `x` is read before the conditional, overwritten in both arms (which allocate), and only on
+    // the third trip round the loop holds a string or an object: the use after the conditional
+    // must see that, stay boxed, and keep the reference in the stack map under stress.
+    check(
+        "held-operand-stress",
+        "let x = 0; let z = 0; const out = []; \
+         for (let i = 0; i < 8; i++) { \
+           const y = x + (i & 1 ? ((x = 5), ('a' + i).length) : ((x = 5), [i, i].length)); \
+           out.push(y); x = z; \
+           z = i < 3 ? i : i === 4 ? 's' + i : { toString() { return 'o' + i; } }; } \
+         return out.join();",
+        "2,2,2,3,4,o32,s42,o52",
+    );
+}
