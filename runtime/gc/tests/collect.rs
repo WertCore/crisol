@@ -733,3 +733,29 @@ fn an_element_past_the_end_reads_as_nothing_rather_than_panicking() {
         "an ordinary object has no elements to write"
     );
 }
+
+// ---- a string's length (D-478) ----------------------------------------------------------
+
+#[test]
+fn a_string_counts_its_length_once_and_again_when_its_text_changes() {
+    let shapes = Shapes::new();
+    let heap = Heap::new();
+    let scope = heap.scope();
+    let string = scope.alloc(shapes.root(), 0);
+    let packed = string.handle().to_address().get();
+    let length = || {
+        // SAFETY: a live cell of this thread's heap, and no reference into it is held.
+        unsafe { crisol_gc::cell::raw::string_length(packed) }
+    };
+    assert_eq!(length(), None, "no text yet");
+    assert!(heap.make_string(string.handle(), "h\u{e9}llo \u{1F600}"));
+    assert_eq!(length(), Some(8), "UTF-16 units, the emoji two");
+    assert_eq!(length(), Some(8), "and the same once remembered");
+    assert!(heap.make_string(string.handle(), "abc"));
+    assert_eq!(length(), Some(3), "new text forgets the old count");
+    assert_eq!(
+        heap.with_text(string.handle(), str::to_owned).as_deref(),
+        Some("abc"),
+        "the count leaves the text alone"
+    );
+}

@@ -89,6 +89,9 @@ pub const CELL_VARIABLE_MASK: u64 = 0x0000_FFFF_00FF_FFFF;
 /// that property's slot in body word 0. Any object with this header holds `value` there, which is
 /// why generated code may read and write it in place.
 pub const CELL_VARIABLE_HEADER: u64 = LIVE | 1 << INLINE_SHIFT | crisol_value::CELL_LOCAL as u64;
+/// The body word a string with its text in the body keeps its UTF-16 length in, once counted
+/// (D-478): after the text's two words, before any internal.
+const UNITS_WORD: usize = 2;
 /// Where the generation starts.
 pub(crate) const GENERATION_SHIFT: u32 = 48;
 
@@ -395,7 +398,41 @@ impl Cell {
         let pointer = Box::into_raw(text).cast::<u8>();
         self.body[0] = pointer.expose_provenance() as u64;
         self.body[1] = length as u64;
+        if self.inline_internals() <= 2 {
+            // No length known yet for this text (D-478).
+            self.body[UNITS_WORD] = Value::UNDEFINED.to_bits();
+        }
         self.set_flag(TEXT, true);
+    }
+
+    /// The UTF-16 length of the text kept in the body, counted once and kept in body word 2 while
+    /// nothing else uses it (D-478): `.length` of a string was a scan of its text every time.
+    /// `None` when the body holds no text.
+    pub(crate) fn inline_text_units(&mut self) -> Option<usize> {
+        let text = self.inline_text()?;
+        let cacheable = self.inline_internals() <= 2;
+        if cacheable && let Some(known) = Value::from_bits(self.body[UNITS_WORD]).as_number() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a count this cell stored"
+            )]
+            return Some(known as usize);
+        }
+        let units = if text.is_ascii() {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        };
+        if cacheable {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a string this long cannot be allocated"
+            )]
+            let counted = Value::number(units as f64);
+            self.body[UNITS_WORD] = counted.to_bits();
+        }
+        Some(units)
     }
 
     /// Every reference the cell holds, for the collector.
@@ -554,11 +591,13 @@ pub mod raw {
     pub unsafe fn string_length(packed: u64) -> Option<usize> {
         // SAFETY: the caller's promise.
         let cell = unsafe { cell(packed)? };
-        // SAFETY: a live cell, only read.
-        let cell = unsafe { &*cell };
-        let text = cell
-            .inline_text()
-            .or_else(|| cell.ext().and_then(|ext| ext.text.as_deref()))?;
+        // SAFETY: a live cell of this thread's heap; nothing else refers into it while generated
+        // code waits on this call, and the one word written is not a reference.
+        let cell = unsafe { &mut *cell };
+        if let Some(units) = cell.inline_text_units() {
+            return Some(units);
+        }
+        let text = cell.ext().and_then(|ext| ext.text.as_deref())?;
         Some(if text.is_ascii() {
             text.len()
         } else {
