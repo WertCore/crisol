@@ -93,6 +93,14 @@ struct Channel {
     shape: u64,
 }
 
+impl Channel {
+    /// Whether the entry describes the receiver's prototype chain, and so holds only for the
+    /// prototype it was filled with.
+    const fn reads_chain(&self) -> bool {
+        matches!(self.kind, CHAIN | GETTER | ADD)
+    }
+}
+
 /// Set in a site's `meta` once its address is in [`SITES`].
 const REGISTERED: u64 = 1;
 
@@ -177,30 +185,37 @@ impl Site {
             .store(word | u64::from(offset) << 48, Ordering::Relaxed);
     }
 
-    /// The entry for a receiver whose masked header is `word`, if there is one and no writer is
-    /// midway.
+    /// The entry for a receiver whose masked header is `word` and whose prototype word is
+    /// `prototype`, if there is one and no writer is midway.
+    ///
+    /// **An entry that depends on the chain also matches on the prototype** (D-476): instances of
+    /// `Rect` and of `Square extends Rect` built by the same constructor share a header but not a
+    /// prototype, and keyed by the header alone their `area` entries replaced each other on every
+    /// call of a polymorphic `this.area()`. Own and `length` entries do not look at the chain.
     ///
     /// A sequence-lock read: `seq` with acquire, the entry's fields, an acquire fence, `seq` again
     /// — so on a weakly ordered CPU (aarch64) it either sees one whole fill or discards what it read.
-    fn channel(&self, word: u64) -> Option<Channel> {
+    fn channel(&self, word: u64, prototype: u64) -> Option<Channel> {
         let before = self.seq.load(Ordering::Acquire);
         if before & 1 != 0 {
             return None;
         }
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| entry.expect.load(Ordering::Relaxed) == word)?;
-        let kind_slot = entry.kind_slot.load(Ordering::Relaxed);
-        let channel = Channel {
-            expect: word,
-            kind: (kind_slot & 0xFFFF) as u32,
-            slot: (kind_slot >> 32) as u32,
-            prototype: entry.prototype.load(Ordering::Relaxed),
-            holder: entry.holder.load(Ordering::Relaxed),
-            epoch: entry.epoch.load(Ordering::Relaxed),
-            shape: entry.shape.load(Ordering::Relaxed),
-        };
+        let channel = self.entries.iter().find_map(|entry| {
+            if entry.expect.load(Ordering::Relaxed) != word {
+                return None;
+            }
+            let kind_slot = entry.kind_slot.load(Ordering::Relaxed);
+            let channel = Channel {
+                expect: word,
+                kind: (kind_slot & 0xFFFF) as u32,
+                slot: (kind_slot >> 32) as u32,
+                prototype: entry.prototype.load(Ordering::Relaxed),
+                holder: entry.holder.load(Ordering::Relaxed),
+                epoch: entry.epoch.load(Ordering::Relaxed),
+                shape: entry.shape.load(Ordering::Relaxed),
+            };
+            (!channel.reads_chain() || channel.prototype == prototype).then_some(channel)
+        })?;
         std::sync::atomic::fence(Ordering::Acquire);
         (channel.kind != NONE && self.seq.load(Ordering::Relaxed) == before).then_some(channel)
     }
@@ -212,10 +227,15 @@ impl Site {
         let Some(before) = self.lock(false) else {
             return;
         };
+        // The entry for the same receiver header — and, for a chain entry, the same prototype.
         let way = self
             .entries
             .iter()
-            .position(|entry| entry.expect.load(Ordering::Relaxed) == channel.expect)
+            .position(|entry| {
+                entry.expect.load(Ordering::Relaxed) == channel.expect
+                    && (!channel.reads_chain()
+                        || entry.prototype.load(Ordering::Relaxed) == channel.prototype)
+            })
             .or_else(|| {
                 self.entries
                     .iter()
@@ -362,7 +382,9 @@ pub unsafe extern "C" fn crisol_property_load_ic(
     if let Some(packed) = receiver
         // SAFETY: an object or string value in a compiled frame names a cell of this thread's heap.
         && let Some(word) = unsafe { raw::cache_word(packed) }
-        && let Some(channel) = site.channel(word)
+        // SAFETY: as above.
+        && let Some(prototype) = unsafe { raw::prototype_word(packed) }
+        && let Some(channel) = site.channel(word, prototype)
     {
         if channel.kind == GETTER {
             if let Some(result) = getter_hit(&channel, packed, object) {
@@ -534,7 +556,9 @@ unsafe fn store_ic<const STRICT: bool>(
     if let Some(packed) = receiver
         // SAFETY: an object value in a compiled frame names a cell of this thread's heap.
         && let Some(word) = unsafe { raw::cache_word(packed) }
-        && let Some(channel) = site.channel(word)
+        // SAFETY: as above.
+        && let Some(prototype) = unsafe { raw::prototype_word(packed) }
+        && let Some(channel) = site.channel(word, prototype)
         // SAFETY: as above.
         && unsafe { store_hit(&channel, packed, Value::from_bits(value)) }
     {
