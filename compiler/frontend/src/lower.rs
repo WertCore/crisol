@@ -2366,14 +2366,6 @@ enum ModuleImport {
 /// driver passes the same object to every module (D-294).
 const MODULE_REGISTRY: &str = " registry";
 
-/// The property a cell keeps its value in.
-///
-/// A cell is an ordinary one-property object, so it needs no new IR operation and no new
-/// runtime call — it allocates, stores and loads exactly like an object literal. That is
-/// slower than a dedicated representation and is the right first version: correctness now,
-/// and a measurement before inventing machinery to make it faster.
-const CELL_KEY: &str = "value";
-
 /// The keys the generator lowering and the runtime's driver share on a generator's *frame* — the
 /// engine-owned object the body runs on as its `this`, which the program never holds (D-435): the
 /// resume state, the value passed to `next`, the value `yield` produced, and the return value.
@@ -7437,25 +7429,13 @@ impl Lowering {
             // survives a suspension and a nested closure can capture it — and is read through the
             // cell. A plain one keeps its value there directly (D-291).
             if self.scope().cells.contains(&slot) {
-                return self.emit(
-                    Type::Unknown,
-                    Op::PropertyLoad {
-                        object: stored,
-                        key: PropertyKey::new(CELL_KEY),
-                    },
-                );
+                return self.emit(Type::Unknown, Op::CellLoad { cell: stored });
             }
             return stored;
         }
         let held = self.emit(Type::Unknown, Op::Load { slot });
         if self.scope().cells.contains(&slot) {
-            return self.emit(
-                Type::Unknown,
-                Op::PropertyLoad {
-                    object: held,
-                    key: PropertyKey::new(CELL_KEY),
-                },
-            );
+            return self.emit(Type::Unknown, Op::CellLoad { cell: held });
         }
         held
     }
@@ -7486,12 +7466,7 @@ impl Lowering {
                         key: PropertyKey::new(&key),
                     },
                 );
-                self.emit_effect(Op::PropertyStore {
-                    object: cell,
-                    key: PropertyKey::new(CELL_KEY),
-                    value,
-                    strict: false,
-                });
+                self.emit_effect(Op::CellStore { cell, value });
                 return;
             }
             self.emit_effect(Op::PropertyStore {
@@ -7504,12 +7479,7 @@ impl Lowering {
         }
         if self.scope().cells.contains(&slot) {
             let cell = self.emit(Type::Unknown, Op::Load { slot });
-            self.emit_effect(Op::PropertyStore {
-                object: cell,
-                key: PropertyKey::new(CELL_KEY),
-                value,
-                strict: false,
-            });
+            self.emit_effect(Op::CellStore { cell, value });
             return;
         }
         self.emit_effect(Op::Store { slot, value });
@@ -7577,8 +7547,7 @@ impl Lowering {
     /// already holds the cell the enclosing scope made, and making a second one there would
     /// give the closure a private copy — exactly the bug this exists to fix.
     fn make_cell(&mut self, slot: u32) {
-        let shape = crisol_value::ShapeId::from_index(0);
-        let cell = self.emit(Type::Object(None), Op::CreateObject { shape });
+        let cell = self.emit(Type::Object(None), Op::CellCreate);
         // A generator local lives on the generator's frame, not the raw slot — a cell kept in the slot
         // would be lost at the first suspension. Put it where the local lives so it survives and a
         // captured write through it stays visible (D-291). `gen_local_key` is set here already: the

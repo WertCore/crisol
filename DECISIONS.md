@@ -16011,6 +16011,151 @@ getter or sticky flag takes the specification's path.
 vectors). Reusing one across calls needs an engine API change. `match_subject` still copies and
 classifies each new subject string.
 
+## D-478
+
+**The D-463 leftovers: closures made at a final shape that fixes their attributes, captured
+variables read and written in place, compact transition tables, `length` without a scan or a call,
+direct calls between run-time closures, and less memory held — plus computed keys passed in place,
+which the measurements turned up.**
+
+Status: Accepted.
+
+*1. Closures at a final shape (commit 1).* A closure's `length` and `name` (and a constructor's
+`prototype`) are not writable or enumerable, so each closure carried an attribute map: a `HashMap`
+allocated per closure, read on every attribute question. Now **a shape can fix attributes**.
+`Shapes::add_with(shape, key, attributes)` is a transition keyed by key *and* attributes, and the
+table's `FixedTable` records, per shape that fixes anything, the attributes of its slots (a child
+made with `DATA` shares its parent's entry, an `Rc`). The heap is handed the table once
+(`Heap::set_fixed_attributes`). An object with no map of its own answers from its shape;
+`set_attributes` with what the shape already fixes is a no-op, and anything else materializes the
+fixed entries into a map first, so a map, once present, is complete. Allocation and transitions
+set the cell's `ACCESSOR`/`READONLY` summary flags from the shape. A closure the frontend names
+with a constant (`Closure`, then `Const` name, `Const` length and `NameClosure` in one block) is
+fused by the backend into one `crisol_create_named_closure` call: the cell is allocated at a cached
+final shape (root + `length` + `name`, and `prototype` for a constructor, whose prototype object is
+made at its own cached shape), its slots written, no map; names are interned in a 256-entry
+direct-mapped table. Captures (up to three, which fit the body) are stored by generated code
+directly. A function prologue reads its captures with loads when the closure's internals are in
+the body, through `crisol_closure_capture` only otherwise.
+
+*2. Captured variables in place (commit 2).* The IR gained `CellCreate`, `CellLoad` and `CellStore`
+(they were `PropertyLoad`/`Store` of a `value` key). Every table reserves shape local 2 for the cell
+shape (root + `value`, `DATA`), so a cell's header is a constant (`CELL_VARIABLE_HEADER`: live, one
+inline slot, that shape). Generated code checks the tag, the chunk and the masked header, and loads
+or stores body word 0 — V8's context-slot access plus one compare; anything else (a cell made under
+another table, never in practice) takes the general load/store of `value`. No call, so no
+safepoint, and a stop-the-world mark-sweep collector needs no barrier for the store.
+
+*3. Compact transitions (commit 3).* A shape's transitions were a `HashMap` per shape, allocated on
+the first transition. Now `Transitions` is `None`, `One(id)`, `Few([id; 8])` (boxed, `u32::MAX`
+as the empty sentinel) or `Many` (a map for `DATA` transitions, a list for the rest) past eight —
+V8's `TransitionArray` in its simple/full forms. The shape record went from 112 to 80 bytes and most
+shapes allocate nothing for transitions. 50,000 live objects each given a distinct key and then
+`x` and `y` (150,000 shapes, every one but the root with one transition or none) peak at 35.5 MiB
+instead of 63.2 (the whole branch; the objects themselves need no `Ext`, so nearly all of it is
+shape records and their transition maps).
+
+*4. `length` (commit 4).* A string's `length` scanned its text (`encode_utf16().count()`) on every
+read. The count is now kept, once made, in body word 2 of a string whose text is in the body (free
+while it has at most two internals; reset whenever text is put there). A function's `length` is an
+own data slot of its shape since commit 1, so a load site whose receiver is a closure records it as
+an ordinary own-slot entry (`record_own`): generated code answers `f.length` inline. Arrays already
+had the `LENGTH` channel (D-470). The inline string check in generated code is left to the M20
+inline-cache work.
+
+*5. Run-time code's calls (commit 5).* Code compiled at run time (`eval`, `new Function`) called
+`crisol_closure_code` for every call. Each thread now has a fixed 4,096-row table laid out like the
+program's (`crisol_jit_functions`: count, then entries), indexed from `JIT_FUNCTION_BASE`, which the
+JIT resolves per thread — the JIT and its code are per thread too, as D-469's per-runtime spaces
+are. Run-time code reads its callee's entry from it inline, as program code does from
+`crisol_functions`; a program-function callee, a second realm or a function past the 4,096th takes
+the checked path as before.
+
+*6. Memory (commit 6).* `strings` and `json` were measured with `vmmap`/`heap` on a live process:
+at the end of `strings`, 6 MB of 12 MB resident malloc memory was live; the rest was garbage waiting
+for the next collection and allocator retention. Peak RSS did not move with `CRISOL_MAX_MEMORY` at
+all for `strings`: the 8 MiB floor of the trigger set it. Two changes:
+- **The trigger floor is 4 MiB.** Measured at 2, 4 and 8 MiB on every program (3–5 interleaved
+  runs, CPU): at 4 MiB no program's CPU moved beyond its noise, and `arrays`, `numeric` and
+  `strings` peak 4, 4 and 2 MiB lower; at 2 MiB `objects` and `arrays` spent 6–10% more CPU.
+- **`Ext` is 120 bytes, not 200**: the attribute map and the deleted set, which few objects have,
+  are boxed. Every array and every object with more properties than its body holds has an `Ext`.
+`json`'s peak is twice its live data (the document and its parsed copy, about 4,000 objects with
+an `Ext` each); smaller objects are M20's object-literal work. Text boxes beside string cells are
+the string representation, which is being changed separately (D-477), so nothing here commits to
+the current one.
+
+*7. No call to learn a shape fixes nothing (commit 7).* The profile of `objects` showed
+`Heap::fixed_summary` at 2.5% self: asked on every allocation and transition, and not inlined. The
+negative answer is now inline (`FixedTable::may_fix`, one compare against the highest fixing
+shape — those are few and made early), the rest out of line.
+
+*8. Computed keys in place (commit 8).* `objects`' computed-key section ran in 0.82 s or 1.06 s
+from one run to the next, base and branch alike, and a build's layout decided which. A computed
+load or store with a string key made a `PropertyKey` (an `Arc<str>`) and then a `String` copy of
+it, and passed the copy's address to the named path, whose key cache (D-459) goes by that address
+— so all 64 keys arrived from the same reused buffer and evicted each other, or not, as the
+allocator reused it. Now a well-formed string key's own text is passed, the string rooted while the
+access runs (`with_key_text`): no allocation, one stable address per key. A lone-surrogate key or
+one spelled like `ILL_FORMED_KEY` keeps the old path. That section went from 1.35 s to 0.39 s.
+
+*7 of the brief, the trigger ceiling, was already done by D-467* (ineffective collections end the
+program; the trigger is at least half the remaining headroom later).
+
+*Measurements* (`bench/run.py --runs 3`, macOS arm64, release; `base` is `715c616`, `new` is this
+branch; median CPU seconds, peak RSS MiB; Node.js v22.15 beside each):
+
+| program | base | new | node | base RSS | new RSS | binary KiB base → new |
+|---|---:|---:|---:|---:|---:|---:|
+| hello | 0.003 | 0.003 | 0.025 | 3.2 | 3.0 | 2474 → 2492 |
+| alloc | 2.752 | 2.516 | 0.142 | 50.4 | 46.4 | 2542 → 2559 |
+| arrays | 2.112 | 2.111 | 0.338 | 12.2 | 7.9 | 2558 → 2576 |
+| calls | 3.366 | 2.102 | 0.184 | 13.4 | 7.8 | 2574 → 2592 |
+| collections | 3.556 | 3.307 | 0.628 | 14.2 | 13.0 | 2574 → 2592 |
+| json | 1.147 | 1.135 | 0.475 | 17.2 | 15.7 | 2610 → 2611 |
+| numeric | 1.948 | 1.949 | 0.141 | 11.3 | 7.4 | 2542 → 2559 |
+| objects | 2.662 | 2.169 | 0.150 | 8.2 | 8.0 | 2607 → 2608 |
+| regexp | 1.162 | 1.158 | 0.220 | 13.5 | 12.5 | 2574 → 2576 |
+| strings | 3.200 | 3.193 | 0.159 | 15.9 | 13.8 | 2541 → 2558 |
+
+Per commit (interleaved A/B runs, CPU medians): `calls` 4.54 → 3.38 (1) → 2.62 (2), from closures
+made in one call and captures read in place; `objects` −19%, nearly all from (8); `alloc` −9% and
+`collections` −7% across the branch. Every other program is flat. A program built with a hello
+world grows 17.9 KB (+0.7%): the transition and fixed-attribute code in `crisol-value` (+5 KB),
+`crisol-gc` (+2 KB) and the named-closure, cell and key paths in `crisol-abi` (+7 KB) are reached
+from the runtime's startup, so link-on-use cannot drop them.
+
+*Verified.*
+- `cargo test --workspace --all-features` (707 acceptance programs among them), clippy with
+  `-D warnings`, `cargo doc` with `-D warnings`, `cargo fmt --check`.
+- Differential: 363 programs (63 corpus, 300 generated), 0 divergences.
+- Filtered test262 (`CRISOL_TEST262_SCOPE=all`): `built-ins/Function`, arrow and function
+  expressions, function statements, `arguments-object`, `function-code`, `eval-code`, `let`,
+  `const`, `block-scope`, computed property names, `Object.freeze`, property accessors,
+  `Proxy` get/set, `String.prototype.charCodeAt`, `Array` length: 3,679 of 3,680 pass. The one
+  failure, `annexB/language/function-code/block-decl-func-skip-arguments.js`, fails identically on
+  `715c616`. And `Object.defineProperty`, `Object.getOwnPropertyDescriptor`, assignment and
+  compound assignment, `super`, class definition, subclassing and static blocks: 2,679 of 2,679.
+- New tests: shapes keyed by attributes, fixed attributes inherited by children, the reserved cell
+  shape, many transitions from one shape, the shape record's size, and a string's remembered
+  length; scripted comparisons against `715c616` and Node (closure names/lengths/prototypes,
+  captures in loops and generators, `delete`/`defineProperty` on `length`, string `length` on
+  ASCII/non-ASCII/astral text, run-time code calling run-time closures, computed keys with lone
+  surrogates, U+FDD0 spellings, proxies and allocating getters), plain and under
+  `CRISOL_GC_STRESS=1`.
+
+*Not done.*
+- A closure keeps its kind in internal 1, so its captures start at internal 2 and a closure with
+  more than three captures keeps them out of line. A per-function table of kinds would free the
+  slot.
+- `s.length` on a string still reaches the runtime (O(1) now); answering it in generated code is
+  the M20 inline-cache work's.
+- Run-time code calling a program function still asks `crisol_closure_code`; so does any call once
+  a second realm exists, as before.
+- Found, not fixed (fails identically on `715c616`): in sloppy code a mapped `arguments` write does
+  not reach a parameter that a closure captures — `function f(a) { const g = () => a;
+  arguments[0] = 9; return g(); } f(1)` answers 1, Node 9.
+
 ## D-476
 
 **Objects, arrays and allocation take the short way, as V8's fast paths do: object literals made at

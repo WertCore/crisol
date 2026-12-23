@@ -17,14 +17,14 @@
 
 use crisol_gc::GcRef;
 use crisol_gc::cell::{
-    ACCESSOR, DELETED, EXOTIC, IC_CHAIN_OFFSET, IC_SITE_BYTES, PROTO_EPOCH, READONLY, raw,
+    ACCESSOR, CLOSURE, DELETED, EXOTIC, IC_CHAIN_OFFSET, IC_SITE_BYTES, PROTO_EPOCH, READONLY, raw,
 };
 use crisol_value::{Address, ShapeId, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
     Own, PROTOTYPE_CHAIN_LIMIT, SPARSE_LENGTH, call_value, chain_lacks, crisol_property_load,
-    is_callable, multi_realm, own_data, property_store, reflection, with_runtime,
+    is_callable, multi_realm, named_key, own_data, property_store, reflection, with_runtime,
 };
 
 /// An entry holds nothing.
@@ -497,6 +497,18 @@ fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
                 if current == 0 || current == word {
                     site.set_own(word, 0);
                 }
+            } else if word & CLOSURE != 0
+                && word & (DELETED | ACCESSOR | EXOTIC) == 0
+                && heap.element_count(handle).is_none()
+                && let Some(shape) = heap.shape_of(handle)
+                && let Ok(shapes) = runtime.shapes.try_borrow()
+                && let Some(slot) = shapes.lookup(shape, &named_key("length"))
+            {
+                // A function's `length` is a plain own data property in a slot of its shape
+                // (D-478), read like any other: the site's own check answers it inline.
+                let slot = slot.index();
+                drop(shapes);
+                site.record_own(word, slot, heap.inline_slot_offset(handle, slot));
             }
             return;
         }

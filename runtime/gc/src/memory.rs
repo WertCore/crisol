@@ -36,7 +36,11 @@ static TRIGGER: AtomicUsize = AtomicUsize::new(MIN_TRIGGER);
 /// before their first collection, so their peak RSS was the floor — `arrays` and `numeric` peaked
 /// at 63 and 69 MiB with about 1 MiB live. At 8 MiB they peak at 12 and 11 MiB, and no bench
 /// program's CPU time moved beyond its noise.
-const MIN_TRIGGER: usize = 8 << 20;
+///
+/// **4 MiB since D-478**: `arrays`, `numeric` and `strings` peak at 8, 7 and 14 MiB instead of 12,
+/// 11 and 16, and again no program's CPU time moved beyond its noise. At 2 MiB `objects` and
+/// `arrays` spent 6–10% more CPU collecting, so the floor stops here.
+const MIN_TRIGGER: usize = 4 << 20;
 /// The default ceiling, when the machine has more than twice it.
 const DEFAULT_LIMIT: usize = 4 << 30;
 

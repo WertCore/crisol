@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 
-use crisol_value::{Attributes, ShapeId, Value};
+use crisol_value::{Attributes, FixedAttributes, FixedTable, ShapeId, Value};
 
 use crate::cell::{
     ACCESSOR, BODY_OFFSET, BODY_WORDS, CHUNK_BITS, CHUNK_CELLS, CLOSURE, Cell as CellData, DELETED,
@@ -125,6 +125,19 @@ pub struct Heap {
     /// Bodies of `with_*` running now. A debug build refuses a write while one is (D-463).
     #[cfg(debug_assertions)]
     readers: Cell<u32>,
+    /// The attributes shapes fix for their objects (D-478), shared with the runtime's shape table:
+    /// what an object without a map of its own has. `None` until the runtime installs it.
+    fixed: std::cell::OnceCell<FixedAttributes>,
+}
+
+/// The summary flags one property's attributes call for.
+const fn unusual(attributes: Attributes) -> u64 {
+    (if attributes.accessor { ACCESSOR } else { 0 })
+        | (if !attributes.accessor && !attributes.writable {
+            READONLY
+        } else {
+            0
+        })
 }
 
 /// The least cell count the heap grows to before a program's heap collects (D-439).
@@ -144,6 +157,7 @@ impl Default for Heap {
             grow_at: Cell::default(),
             #[cfg(debug_assertions)]
             readers: Cell::new(0),
+            fixed: std::cell::OnceCell::new(),
         }
     }
 }
@@ -208,6 +222,52 @@ impl Heap {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Installs the table of attributes shapes fix (D-478): from now on an object without a map
+    /// of its own has the attributes its shape gives. The runtime installs its shape table's before
+    /// it makes any object.
+    ///
+    /// # Panics
+    ///
+    /// If a table was installed already: the heap's objects were described by it.
+    pub fn set_fixed_attributes(&self, table: FixedAttributes) {
+        assert!(
+            self.fixed.set(table).is_ok(),
+            "a heap's fixed attributes are installed once"
+        );
+    }
+
+    /// The attributes shape `shape` fixes for its property in `slot`, if it fixes any (D-478).
+    #[inline]
+    fn fixed_attribute(&self, shape: u32, slot: u32) -> Option<Attributes> {
+        self.fixed
+            .get()?
+            .attribute(ShapeId::from_index(shape), slot)
+    }
+
+    /// The summary flags shape `shape` calls for in an object without a map of its own (D-478).
+    ///
+    /// Asked on every allocation and every transition, so the answer for a shape that fixes nothing
+    /// — nearly all of them — is inline: a load and a compare, no call.
+    #[inline(always)]
+    fn fixed_summary(&self, shape: u32) -> u64 {
+        match self.fixed.get() {
+            Some(table) if table.may_fix(ShapeId::from_index(shape)) => {
+                Self::fixed_summary_of(table, ShapeId::from_index(shape))
+            }
+            _ => 0,
+        }
+    }
+
+    /// [`Heap::fixed_summary`] for a shape that may fix something.
+    #[inline(never)]
+    fn fixed_summary_of(table: &FixedTable, shape: ShapeId) -> u64 {
+        table.entry(shape).map_or(0, |entry| {
+            entry
+                .iter()
+                .fold(0, |bits, attributes| bits | unusual(*attributes))
+        })
     }
 
     /// The cell `handle` names, if it is live and `handle` is current.
@@ -438,6 +498,29 @@ impl Heap {
                     .resize(slots - room, Value::UNDEFINED);
             }
             cell.set_shape_bits(shape.index());
+            // What the new shape fixes (D-478): an object without a map of its own takes its summary
+            // from the shape; one with a map — which is then complete — records the new properties'
+            // attributes in it.
+            match cell.ext_mut().and_then(|ext| ext.attributes.as_mut()) {
+                None => {
+                    let summary = self.fixed_summary(shape.index());
+                    cell.set_flag(ACCESSOR, summary & ACCESSOR != 0);
+                    cell.set_flag(READONLY, summary & READONLY != 0);
+                }
+                Some(map) => {
+                    let mut gained = 0;
+                    for slot in count..slots {
+                        let slot = u32::try_from(slot).unwrap_or(u32::MAX);
+                        if let Some(attributes) = self.fixed_attribute(shape.index(), slot)
+                            && attributes != Attributes::DATA
+                        {
+                            map.insert(slot, attributes);
+                            gained |= unusual(attributes);
+                        }
+                    }
+                    cell.header |= gained;
+                }
+            }
             true
         })
         .unwrap_or(false)
@@ -446,16 +529,18 @@ impl Heap {
     /// What the property in `slot` permits.
     ///
     /// Absent means the default an assignment creates: writable, enumerable and configurable.
+    /// An object keeps a map only of the attributes that differ from the default, and only once
+    /// one does; without a map, its shape's fixed attributes answer (D-478). A map, once made, is
+    /// complete: it holds every non-default attribute, the shape's included.
     #[must_use]
     pub fn attributes_of(&self, handle: GcRef, slot: u32) -> Attributes {
         with_cell!(self, handle, |cell| {
-            if cell.ext.is_null() {
-                return Attributes::DATA;
+            match cell.ext().and_then(|ext| ext.attributes.as_ref()) {
+                Some(map) => map.get(&slot).copied().unwrap_or(Attributes::DATA),
+                None => self
+                    .fixed_attribute(cell.shape_bits(), slot)
+                    .unwrap_or(Attributes::DATA),
             }
-            cell.ext()
-                .and_then(|ext| ext.attributes.as_ref())
-                .and_then(|map| map.get(&slot).copied())
-                .unwrap_or(Attributes::DATA)
         })
         .unwrap_or(Attributes::DATA)
     }
@@ -463,6 +548,17 @@ impl Heap {
     /// Sets what the property in `slot` permits.
     pub fn set_attributes(&self, handle: GcRef, slot: u32, attributes: Attributes) -> bool {
         with_cell_mut!(self, handle, |cell| {
+            if cell.ext().and_then(|ext| ext.attributes.as_ref()).is_none() {
+                if self
+                    .fixed_attribute(cell.shape_bits(), slot)
+                    .unwrap_or(Attributes::DATA)
+                    == attributes
+                {
+                    // What the shape already gives it: nothing changes (D-478).
+                    return true;
+                }
+                self.materialize(cell);
+            }
             if cell.has(PROTO) {
                 bump_epoch();
             }
@@ -477,14 +573,6 @@ impl Heap {
                     .attributes
                     .get_or_insert_with(Default::default)
                     .insert(slot, attributes)
-            };
-            let unusual = |attributes: Attributes| {
-                (if attributes.accessor { ACCESSOR } else { 0 })
-                    | (if !attributes.accessor && !attributes.writable {
-                        READONLY
-                    } else {
-                        0
-                    })
             };
             let gained = unusual(attributes);
             if previous.is_some_and(|previous| unusual(previous) & !gained != 0) {
@@ -504,6 +592,28 @@ impl Heap {
             true
         })
         .unwrap_or(false)
+    }
+
+    /// Gives `cell` a map of its own holding every attribute its shape fixes (D-478), before one of
+    /// them changes: from then on the map answers alone.
+    fn materialize(&self, cell: &mut CellData) {
+        let entry = self
+            .fixed
+            .get()
+            .and_then(|table| table.entry(ShapeId::from_index(cell.shape_bits())));
+        let Some(entry) = entry else {
+            // The shape fixes nothing: the map starts empty, as it always did.
+            return;
+        };
+        let map = cell
+            .ext_or_make()
+            .attributes
+            .get_or_insert_with(Default::default);
+        for (slot, attributes) in entry.iter().enumerate() {
+            if *attributes != Attributes::DATA {
+                map.insert(u32::try_from(slot).unwrap_or(u32::MAX), *attributes);
+            }
+        }
     }
 
     /// Whether the property in `slot` has been deleted.
@@ -1191,6 +1301,8 @@ impl Heap {
                 .overflow
                 .resize(slots - room, Value::UNDEFINED);
         }
+        // Made straight at a shape that fixes read-only or accessor properties (D-478).
+        cell.header |= self.fixed_summary(shape.index());
 
         let mut stats = self.stats.get();
         stats.allocated += 1;

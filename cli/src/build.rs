@@ -573,27 +573,22 @@ fn reaches_a_function_kind_constructor(lowered: &crisol_frontend::Lowered) -> bo
                         false
                     }
                     // A cell's contents count as its slot's.
-                    Op::PropertyLoad { object, key } => {
-                        held_keys.contains(key.as_str())
-                            || (key.as_str() == CELL_KEY
-                                && loads[index]
-                                    .get(object)
-                                    .is_some_and(|slot| holds_slot(&mut slots, &held_slots, *slot)))
+                    Op::CellLoad { cell } => loads[index]
+                        .get(cell)
+                        .is_some_and(|slot| holds_slot(&mut slots, &held_slots, *slot)),
+                    Op::CellStore { cell, value } => {
+                        if set.contains(value)
+                            && let Some(slot) = loads[index].get(cell)
+                        {
+                            changed |= held_slots.insert(slots.find((index, *slot)));
+                        }
+                        false
                     }
-                    Op::PropertyStore {
-                        object, key, value, ..
-                    }
-                    | Op::PropertyDefine { object, key, value } => {
+                    Op::PropertyLoad { key, .. } => held_keys.contains(key.as_str()),
+                    Op::PropertyStore { key, value, .. }
+                    | Op::PropertyDefine { key, value, .. } => {
                         if set.contains(value) {
-                            if key.as_str() == CELL_KEY
-                                && let Some(slot) = loads[index].get(object)
-                            {
-                                changed |= held_slots.insert(slots.find((index, *slot)));
-                            } else if key.as_str() != CELL_KEY {
-                                // Not by the cell's own key: a descriptor's `{ value: f }` would
-                                // make every cell read a function.
-                                changed |= held_keys.insert(key.as_str().to_owned());
-                            }
+                            changed |= held_keys.insert(key.as_str().to_owned());
                         }
                         false
                     }
@@ -632,9 +627,6 @@ fn reaches_a_function_kind_constructor(lowered: &crisol_frontend::Lowered) -> bo
         })
     })
 }
-
-/// The key a shared variable's cell holds its value under — the lowering's `CELL_KEY`.
-const CELL_KEY: &str = "value";
 
 /// Union-find over `(function, slot)`: a slot and every slot a copy of it reaches (D-448).
 #[derive(Default)]

@@ -267,3 +267,85 @@ fn a_long_chain_and_its_branches_each_see_only_their_own_properties() {
         assert_eq!(found.map(|slot| slot.index()), Some(100 + index));
     }
 }
+
+// ---- attributes a shape fixes, the cell shape and compact transitions (D-478) -----------
+
+const READ_ONLY: crisol_value::Attributes = crisol_value::Attributes {
+    writable: false,
+    enumerable: false,
+    configurable: true,
+    accessor: false,
+};
+
+#[test]
+fn a_property_added_with_other_attributes_is_another_transition() {
+    let mut shapes = Shapes::new();
+    let root = shapes.root();
+    let plain = shapes.add(root, &key("length"));
+    let fixed = shapes.add_with(root, &key("length"), READ_ONLY);
+    assert_ne!(
+        plain, fixed,
+        "`{{length}}` by assignment must not reach a function's shape"
+    );
+    assert_eq!(shapes.add_with(root, &key("length"), READ_ONLY), fixed);
+    assert_eq!(shapes.add(root, &key("length")), plain);
+    let slot = shapes.lookup(fixed, &key("length")).expect("added");
+    assert_eq!(shapes.attributes(fixed, slot), READ_ONLY);
+    assert_eq!(
+        shapes.attributes(plain, slot),
+        crisol_value::Attributes::DATA
+    );
+}
+
+#[test]
+fn what_a_shape_fixes_carries_to_the_shapes_made_from_it() {
+    let mut shapes = Shapes::new();
+    let named = shapes.add_with(shapes.root(), &key("length"), READ_ONLY);
+    let named = shapes.add_with(named, &key("name"), READ_ONLY);
+    let grown = shapes.add(named, &key("extra"));
+    let table = shapes.fixed_attributes();
+    for name in ["length", "name"] {
+        let slot = shapes.lookup(grown, &key(name)).expect("inherited");
+        assert_eq!(shapes.attributes(grown, slot), READ_ONLY, "{name}");
+        assert_eq!(table.attribute(grown, slot.index()), Some(READ_ONLY));
+    }
+    let extra = shapes.lookup(grown, &key("extra")).expect("added");
+    assert_eq!(
+        shapes.attributes(grown, extra),
+        crisol_value::Attributes::DATA
+    );
+    assert!(table.fixes(grown));
+    assert!(!table.fixes(object(&mut shapes, &["a", "b"])));
+}
+
+#[test]
+fn every_table_reserves_the_cell_shape() {
+    for _ in 0..3 {
+        let mut shapes = Shapes::new();
+        let cell = shapes.cell();
+        assert_eq!(cell.local(), crisol_value::CELL_LOCAL);
+        assert_eq!(shapes.add(shapes.root(), &key("value")), cell);
+        assert_eq!(
+            shapes.lookup(cell, &key("value")).map(|slot| slot.index()),
+            Some(0)
+        );
+    }
+}
+
+#[test]
+fn a_shape_with_many_transitions_finds_each_of_them() {
+    let mut shapes = Shapes::new();
+    let root = shapes.root();
+    // Past the short list into the map, with a fixed-attribute transition among them.
+    let targets: Vec<_> = (0..40)
+        .map(|index| shapes.add(root, &key(&format!("k{index}"))))
+        .collect();
+    let fixed = shapes.add_with(root, &key("k3"), READ_ONLY);
+    let count = shapes.count();
+    for (index, target) in targets.iter().enumerate() {
+        assert_eq!(shapes.add(root, &key(&format!("k{index}"))), *target);
+    }
+    assert_eq!(shapes.add_with(root, &key("k3"), READ_ONLY), fixed);
+    assert_ne!(fixed, targets[3]);
+    assert_eq!(shapes.count(), count, "no transition was made twice");
+}

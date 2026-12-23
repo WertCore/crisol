@@ -75,6 +75,23 @@ const INLINE_MASK: u64 = 0b111 << INLINE_SHIFT;
 /// from the table only for a cell carrying this bit (D-463), so the shortcut rests on a positive
 /// mark rather than on no other object happening to keep a non-negative number there.
 pub const CLOSURE: u64 = 1 << 47;
+/// Where a compiled closure's captures begin among its internals (D-478): internal 0 is its
+/// function index and internal 1 its kind, so capture *j* is internal `CLOSURE_CAPTURES_AT + j`.
+/// Part of the contract with generated code, which writes captures into a fresh closure and reads
+/// them in a prologue straight from the body when they fit there.
+pub const CLOSURE_CAPTURES_AT: usize = 2;
+/// The bits of a header [`CELL_VARIABLE_HEADER`] is compared under: the shape's local number (not
+/// the table's space, D-469 — a value in a frame is always of the running thread's heap), the flags
+/// and the layout; not the space, the mark bit (clear while code runs) or the generation (D-478).
+pub const CELL_VARIABLE_MASK: u64 = 0x0000_FFFF_00FF_FFFF;
+/// The header of a captured variable's cell (D-478) under [`CELL_VARIABLE_MASK`]: live, at the
+/// reserved cell shape, no flag set — so its one property is a plain writable data property — and
+/// that property's slot in body word 0. Any object with this header holds `value` there, which is
+/// why generated code may read and write it in place.
+pub const CELL_VARIABLE_HEADER: u64 = LIVE | 1 << INLINE_SHIFT | crisol_value::CELL_LOCAL as u64;
+/// The body word a string with its text in the body keeps its UTF-16 length in, once counted
+/// (D-478): after the text's two words, before any internal.
+const UNITS_WORD: usize = 2;
 /// Where the generation starts.
 pub(crate) const GENERATION_SHIFT: u32 = 48;
 
@@ -246,10 +263,23 @@ pub(crate) struct Ext {
     /// The byte store.
     pub(crate) bytes: Option<Box<[u8]>>,
     /// What each property permits, for the ones that are not the default.
-    pub(crate) attributes: Option<HashMap<u32, Attributes>>,
+    #[expect(
+        clippy::box_collection,
+        reason = "boxed so the many records without one stay small (D-478)"
+    )]
+    pub(crate) attributes: Option<Box<HashMap<u32, Attributes>>>,
     /// Slots a `delete` has removed, though the shape still names them.
-    pub(crate) deleted: Option<HashSet<u32>>,
+    #[expect(
+        clippy::box_collection,
+        reason = "boxed so the many records without one stay small (D-478)"
+    )]
+    pub(crate) deleted: Option<Box<HashSet<u32>>>,
 }
+
+// Every object with more properties than its body holds, and every array, has one: the two maps
+// few objects need are boxed so the rest do not carry 80 bytes of empty tables (D-478). 128 with
+// D-476's fixed-layout element store, whose `array` flag takes a word of its own.
+const _: () = assert!(size_of::<Ext>() == 128);
 
 /// The layout of one chunk's memory.
 fn chunk_layout() -> Layout {
@@ -488,7 +518,41 @@ impl Cell {
         let pointer = Box::into_raw(text).cast::<u8>();
         self.body[0] = pointer.expose_provenance() as u64;
         self.body[1] = length as u64;
+        if self.inline_internals() <= 2 {
+            // No length known yet for this text (D-478).
+            self.body[UNITS_WORD] = Value::UNDEFINED.to_bits();
+        }
         self.set_flag(TEXT, true);
+    }
+
+    /// The UTF-16 length of the text kept in the body, counted once and kept in body word 2 while
+    /// nothing else uses it (D-478): `.length` of a string was a scan of its text every time.
+    /// `None` when the body holds no text.
+    pub(crate) fn inline_text_units(&mut self) -> Option<usize> {
+        let text = self.inline_text()?;
+        let cacheable = self.inline_internals() <= 2;
+        if cacheable && let Some(known) = Value::from_bits(self.body[UNITS_WORD]).as_number() {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "a count this cell stored"
+            )]
+            return Some(known as usize);
+        }
+        let units = if text.is_ascii() {
+            text.len()
+        } else {
+            text.encode_utf16().count()
+        };
+        if cacheable {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "a string this long cannot be allocated"
+            )]
+            let counted = Value::number(units as f64);
+            self.body[UNITS_WORD] = counted.to_bits();
+        }
+        Some(units)
     }
 
     /// Every reference the cell holds, for the collector.
@@ -662,11 +726,13 @@ pub mod raw {
     pub unsafe fn string_length(packed: u64) -> Option<usize> {
         // SAFETY: the caller's promise.
         let cell = unsafe { cell(packed)? };
-        // SAFETY: a live cell, only read.
-        let cell = unsafe { &*cell };
-        let text = cell
-            .inline_text()
-            .or_else(|| cell.ext().and_then(|ext| ext.text.as_deref()))?;
+        // SAFETY: a live cell of this thread's heap; nothing else refers into it while generated
+        // code waits on this call, and the one word written is not a reference.
+        let cell = unsafe { &mut *cell };
+        if let Some(units) = cell.inline_text_units() {
+            return Some(units);
+        }
+        let text = cell.ext().and_then(|ext| ext.text.as_deref())?;
         Some(if text.is_ascii() {
             text.len()
         } else {
