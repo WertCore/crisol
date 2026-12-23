@@ -271,6 +271,9 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             write!(f, "make-generator {body} this={this_value}")
         }
         Op::CreateObject { shape } => write!(f, "object #{}", shape.local()),
+        Op::CellCreate => write!(f, "cell"),
+        Op::CellLoad { cell } => write!(f, "cell.load {cell}"),
+        Op::CellStore { cell, value } => write!(f, "cell.store {cell}, {value}"),
         Op::CaughtValue => write!(f, "caught"),
         Op::GlobalLoad { name } => write!(f, "global {name:?}"),
         Op::GlobalLoadOptional { name } => write!(f, "global? {name:?}"),

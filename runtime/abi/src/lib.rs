@@ -31332,6 +31332,19 @@ unsafe fn closure_name(name: *const u8, name_length: u64) -> u64 {
     made
 }
 
+/// A captured variable's cell (D-478): one object at the reserved cell shape, its `value` slot
+/// `undefined` and no prototype — the program never holds a cell, only the variable in it, and
+/// generated code reads and writes that in place (`Op::CellLoad`, `Op::CellStore`).
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn crisol_create_cell() -> u64 {
+    with_runtime(|runtime| {
+        let shape = runtime.shapes.borrow().cell();
+        let scope = runtime.heap.scope();
+        scope.alloc(shape, 1).to_value().to_bits()
+    })
+}
+
 /// [`crisol_create_closure`] and [`crisol_name_closure`] at once (D-478), for a closure the
 /// frontend names with a constant: the cell is made straight at its final shape — the root plus
 /// `length` and `name`, and a constructor's `prototype` — with every property written and no

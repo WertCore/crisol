@@ -1016,6 +1016,26 @@ pub enum Op {
         /// The identifier being resolved.
         name: PropertyKey,
     },
+    /// Allocates the cell a captured-and-assigned variable lives in (D-478): an object whose one
+    /// property, `value`, holds the variable — at the shape every table reserves for it, so
+    /// [`Op::CellLoad`] and [`Op::CellStore`] reach the value with one header compare and one load
+    /// or store, as V8 reaches a context slot. Starts out `undefined`.
+    CellCreate,
+    /// Reads a cell's variable (D-478): the `value` property of `cell`, read in place when `cell` is
+    /// an object at the reserved cell shape holding a plain writable data property, and through the
+    /// general property load otherwise — so it means exactly what `cell.value` does.
+    CellLoad {
+        /// The cell.
+        cell: ValueId,
+    },
+    /// Writes a cell's variable (D-478): `cell.value = value`, in place on the same terms as
+    /// [`Op::CellLoad`], through the general (sloppy) property store otherwise.
+    CellStore {
+        /// The cell.
+        cell: ValueId,
+        /// What to write.
+        value: ValueId,
+    },
     /// Allocates an object.
     CreateObject {
         /// Its initial shape.
@@ -1173,6 +1193,10 @@ impl Op {
                 | Self::GlobalLoadOptional { .. }
                 | Self::PropertyLoad { .. }
                 | Self::PropertyStore { .. }
+                // Only on the general path, which a cell never takes; the allocation always.
+                | Self::CellCreate
+                | Self::CellLoad { .. }
+                | Self::CellStore { .. }
                 | Self::PropertyDefine { .. }
                 | Self::PrecompiledDynamic { .. }
                 | Self::ComputedDefine { .. }
@@ -1213,11 +1237,14 @@ impl Op {
             Self::Const(_)
             | Self::Load { .. }
             | Self::CreateObject { .. }
+            | Self::CellCreate
             | Self::CreateConstantArray { .. }
             | Self::CreateRegExp { .. }
             | Self::CaughtValue
             | Self::GlobalLoad { .. }
             | Self::GlobalLoadOptional { .. } => Vec::new(),
+            Self::CellLoad { cell } => vec![*cell],
+            Self::CellStore { cell, value } => vec![*cell, *value],
             Self::Store { value, .. }
             | Self::Await { value }
             | Self::GlobalStore {
@@ -1356,11 +1383,14 @@ impl Op {
             Self::Const(_)
             | Self::Load { .. }
             | Self::CreateObject { .. }
+            | Self::CellCreate
             | Self::CreateConstantArray { .. }
             | Self::CreateRegExp { .. }
             | Self::CaughtValue
             | Self::GlobalLoad { .. }
             | Self::GlobalLoadOptional { .. } => Vec::new(),
+            Self::CellLoad { cell } => vec![cell],
+            Self::CellStore { cell, value } => vec![cell, value],
             Self::Store { value, .. }
             | Self::Await { value }
             | Self::GlobalStore {

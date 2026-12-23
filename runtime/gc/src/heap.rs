@@ -127,7 +127,7 @@ pub struct Heap {
     readers: Cell<u32>,
     /// The attributes shapes fix for their objects (D-478), shared with the runtime's shape table:
     /// what an object without a map of its own has. `None` until the runtime installs it.
-    fixed: RefCell<Option<FixedAttributes>>,
+    fixed: std::cell::OnceCell<FixedAttributes>,
 }
 
 /// The summary flags one property's attributes call for.
@@ -157,7 +157,7 @@ impl Default for Heap {
             grow_at: Cell::default(),
             #[cfg(debug_assertions)]
             readers: Cell::new(0),
-            fixed: RefCell::default(),
+            fixed: std::cell::OnceCell::new(),
         }
     }
 }
@@ -227,37 +227,40 @@ impl Heap {
     /// Installs the table of attributes shapes fix (D-478): from now on an object without a map
     /// of its own has the attributes its shape gives. The runtime installs its shape table's before
     /// it makes any object.
+    ///
+    /// # Panics
+    ///
+    /// If a table was installed already: the heap's objects were described by it.
     pub fn set_fixed_attributes(&self, table: FixedAttributes) {
-        *self.fixed.borrow_mut() = Some(table);
+        assert!(
+            self.fixed.set(table).is_ok(),
+            "a heap's fixed attributes are installed once"
+        );
     }
 
     /// The attributes shape `shape` fixes for its property in `slot`, if it fixes any (D-478).
     #[inline]
     fn fixed_attribute(&self, shape: u32, slot: u32) -> Option<Attributes> {
-        let fixed = self.fixed.borrow();
-        let table = fixed.as_ref()?.borrow();
-        table
-            .get(ShapeId::from_index(shape).local() as usize)?
-            .as_ref()?
-            .get(slot as usize)
-            .copied()
+        self.fixed
+            .get()?
+            .attribute(ShapeId::from_index(shape), slot)
     }
 
     /// The summary flags shape `shape` calls for in an object without a map of its own (D-478).
+    #[inline]
     fn fixed_summary(&self, shape: u32) -> u64 {
-        let fixed = self.fixed.borrow();
-        let Some(table) = fixed.as_ref() else {
+        let Some(table) = self.fixed.get() else {
             return 0;
         };
-        let table = table.borrow();
-        table
-            .get(ShapeId::from_index(shape).local() as usize)
-            .and_then(Option::as_ref)
-            .map_or(0, |entry| {
-                entry
-                    .iter()
-                    .fold(0, |bits, attributes| bits | unusual(*attributes))
-            })
+        let shape = ShapeId::from_index(shape);
+        if !table.fixes(shape) {
+            return 0;
+        }
+        table.entry(shape).map_or(0, |entry| {
+            entry
+                .iter()
+                .fold(0, |bits, attributes| bits | unusual(*attributes))
+        })
     }
 
     /// The cell `handle` names, if it is live and `handle` is current.
@@ -584,15 +587,10 @@ impl Heap {
     /// Gives `cell` a map of its own holding every attribute its shape fixes (D-478), before one of
     /// them changes: from then on the map answers alone.
     fn materialize(&self, cell: &mut CellData) {
-        let entry = {
-            let fixed = self.fixed.borrow();
-            fixed.as_ref().and_then(|table| {
-                table
-                    .borrow()
-                    .get(ShapeId::from_index(cell.shape_bits()).local() as usize)
-                    .and_then(Clone::clone)
-            })
-        };
+        let entry = self
+            .fixed
+            .get()
+            .and_then(|table| table.entry(ShapeId::from_index(cell.shape_bits())));
         let Some(entry) = entry else {
             // The shape fixes nothing: the map starts empty, as it always did.
             return;

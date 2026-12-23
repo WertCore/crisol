@@ -80,6 +80,15 @@ pub const CLOSURE: u64 = 1 << 47;
 /// Part of the contract with generated code, which writes captures into a fresh closure and reads
 /// them in a prologue straight from the body when they fit there.
 pub const CLOSURE_CAPTURES_AT: usize = 2;
+/// The bits of a header [`CELL_VARIABLE_HEADER`] is compared under: the shape's local number (not
+/// the table's space, D-469 — a value in a frame is always of the running thread's heap), the flags
+/// and the layout; not the space, the mark bit (clear while code runs) or the generation (D-478).
+pub const CELL_VARIABLE_MASK: u64 = 0x0000_FFFF_00FF_FFFF;
+/// The header of a captured variable's cell (D-478) under [`CELL_VARIABLE_MASK`]: live, at the
+/// reserved cell shape, no flag set — so its one property is a plain writable data property — and
+/// that property's slot in body word 0. Any object with this header holds `value` there, which is
+/// why generated code may read and write it in place.
+pub const CELL_VARIABLE_HEADER: u64 = LIVE | 1 << INLINE_SHIFT | crisol_value::CELL_LOCAL as u64;
 /// Where the generation starts.
 pub(crate) const GENERATION_SHIFT: u32 = 48;
 

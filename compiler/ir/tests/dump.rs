@@ -99,7 +99,7 @@ bb0:  ; entry
 bb1(v4: number):
     return v4
 bb2:
-    v3: object#2 = object #2  ; safepoint [v0, v1]
+    v3: object#3 = object #3  ; safepoint [v0, v1]
     set v3.\"x\" = v0  ; safepoint [v3]
     jump bb1(v0)
 }

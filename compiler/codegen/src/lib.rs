@@ -210,6 +210,11 @@ const PROPERTY_STORE_IC_STRICT_SYMBOL: &str = "crisol_property_store_ic_strict";
 const CELL_CHUNKS_SYMBOL: &str = "crisol_cell_chunks";
 /// `crisol_create_named_closure(function, captures, name, length, js_length) -> closure` (D-478).
 const CREATE_NAMED_CLOSURE_SYMBOL: &str = "crisol_create_named_closure";
+/// `crisol_create_cell() -> cell` (D-478).
+const CREATE_CELL_SYMBOL: &str = "crisol_create_cell";
+/// The property a captured variable's cell holds it in (D-478): what `Op::CellLoad` and
+/// `Op::CellStore` read and write when the cell cannot be reached in place.
+const CELL_KEY: &str = "value";
 /// Set once a second realm exists, when a call must go through `crisol_closure_code` (D-463).
 const MULTI_REALM_SYMBOL: &str = "crisol_multi_realm";
 const CLOSURE_CAPTURE_SYMBOL: &str = "crisol_closure_capture";
@@ -908,6 +913,8 @@ struct Caches<F, D> {
     /// `crisol_create_named_closure(function, captures, name, length, js_length) -> closure`: a
     /// closure made at its final shape and named in one call (D-478).
     create_named_closure: F,
+    /// `crisol_create_cell() -> cell`: a captured variable's cell (D-478).
+    create_cell: F,
 }
 
 /// Declares the inline-cache imports in `module`.
@@ -954,6 +961,13 @@ fn declare_caches<M: cranelift_module::Module>(
             signature.returns.push(AbiParam::new(types::I64));
             module
                 .declare_function(CREATE_NAMED_CLOSURE_SYMBOL, Linkage::Import, &signature)
+                .map_err(backend)?
+        },
+        create_cell: {
+            let mut signature = module.make_signature();
+            signature.returns.push(AbiParam::new(types::I64));
+            module
+                .declare_function(CREATE_CELL_SYMBOL, Linkage::Import, &signature)
                 .map_err(backend)?
         },
     })
@@ -1004,6 +1018,7 @@ fn caches_in_func<M: cranelift_module::Module>(
             store_strict: module.declare_func_in_func(caches.store_strict, func),
             chunks: module.declare_data_in_func(caches.chunks, func),
             create_named_closure: module.declare_func_in_func(caches.create_named_closure, func),
+            create_cell: module.declare_func_in_func(caches.create_cell, func),
         },
         sites,
         fusion: closure_fusion(function),
@@ -1171,6 +1186,7 @@ fn keys_of(function: &Function) -> Vec<String> {
                 | Op::BindGlobal { name: key, .. }
                 | Op::GlobalLoadOptional { name: key }
                 | Op::WithHas { name: key, .. } => key.as_str(),
+                Op::CellLoad { .. } | Op::CellStore { .. } => CELL_KEY,
                 Op::Const(Constant::String(text) | Constant::EscapedString(text)) => text.as_str(),
                 // A BigInt literal's digits are baked and interned exactly like a string's: the
                 // runtime takes a pointer and a length and parses them into a heap cell.
@@ -1463,6 +1479,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         CELL_CHUNKS_SYMBOL,
         MULTI_REALM_SYMBOL,
         CREATE_NAMED_CLOSURE_SYMBOL,
+        CREATE_CELL_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -3549,6 +3566,22 @@ impl Lowering<'_> {
                 let call = self.builder.ins().call(self.objects.pending, &[]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::CellCreate => {
+                let call = self
+                    .builder
+                    .ins()
+                    .call(self.caches.helpers.create_cell, &[]);
+                Some(self.builder.inst_results(call)[0])
+            }
+            Op::CellLoad { cell } => {
+                let cell = self.value(*cell);
+                Some(self.cell_access(cell, None)?)
+            }
+            Op::CellStore { cell, value } => {
+                let cell = self.value(*cell);
+                let value = self.value(*value);
+                Some(self.cell_access(cell, Some(value))?)
+            }
             Op::CreateObject { .. } => {
                 // No shape argument: an object literal is empty until its first property is
                 // stored, and the lowering says so by allocating at the root shape and then
@@ -3816,6 +3849,86 @@ impl Lowering<'_> {
             &[callee, this_value, new_target, argc, argv],
         );
         self.builder.inst_results(call)[0]
+    }
+
+    /// A captured variable's read (`store` is `None`) or write, in place when `cell` is an object
+    /// whose header is [`crisol_gc::cell::CELL_VARIABLE_HEADER`] — its `value` is a plain writable
+    /// data property in body word 0 — and through the general property load or sloppy store of
+    /// `value` otherwise (D-478). V8 reads a context slot with one load; this is a tag test, the
+    /// chunk load, a header compare and the load. The hit makes no call, so it is no safepoint, and
+    /// writing needs no barrier from a stop-the-world mark-sweep collector.
+    fn cell_access(
+        &mut self,
+        cell: ClifValue,
+        store: Option<ClifValue>,
+    ) -> Result<ClifValue, CodegenError> {
+        use cranelift_codegen::ir::condcodes::IntCC;
+        use crisol_gc::cell::{BODY_OFFSET, CELL_VARIABLE_HEADER, CELL_VARIABLE_MASK};
+        const OBJECT_TAG: u64 = 0x7FFC_8000_0000_0000;
+        let flags = MemFlagsData::trusted();
+        let tagged = self.builder.create_block();
+        let found = self.builder.create_block();
+        let hit = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        self.builder.set_cold_block(slow);
+
+        let tag = self.builder.ins().ushr_imm_u(cell, 47);
+        let is_object = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag, (OBJECT_TAG >> 47) as i64);
+        self.builder.ins().brif(is_object, tagged, &[], slow, &[]);
+
+        self.builder.switch_to_block(tagged);
+        let (chunk, address) = self.chunk_and_cell(cell);
+        self.builder.ins().brif(chunk, found, &[], slow, &[]);
+
+        self.builder.switch_to_block(found);
+        let header = self.builder.ins().load(types::I64, flags, address, 0);
+        let masked = self
+            .builder
+            .ins()
+            .band_imm_u(header, CELL_VARIABLE_MASK as i64);
+        let same = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, masked, CELL_VARIABLE_HEADER as i64);
+        self.builder.ins().brif(same, hit, &[], slow, &[]);
+
+        self.builder.switch_to_block(hit);
+        let offset = i32::try_from(BODY_OFFSET).unwrap_or(i32::MAX);
+        let hit_result = match store {
+            None => self.builder.ins().load(types::I64, flags, address, offset),
+            Some(value) => {
+                self.builder.ins().store(flags, value, address, offset);
+                self.undefined()
+            }
+        };
+        self.builder
+            .ins()
+            .jump(join, &[cranelift_codegen::ir::BlockArg::Value(hit_result)]);
+
+        self.builder.switch_to_block(slow);
+        let (pointer, length) = self.text_operands(CELL_KEY)?;
+        let call = match store {
+            None => self
+                .builder
+                .ins()
+                .call(self.objects.load, &[cell, pointer, length]),
+            Some(value) => self
+                .builder
+                .ins()
+                .call(self.objects.store, &[cell, pointer, length, value]),
+        };
+        let slow_result = self.builder.inst_results(call)[0];
+        self.builder
+            .ins()
+            .jump(join, &[cranelift_codegen::ir::BlockArg::Value(slow_result)]);
+
+        self.builder.switch_to_block(join);
+        Ok(self.builder.block_params(join)[0])
     }
 
     /// The address of the cell an object-tagged `value` names, through the chunk directory (D-463):

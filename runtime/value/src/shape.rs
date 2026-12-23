@@ -149,7 +149,70 @@ impl Attributes {
 /// **Shared with the heap**, which answers an object's attributes from it when the object keeps no
 /// map of its own: V8's descriptor array, where a function's read-only `length` and `name` live
 /// once per map rather than once per function. Written only by [`Shapes::add_with`].
-pub type FixedAttributes = Rc<RefCell<Vec<Option<Rc<[Attributes]>>>>>;
+pub type FixedAttributes = Rc<FixedTable>;
+
+/// The table behind [`FixedAttributes`].
+#[derive(Debug, Default)]
+pub struct FixedTable {
+    entries: RefCell<Vec<Option<Rc<[Attributes]>>>>,
+    /// The entries' length: no shape numbered past it fixes anything, so the common answer is one
+    /// compare.
+    len: std::cell::Cell<u32>,
+}
+
+impl FixedTable {
+    /// What `shape` fixes: the attributes of its slots `0..len`, the rest `DATA`; `None` when it
+    /// fixes nothing.
+    #[inline]
+    #[must_use]
+    pub fn entry(&self, shape: ShapeId) -> Option<Rc<[Attributes]>> {
+        let local = shape.local();
+        if local >= self.len.get() {
+            return None;
+        }
+        self.entries.borrow().get(local as usize)?.clone()
+    }
+
+    /// The attributes `shape` fixes for its property in `slot`, if it fixes any.
+    #[inline]
+    #[must_use]
+    pub fn attribute(&self, shape: ShapeId, slot: u32) -> Option<Attributes> {
+        let local = shape.local();
+        if local >= self.len.get() {
+            return None;
+        }
+        self.entries
+            .borrow()
+            .get(local as usize)?
+            .as_ref()?
+            .get(slot as usize)
+            .copied()
+    }
+
+    /// Whether `shape` fixes anything: one compare for nearly every shape.
+    #[inline]
+    #[must_use]
+    pub fn fixes(&self, shape: ShapeId) -> bool {
+        let local = shape.local();
+        local < self.len.get()
+            && self
+                .entries
+                .borrow()
+                .get(local as usize)
+                .is_some_and(Option::is_some)
+    }
+
+    fn set(&self, shape: ShapeId, entry: Rc<[Attributes]>) {
+        let at = shape.local() as usize;
+        let mut entries = self.entries.borrow_mut();
+        if entries.len() <= at {
+            entries.resize(at + 1, None);
+            self.len
+                .set(u32::try_from(entries.len()).unwrap_or(u32::MAX));
+        }
+        entries[at] = Some(entry);
+    }
+}
 
 /// Where a property's value lives in an object's slot array.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -241,6 +304,8 @@ pub struct Shapes {
 /// share a number. Sixteen million shapes per runtime and 256 runtimes at once.
 const LOCAL_BITS: u32 = 24;
 const LOCAL_MASK: u32 = (1 << LOCAL_BITS) - 1;
+/// The local number of [`Shapes::cell`] in every table (D-478).
+pub const CELL_LOCAL: u32 = 2;
 /// How many tables can be live at once.
 const SPACES: u32 = 1 << (32 - LOCAL_BITS);
 
@@ -294,7 +359,7 @@ impl Shapes {
         let shapes = vec![ShapeData::root(false), ShapeData::root(true)];
         let (space, recycled) = take_space();
         let base = space << LOCAL_BITS;
-        Self {
+        let mut table = Self {
             shapes,
             space,
             recycled,
@@ -303,7 +368,20 @@ impl Shapes {
             lookups: RefCell::new(Vec::new()),
             indexes: Vec::new(),
             fixed: Rc::default(),
-        }
+        };
+        // The cell shape, at its reserved number in every table (D-478).
+        let cell = table.add(ShapeId(base), &PropertyKey::new("value"));
+        debug_assert_eq!(cell.local(), CELL_LOCAL);
+        table
+    }
+
+    /// The shape of a captured variable's cell (D-478): the root plus `value`, which every table
+    /// makes third, so its local number is [`CELL_LOCAL`] in every runtime. An object literal
+    /// `{value}` reaches it too, and nothing tells the two apart — which is what makes reading a
+    /// cell in place exactly a property read.
+    #[must_use]
+    pub const fn cell(&self) -> ShapeId {
+        ShapeId(self.space << LOCAL_BITS | CELL_LOCAL)
     }
 
     /// The table of attributes shapes fix (D-478), for the heap to answer from.
@@ -317,9 +395,7 @@ impl Shapes {
     #[must_use]
     pub fn attributes(&self, shape: ShapeId, slot: Slot) -> Attributes {
         self.fixed
-            .borrow()
-            .get((shape.0 & LOCAL_MASK) as usize)
-            .and_then(|entry| entry.as_ref()?.get(slot.0 as usize).copied())
+            .attribute(shape, slot.0)
             .unwrap_or(Attributes::DATA)
     }
 
@@ -442,10 +518,7 @@ impl Shapes {
     /// Records what `child`, made from `parent` by adding `slot` with `attributes`, fixes
     /// (D-478): the parent's entry, extended when the new property is not `DATA`.
     fn fix_attributes(&self, parent: ShapeId, child: ShapeId, slot: Slot, attributes: Attributes) {
-        let mut table = self.fixed.borrow_mut();
-        let inherited = table
-            .get((parent.0 & LOCAL_MASK) as usize)
-            .and_then(Clone::clone);
+        let inherited = self.fixed.entry(parent);
         let entry = if attributes == Attributes::DATA {
             inherited
         } else {
@@ -455,11 +528,7 @@ impl Shapes {
             Some(Rc::from(list))
         };
         if let Some(entry) = entry {
-            let at = (child.0 & LOCAL_MASK) as usize;
-            if table.len() <= at {
-                table.resize(at + 1, None);
-            }
-            table[at] = Some(entry);
+            self.fixed.set(child, entry);
         }
     }
 
