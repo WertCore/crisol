@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 
-use crisol_value::{Attributes, FixedAttributes, ShapeId, Value};
+use crisol_value::{Attributes, FixedAttributes, FixedTable, ShapeId, Value};
 
 use crate::cell::{
     ACCESSOR, BODY_OFFSET, BODY_WORDS, CHUNK_BITS, CHUNK_CELLS, CLOSURE, Cell as CellData, DELETED,
@@ -247,15 +247,22 @@ impl Heap {
     }
 
     /// The summary flags shape `shape` calls for in an object without a map of its own (D-478).
-    #[inline]
+    ///
+    /// Asked on every allocation and every transition, so the answer for a shape that fixes nothing
+    /// — nearly all of them — is inline: a load and a compare, no call.
+    #[inline(always)]
     fn fixed_summary(&self, shape: u32) -> u64 {
-        let Some(table) = self.fixed.get() else {
-            return 0;
-        };
-        let shape = ShapeId::from_index(shape);
-        if !table.fixes(shape) {
-            return 0;
+        match self.fixed.get() {
+            Some(table) if table.may_fix(ShapeId::from_index(shape)) => {
+                Self::fixed_summary_of(table, ShapeId::from_index(shape))
+            }
+            _ => 0,
         }
+    }
+
+    /// [`Heap::fixed_summary`] for a shape that may fix something.
+    #[inline(never)]
+    fn fixed_summary_of(table: &FixedTable, shape: ShapeId) -> u64 {
         table.entry(shape).map_or(0, |entry| {
             entry
                 .iter()

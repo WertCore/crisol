@@ -189,6 +189,15 @@ impl FixedTable {
             .copied()
     }
 
+    /// Whether `shape` may fix anything — `false` means it fixes nothing — answered with one
+    /// compare: the shapes that fix anything are few and made early, so nearly every shape an
+    /// object is made at or moves to numbers past the last of them.
+    #[inline(always)]
+    #[must_use]
+    pub fn may_fix(&self, shape: ShapeId) -> bool {
+        shape.local() < self.len.get()
+    }
+
     /// Whether `shape` fixes anything: one compare for nearly every shape.
     #[inline]
     #[must_use]
@@ -563,6 +572,7 @@ impl Shapes {
     }
 
     /// Records that adding `key` with attribute bits `bits` to `shape` makes `target`.
+    #[inline(never)]
     fn remember(&mut self, shape: ShapeId, key: &PropertyKey, bits: u8, target: ShapeId) {
         let at = (shape.0 & LOCAL_MASK) as usize;
         let current = std::mem::take(&mut self.shapes[at].transitions);
@@ -610,6 +620,7 @@ impl Shapes {
 
     /// Records what `child`, made from `parent` by adding `slot` with `attributes`, fixes
     /// (D-478): the parent's entry, extended when the new property is not `DATA`.
+    #[inline(never)]
     fn fix_attributes(&self, parent: ShapeId, child: ShapeId, slot: Slot, attributes: Attributes) {
         let inherited = self.fixed.entry(parent);
         let entry = if attributes == Attributes::DATA {
