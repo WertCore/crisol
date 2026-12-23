@@ -12,3 +12,7 @@ authors.workspace = true
 workspace = true
 
 [dependencies]
+crisol-ir.workspace = true
+
+[dev-dependencies]
+crisol-frontend.workspace = true

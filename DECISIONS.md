@@ -16145,3 +16145,99 @@ passed; class subclassing, `Reflect.construct`, `Function.prototype.bind`, `Arra
   still go to the runtime channel (four ways).
 - `calls`, `numeric` and `strings` are dominated by closure capture, numeric helpers and string
   building, which other entries own.
+
+## D-475
+
+**M20's core: a flow-sensitive typer in a new `crisol-opt` pass, number representation selection
+in codegen, and stack maps narrowed to reference-typed slots. `numeric.js` uses about 32% less CPU.
+Every other program is the same or faster. No program got slower.**
+
+Status: Accepted (first half of M20; interprocedural specialisation is left over, see below).
+
+*Design.*
+- **Typer** (`compiler/opt`: `fact.rs`, `transfer.rs`, `lib.rs`). Each value gets a `Fact`: an IR
+  type plus, for numbers, an integer range that excludes `-0`. It works like TurboFan's typer,
+  adapted to locals that live in slots (D-59): an abstract state per block tracks each slot's
+  fact and the SSA value it equals. Comparisons narrow a slot on each branch edge through that
+  alias, so `i < n` bounds a loop counter. Back edges (found by DFS) widen a growing bound to the
+  int32 limit and then to plain number. Only back edges widen, so an inner loop head does not
+  destroy an outer loop's ranges. The fixpoint runs whole passes in reverse postorder until no
+  block entry state and no value fact changes. It is not a worklist: the lead's review of the
+  first commit found that a worklist re-queuing only branch targets leaves a block that only
+  *uses* a value whose fact grew with a stale fact. That can mistype a value as unboxed, or drop
+  a reference from a stack map. `a_grown_fact_reaches_every_use_d475` fails on the old code. A
+  pass cap falls back to no facts.
+- **Rules.** `+` on two numbers adds ranges; it gives a string if either side is a string.
+  `- * / % **` give a number when *either* side is a number: the other side is converted by
+  ToNumeric, and BigInt mixing throws. Bitwise operators give int32, with masks and constant
+  shifts narrowing the range; `>>>` gives uint32. `++`/`--` add ±1. `-` on an integer range keeps
+  `-0` out by requiring the range to exclude 0. `ToNumber` gives a number. The result fact is
+  written back where the frontend said `unknown`. An `is-exception` of an operation that cannot
+  throw on its operand facts becomes `false`, and the branch on it becomes a jump.
+- **Representation selection** (`compiler/codegen/src/numeric.rs`). A slot whose stores are all
+  int32 is kept as an `i32` Cranelift variable. One whose stores are all numbers is an `f64`.
+  Neither is ever in a stack map. Prologue slots stay boxed. Typed arithmetic is emitted inline:
+  - int32 `+ - *` when the result range is int32, so it cannot overflow;
+  - `urem` for non-negative ranges;
+  - `f64` arithmetic otherwise;
+  - `icmp`/`fcmp` for comparisons. These produce a raw condition that a branch consumes without
+    boxing a boolean.
+  ToInt32 is inline: `fcvt_to_sint_sat` to i64 under an `|x| < 2^63` check, with a cold call to
+  the runtime outside that. Untyped `+ - * < ...`, `++`/`--`, `!` and branch truthiness speculate
+  on tag tests. The fast path is the number code above, and the cold path is the unchanged runtime
+  helper, so valueOf/getters/proxies/BigInt/strings behave as before.
+- **Stack maps.** A slot is declared to need a stack map only if it is a prologue slot or ever
+  receives a value whose type may be a reference. Safepoint liveness skips SSA values with
+  non-reference types. Codegen tests that relied on numbers being in stack maps now use an
+  `unknown` parameter.
+- **Wiring.** `crisol build` runs `crisol_opt::optimize` per function and passes the facts to
+  `Cranelift::compile_with_facts`. The JIT path (`compile`) passes no facts and is unchanged.
+
+*Measured* (macOS arm64, release, CPU seconds, min of 5 interleaved runs; base is `715c616`).
+The machine was shared and loaded, so compare the two columns, not the absolute numbers:
+
+| program | base | D-475 | change |
+|---|---:|---:|---:|
+| numeric | 2.522 | 1.738 | -31% |
+| arrays | 2.655 | 2.462 | -7% |
+| strings | 4.133 | 3.860 | -7% |
+| calls | 4.321 | 4.069 | -6% |
+| collections | 4.832 | 4.514 | -7% |
+| objects | 3.415 | 3.238 | -5% |
+| alloc | 3.353 | 3.330 | flat |
+| json | 1.532 | 1.503 | flat |
+| regexp | 1.512 | 1.493 | flat |
+
+`bench/run.py` with Node 22 on the same loaded machine gives a geometric mean of 0.11x Node,
+against 0.10x at the base. numeric is at 0.10x Node, against 0.07x. Hello world is unchanged:
+2,533,752 bytes and 3.2 MiB peak RSS.
+
+*Verified.*
+- `cargo test --workspace --all-features` with `CRISOL_REQUIRE_BUILD=1`: all pass, including the
+  707 acceptance programs.
+- New `cli/tests/types.rs` (7 programs, each also run under `CRISOL_GC_STRESS`) covers:
+  - int32 wrap and overflow to double;
+  - `-0`;
+  - ToInt32 edge values;
+  - untyped operators with valueOf/strings/BigInt;
+  - truthiness of every type;
+  - number and reference slots in one loop;
+  - an operand held across a conditional while its slot is overwritten.
+- `compiler/opt/tests/infer.rs`: 8 tests.
+- Differential harness: 363 programs (300 generated), 0 divergences.
+- Filtered test262 over `language/expressions/` (every arithmetic, bitwise, comparison,
+  equality, logical, update and unary operator, plus `conditional` and `compound-assignment`) and
+  `language/statements/{for,while,do-while,if}`: 2054 of 2054 pass.
+
+*Not done.*
+- **Interprocedural specialisation** (unboxed-argument entries for functions whose every call
+  site is known, direct calls to a known callee, return facts). `Fact` already carries a
+  closure's function id, and `transfer::result` takes a return-fact oracle, but neither is used
+  yet. The hot recursive case (`fib` in `calls.js`) reaches its callee through a captured-variable
+  cell. D-478 is changing that layout, so this should land after D-478 merges and can then see
+  the callee.
+- Captured variables are treated as opaque boxed values, as agreed with D-478.
+- `Math.*` results and the `Math` global load (about 18% of `numeric.js`) are untouched. So are
+  array element types (`computed_load`/`store`). The latter belongs to the arrays agent.
+- No type feedback, so a function's parameters stay `unknown`. Speculation inside the function
+  covers some of that.

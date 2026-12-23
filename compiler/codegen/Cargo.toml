@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 crisol-ir.workspace = true
+crisol-opt.workspace = true
 crisol-value.workspace = true
 crisol-gc.workspace = true
 cranelift-codegen.workspace = true
