@@ -22083,3 +22083,186 @@ return out.join(",");"#,
         r#"p,1,p,1,p,1,q,2,own,q,,3,swapped,4,getter,deep,qm,deep,qm,deep,qm,A,A,CA,A,A,A,CA,A,A2,CA2,[object Object],1,2,mine,e,e,,1,2,undefined,undefined,undefined,[object Object],1,2,undefined,undefined,undefined,[object Object],1,2,undefined,undefined,undefined,[object Object],11,11,true,set3,g,undefined,2,1,2,n,2,undefined,undefined,2,trap:x,780"#,
     );
 }
+
+/// D-480: object literals, closures and cells made inline from a site's run of free cells
+/// read back exactly as the runtime-made ones, through young and whole-heap collections.
+#[test]
+fn inline_allocation_matches_the_runtime() {
+    check(
+        "inline-alloc",
+        r#"function mk(i) { return { a: i, b: [i], c: null }; }
+let s = 0, keep = [];
+for (let i = 0; i < 20000; i++) { const o = mk(i); s += o.a + o.b[0]; if (i % 1000 === 0) keep.push(o); }
+let x = 0; const f = () => x++; for (let i = 0; i < 10; i++) f();
+const e = {}; e.z = 1;
+return [s, keep.length, keep[5].a, x, Object.getPrototypeOf(e) === Object.prototype, JSON.stringify(keep[3]), Object.keys({p:1,q:2,r:3,s:4,t:5}).join()].join(" ");"#,
+        r#"399980000 20 5000 10 true {"a":3000,"b":[3000],"c":null} p,q,r,s,t"#,
+    );
+}
+
+/// D-480: an array literal made in one call keeps its holes, and an index getter on
+/// `Array.prototype` still answers for one.
+#[test]
+fn one_call_array_literals_keep_holes_and_prototype_getters() {
+    check(
+        "inline-arrays",
+        r#"const objs = [];
+for (let i = 0; i < 3000; i++) objs.push({ i });
+const arrs = [];
+for (let i = 0; i < 3000; i++) arrs.push([objs[i], "s" + i, , i * 1.5, [i, { k: i }]]);
+let s = 0;
+for (const a of arrs) s += a[0].i + a[3] + a[4][1].k + (2 in a ? 1 : 0) + a.length;
+Object.defineProperty(Array.prototype, 0, { get() { return "proto"; }, configurable: true });
+const t = [7];
+return [s, arrs[17][1], arrs[5].length, JSON.stringify(arrs[3]), t[0], [ , 2][0], Object.keys([1,,3]).join()].join(" ");"#,
+        r#"15759750 s17 5 [{"i":3},"s3",null,4.5,[3,{"k":3}]] 7 proto 0,2"#,
+    );
+}
+
+/// D-480: an old object stored a young one through every store path — own and keyed stores,
+/// closure cells, element writes, `setPrototypeOf`, Map, `new` receivers — keeps it alive
+/// across young collections (the write barrier and remembered set).
+#[test]
+fn old_containers_keep_young_values_through_every_store_path() {
+    check(
+        "write-barriers",
+        r#"// Old containers receiving young values through every store path.
+const holder = { a: null, b: null };
+const arr = [0, 0, 0, 0];
+const big = { p0: 0, p1: 0, p2: 0, p3: 0, p4: 0, p5: 0, p6: 0 };
+let captured = null;
+const set = (v) => { captured = v; };
+const keys = ["x", "y"];
+const bag = { x: null, y: null };
+const proto = {};
+const objs = [];
+const m = new Map();
+class P { constructor(v) { this.v = v; } }
+let junk = 0;
+for (let i = 0; i < 3000; i++) {
+  for (let j = 0; j < 30; j++) junk += [j, { j }].length;   // churn: young collections
+  holder.a = { i };
+  holder.b = "s" + i;
+  arr[i & 3] = { i };
+  big.p6 = { i };
+  set({ i });
+  bag[keys[i & 1]] = { i };
+  const o = Object.create(proto);
+  if (i % 100 === 0) { objs.push(o); Object.setPrototypeOf(o, { i }); }
+  m.set(i & 15, { i });
+  arr.push({ i }); arr.length = 4;
+  const p = new P({ i });
+  if (i % 500 === 0) objs.push(p);
+}
+let s = holder.a.i + holder.b.length + arr[0].i + arr[3].i + big.p6.i + captured.i + bag.x.i + bag.y.i + m.get(3).i;
+for (const o of objs) s += (Object.getPrototypeOf(o).i | 0) + (o.v ? o.v.i : 0);
+return String(s) + " " + junk;"#,
+        r#"74989 180000"#,
+    );
+}
+
+/// D-480: inline add transitions and `new` receivers stop applying when a setter or read-only
+/// property appears on the prototype, the receiver stops being extensible, or `F.prototype`
+/// is replaced.
+#[test]
+fn inline_add_transitions_and_receivers_see_prototype_changes() {
+    check(
+        "inline-add",
+        r#""use strict";
+const out = [];
+function P(x, y) { this.x = x; this.y = y; }
+let s = 0;
+for (let i = 0; i < 3000; i++) { const p = new P(i, { i }); s += p.x + p.y.i; }
+out.push(s);
+// setter appears on the prototype after the add record is filled
+let hits = 0;
+for (let i = 0; i < 10; i++) {
+  if (i === 5) Object.defineProperty(P.prototype, "y", { set(v) { hits++; }, get() { return 7; }, configurable: true });
+  const p = new P(1, 2); out.push(p.y);
+}
+out.push(hits);
+delete P.prototype.y;
+// non-extensible receiver
+function Q() { this.a = 1; }
+const frozen = []; 
+for (let i = 0; i < 5; i++) { const o = {}; if (i > 2) Object.preventExtensions(o); try { Q.call(o); frozen.push(o.a); } catch (e) { frozen.push(e.constructor.name); } }
+out.push(frozen.join());
+// prototype replaced on the constructor
+function R() { this.k = 1; }
+for (let i = 0; i < 6; i++) { if (i === 3) R.prototype = { tag: "new" }; const r = new R(); out.push(r.tag || "old"); }
+R.prototype = 5; out.push(Object.getPrototypeOf(new R()) === Object.prototype);
+// different shapes through one site
+function S(o, v) { o.z = v; return o; }
+for (const o of [{}, { a: 1 }, { a: 1, b: 2 }, { a: 1, b: 2, c: 3, d: 4 }, { a: 1, b: 2, c: 3, d: 4, e: 5 }, []]) out.push(JSON.stringify(S(o, 9)));
+// readonly on proto
+const base = {}; Object.defineProperty(base, "w", { value: 1, writable: false });
+function W() { this.w = 2; }
+W.prototype = base;
+try { new W(); out.push("nothrow"); } catch (e) { out.push(e.constructor.name); }
+// class with fields and super
+class A { constructor() { this.p = 1; } }
+class B extends A { constructor() { super(); this.q = { r: 2 }; } }
+let t = 0; for (let i = 0; i < 2000; i++) { const b = new B(); t += b.p + b.q.r; } out.push(t, new B() instanceof A);
+// bound and proxy constructors
+const BP = P.bind(null, 3); out.push(new BP(4).y);
+const PP = new Proxy(P, {}); out.push(new PP(5, 6).x);
+return out.join(" ");"#,
+        r#"8997000 2 2 2 2 2 7 7 7 7 7 5 1,1,1,TypeError,TypeError old old old new new new true {"z":9} {"a":1,"z":9} {"a":1,"b":2,"z":9} {"a":1,"b":2,"c":3,"d":4,"z":9} {"a":1,"b":2,"c":3,"d":4,"e":5,"z":9} [] TypeError 6000 true 4 5"#,
+    );
+}
+
+/// D-480: an inline `new` site whose `F.prototype` was replaced by a fresh object flags that
+/// object `PROTO` (by taking the slow path once), so a later change to its parent or a setter
+/// added to it invalidates the chain-load and add-transition caches built on it.
+#[test]
+fn an_inline_new_site_flags_a_replaced_prototype() {
+    check(
+        "inline-new-proto",
+        r#"function F() { this.a = 1; }
+function make() { return new F(); }
+let out = [];
+for (let i = 0; i < 50; i++) make();
+const fresh = {};
+F.prototype = fresh;
+function readX(o) { return o.x; }
+function addY(o, v) { o.y = v; return o.y; }
+function addZ(o, v) { o.z = v; return o.z; }
+for (let i = 0; i < 200; i++) {
+  const o = make();
+  readX(o);
+  addY(o, i);
+  addZ(o, i);
+}
+out.push(String(Object.getPrototypeOf(make()) === fresh));
+const parent = { x: "from-parent" };
+Object.setPrototypeOf(fresh, parent);
+out.push(String(readX(make())));
+let seen = "none";
+Object.defineProperty(fresh, "y", { set(v) { seen = "setter:" + v; }, get() { return "getter"; }, configurable: true });
+const o1 = make();
+out.push(String(addY(o1, 7)));
+out.push(seen);
+out.push(String(Object.prototype.hasOwnProperty.call(o1, "y")));
+Object.defineProperty(parent, "z", { value: "ro", writable: false });
+const o2 = make();
+out.push(String(addZ(o2, 9)));
+out.push(String(Object.prototype.hasOwnProperty.call(o2, "z")));
+fresh.x = "own-on-proto";
+out.push(String(readX(make())));
+// Second round: replace again with an object made by a literal site that was already inline.
+function lit() { return { q: 1 }; }
+for (let i = 0; i < 50; i++) lit();
+const second = lit();
+F.prototype = second;
+for (let i = 0; i < 200; i++) { const o = make(); readX(o); addY(o, i); }
+Object.setPrototypeOf(second, { x: "second-parent" });
+out.push(String(readX(make())));
+Object.defineProperty(second, "y", { set(v) { seen = "second:" + v; } });
+const o3 = make();
+addY(o3, 3);
+out.push(seen);
+out.push(String(Object.prototype.hasOwnProperty.call(o3, "y")));
+return out.join(",");"#,
+        r#"true,from-parent,getter,setter:7,false,ro,false,own-on-proto,second-parent,second:3,false"#,
+    );
+}

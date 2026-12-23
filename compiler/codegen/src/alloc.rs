@@ -374,9 +374,23 @@ impl Lowering<'_> {
                     .builder
                     .ins()
                     .icmp_imm_u(IntCC::Equal, tag, FIRST_CELL_TAG);
+                let flagged = this.builder.create_block();
+                this.builder.ins().brif(is_object, flagged, &[], slow, &[]);
+
+                // Every object in a prototype word carries `PROTO`, so that a change to it moves
+                // the epoch chain and add records are checked against (D-463). The runtime's
+                // `set_prototype` sets it; an object not yet flagged — a fresh `F.prototype = {}`
+                // — takes the slow path once, which flags it.
+                this.builder.switch_to_block(flagged);
+                let holder = this.known_cell(prototype);
+                let header = this.builder.ins().load(types::I64, flags, holder, 0);
+                let proto_flag = this
+                    .builder
+                    .ins()
+                    .band_imm_u(header, crisol_gc::cell::PROTO.cast_signed());
                 this.builder
                     .ins()
-                    .brif(is_object, object_prototype, &[], slow, &[]);
+                    .brif(proto_flag, object_prototype, &[], slow, &[]);
 
                 this.builder.switch_to_block(object_prototype);
                 Some(
