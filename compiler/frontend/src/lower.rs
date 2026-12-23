@@ -1348,11 +1348,11 @@ fn arity_of(params: &oxc_ast::ast::FormalParameters<'_>) -> u32 {
 ///
 /// Conservative on purpose. The parameter list must be simple (identifiers only, no defaults, no
 /// rest), non-empty and free of duplicates, and must not name `arguments`; the body must name
-/// `arguments`, must not declare it, and must hold **no nested function, arrow or class that names a
-/// parameter** (D-446; before, none at all), no `with` inside one, and no direct `eval` call — so no
-/// closure can capture a parameter's slot, which a mapped function no longer keeps its parameters
-/// in. A function failing any of these keeps the unmapped object and its parameters in slots,
-/// exactly as before.
+/// `arguments`, must not declare it, and must hold no `with` and no direct `eval` call. A nested
+/// function, arrow or class that names a parameter no longer refuses (D-479; D-446 did): it
+/// captures the hidden mapped `arguments` object instead and reads and writes the parameter through
+/// it, so `arguments[0] = 9` is seen by a closure over the first parameter. A function failing any
+/// of these keeps the unmapped object and its parameters in slots, exactly as before.
 fn maps_arguments(
     params: &oxc_ast::ast::FormalParameters<'_>,
     body: &oxc_ast::ast::FunctionBody<'_>,
@@ -1361,14 +1361,13 @@ fn maps_arguments(
 
     /// `nested` counts the functions, arrows and classes around the visitor; `ordinary` the
     /// non-arrow ones, whose `arguments` is not this function's.
-    struct Scan<'p> {
-        parameters: &'p [&'p str],
+    struct Scan {
         nested: usize,
         ordinary: usize,
         mentions: bool,
         refuses: bool,
     }
-    impl<'a> Visit<'a> for Scan<'_> {
+    impl<'a> Visit<'a> for Scan {
         fn visit_identifier_reference(
             &mut self,
             identifier: &oxc_ast::ast::IdentifierReference<'a>,
@@ -1376,12 +1375,8 @@ fn maps_arguments(
             if identifier.name == "arguments" && self.ordinary == 0 {
                 self.mentions = true;
             }
-            // **A closure may hold the function, but not a parameter** (D-446): a parameter's
-            // slot is the mapped `arguments` property, which a capture could not alias. Any
-            // mention of a parameter's name inside a nested function refuses, shadowed or not.
-            if self.nested > 0 && self.parameters.contains(&identifier.name.as_str()) {
-                self.refuses = true;
-            }
+            // A closure naming a parameter reads and writes it through the mapped object too
+            // (D-479), so a mention inside a nested function no longer refuses (D-446 did).
         }
         fn visit_binding_identifier(&mut self, identifier: &oxc_ast::ast::BindingIdentifier<'a>) {
             if identifier.name == "arguments" {
@@ -1448,7 +1443,6 @@ fn maps_arguments(
         names.push(name);
     }
     let mut scan = Scan {
-        parameters: &names,
         nested: 0,
         ordinary: 0,
         mentions: false,
@@ -1845,6 +1839,11 @@ struct Scope {
     /// empty first one. Consumed on that first binding, so a later re-binding (a loop body's
     /// per-iteration `let`) still gets its fresh cell.
     predeclared: std::collections::HashSet<u32>,
+    /// A parameter of an enclosing function whose `arguments` object is mapped, named here (D-479):
+    /// its slot here, against the slot holding that `arguments` object here (a capture) and the
+    /// parameter's position. Reads and writes go through the object, as the owner's own do, so
+    /// `arguments[0] = 9` is seen by a closure and the closure's `a = 9` by `arguments[0]`.
+    mapped_aliases: HashMap<u32, (u32, u32)>,
     /// A derived class's constructor: running off the end or a bare `return;` answers `this` (the
     /// binding `super(...)` set), so a parent that returned an object of its own is what `new`
     /// produces (D-375).
@@ -2347,6 +2346,14 @@ struct MappedParameters {
     slots: Vec<u32>,
 }
 
+/// The hidden name of the slot a mapped-`arguments` function keeps its `arguments` object in, which
+/// a nested function naming a parameter captures (D-479). No identifier can spell it.
+const MAPPED_ARGUMENTS_PREFIX: &str = " mapped";
+
+fn mapped_arguments_name(function: usize) -> String {
+    format!("{MAPPED_ARGUMENTS_PREFIX}{function}")
+}
+
 /// What a local name bound by an `import` refers to in another module (D-294).
 #[derive(Clone)]
 enum ModuleImport {
@@ -2480,6 +2487,7 @@ impl Lowering {
                 finalizers: Vec::new(),
                 labels: Vec::new(),
                 predeclared: std::collections::HashSet::new(),
+                mapped_aliases: HashMap::new(),
                 returns_this: false,
             }],
             unsupported: Vec::new(),
@@ -2680,6 +2688,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            mapped_aliases: HashMap::new(),
             returns_this: false,
         });
         // `this` is slot 0 and `undefined` in a module — the driver calls the init with no `this`.
@@ -2819,6 +2828,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            mapped_aliases: HashMap::new(),
             returns_this: false,
         });
         let this_slot = self.declare("this");
@@ -7413,6 +7423,16 @@ impl Lowering {
                 },
             );
         }
+        if let Some((arguments, index)) = self.scope().mapped_aliases.get(&slot).copied() {
+            let object = self.read(arguments);
+            return self.emit(
+                Type::Unknown,
+                Op::ParamGet {
+                    arguments: object,
+                    index,
+                },
+            );
+        }
         // A generator local is a property of the generator's frame (`this`), read fresh each time so
         // a value stored before a suspension is seen after it.
         if let Some(key) = self.gen_local_key(slot) {
@@ -7445,6 +7465,15 @@ impl Lowering {
     fn write(&mut self, slot: u32, value: ValueId) {
         if let Some((arguments, index)) = self.mapped_parameter(slot) {
             let object = self.mapped_arguments(arguments);
+            self.emit_effect(Op::ParamSet {
+                arguments: object,
+                index,
+                value,
+            });
+            return;
+        }
+        if let Some((arguments, index)) = self.scope().mapped_aliases.get(&slot).copied() {
+            let object = self.read(arguments);
             self.emit_effect(Op::ParamSet {
                 arguments: object,
                 index,
@@ -8749,6 +8778,18 @@ impl Lowering {
             .rev()
             .skip(1)
             .any(|outer| outer.slots.contains_key(name));
+        // A parameter of a mapped-`arguments` function (or an alias of one further out) is not
+        // captured as a value: this function captures that `arguments` object and reads and
+        // writes the parameter through it (D-479).
+        if captured && let Some((owner, index)) = self.mapped_owner(name) {
+            let hidden = self.slot(&mapped_arguments_name(owner));
+            let slot = self.declare(name);
+            if let Some(generator) = self.scope_mut().generator.as_mut() {
+                generator.locals.remove(&slot);
+            }
+            self.scope_mut().mapped_aliases.insert(slot, (hidden, index));
+            return slot;
+        }
 
         let slot = self.declare(name);
         if captured {
@@ -9386,6 +9427,33 @@ impl Lowering {
         }
     }
 
+    /// The mapped-`arguments` function owning the parameter `name` resolves to from here, when it
+    /// is one, and the parameter's position (D-479): the nearest enclosing function that has the
+    /// name, if it is a mapped parameter there or an alias of one.
+    fn mapped_owner(&self, name: &str) -> Option<(usize, u32)> {
+        let outer = self
+            .scopes
+            .iter()
+            .rev()
+            .skip(1)
+            .find(|outer| outer.slots.contains_key(name))?;
+        let slot = outer.slots[name];
+        if let Some(mapped) = self.mapped.get(&outer.function)
+            && let Some(position) = mapped.slots.iter().position(|known| *known == slot)
+        {
+            return Some((outer.function, u32::try_from(position).ok()?));
+        }
+        let (arguments, index) = outer.mapped_aliases.get(&slot).copied()?;
+        // The alias's `arguments` capture names the owner it came from.
+        let owner = outer.slots.iter().find_map(|(hidden, held)| {
+            (*held == arguments)
+                .then(|| hidden.strip_prefix(MAPPED_ARGUMENTS_PREFIX))
+                .flatten()
+                .and_then(|owner| owner.parse::<usize>().ok())
+        })?;
+        Some((owner, index))
+    }
+
     /// How the binding `name` resolves to here refuses an assignment, if it is immutable: the
     /// innermost scope that owns the name (a capture is a reference, not an owner) decides.
     fn immutability(&self, name: &str) -> Option<Immutable> {
@@ -9393,7 +9461,9 @@ impl Lowering {
             let Some(slot) = scope.slots.get(name) else {
                 continue;
             };
-            if scope.captures.iter().any(|(captured, _)| captured == name) {
+            if scope.captures.iter().any(|(captured, _)| captured == name)
+                || scope.mapped_aliases.contains_key(slot)
+            {
                 continue;
             }
             return self.immutable.get(&(scope.function, *slot)).copied();
@@ -9408,7 +9478,9 @@ impl Lowering {
             let Some(slot) = scope.slots.get(name) else {
                 continue;
             };
-            if scope.captures.iter().any(|(captured, _)| captured == name) {
+            if scope.captures.iter().any(|(captured, _)| captured == name)
+                || scope.mapped_aliases.contains_key(slot)
+            {
                 continue;
             }
             return Some((scope.function, *slot));
@@ -12188,6 +12260,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            mapped_aliases: HashMap::new(),
             returns_this: false,
         });
         // A non-arrow declares `this` as slot 0, so codegen binds the incoming `this` argument to it.
@@ -12557,6 +12630,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            mapped_aliases: HashMap::new(),
             returns_this: false,
         });
         // The body's `this` is the generator's frame — how it reaches its resume state and its
@@ -13943,6 +14017,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            mapped_aliases: HashMap::new(),
             returns_this,
         });
 
@@ -14107,7 +14182,8 @@ impl Lowering {
                     slot: arguments_slot,
                 },
             );
-            let arguments = self.temporary();
+            // Named, so a nested function that names a parameter can capture it (D-479).
+            let arguments = self.declare(&mapped_arguments_name(index));
             self.emit_effect(Op::Store {
                 slot: arguments,
                 value: object,
@@ -15839,6 +15915,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            mapped_aliases: HashMap::new(),
             returns_this: false,
         });
         let this_slot = self.declare("this");
@@ -15922,6 +15999,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            mapped_aliases: HashMap::new(),
             returns_this: false,
         });
         // `this_slot` recorded so the backend binds the incoming receiver — the base constructor did
@@ -16120,6 +16198,7 @@ impl Lowering {
             finalizers: Vec::new(),
             labels: Vec::new(),
             predeclared: std::collections::HashSet::new(),
+            mapped_aliases: HashMap::new(),
             returns_this: false,
         });
         // **Recorded on the function**, exactly as `lower_function` does, so the backend binds the

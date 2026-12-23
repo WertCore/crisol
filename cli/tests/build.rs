@@ -10835,8 +10835,8 @@ fn arguments_callee_depends_on_strictness() {
 /// **A sloppy function's `arguments` is mapped to its parameters** (D-399): a write to either is
 /// seen through the other until `delete`, an accessor or `writable: false` ends the mapping, which
 /// leaves the parameter holding its last value. A parameter past the arguments passed is never
-/// mapped, and none of it moves `length`. Strict functions, and (conservatively) functions holding a
-/// nested function or arrow, keep the unmapped object.
+/// mapped, and none of it moves `length`. Strict functions keep the unmapped object; a closure over
+/// a parameter of a mapped function reads and writes it through the object (D-479).
 #[test]
 fn sloppy_arguments_are_mapped_to_the_parameters() {
     check(
@@ -10889,8 +10889,26 @@ fn sloppy_arguments_are_mapped_to_the_parameters() {
          function nm(a) { var g = function () { return a; }; arguments[0] = 9; return g(); } \
          return [st(1), ar(1), cl(1), df(1), up(1), nm(1)].join();",
         // A closure that names no parameter keeps the mapping (D-446): `ar` and `cl` see the write.
-        // One that names a parameter still makes the function unmapped (D-399's deferral).
-        "1,9,9,1,4,1",
+        // One that names a parameter now sees it too, through the captured object (D-479).
+        "1,9,9,1,4,9",
+    );
+    check(
+        "arguments-mapped-through-closures",
+        "function f(a) { const g = () => a; arguments[0] = 9; return g(); } \
+         function h(a, b) { var set = function (v) { a = v; }; set(5); \
+         return arguments[0] + \",\" + a + \",\" + b; } \
+         function k(a) { function inner() { return function () { return a; }; } \
+         arguments[0] = \"x\"; return inner()(); } \
+         function m(a) { delete arguments[0]; const g = () => a; arguments[0] = 7; a = 3; \
+         return g() + \",\" + arguments[0]; } \
+         function n(a) { const g = (a) => a; arguments[0] = 4; return g(2) + \",\" + a; } \
+         function p(a) { const g = () => { a++; return a; }; g(); g(); return arguments[0]; } \
+         function q(a) { \"use strict\"; const g = () => a; arguments[0] = 9; return g(); } \
+         function s(a) { const g = () => a; return g() + \",\" + arguments.length; } \
+         function t(a) { var o = { get x() { return a; }, set x(v) { a = v; } }; o.x = 42; \
+         return arguments[0] + \":\" + o.x; } \
+         return [f(1), h(1, 2), k(1), m(1), n(1), p(10), q(1), s(), t(0)].join(\"|\");",
+        "9|5,5,2|x|3,7|2,4|12|1|undefined,0|42:42",
     );
 }
 
