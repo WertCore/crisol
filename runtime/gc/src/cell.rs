@@ -318,6 +318,10 @@ pub(crate) struct Ext {
 /// and its elements, and recycling the record saves one allocation and one free of each pair.
 /// Bounded, so it holds at most [`EXT_POOL_LIMIT`] records (64 KiB) however many die at once.
 #[derive(Debug, Default)]
+#[expect(
+    clippy::vec_box,
+    reason = "a cell holds its record by address, so a record is reused in place, boxed (D-480)"
+)]
 pub(crate) struct ExtPool(std::cell::RefCell<Vec<Box<Ext>>>);
 
 /// The most records an [`ExtPool`] keeps.
