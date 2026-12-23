@@ -4224,10 +4224,10 @@ impl Lowering<'_> {
             let found = self.builder.create_block();
             let function = self.builder.create_block();
             let tag = self.builder.ins().ushr_imm_u(callee, 47);
-            let is_object = self
-                .builder
-                .ins()
-                .icmp_imm_u(IntCC::Equal, tag, (OBJECT_TAG >> 47) as i64);
+            let is_object =
+                self.builder
+                    .ins()
+                    .icmp_imm_u(IntCC::Equal, tag, (OBJECT_TAG >> 47) as i64);
             self.builder.ins().brif(is_object, tagged, &[], slow, &[]);
 
             self.builder.switch_to_block(tagged);
@@ -4246,10 +4246,10 @@ impl Lowering<'_> {
             self.builder.ins().brif(inline, function, &[], slow, &[]);
 
             self.builder.switch_to_block(function);
-            let word = self
-                .builder
-                .ins()
-                .load(types::I64, flags, cell, INTERNAL_ZERO_OFFSET as i32);
+            let word =
+                self.builder
+                    .ins()
+                    .load(types::I64, flags, cell, INTERNAL_ZERO_OFFSET as i32);
             #[expect(clippy::cast_possible_wrap, reason = "a bit pattern")]
             let expected = crisol_value::Value::number(f64::from(target)).to_bits() as i64;
             let same = self.builder.ins().icmp_imm_s(IntCC::Equal, word, expected);
@@ -4260,9 +4260,7 @@ impl Lowering<'_> {
         // One realm: a second one's closures switch realms through the runtime's call path.
         let realm_flag = self.builder.ins().symbol_value(self.pointer, realms);
         let realm_flag = self.builder.ins().uload8(types::I64, flags, realm_flag, 0);
-        self.builder
-            .ins()
-            .brif(realm_flag, slow, &[], fast, &[]);
+        self.builder.ins().brif(realm_flag, slow, &[], fast, &[]);
 
         self.builder.switch_to_block(fast);
         let mut operands = vec![callee, this_value];

@@ -95,6 +95,8 @@ pub fn optimize_program(functions: &[Function], options: Options) -> Program {
         }
     }
     let mut returns: HashMap<u32, Fact> = HashMap::new();
+    // Functions whose specialised typing gave up: never specialised (D-479).
+    let mut abandoned: HashSet<u32> = HashSet::new();
     let mut converged = false;
     for _ in 0..MAX_ROUNDS {
         // Facts only grow from round to round — a post-fixpoint is what makes them sound (every
@@ -126,6 +128,11 @@ pub fn optimize_program(functions: &[Function], options: Options) -> Program {
                     returns: Some(&oracle),
                 };
                 let facts = crate::infer(function, &context);
+                if facts.gave_up {
+                    // Nothing about this entry is known: no specialised entry (D-479).
+                    abandoned.insert(id);
+                    continue;
+                }
                 collect_calls(function, &facts, &eligible, &mut next_params);
                 let answer = coarsen(returned(function, &facts));
                 let joined = next_returns
@@ -133,6 +140,10 @@ pub fn optimize_program(functions: &[Function], options: Options) -> Program {
                     .map_or(answer, |previous| coarsen(previous.join(answer)));
                 next_returns.insert(id, joined);
             }
+        }
+        for id in &abandoned {
+            next_params.remove(id);
+            next_returns.remove(id);
         }
         if next_params == params && next_returns == returns {
             converged = true;
@@ -146,7 +157,26 @@ pub fn optimize_program(functions: &[Function], options: Options) -> Program {
         returns.clear();
     }
 
-    let oracle = |index: u32, passed: &[Fact]| answer(&params, &returns, index, passed);
+    let program = finish(functions, &cells, &params, &returns);
+    if program.special.values().any(|entry| entry.facts.gave_up) {
+        // The same contexts as the converged round, so this does not happen; were it to, every
+        // caller trusted a return fact nothing backs, so nothing is specialised (D-479).
+        return finish(functions, &cells, &HashMap::new(), &HashMap::new());
+    }
+    program
+}
+
+/// The final pass: each function's generic entry and, where `params` has it, its specialised
+/// entry, typed against the fixpoint's parameter and return facts.
+fn finish(
+    functions: &[Function],
+    cells: &[CellFacts],
+    params: &HashMap<u32, Vec<Fact>>,
+    returns: &HashMap<u32, Fact>,
+) -> Program {
+    let empty = CellFacts::default();
+    let cells_of = |index: usize| cells.get(index).unwrap_or(&empty);
+    let oracle = |index: u32, passed: &[Fact]| answer(params, returns, index, passed);
     let mut program = Program::default();
     for (index, function) in functions.iter().enumerate() {
         let context = Context {
@@ -191,7 +221,12 @@ fn answer(
     passed: &[Fact],
 ) -> Option<Fact> {
     let known = params.get(&index)?;
-    fits(known, passed).then(|| returns.get(&index).copied().unwrap_or(Fact::of(Type::Never)))
+    fits(known, passed).then(|| {
+        returns
+            .get(&index)
+            .copied()
+            .unwrap_or(Fact::of(Type::Never))
+    })
 }
 
 /// Whether arguments with facts `passed` are ones a specialised entry with parameter facts
@@ -279,8 +314,13 @@ fn collect_calls(
             let Op::Call { callee, args, .. } = &instruction.op else {
                 continue;
             };
-            // Only a call the typer reached has facts at all.
-            if instruction.result.is_none_or(|result| facts.fact(result).is_none()) {
+            // Only a call the typer reached has facts at all; one that gave up has none, and its
+            // calls stay indirect (codegen finds no callee either).
+            if facts.gave_up
+                || instruction
+                    .result
+                    .is_none_or(|result| facts.fact(result).is_none())
+            {
                 continue;
             }
             let Some((target, _)) = direct_callee(facts, *callee) else {
@@ -310,6 +350,9 @@ fn collect_calls(
 /// `return v` that only runs when `v` is the exception signal — every predecessor branched on
 /// `is-exception v` to get there — passes the signal on and answers nothing.
 fn returned(function: &Function, facts: &Facts) -> Fact {
+    if facts.gave_up {
+        return Fact::UNKNOWN;
+    }
     let mut defined: HashMap<ValueId, &Op> = HashMap::new();
     for block in &function.blocks {
         for instruction in &block.instructions {
@@ -371,28 +414,11 @@ fn returned(function: &Function, facts: &Facts) -> Fact {
 /// The blocks the typer reached: those with a fact for some value they define or a parameter,
 /// or the entry. A block with no instructions and no parameters is reached when a predecessor is.
 fn reachable_blocks(function: &Function, facts: &Facts) -> HashSet<usize> {
-    let mut reached = HashSet::new();
-    let mut stack = vec![function.entry.index() as usize];
-    while let Some(index) = stack.pop() {
-        if !reached.insert(index) {
-            continue;
-        }
-        let block = &function.blocks[index];
-        // A block whose first value the typer never reached was never visited.
-        if let Some(first) = block
-            .instructions
-            .iter()
-            .find_map(|instruction| instruction.result)
-            && facts.fact(first).is_none()
-        {
-            reached.remove(&index);
-            continue;
-        }
-        for next in block.terminator.successors() {
-            stack.push(next.index() as usize);
-        }
-    }
-    reached
+    // The typer records the blocks it visited (D-479). A missing fact is never read as
+    // "unreached": a typer that gave up has none, and then every block counts.
+    (0..function.blocks.len())
+        .filter(|index| facts.gave_up || facts.reached.get(*index).copied().unwrap_or(true))
+        .collect()
 }
 
 /// Where a cell value comes from.

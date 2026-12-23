@@ -8782,12 +8782,30 @@ impl Lowering {
         // captured as a value: this function captures that `arguments` object and reads and
         // writes the parameter through it (D-479).
         if captured && let Some((owner, index)) = self.mapped_owner(name) {
-            let hidden = self.slot(&mapped_arguments_name(owner));
+            // **Fails closed** (D-479): the owner's hidden `arguments` must resolve in an outer
+            // scope. Were it missing, `slot` would declare a fresh local and the closure would read
+            // and write a parameter through `undefined` — refuse the program instead.
+            let hidden_name = mapped_arguments_name(owner);
+            if !self
+                .scopes
+                .iter()
+                .rev()
+                .skip(1)
+                .any(|outer| outer.slots.contains_key(&hidden_name))
+            {
+                self.note(
+                    "a closure over a mapped parameter with no arguments object",
+                    0,
+                );
+            }
+            let hidden = self.slot(&hidden_name);
             let slot = self.declare(name);
             if let Some(generator) = self.scope_mut().generator.as_mut() {
                 generator.locals.remove(&slot);
             }
-            self.scope_mut().mapped_aliases.insert(slot, (hidden, index));
+            self.scope_mut()
+                .mapped_aliases
+                .insert(slot, (hidden, index));
             return slot;
         }
 
@@ -10546,13 +10564,20 @@ impl Lowering {
                     generator.locals.insert(slot, format!("$g_{name}#{slot}"));
                 }
                 // Always a cell: the closure captures the binding before the binding holds it.
-                self.shared.insert(name.clone());
+                // **Only while the expression is lowered** (D-479): `shared` is by name and the
+                // escape pass now decides it per binding, so leaving the name in it made a later
+                // enclosing binding of the same name — a generator's parameter read after the
+                // expression, its slot never a cell — be read as one.
+                let newly_shared = self.shared.insert(name.clone());
                 self.make_cell(slot);
                 let function_index = self.scope().function;
                 self.immutable
                     .insert((function_index, slot), Immutable::FunctionName);
                 let closure = self.anonymous_function_expression(function, &name);
                 self.write(slot, closure);
+                if newly_shared {
+                    self.shared.remove(&name);
+                }
                 match previous {
                     Some(previous) => {
                         self.scope_mut().slots.insert(name, previous);
@@ -12579,9 +12604,10 @@ impl Lowering {
             .collect();
         let arguments_slot = self.slot("arguments");
         let object = self.read(arguments_slot);
-        let private = self.declare(" mapped arguments");
-        self.write(private, object);
         let function = self.scope().function;
+        // The hidden name a closure over a parameter captures (D-479), as for a plain function.
+        let private = self.declare(&mapped_arguments_name(function));
+        self.write(private, object);
         self.mapped.insert(
             function,
             MappedParameters {

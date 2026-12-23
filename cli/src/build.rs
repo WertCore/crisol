@@ -866,12 +866,8 @@ fn compile_and_link(
     backend.set_call_tracking(track_calls);
     // The typer (D-475) and interprocedural specialisation (D-479) work on copies: the build's
     // other questions read the IR as lowered.
-    let program = crisol_opt::optimize_program(
-        &lowered.functions,
-        crisol_opt::Options {
-            track_calls,
-        },
-    );
+    let program =
+        crisol_opt::optimize_program(&lowered.functions, crisol_opt::Options { track_calls });
     let codegen = |name: &str, error: crisol_codegen::CodegenError| BuildError::Codegen {
         message: format!("{name}: {error}"),
     };

@@ -10941,6 +10941,99 @@ fn specialised_entries_keep_the_semantics() {
     );
 }
 
+/// **A named function expression's own name is shared only while it is lowered** (D-479): left
+/// in the by-name shared set, it made a generator's parameter of the same name, read after the
+/// expression, be read as a heap cell — in the body but not the stub.
+#[test]
+fn a_function_expression_name_does_not_share_an_outer_binding() {
+    check(
+        "function-expression-name-generators",
+        r#"var out = [];
+function* gen(f) { const h = function f() { return f; }; yield f; yield typeof h(); yield h() === h; }
+out.push([...gen(5)].join());
+function* gen2(f) { const h = function f() { f = 3; return f; }; yield f; yield typeof h(); }
+out.push([...gen2(6)].join());
+async function af(f) { const h = function f() { return f; }; await 0; return f + ":" + (h() === h); }
+async function* ag(f) { const h = function f() { return f; }; yield f; yield h() === h; }
+function* gen3(f) { const h = function f() { return f; }; f = 9; yield f; yield h() === h; }
+out.push([...gen3(1)].join());
+af(7).then(v => { out.push(v); return (async () => { const r = []; for await (const x of ag(8)) r.push(x); return r.join(); })(); })
+  .then(v => { out.push(v); print(out.join("|")); });
+return 0;"#,
+        "5,function,true|6,function|9,true|7:true|8,true\n0",
+    );
+}
+
+/// **An `accessor` initialiser is a closure boundary** like a field's (D-479): it runs in the
+/// constructor or the static initialiser, so a reassigned enclosing local it names is shared.
+#[test]
+fn accessor_initialisers_capture_like_fields() {
+    check(
+        "accessor-initialiser-captures",
+        r#"function mk() {
+  let n = 1;
+  class C { accessor x = n + ":" + typeof C; static accessor y = n * 10 + ":" + typeof C; }
+  n = 2;
+  const c = new C();
+  return [c.x, C.y].join();
+}
+function mk2() {
+  let k = 0;
+  class D { accessor v = () => ++k; static accessor w = () => k; }
+  const d = new D(); d.v(); d.v();
+  return k + "," + D.w() + "," + (k = 5, D.w());
+}
+return mk() + "|" + mk2();"#,
+        "2:function,10:function|2,2,5",
+    );
+}
+
+/// **A closure over a parameter of a sloppy generator or async function** goes through its
+/// mapped `arguments` too (D-479): the body keeps the object under the hidden name a closure
+/// captures, and a name that does not resolve refuses the program rather than read `undefined`.
+#[test]
+fn generator_closures_over_mapped_parameters() {
+    check(
+        "generator-mapped-closures",
+        r#"var out = [];
+function* g1(a) { const r = () => a; arguments[0] = 9; yield r(); const w = v => { a = v; }; w(4); yield arguments[0] + "," + a; }
+out.push([...g1(1)].join("/"));
+function* g2(a, b) { yield arguments[1]; const s = () => { b = "q"; }; s(); yield arguments[1] + b; }
+out.push([...g2(1, 2)].join("/"));
+async function a1(a) { const r = () => a; await 0; arguments[0] = 7; const w = v => { a = v; }; const x = r(); w(3); return x + "," + arguments[0]; }
+async function* ag1(a) { const r = () => a; arguments[0] = 8; yield r(); await 0; const w = v => { a = v; }; w(6); yield arguments[0]; }
+a1(1).then(v => { out.push(v); return (async () => { const z = []; for await (const x of ag1(1)) z.push(x); return z.join("/"); })(); })
+  .then(v => { out.push(v); print(out.join("|")); });
+return 0;"#,
+        "9/4,4|2/qq|7,3|8/6\n0",
+    );
+}
+
+/// **A function the typer gives up on is never specialised** (D-479): at the pass cap it knows
+/// nothing, which once read as "every block unreached" and gave `f` a specialised entry
+/// answering `never` though it returns a string.
+#[test]
+fn a_function_past_the_pass_cap_is_not_specialised() {
+    let count = 150;
+    let declarations = (0..count)
+        .map(|i| format!("a{i} = 0"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let shifts = (1..count)
+        .rev()
+        .map(|i| format!("a{i} = a{};", i - 1))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let last = count - 1;
+    let source = format!(
+        "function f(k) {{ var {declarations}; for (var i = 0; i < k; i++) {{ {shifts} \
+         a0 = \"s\" + i; }} return a{last}; }} \
+         function g(k) {{ var r = f(k); return r + \"|\" + typeof r; }} \
+         return g(200) + \",\" + g(3);"
+    );
+    check("pass-cap-not-specialised", &source, "s50|string,0|number");
+}
+
 /// **A rest parameter is gathered from the call, not from `arguments`** — a real `Array` that
 /// replacing `Array.prototype.slice` cannot reach — and an arrow's rest works the same way.
 #[test]

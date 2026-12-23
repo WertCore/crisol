@@ -652,8 +652,6 @@ impl<'a> Visit<'a> for Escape {
         });
     }
 
-
-
     /// **A parameter bound by a default or a pattern starts in its dead zone** (D-423), and a
     /// closure in an earlier default — `(f = () => y, y = 2)` — captures it before its value is
     /// written, so it is counted as assigned: when a function mentions it, it gets a cell. A
@@ -705,6 +703,17 @@ impl<'a> Visit<'a> for Escape {
         self.depth += 1;
         self.within(HashSet::new(), true, |this| {
             oxc_ast_visit::walk::walk_property_definition(this, property);
+        });
+        self.depth -= 1;
+    }
+
+    /// An `accessor x = …` initialiser runs in the constructor or the static initialiser exactly
+    /// as a field's does, so it gets the same closure boundary (D-479).
+    fn visit_accessor_property(&mut self, property: &oxc_ast::ast::AccessorProperty<'a>) {
+        self.closures += 1;
+        self.depth += 1;
+        self.within(HashSet::new(), true, |this| {
+            oxc_ast_visit::walk::walk_accessor_property(this, property);
         });
         self.depth -= 1;
     }

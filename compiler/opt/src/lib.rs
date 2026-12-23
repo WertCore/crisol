@@ -55,6 +55,11 @@ pub struct Facts {
     /// written where this cannot see (through the global object, say). A call through one is
     /// guarded on the callee's function.
     pub hints: HashMap<u32, u32>,
+    /// Each block the typer visited, by index (D-479). Only meaningful when `gave_up` is false.
+    pub reached: Vec<bool>,
+    /// The typer hit its pass cap and answers nothing (D-479): every value has no fact, which
+    /// must never be read as "unreached" — nothing about this function may be specialised on.
+    pub gave_up: bool,
 }
 
 impl Facts {
@@ -256,6 +261,8 @@ pub(crate) fn infer(function: &Function, context: &Context<'_>) -> Facts {
                 values: vec![None; function.values as usize],
                 slots: HashMap::new(),
                 hints: HashMap::new(),
+                reached: vec![true; function.blocks.len()],
+                gave_up: true,
             };
         }
         let mut changed = false;
@@ -283,12 +290,17 @@ pub(crate) fn infer(function: &Function, context: &Context<'_>) -> Facts {
         values,
         slots: HashMap::new(),
         hints: HashMap::new(),
+        reached: states.iter().map(Option::is_some).collect(),
+        gave_up: false,
     };
     facts.slots = slot_representations(function, &facts, context.params);
     if let Some(cells) = context.cells {
         for (value, function) in &cells.hinted {
             // A proven fact makes the hint moot; one never reached is no call.
-            if facts.fact(*value).is_some_and(|fact| fact.function.is_none()) {
+            if facts
+                .fact(*value)
+                .is_some_and(|fact| fact.function.is_none())
+            {
                 facts.hints.insert(value.index(), *function);
             }
         }
