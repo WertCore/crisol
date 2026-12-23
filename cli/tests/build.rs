@@ -21918,3 +21918,78 @@ return out.join(",");"#,
         r#"{"a":1,"b":"x","c":null},a+b+c,{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":{"x":1}},{"a":1,"b":2,"d":4,"e":5,"f":6,"g":7,"h":{"x":1},"i":9},1,7,fn,ar,cl,0,quoted key,1;$d,2;_u,3;0x,4,ab,3,boom,5,zz,2,true,true,true,true,21,9013508390,true,true,1,true,1,21,{"length":3,"a":1},{"NaN":1,"Infinity":2},{"1":"x","a":2},{"a":1},true"#,
     );
 }
+
+/// Element loads, element stores and `length` reads inline (D-476) answer as the general path does:
+/// holes reach the prototype, accessor and read-only elements are respected, frozen and sealed
+/// arrays refuse what they refuse, typed arrays convert, proxies trap, and one site sees many
+/// receivers.
+#[test]
+fn inline_element_access_matches_the_general_path() {
+    check(
+        "inline-elements",
+        r#"var out = [];
+function put(a, k, v) { a[k] = v; }
+function putStrict(a, k, v) { "use strict"; a[k] = v; }
+function get(a, k) { return a[k]; }
+function len(a) { return a.length; }
+var a = [1, 2, 3, , 5];
+for (var i = 0; i < 3; i++) put(a, 0, i);
+out.push(get(a, 0), get(a, 3), get(a, -0), get(a, 1.5), get(a, NaN), get(a, "1"));
+Array.prototype[3] = "proto";
+out.push(get(a, 3));
+put(a, 3, "own");
+out.push(get(a, 3));
+delete Array.prototype[3];
+var setterHits = 0;
+var b = [10, 20, 30];
+put(b, 1, 21); put(b, 1, 22);
+Object.defineProperty(b, 1, { set: function (v) { setterHits += v; }, get: function () { return "g"; } });
+put(b, 1, 5);
+out.push(get(b, 1), setterHits);
+var c = [1, 2, 3];
+put(c, 0, 9); put(c, 0, 8);
+Object.freeze(c);
+put(c, 0, 7);
+var threw = false;
+try { putStrict(c, 0, 6); } catch (e) { threw = e instanceof TypeError; }
+out.push(get(c, 0), threw);
+var d = [1, 2, 3];
+putStrict(d, 1, 4); putStrict(d, 1, 5);
+Object.defineProperty(d, 1, { writable: false });
+put(d, 1, 6);
+threw = false;
+try { putStrict(d, 1, 7); } catch (e) { threw = e instanceof TypeError; }
+out.push(get(d, 1), threw);
+var s = Object.seal([1, 2]);
+put(s, 0, 3); put(s, 0, 4); put(s, 5, 1);
+out.push(get(s, 0), len(s));
+var t = new Int8Array(4);
+put(t, 0, 300); put(t, 0, 200); put(t, 1.5, 1);
+out.push(get(t, 0), get(t, 1), len(t));
+function args() { put(arguments, 0, "x"); return arguments[0] + ":" + len(arguments); }
+out.push(args(1, 2));
+function mapped(p) { put(arguments, 0, "m"); put(arguments, 0, "n"); return p; }
+out.push(mapped(1), mapped(2));
+var e = [];
+for (var j = 0; j < 5; j++) { e.push(j); out.push(len(e)); }
+e.length = 2; out.push(len(e), get(e, 3));
+out.push(len({ length: 42 }), len("abc"), len(function (x, y) {}));
+var arrays = [[1, 2], [3, 4, 5], { 0: "o", length: 1 }, "str"];
+for (var k = 0; k < arrays.length; k++) { out.push(get(arrays[k], 0), len(arrays[k])); put(arrays[k], 0, "w" + k); out.push(get(arrays[k], 0)); }
+var big = [];
+put(big, 4294967294, "far"); out.push(len(big), get(big, 4294967294));
+var holes = [, , 3];
+put(holes, 0, "h"); out.push(get(holes, 0), get(holes, 1));
+var p = new Proxy([1, 2], { set: function (tt, kk, vv) { out.push("trap" + kk); tt[kk] = vv; return true; }, get: function (tt, kk) { return kk === "length" ? 99 : tt[kk]; } });
+put(p, 0, 1); put(p, 0, 2); out.push(get(p, 0), len(p));
+class Sub extends Array {}
+var sub = new Sub(); sub.push(1, 2);
+put(sub, 0, 5); put(sub, 0, 6); out.push(get(sub, 0), len(sub));
+var o = { a: 1 }; o[0] = "zero"; put(o, 0, "z1"); put(o, 0, "z2"); out.push(get(o, 0));
+Object.defineProperty(o, "0", { writable: false }); put(o, 0, "z3"); out.push(get(o, 0));
+var objs = []; for (var m = 0; m < 4; m++) objs.push([m, m]);
+for (var r = 0; r < 4; r++) { put(objs[r], 1, r * 10); out.push(get(objs[r], 1)); }
+return out.join(",");"#,
+        r#"2,,2,,,2,proto,own,g,5,8,true,5,true,4,2,-56,0,4,x:2,n,n,1,2,3,4,5,2,,42,3,2,1,2,w0,3,3,w1,o,1,w2,s,3,s,4294967295,far,h,,trap0,trap0,2,99,6,2,z2,z2,0,10,20,30"#,
+    );
+}

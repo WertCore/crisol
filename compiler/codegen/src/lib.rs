@@ -910,6 +910,10 @@ struct Caches<F, D> {
     create_literal: F,
     /// `crisol_literal_fill(object, values, count)` — a literal's slots past the body (D-476).
     literal_fill: F,
+    /// `crisol_computed_store_ic(object, key, value, site)` — an element store's miss (D-476).
+    element_store: F,
+    /// The same, in strict code.
+    element_store_strict: F,
 }
 
 /// Declares the inline-cache imports in `module`.
@@ -964,11 +968,30 @@ fn declare_caches<M: cranelift_module::Module>(
                 signature
             })
             .map_err(backend)?,
+        element_store: module
+            .declare_function(fast::ELEMENT_STORE_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.extend([AbiParam::new(types::I64); 3]);
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        element_store_strict: module
+            .declare_function(fast::ELEMENT_STORE_STRICT_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.extend([AbiParam::new(types::I64); 3]);
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
     })
 }
 
 /// [`declare_caches`]'s imports, resolved into `func`, and a site record for every named
-/// property load and store `function` makes, keyed by the instruction (D-463).
+/// property load and store and every computed store `function` makes, keyed by the instruction
+/// (D-463, D-476).
 fn caches_in_func<M: cranelift_module::Module>(
     module: &mut M,
     caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
@@ -979,15 +1002,18 @@ fn caches_in_func<M: cranelift_module::Module>(
     let mut sites = HashMap::new();
     for block in &function.blocks {
         for instruction in &block.instructions {
-            if !matches!(
-                instruction.op,
-                Op::PropertyLoad { .. } | Op::PropertyStore { .. }
-            ) {
-                continue;
-            }
+            let bytes = match instruction.op {
+                Op::PropertyLoad { .. } | Op::PropertyStore { .. } => {
+                    crisol_gc::cell::IC_SITE_BYTES
+                }
+                // An element store's site (D-476): its first word is the header of a receiver
+                // whose present elements may be overwritten in place.
+                Op::ComputedStore { .. } => fast::ELEMENT_SITE_BYTES,
+                _ => continue,
+            };
             let mut description = cranelift_module::DataDescription::new();
             description.set_align(8);
-            description.define_zeroinit(crisol_gc::cell::IC_SITE_BYTES);
+            description.define_zeroinit(bytes);
             let id = module
                 .declare_data(&format!("crisol_ic_{made}"), Linkage::Local, true, false)
                 .map_err(|error| CodegenError::Backend {
@@ -1013,6 +1039,8 @@ fn caches_in_func<M: cranelift_module::Module>(
             chunks: module.declare_data_in_func(caches.chunks, func),
             create_literal: module.declare_func_in_func(caches.create_literal, func),
             literal_fill: module.declare_func_in_func(caches.literal_fill, func),
+            element_store: module.declare_func_in_func(caches.element_store, func),
+            element_store_strict: module.declare_func_in_func(caches.element_store_strict, func),
         },
         sites,
     })
@@ -1403,6 +1431,8 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         MULTI_REALM_SYMBOL,
         fast::CREATE_LITERAL_SYMBOL,
         fast::LITERAL_FILL_SYMBOL,
+        fast::ELEMENT_STORE_SYMBOL,
+        fast::ELEMENT_STORE_STRICT_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -3223,11 +3253,23 @@ impl Lowering<'_> {
             Op::ComputedLoad { object, key } => {
                 let object = self.value(*object);
                 let key = self.value(*key);
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.objects.computed_load, &[object, key]);
-                Some(self.builder.inst_results(call)[0])
+                Some(self.element_load(object, key))
+            }
+            Op::ComputedStore {
+                object,
+                key,
+                value,
+                strict,
+            } if self
+                .caches
+                .sites
+                .contains_key(&(std::ptr::from_ref(instruction) as usize)) =>
+            {
+                let object = self.value(*object);
+                let key = self.value(*key);
+                let value = self.value(*value);
+                let site = self.caches.sites[&(std::ptr::from_ref(instruction) as usize)];
+                Some(self.element_store(object, key, value, *strict, site))
             }
             Op::ComputedStore {
                 object,
@@ -3818,11 +3860,18 @@ impl Lowering<'_> {
         self.builder.ins().brif(same, hit, &[], miss, &[]);
 
         self.builder.switch_to_block(hit);
-        let offset = self.builder.ins().ushr_imm_u(word, 48);
-        let address = self.builder.ins().iadd(cell, offset);
         let hit_result = match store {
-            None => self.builder.ins().load(types::I64, flags, address, 0),
+            // A `length` site's word describes an object answering from its element store
+            // (D-476): the run's count, as a number.
+            None if key.as_str() == "length" => self.element_length(cell, miss),
+            None => {
+                let offset = self.builder.ins().ushr_imm_u(word, 48);
+                let address = self.builder.ins().iadd(cell, offset);
+                self.builder.ins().load(types::I64, flags, address, 0)
+            }
             Some((value, _)) => {
+                let offset = self.builder.ins().ushr_imm_u(word, 48);
+                let address = self.builder.ins().iadd(cell, offset);
                 self.builder.ins().store(flags, value, address, 0);
                 self.undefined()
             }

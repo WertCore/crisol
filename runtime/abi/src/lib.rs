@@ -123,7 +123,10 @@ pub use extensions::{
     crisol_enable_host_gc, crisol_enable_json, crisol_enable_legacy_regexp,
     crisol_enable_regexp_rewrite, crisol_enable_sum_precise, crisol_enable_weak_collections,
 };
-pub use fastpath::{crisol_create_literal, crisol_literal_fill};
+pub use fastpath::{
+    crisol_computed_store_ic, crisol_computed_store_strict_ic, crisol_create_literal,
+    crisol_literal_fill,
+};
 pub use frames::{
     FixedRate, FrameSource, HostFrames, animation_frame_clock, crisol_enable_animation_frames,
     run_animation_frame, set_frame_source,
@@ -190,6 +193,8 @@ pub const SYMBOLS: &[&str] = &[
     // An object literal at its final shape (D-476).
     "crisol_create_literal",
     "crisol_literal_fill",
+    "crisol_computed_store_ic",
+    "crisol_computed_store_strict_ic",
     "crisol_property_store",
     "crisol_define_accessor",
     "crisol_property_load",

@@ -85,6 +85,8 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_create_object,
         crisol_create_literal,
         crisol_literal_fill,
+        crisol_computed_store_ic,
+        crisol_computed_store_strict_ic,
         crisol_property_store,
         crisol_define_accessor,
         crisol_computed_define_accessor,

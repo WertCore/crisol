@@ -1,8 +1,15 @@
 //! Allocation and element fast paths (D-476): object literals made at their final shape, with their
-//! values written straight into the cell.
+//! values written straight into the cell, and element loads and stores that read and write a
+//! present element without a call.
 
-use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Value as ClifValue, types};
-use crisol_gc::cell::{BODY_OFFSET, BODY_WORDS, CELL_BYTES, CHUNK_BITS, CHUNK_CELLS};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::{
+    BlockArg, GlobalValue, InstBuilder, MemFlagsData, Value as ClifValue, types,
+};
+use crisol_gc::cell::{
+    BODY_OFFSET, BODY_WORDS, CACHE_MASK, CELL_BYTES, CHUNK_BITS, CHUNK_CELLS,
+    ELEMENTS_ARRAY_OFFSET, ELEMENTS_DATA_OFFSET, ELEMENTS_LENGTH_OFFSET,
+};
 
 use super::{CodegenError, Lowering};
 
@@ -11,8 +18,22 @@ pub(super) const CREATE_LITERAL_SYMBOL: &str = "crisol_create_literal";
 /// `crisol_literal_fill`, in `crisol-abi`'s `SYMBOLS`.
 pub(super) const LITERAL_FILL_SYMBOL: &str = "crisol_literal_fill";
 
+/// `crisol_computed_store_ic`, in `crisol-abi`'s `SYMBOLS`.
+pub(super) const ELEMENT_STORE_SYMBOL: &str = "crisol_computed_store_ic";
+/// `crisol_computed_store_strict_ic`, in `crisol-abi`'s `SYMBOLS`.
+pub(super) const ELEMENT_STORE_STRICT_SYMBOL: &str = "crisol_computed_store_strict_ic";
+/// An element store's site: an inline-cache record, of which generated code reads only the first
+/// word — the masked header of a receiver whose present elements may be overwritten in place.
+pub(super) const ELEMENT_SITE_BYTES: usize = crisol_gc::cell::IC_SITE_BYTES;
+
 /// The handle bits of an object value: its slot.
 const SLOT_MASK: i64 = 0x7FFF_FFFF;
+/// The tag of an object value, in the bits above 47.
+const OBJECT_TAG: u64 = 0x7FFC_8000_0000_0000;
+/// The external record's address, in a cell's third word.
+const EXT_OFFSET: i32 = 16;
+/// Every non-negative finite number's bits are below this; anything else is not an index.
+const FINITE_LIMIT: u64 = 0x7FF0_0000_0000_0000;
 
 impl Lowering<'_> {
     /// The address of the cell an object value names, which the caller knows is a live object of
@@ -82,5 +103,238 @@ impl Lowering<'_> {
                 .call(self.caches.helpers.literal_fill, &[object, argv, count]);
         }
         Ok(object)
+    }
+
+    /// The cell of `object` if it is an object of this thread's heap, branching to `miss`
+    /// otherwise: the tag, then a chunk directory entry that exists.
+    fn object_cell(
+        &mut self,
+        object: ClifValue,
+        miss: cranelift_codegen::ir::Block,
+    ) -> ClifValue {
+        let tagged = self.builder.create_block();
+        let found = self.builder.create_block();
+        let tag = self.builder.ins().ushr_imm_u(object, 47);
+        let is_object = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag, (OBJECT_TAG >> 47) as i64);
+        self.builder.ins().brif(is_object, tagged, &[], miss, &[]);
+        self.builder.switch_to_block(tagged);
+        let flags = MemFlagsData::trusted();
+        let slot = self.builder.ins().band_imm_u(object, SLOT_MASK);
+        let chunk_number = self.builder.ins().ushr_imm_u(slot, i64::from(CHUNK_BITS));
+        let entry_offset = self.builder.ins().ishl_imm_u(chunk_number, 3);
+        let directory = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.chunks);
+        let entry = self.builder.ins().iadd(directory, entry_offset);
+        let chunk = self.builder.ins().load(types::I64, flags, entry, 0);
+        let index = self
+            .builder
+            .ins()
+            .band_imm_u(slot, (CHUNK_CELLS - 1) as i64);
+        let cell_offset = self
+            .builder
+            .ins()
+            .ishl_imm_u(index, i64::from(CELL_BYTES.trailing_zeros()));
+        let cell = self.builder.ins().iadd(chunk, cell_offset);
+        self.builder.ins().brif(chunk, found, &[], miss, &[]);
+        self.builder.switch_to_block(found);
+        cell
+    }
+
+    /// The address of element `key` of the cell at `cell` when `key` is a number naming an index
+    /// below the element count, branching to `miss` otherwise: a non-negative finite number whose
+    /// conversion to an integer is exact, an external record with an element run, and the bound.
+    fn element_address(
+        &mut self,
+        cell: ClifValue,
+        key: ClifValue,
+        miss: cranelift_codegen::ir::Block,
+    ) -> ClifValue {
+        let flags = MemFlagsData::trusted();
+        let numeric = self.builder.create_block();
+        let integral = self.builder.create_block();
+        let stored = self.builder.create_block();
+        let inside = self.builder.create_block();
+        let is_number = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, key, FINITE_LIMIT as i64);
+        self.builder.ins().brif(is_number, numeric, &[], miss, &[]);
+
+        self.builder.switch_to_block(numeric);
+        let number = self
+            .builder
+            .ins()
+            .bitcast(types::F64, MemFlagsData::new(), key);
+        let index = self.builder.ins().fcvt_to_uint_sat(types::I64, number);
+        let back = self.builder.ins().fcvt_from_uint(types::F64, index);
+        let exact = self.builder.ins().fcmp(FloatCC::Equal, back, number);
+        self.builder.ins().brif(exact, integral, &[], miss, &[]);
+
+        self.builder.switch_to_block(integral);
+        let ext = self.builder.ins().load(types::I64, flags, cell, EXT_OFFSET);
+        self.builder.ins().brif(ext, stored, &[], miss, &[]);
+
+        self.builder.switch_to_block(stored);
+        let length = self.builder.ins().load(
+            types::I64,
+            flags,
+            ext,
+            i32::try_from(ELEMENTS_LENGTH_OFFSET).unwrap_or(i32::MAX),
+        );
+        let below = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, index, length);
+        self.builder.ins().brif(below, inside, &[], miss, &[]);
+
+        self.builder.switch_to_block(inside);
+        let data = self.builder.ins().load(
+            types::I64,
+            flags,
+            ext,
+            i32::try_from(ELEMENTS_DATA_OFFSET).unwrap_or(i32::MAX),
+        );
+        let offset = self.builder.ins().ishl_imm_u(index, 3);
+        self.builder.ins().iadd(data, offset)
+    }
+
+    /// `object[key]` (D-476): a present element of an object's element run is read inline — the
+    /// same answer `crisol_computed_load` gives, which reads the run first for any numeric index
+    /// and falls back only on a hole or an absent index. Anything else calls it.
+    pub(super) fn element_load(&mut self, object: ClifValue, key: ClifValue) -> ClifValue {
+        let miss = self.builder.create_block();
+        let hit = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        self.builder.set_cold_block(miss);
+
+        let cell = self.object_cell(object, miss);
+        let address = self.element_address(cell, key, miss);
+        let value = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), address, 0);
+        let hole = self.builder.ins().icmp_imm_u(
+            IntCC::Equal,
+            value,
+            crisol_value::Value::EMPTY.to_bits().cast_signed(),
+        );
+        self.builder.ins().brif(hole, miss, &[], hit, &[]);
+
+        self.builder.switch_to_block(hit);
+        self.builder.ins().jump(join, &[BlockArg::Value(value)]);
+
+        self.builder.switch_to_block(miss);
+        let call = self
+            .builder
+            .ins()
+            .call(self.objects.computed_load, &[object, key]);
+        let result = self.builder.inst_results(call)[0];
+        self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+
+        self.builder.switch_to_block(join);
+        self.builder.block_params(join)[0]
+    }
+
+    /// `object[key] = value` (D-476): overwriting a present element of a receiver whose masked
+    /// header the site holds is a store into the run, with no call. The runtime fills the site
+    /// only for a header whose objects have no element rules (so every element is writable), are
+    /// no proxy and no typed array — the cases in which `crisol_computed_store` itself does
+    /// exactly this store for a present element. Anything else calls the site's runtime entry,
+    /// which stores the general way and fills the site.
+    pub(super) fn element_store(
+        &mut self,
+        object: ClifValue,
+        key: ClifValue,
+        value: ClifValue,
+        strict: bool,
+        site: GlobalValue,
+    ) -> ClifValue {
+        let flags = MemFlagsData::trusted();
+        let miss = self.builder.create_block();
+        let known = self.builder.create_block();
+        let hit = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        self.builder.set_cold_block(miss);
+
+        let cell = self.object_cell(object, miss);
+        let header = self.builder.ins().load(types::I64, flags, cell, 0);
+        let masked = self.builder.ins().band_imm_u(header, CACHE_MASK as i64);
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let expected = self.builder.ins().load(types::I64, flags, record, 0);
+        let same = self.builder.ins().icmp(IntCC::Equal, masked, expected);
+        self.builder.ins().brif(same, known, &[], miss, &[]);
+
+        self.builder.switch_to_block(known);
+        let address = self.element_address(cell, key, miss);
+        let current = self.builder.ins().load(types::I64, flags, address, 0);
+        let hole = self.builder.ins().icmp_imm_u(
+            IntCC::Equal,
+            current,
+            crisol_value::Value::EMPTY.to_bits().cast_signed(),
+        );
+        self.builder.ins().brif(hole, miss, &[], hit, &[]);
+
+        self.builder.switch_to_block(hit);
+        self.builder.ins().store(flags, value, address, 0);
+        let undefined = self.undefined();
+        self.builder.ins().jump(join, &[BlockArg::Value(undefined)]);
+
+        self.builder.switch_to_block(miss);
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let helper = if strict {
+            self.caches.helpers.element_store_strict
+        } else {
+            self.caches.helpers.element_store
+        };
+        let call = self
+            .builder
+            .ins()
+            .call(helper, &[object, key, value, record]);
+        let result = self.builder.inst_results(call)[0];
+        self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+
+        self.builder.switch_to_block(join);
+        self.builder.block_params(join)[0]
+    }
+
+    /// The element count of the cell at `cell` as a number, branching to `miss` when it has no
+    /// element store: what a `length` site's runtime entry answers for a header it recorded
+    /// (D-476). Two objects with one header need not both have a store, so it is checked here.
+    pub(super) fn element_length(
+        &mut self,
+        cell: ClifValue,
+        miss: cranelift_codegen::ir::Block,
+    ) -> ClifValue {
+        let flags = MemFlagsData::trusted();
+        let stored = self.builder.create_block();
+        let array = self.builder.create_block();
+        let ext = self.builder.ins().load(types::I64, flags, cell, EXT_OFFSET);
+        self.builder.ins().brif(ext, stored, &[], miss, &[]);
+        self.builder.switch_to_block(stored);
+        let present = self.builder.ins().load(
+            types::I8,
+            flags,
+            ext,
+            i32::try_from(ELEMENTS_ARRAY_OFFSET).unwrap_or(i32::MAX),
+        );
+        self.builder.ins().brif(present, array, &[], miss, &[]);
+        self.builder.switch_to_block(array);
+        let length = self.builder.ins().load(
+            types::I64,
+            flags,
+            ext,
+            i32::try_from(ELEMENTS_LENGTH_OFFSET).unwrap_or(i32::MAX),
+        );
+        let number = self.builder.ins().fcvt_from_uint(types::F64, length);
+        self.builder
+            .ins()
+            .bitcast(types::I64, MemFlagsData::new(), number)
     }
 }

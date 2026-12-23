@@ -127,12 +127,16 @@ const _: () = assert!(size_of::<Cell>() == CELL_BYTES);
 const _: () = assert!(std::mem::offset_of!(Ext, elements) == 0);
 const _: () = assert!(std::mem::offset_of!(Elements, data) == ELEMENTS_DATA_OFFSET);
 const _: () = assert!(std::mem::offset_of!(Elements, length) == ELEMENTS_LENGTH_OFFSET);
+const _: () = assert!(std::mem::offset_of!(Elements, array) == ELEMENTS_ARRAY_OFFSET);
+const _: () = assert!(size_of::<bool>() == 1);
 const _: () = assert!(size_of::<Value>() == 8);
 
 /// The byte offset, in [`Ext`], of the element store's first element's address (D-476).
 pub const ELEMENTS_DATA_OFFSET: usize = 0;
 /// The byte offset, in [`Ext`], of the element store's length: zero for a cell with no store.
 pub const ELEMENTS_LENGTH_OFFSET: usize = 8;
+/// The byte offset, in [`Ext`], of the byte saying whether the cell has an element store at all.
+pub const ELEMENTS_ARRAY_OFFSET: usize = 24;
 
 /// A cell's indexed elements, laid out for generated code (D-476): the address of the first
 /// element and the count, at fixed offsets at the very start of [`Ext`], so an indexed read is a

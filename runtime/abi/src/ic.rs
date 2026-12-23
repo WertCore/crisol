@@ -125,6 +125,22 @@ pub(super) fn forget_all() {
     }
 }
 
+/// Fills an element store's site (D-476), whose only word generated code reads is the first: the
+/// masked header of receivers whose present elements may be overwritten in place. Registered first,
+/// so [`forget_all`] clears it once the header's shape number is handed to another runtime.
+///
+/// # Safety
+///
+/// `site` must be null or point to a site record generated code passed in.
+pub(super) unsafe fn fill_element(site: *const Site, word: u64) {
+    // SAFETY: the caller's contract.
+    let Some(site) = (unsafe { site.as_ref() }) else {
+        return;
+    };
+    site.register();
+    site.own.store(word, Ordering::Relaxed);
+}
+
 impl Site {
     /// Records this site in [`SITES`] the first time it is filled.
     fn register(&self) {
@@ -453,6 +469,12 @@ fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
                     kind: LENGTH,
                     ..Channel::default()
                 });
+                // Generated code reads a `length` site's own word as this entry (D-476): the
+                // header alone, the count read from the element store it checks is there.
+                let current = site.own_word();
+                if current == 0 || current == word {
+                    site.set_own(word, 0);
+                }
             }
             return;
         }

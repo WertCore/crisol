@@ -16,8 +16,8 @@ use crisol_gc::cell::{DELETED, EXOTIC, PROTO_EPOCH, raw};
 use crisol_value::{ShapeId, Value};
 
 use super::{
-    ELEMENT_RULES, FIXED_LENGTH, NOT_EXTENSIBLE, Runtime, SPARSE_LENGTH, handle_of, named_key,
-    with_runtime,
+    ELEMENT_RULES, FIXED_LENGTH, NOT_EXTENSIBLE, Runtime, SPARSE_LENGTH, as_index, handle_of,
+    named_key, with_runtime,
 };
 
 /// How many literal shapes a runtime remembers (a power of two).
@@ -271,4 +271,76 @@ mod tests {
         assert_eq!(literal_keys(b"5:ab"), None);
         assert_eq!(literal_keys(b"x:ab"), None);
     }
+}
+
+/// The masked header to put in an element store's site before `object[key] = …` runs, when the
+/// store is one generated code may make itself next time (D-476): `key` names a present element
+/// of `object`, and every object with that header has its elements writable — no element rules,
+/// no tombstones, not a proxy, not a typed array. Then `crisol_computed_store` itself takes the
+/// element path and writes the run in place, and the inline store does nothing else.
+fn element_site_word(object: u64, key: u64) -> Option<u64> {
+    let index = as_index(Value::from_bits(key))?;
+    present_element(object, index)?;
+    let packed = Value::from_bits(object).as_address()?.get();
+    // SAFETY: a value the program holds names a cell of this thread's heap, or none.
+    let word = unsafe { raw::cache_word(packed) }?;
+    let handle = handle_of(object)?;
+    let plain = with_runtime(|runtime| header_flags(runtime, handle, word) & PLAIN != 0);
+    (plain && !super::is_typed_array(object)).then_some(word)
+}
+
+/// The miss of an inline element store: the general store, then the site filled when the store
+/// overwrote a present element of an object whose header allows doing that inline.
+fn element_store_ic<const STRICT: bool>(
+    object: u64,
+    key: u64,
+    value: u64,
+    site: *const super::ic::Site,
+) -> u64 {
+    let word = element_site_word(object, key);
+    let result = super::computed_store::<STRICT>(object, key, value);
+    if let Some(word) = word
+        && result == Value::UNDEFINED.to_bits()
+        && let Some(packed) = Value::from_bits(object).as_address()
+        // SAFETY: as in `element_site_word`; the store kept the header, or the site is not filled.
+        && unsafe { raw::cache_word(packed.get()) } == Some(word)
+    {
+        // SAFETY: `site` is the record generated code passed in.
+        unsafe { super::ic::fill_element(site, word) };
+    }
+    result
+}
+
+/// `object[key] = value` in sloppy code, from a site that overwrites present elements inline
+/// (D-476).
+///
+/// # Safety
+///
+/// `site` must be null or point to an inline-cache site record of the compiled program.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_computed_store_ic(
+    object: u64,
+    key: u64,
+    value: u64,
+    site: *const super::ic::Site,
+) -> u64 {
+    element_store_ic::<false>(object, key, value, site)
+}
+
+/// `object[key] = value` in strict code, from a site that overwrites present elements inline
+/// (D-476).
+///
+/// # Safety
+///
+/// As [`crisol_computed_store_ic`].
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_computed_store_strict_ic(
+    object: u64,
+    key: u64,
+    value: u64,
+    site: *const super::ic::Site,
+) -> u64 {
+    element_store_ic::<true>(object, key, value, site)
 }
