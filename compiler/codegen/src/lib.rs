@@ -3270,10 +3270,18 @@ impl Lowering<'_> {
                     <= crisol_gc::cell::BODY_WORDS
                 {
                     // The internals of a fresh closure with this many captures are in its body
-                    // (D-463), so each capture is one store at a fixed offset (D-478). No write
-                    // barrier: the collector is a stop-the-world mark-sweep that runs only inside an
-                    // allocation, and nothing here allocates.
+                    // (D-463), so each capture is one store at a fixed offset (D-478), with the
+                    // write barrier (D-480). The closure need not be young: making it allocates
+                    // twice (the function, then its `prototype` object), and a young collection
+                    // in the second promotes the first. The captures were roots of that same
+                    // collection, so they are old too and the barrier records nothing — but that
+                    // holds only while every capture is live across the call, and the check is
+                    // one header bit per capture, so it is not left to that argument.
                     let cell = self.cell_address(closure);
+                    let header =
+                        self.builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::trusted(), cell, 0);
                     for (position, capture) in captures.iter().enumerate() {
                         let value = self.value(*capture);
                         let offset = crisol_gc::cell::INTERNAL_ZERO_OFFSET
@@ -3284,6 +3292,7 @@ impl Lowering<'_> {
                             cell,
                             i32::try_from(offset).unwrap_or(i32::MAX),
                         );
+                        self.write_barrier(header, closure, value);
                     }
                 } else {
                     for (position, capture) in captures.iter().enumerate() {
@@ -4095,8 +4104,8 @@ impl Lowering<'_> {
     /// whose header is [`crisol_gc::cell::CELL_VARIABLE_HEADER`] — its `value` is a plain writable
     /// data property in body word 0 — and through the general property load or sloppy store of
     /// `value` otherwise (D-478). V8 reads a context slot with one load; this is a tag test, the
-    /// chunk load, a header compare and the load. The hit makes no call, so it is no safepoint, and
-    /// writing needs no barrier from a stop-the-world mark-sweep collector.
+    /// chunk load, a header compare and the load. The hit makes no call, so it is no safepoint; a
+    /// write is followed by the write barrier (D-480), as the cell may be old.
     fn cell_access(
         &mut self,
         cell: ClifValue,

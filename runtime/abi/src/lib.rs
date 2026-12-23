@@ -2225,6 +2225,10 @@ static SOLE_RUNTIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 /// How many runtimes this process has made — see [`SOLE_RUNTIME`].
 static RUNTIMES_MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The run of free cells `CRISOL_GC_STRESS=inline` hands generated code at each refill (D-480):
+/// small, so at most this many inline allocations happen between two collections.
+const STRESS_INLINE_RUN: usize = 4;
+
 /// Whether this process has made exactly one runtime — see [`SOLE_RUNTIME`].
 #[inline]
 fn sole_runtime() -> bool {
@@ -26643,8 +26647,16 @@ impl Runtime {
         // An environment variable rather than a build feature, so the *shipped* binary can be
         // run under it — a stress mode that needs a recompile tests a different program from
         // the one that has the bug.
-        if std::env::var_os("CRISOL_GC_STRESS").is_some() {
-            heap.set_stress(true);
+        //
+        // `CRISOL_GC_STRESS=inline` (D-480) still hands generated code a run of
+        // `STRESS_INLINE_RUN` cells, so inline allocation, the run's flush and its refill happen
+        // between collections too; any other value hands out none.
+        if let Some(mode) = std::env::var_os("CRISOL_GC_STRESS") {
+            if mode == "inline" {
+                heap.set_stress_inline(STRESS_INLINE_RUN);
+            } else {
+                heap.set_stress(true);
+            }
         }
         // SAFETY: collections here are triggered by allocation, and an allocation site is a
         // safepoint — which is exactly what `install_compiled_roots` asks its caller to

@@ -72,10 +72,21 @@ const PROGRAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(400)
 /// its full hour, and reads as broken infrastructure rather than as the bug it is. A timeout
 /// turns the worst failure a test run can have into an ordinary one with a name attached.
 fn execute(name: &str, binary: &Path, stress: bool) -> String {
+    // `CRISOL_ACCEPTANCE_GC_STRESS=inline` runs the stress half of every case in the
+    // inline-allocation stress mode instead (D-480).
+    let mode = std::env::var("CRISOL_ACCEPTANCE_GC_STRESS")
+        .ok()
+        .filter(|mode| !mode.is_empty())
+        .unwrap_or_else(|| "1".to_owned());
+    execute_with(name, binary, stress.then_some(mode.as_str()))
+}
+
+/// [`execute`] with `CRISOL_GC_STRESS` set to `stress`, when there is one.
+fn execute_with(name: &str, binary: &Path, stress: Option<&str>) -> String {
     let mut command = Command::new(binary);
     command.env("CRISOL_MAX_MEMORY", TEST_MEMORY_MIB);
-    if stress {
-        command.env("CRISOL_GC_STRESS", "1");
+    if let Some(mode) = stress {
+        command.env("CRISOL_GC_STRESS", mode);
     }
     let mut child = command
         .stdout(std::process::Stdio::piped())
@@ -96,7 +107,11 @@ fn execute(name: &str, binary: &Path, stress: bool) -> String {
                     panic!(
                         "{name} did not finish within {}s{}",
                         PROGRAM_TIMEOUT.as_secs(),
-                        if stress { " under GC stress" } else { "" }
+                        if stress.is_some() {
+                            " under GC stress"
+                        } else {
+                            ""
+                        }
                     );
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
@@ -110,7 +125,11 @@ fn execute(name: &str, binary: &Path, stress: bool) -> String {
         output.status.success(),
         "{name} exited with {:?}{}: {}",
         output.status.code(),
-        if stress { " under GC stress" } else { "" },
+        if stress.is_some() {
+            " under GC stress"
+        } else {
+            ""
+        },
         String::from_utf8_lossy(&output.stderr).trim()
     );
     String::from_utf8_lossy(&output.stdout).trim().to_owned()
@@ -152,6 +171,31 @@ fn check(name: &str, source: &str, expected: &str) {
     // scratch directory per case — a compiled binary each — and they accumulated across every
     // run until the disk filled, which took out several test262 runs and a virtual machine
     // before anyone connected the two.
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+/// [`check`], then a third run in the inline-allocation stress mode (`CRISOL_GC_STRESS=inline`,
+/// D-480): plain stress hands generated code no run of free cells, so it never executes inline
+/// allocation; this mode hands out a few cells at a time, so inline objects, the run's flush and
+/// its refill all meet collections.
+fn check_inline_stress(name: &str, source: &str, expected: &str) {
+    check(name, source, expected);
+    let Some(runtime) = runtime() else {
+        return;
+    };
+    let directory = std::env::temp_dir().join(format!("crisol-acceptance-{name}-inline"));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("a working directory");
+    let file = directory.join("main.js");
+    std::fs::write(&file, source).expect("write the source");
+    let binary = directory.join("main");
+    crisol::build::build(&file, &binary, &runtime)
+        .unwrap_or_else(|error| panic!("{name} should build: {error}"));
+    assert_eq!(
+        execute_with(name, &binary, Some("inline")),
+        expected,
+        "{name} under inline GC stress: {source}"
+    );
     let _ = std::fs::remove_dir_all(&directory);
 }
 
@@ -22088,7 +22132,7 @@ return out.join(",");"#,
 /// read back exactly as the runtime-made ones, through young and whole-heap collections.
 #[test]
 fn inline_allocation_matches_the_runtime() {
-    check(
+    check_inline_stress(
         "inline-alloc",
         r#"function mk(i) { return { a: i, b: [i], c: null }; }
 let s = 0, keep = [];
@@ -22104,7 +22148,7 @@ return [s, keep.length, keep[5].a, x, Object.getPrototypeOf(e) === Object.protot
 /// `Array.prototype` still answers for one.
 #[test]
 fn one_call_array_literals_keep_holes_and_prototype_getters() {
-    check(
+    check_inline_stress(
         "inline-arrays",
         r#"const objs = [];
 for (let i = 0; i < 3000; i++) objs.push({ i });
@@ -22124,7 +22168,7 @@ return [s, arrs[17][1], arrs[5].length, JSON.stringify(arrs[3]), t[0], [ , 2][0]
 /// across young collections (the write barrier and remembered set).
 #[test]
 fn old_containers_keep_young_values_through_every_store_path() {
-    check(
+    check_inline_stress(
         "write-barriers",
         r#"// Old containers receiving young values through every store path.
 const holder = { a: null, b: null };
@@ -22166,7 +22210,7 @@ return String(s) + " " + junk;"#,
 /// is replaced.
 #[test]
 fn inline_add_transitions_and_receivers_see_prototype_changes() {
-    check(
+    check_inline_stress(
         "inline-add",
         r#""use strict";
 const out = [];
@@ -22216,7 +22260,7 @@ return out.join(" ");"#,
 /// added to it invalidates the chain-load and add-transition caches built on it.
 #[test]
 fn an_inline_new_site_flags_a_replaced_prototype() {
-    check(
+    check_inline_stress(
         "inline-new-proto",
         r#"function F() { this.a = 1; }
 function make() { return new F(); }

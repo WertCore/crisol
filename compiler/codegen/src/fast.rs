@@ -70,10 +70,14 @@ impl Lowering<'_> {
     /// `undefined`; the first five values are then stored into the body, the rest through
     /// `crisol_literal_fill`.
     ///
-    /// **Why the stores need no rooting.** The values are SSA values used *after* the allocating
-    /// call, so they are live across it and in its stack map; nothing between the call and the
-    /// stores allocates; and the collector neither moves cells nor runs concurrently, so the fresh
-    /// object needs no barrier — it is reached from this frame like any call result.
+    /// **Why the stores need no rooting and no barrier.** The values are SSA values used *after*
+    /// the allocating call, so they are live across it and in its stack map; nothing between the
+    /// call and the stores allocates. The barrier (D-480) is for a store into an old cell, and this
+    /// one is young: `crisol_create_literal` allocates exactly one cell, any collection it causes
+    /// runs before that allocation, and a freshly allocated cell is unmarked and in the young log
+    /// until the next collection — which cannot come before these stores. A helper that allocated
+    /// more than once could hand back a cell a collection in its later allocations promoted; a
+    /// store into such a cell needs the barrier (closure captures, `Op::CreateClosure`).
     pub(super) fn create_literal(
         &mut self,
         keys: &[crisol_value::PropertyKey],

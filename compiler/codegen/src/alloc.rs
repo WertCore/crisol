@@ -13,10 +13,16 @@
 //! cell.body[k..5] = undefined                         (the caller writes body[0..k])
 //! ```
 //!
-//! **No safepoint and no barrier.** Nothing here calls, so a collection cannot happen between
-//! taking the cell and writing it; the operands the caller stores next are SSA values in the stack
-//! map of the slow path's call, as they were in D-476's. The collector neither moves cells nor runs
-//! concurrently, and a fresh cell is reached only from this frame.
+//! **No safepoint, and no barrier for the stores that fill the new object.** Nothing on the fast
+//! path calls, so a collection cannot happen between taking the cell and writing it; the operands
+//! the caller stores next are SSA values in the stack map of the slow path's call, as they were in
+//! D-476's. Either way the object is young when it is filled: the run's cells are in the young log
+//! from the moment the runtime links them into the run, unmarked, and the slow paths whose result
+//! is filled here (`crisol_create_literal_at`, `crisol_create_cell_at`) allocate the object as
+//! their last allocation, so no collection comes between that and the caller's stores (a debug
+//! build asserts it). A `new` receiver is filled by the constructor's own stores, which carry the
+//! barrier. The write barrier is needed for a store into a cell that may be old: any other store,
+//! and a store into what a helper returned after allocating more than once (closure captures).
 
 use cranelift_codegen::ir::{
     BlockArg, GlobalValue, InstBuilder, MemFlagsData, Value as ClifValue, types,

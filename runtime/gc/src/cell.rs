@@ -341,10 +341,24 @@ impl ExtPool {
         let mut ext = unsafe { Box::from_raw(ext) };
         let mut pool = self.0.borrow_mut();
         if pool.len() < EXT_POOL_LIMIT {
-            let mut elements = std::mem::take(&mut ext.elements);
+            // Emptied in place, field by field; the exhaustive pattern makes a new field a
+            // compile error here rather than state a recycled record carries over.
+            let Ext {
+                elements,
+                overflow,
+                internals,
+                text,
+                bytes,
+                attributes,
+                deleted,
+            } = &mut *ext;
             elements.retain();
-            *ext = Ext::default();
-            ext.elements = elements;
+            *overflow = Vec::new();
+            *internals = Vec::new();
+            *text = None;
+            *bytes = None;
+            *attributes = None;
+            *deleted = None;
             pool.push(ext);
         }
     }
@@ -752,6 +766,19 @@ pub mod raw {
         let cell = unsafe { cell(packed)? };
         // SAFETY: a live cell, only read.
         Some(unsafe { (*cell).prototype })
+    }
+
+    /// Whether the cell `packed` names is old — marked, to the generational collector (D-480).
+    /// `false` for no cell.
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn is_old(packed: u64) -> bool {
+        // SAFETY: the caller's promise; a live cell's header, only read.
+        unsafe { cell(packed) }.is_some_and(|cell| unsafe { (*cell).header } & super::MARKED != 0)
     }
 
     /// Whether a store of `value` into the cell `packed` names needs [`crate::Heap::write_barrier`]

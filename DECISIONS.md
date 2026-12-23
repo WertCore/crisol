@@ -16444,9 +16444,22 @@ interleaved user+system CPU time and `/usr/bin/time -l` peak RSS, five runs each
    set_internal, set_prototype, replace_elements, make_array_of}` and the raw IC and keyed-store
    paths (`inline_alloc::store_barrier`); generated code checks the header bit and the value's
    tag inline and calls `crisol_write_barrier` only for an old object and a cell value — at the IC
-   own-store hit, the inline element store, `CellStore` and the inline add.
+   own-store hit, the inline element store, `CellStore`, the inline add and closure captures.
+   **The invariant for a store without the barrier** is that the object is young: generated code
+   fills an object literal (inline or from `crisol_create_literal[_at]`) and a captured variable's
+   cell without one, because each of those slow paths allocates exactly that one cell, any
+   collection runs before the allocation, and a fresh cell is unmarked and in the young log until
+   the next collection, which cannot come before the fill (a debug build asserts it in
+   `crisol_create_literal_at` and `crisol_create_cell_at`). A helper that allocates more than once
+   can hand back an old object: `crisol_create_named_closure` makes the function and then its
+   `prototype` object, and a young collection in the second promotes the first. The captures
+   stored next were roots of that collection, so they are old too and nothing was ever missed —
+   but the capture stores now carry the barrier rather than rest on that argument (independent
+   review). Its cost is one header-bit test per capture: `calls` −1.2%, `objects` +2.1%, `alloc`
+   +2.5% user+system CPU against the same build without it (7 interleaved runs each, noise ±3%).
 5. **Pooled `Ext` records**: up to 512 freed `Ext` records, with element buffers of capacity ≤ 8,
-   are kept for reuse instead of going back to `malloc`.
+   are kept for reuse instead of going back to `malloc`; a record is emptied in place, through an
+   exhaustive pattern, so a new `Ext` field cannot carry state into a recycled one.
 6. **Inline add transitions.** When the IC's `ADD` entry is published for a receiver whose header
    carries no `PROTO`, `TEXT`, `DELETED`, `ACCESSOR`, `READONLY` or `EXOTIC` flag, and the transition
    changes only the shape and inline slot count, the runtime also writes the site's chain record:
@@ -16510,6 +16523,20 @@ Nursery and major trigger, `/usr/bin/time -l` peak MiB (CPU within noise for all
 | objects | 8.7 | 6.3 | 4.5 |
 | calls | 8.4 | 6.0 | 4.8 (16 384) |
 | strings | 14.5 | 11.6 | 10.1 (16 384) |
+
+### Inline-allocation stress mode
+
+Plain `CRISOL_GC_STRESS` hands generated code no run of free cells, so it never executes the
+inline allocation paths. `CRISOL_GC_STRESS=inline` (`Heap::set_stress_inline`) still collects on
+every runtime allocation but hands out a run of 4 cells (`STRESS_INLINE_RUN`) at each refill, so
+at most four inline allocations come between collections, and inline literals, cells and `new`
+receivers, the run's flush (cells handed out and not taken go back to the free list, while still
+in the young log — so the young log has repeats, which the sweep skips as not live), and the
+refill all meet collections. The five D-480 acceptance programs run in it as well as plain and
+under plain stress (`check_inline_stress`), and `CRISOL_ACCEPTANCE_GC_STRESS=inline` runs the
+stress half of every acceptance program in it: **716 of 716 pass** that way (debug build, so with
+the young-object assertion). `alloc`-shaped programs run about 4x faster in it than under plain
+stress — the inline allocations are taken.
 
 ### Verified
 

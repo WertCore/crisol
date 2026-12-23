@@ -42,6 +42,22 @@ pub struct ConstructSite {
     offset: u64,
 }
 
+/// Asserts, in debug builds, that `object` is young (D-480): generated code fills what the literal
+/// and cell slow paths answer with plain stores, no write barrier, which is sound only because the
+/// object was those paths' last allocation and so no collection has promoted it.
+fn debug_assert_young(object: u64) {
+    if cfg!(debug_assertions)
+        && let Some(packed) = Value::from_bits(object).as_address().map(|a| a.get())
+    {
+        // SAFETY: a value this thread's heap just made.
+        let old = unsafe { raw::is_old(packed) };
+        debug_assert!(
+            !old,
+            "a fresh object generated code fills without a barrier is old"
+        );
+    }
+}
+
 /// Fills `site` from `object`, just made at it, when inline allocation may use it.
 ///
 /// # Safety
@@ -151,6 +167,7 @@ pub unsafe extern "C" fn crisol_create_literal_at(
 ) -> u64 {
     // SAFETY: the caller's promise.
     let object = unsafe { super::crisol_create_literal(table, length) };
+    debug_assert_young(object);
     // SAFETY: the caller's promise, and a value just made on this thread.
     unsafe { fill(site, object) };
     object
@@ -166,6 +183,7 @@ pub unsafe extern "C" fn crisol_create_literal_at(
 #[must_use]
 pub unsafe extern "C" fn crisol_create_cell_at(site: *mut AllocSite) -> u64 {
     let object = super::crisol_create_cell();
+    debug_assert_young(object);
     // SAFETY: the caller's promise, and a value just made on this thread.
     unsafe { fill(site, object) };
     object

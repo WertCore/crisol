@@ -118,6 +118,9 @@ pub struct Heap {
     /// in a program that starts no agent.
     shared: RefCell<std::collections::HashMap<u32, Arc<SharedBytes>>>,
     stress: Cell<bool>,
+    /// Under stress, the cells of the run handed to generated code at each refill (D-480): zero
+    /// for none, so every allocation goes through the runtime and collects.
+    stress_run: Cell<usize>,
     stats: Cell<Stats>,
     /// The old generation's size, in cells, at which the next collection is a whole-heap one
     /// (D-480): twice what the last one left, at least [`MIN_GROW_AT`].
@@ -175,6 +178,7 @@ impl Default for Heap {
             roots: RefCell::default(),
             shared: RefCell::default(),
             stress: Cell::default(),
+            stress_run: Cell::default(),
             stats: Cell::default(),
             grow_at: Cell::default(),
             old: Cell::default(),
@@ -398,6 +402,16 @@ impl Heap {
     /// appears on the next line. Anything not rooted dies immediately.
     pub fn set_stress(&self, stress: bool) {
         self.stress.set(stress);
+    }
+
+    /// Stress mode that still hands generated code a run of `run` free cells at each refill
+    /// (D-480): every allocation through the runtime collects, and inline allocations run in
+    /// between, at most `run` of them. Plain stress hands out no run, so it never executes the
+    /// inline allocation paths at all; this one puts a collection, a run flush and a refill within
+    /// a few allocations of every inline one.
+    pub fn set_stress_inline(&self, run: usize) {
+        self.stress.set(true);
+        self.stress_run.set(run);
     }
 
     /// Whether stress mode is on.
@@ -1613,13 +1627,20 @@ impl Heap {
     /// Links up to [`crate::inline::INLINE_RUN`] free cells into a fresh run, stopping where the
     /// general allocator would collect next (so the trigger is checked at the next refill).
     fn refill_inline(&self) {
-        if self.stress.get() || self.collection_due().is_some() {
+        let run = if self.stress.get() {
+            self.stress_run.get()
+        } else if self.collection_due().is_some() {
+            0
+        } else {
+            crate::inline::INLINE_RUN
+        };
+        if run == 0 {
             return;
         }
         let mut young = self.young.borrow_mut();
         let mut free = self.free.borrow_mut();
         // A run ends where the young generation is full, so the refill after it collects.
-        let room = crate::inline::INLINE_RUN.min(NURSERY_CELLS.saturating_sub(young.len()));
+        let room = run.min(NURSERY_CELLS.saturating_sub(young.len()));
         young.reserve(room);
         let mut head = 0u64;
         let mut tail: *mut CellData = std::ptr::null_mut();
