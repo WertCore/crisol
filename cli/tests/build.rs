@@ -21874,3 +21874,47 @@ return out.join(",");
         r#"97,2,ab,98,2,bc,99,2,ca,patched1,98,x,é,55296,undefined,2,2,bc,2,k7_0.501e+219007199254740992NaN,1a,2b,next,1,next,2,next,x,z,{"a":1,"b":"B"},{"a":1,"b":2,"c":"C"},[/ 1,/ null,/ {/  "x": [/   2,/   null/  ]/ }/],"P",[{"a":3,"b":2},{"b":1,"a":2},{"__proto__":5}],-Infinity,123456789012346"#,
     );
 }
+
+/// Object literals made at their final shape in one step (D-476) answer what the property-by-property
+/// definition did: key order, attributes, inherited setters and read-only properties ignored, names
+/// given to anonymous functions, evaluation order, a throw midway, literals past the body's five
+/// slots, and the keys that keep the general path.
+#[test]
+fn object_literals_at_their_final_shape_match_the_general_path() {
+    check(
+        "literal-final-shape",
+        r#"const out = [];
+const o = { a: 1, b: "x", c: null };
+out.push(JSON.stringify(o), Object.keys(o).join("+"));
+const big = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: { x: 1 } };
+out.push(JSON.stringify(big));
+big.i = 9; delete big.c; out.push(JSON.stringify(big), big.h.x, big.g);
+const f = { fn: function () {}, ar: () => 1, cl: class {} };
+out.push(f.fn.name, f.ar.name, f.cl.name, f.ar.length);
+const s = { "quoted key": 1, $d: 2, _u: 3, "0x": 4 };
+out.push(Object.entries(s).join(";"));
+const calls = [];
+const order = { a: (calls.push("a"), 1), b: (calls.push("b"), 2) };
+out.push(calls.join(""), order.a + order.b);
+try { const t = { a: 1, b: (() => { throw new Error("boom"); })() }; out.push(t); } catch (e) { out.push(e.message); }
+Object.defineProperty(Object.prototype, "zz", { set(v) { out.push("setter!"); }, get() { return "inherited"; }, configurable: true });
+const z = { zz: 5 }; out.push(z.zz, Object.getOwnPropertyNames(z).join());
+delete Object.prototype.zz;
+Object.defineProperty(Object.prototype, "ro", { value: 1, writable: false, configurable: true });
+const r = { ro: 2 }; out.push(r.ro, Object.getOwnPropertyDescriptor(r, "ro").writable);
+delete Object.prototype.ro;
+const d = Object.getOwnPropertyDescriptor({ k: 1 }, "k"); out.push(d.writable, d.enumerable, d.configurable);
+function sum(p) { return p.x + p.y; }
+out.push(sum({ x: 1, y: 2 }) + sum({ x: 3, y: 4 }) + sum({ y: 5, x: 6 }));
+const arr = []; for (let i = 0; i < 3000; i++) arr.push({ i, sq: i * i, nm: "n" + i, a: [i], o: { i }, extra: i, more: { a: i, b: i, c: i, d: i, e: i, f: i } });
+let t = 0; for (const e of arr) t += e.sq + e.a[0] + e.o.i + e.extra + e.more.f + e.nm.length; out.push(t);
+out.push(Object.getPrototypeOf({ a: 1 }) === Object.prototype, Object.isExtensible({ a: 1 }));
+const fr = Object.freeze({ a: 1, b: 2 }); fr.a = 5; out.push(fr.a, Object.isFrozen(fr));
+const nested = { a: { b: { c: { d: 1 } } } }; out.push(nested.a.b.c.d);
+const shorthand = 7; const sh = { shorthand, other: shorthand * 2 }; out.push(sh.shorthand + sh.other);
+out.push(JSON.stringify({ length: 3, a: 1 }), JSON.stringify({ NaN: 1, Infinity: 2 }), JSON.stringify({ 1: "x", a: 2 }));
+out.push(JSON.stringify({ a: 1, a2: undefined }), "a2" in { a: 1, a2: undefined });
+return out.join(",");"#,
+        r#"{"a":1,"b":"x","c":null},a+b+c,{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":{"x":1}},{"a":1,"b":2,"d":4,"e":5,"f":6,"g":7,"h":{"x":1},"i":9},1,7,fn,ar,cl,0,quoted key,1;$d,2;_u,3;0x,4,ab,3,boom,5,zz,2,true,true,true,true,21,9013508390,true,true,1,true,1,21,{"length":3,"a":1},{"NaN":1,"Infinity":2},{"1":"x","a":2},{"a":1},true"#,
+    );
+}

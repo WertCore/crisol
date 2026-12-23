@@ -95,6 +95,7 @@ mod base64;
 mod disposable;
 mod dom;
 mod extensions;
+mod fastpath;
 mod frames;
 mod global_lexical;
 mod ic;
@@ -122,6 +123,7 @@ pub use extensions::{
     crisol_enable_host_gc, crisol_enable_json, crisol_enable_legacy_regexp,
     crisol_enable_regexp_rewrite, crisol_enable_sum_precise, crisol_enable_weak_collections,
 };
+pub use fastpath::{crisol_create_literal, crisol_literal_fill};
 pub use frames::{
     FixedRate, FrameSource, HostFrames, animation_frame_clock, crisol_enable_animation_frames,
     run_animation_frame, set_frame_source,
@@ -185,6 +187,9 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_unsigned_shift_right",
     "crisol_instanceof",
     "crisol_create_object",
+    // An object literal at its final shape (D-476).
+    "crisol_create_literal",
+    "crisol_literal_fill",
     "crisol_property_store",
     "crisol_define_accessor",
     "crisol_property_load",
@@ -26556,6 +26561,8 @@ pub struct Runtime {
     /// [`Runtime::hidden_slot`]'s cache (D-474): by an internal slot's name address and a shape,
     /// where that slot is in the shape (or that it is not).
     hidden_slots: RefCell<Vec<Option<HiddenSlot>>>,
+    /// The shapes object literals end at, by key table (D-476).
+    literal_shapes: fastpath::LiteralShapes,
 }
 
 /// One remembered internal-slot lookup (D-474): the shape, the slot name's address and length,
@@ -26615,6 +26622,7 @@ impl Runtime {
             shapes: RefCell::new(shapes),
             own_slots: RefCell::new(Vec::new()),
             hidden_slots: RefCell::new(Vec::new()),
+            literal_shapes: fastpath::LiteralShapes::default(),
         };
         runtime.build_intrinsics();
         // The program's own `$262` carries `global` and `evalScript` too, as a created realm's

@@ -426,7 +426,10 @@ impl Heap {
             let inline = cell.inline_slots();
             let wanted = slots.min(room);
             for word in &mut cell.body[inline..wanted.max(inline)] {
-                *word = Value::UNDEFINED.to_bits();
+                // Volatile so the loop stays a few stores: as a plain loop it became a call to
+                // `memset_pattern16` for at most five words (D-476).
+                // SAFETY: a valid, exclusive reference to a body word.
+                unsafe { std::ptr::write_volatile(word, Value::UNDEFINED.to_bits()) };
             }
             cell.set_inline_slots(wanted.max(inline));
             if slots > room {
@@ -1139,7 +1142,13 @@ impl Heap {
         let cell = unsafe { &mut *cell };
         let generation = cell.generation();
         let undefined = Value::UNDEFINED.to_bits();
-        cell.body = [undefined; BODY_WORDS];
+        // Five plain stores: the array assignment compiled to a call to `memset_pattern16` (D-476).
+        let [first, second, third, fourth, fifth] = &mut cell.body;
+        *first = undefined;
+        *second = undefined;
+        *third = undefined;
+        *fourth = undefined;
+        *fifth = undefined;
         cell.prototype = NO_PROTOTYPE;
         cell.header = CellData::live_bits(generation) | u64::from(shape.index());
         if internals <= BODY_WORDS {

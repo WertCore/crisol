@@ -27,6 +27,8 @@
 
 use std::collections::HashMap;
 
+mod fast;
+
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Value as ClifValue, types};
 use cranelift_codegen::settings::{self, Configurable as _};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -903,6 +905,11 @@ struct Caches<F, D> {
     store_strict: F,
     /// `crisol_cell_chunks`, the directory of cell chunks.
     chunks: D,
+    /// `crisol_create_literal(table, length) -> object` — an object literal at its final shape
+    /// (D-476).
+    create_literal: F,
+    /// `crisol_literal_fill(object, values, count)` — a literal's slots past the body (D-476).
+    literal_fill: F,
 }
 
 /// Declares the inline-cache imports in `module`.
@@ -938,6 +945,24 @@ fn declare_caches<M: cranelift_module::Module>(
             .map_err(backend)?,
         chunks: module
             .declare_data(CELL_CHUNKS_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+        create_literal: module
+            .declare_function(fast::CREATE_LITERAL_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(pointer));
+                signature.params.push(AbiParam::new(types::I64));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        literal_fill: module
+            .declare_function(fast::LITERAL_FILL_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(types::I64));
+                signature.params.push(AbiParam::new(pointer));
+                signature.params.push(AbiParam::new(types::I64));
+                signature
+            })
             .map_err(backend)?,
     })
 }
@@ -986,6 +1011,8 @@ fn caches_in_func<M: cranelift_module::Module>(
             store: module.declare_func_in_func(caches.store, func),
             store_strict: module.declare_func_in_func(caches.store_strict, func),
             chunks: module.declare_data_in_func(caches.chunks, func),
+            create_literal: module.declare_func_in_func(caches.create_literal, func),
+            literal_fill: module.declare_func_in_func(caches.literal_fill, func),
         },
         sites,
     })
@@ -1086,6 +1113,14 @@ fn keys_of(function: &Function) -> Vec<String> {
                         if seen.insert(text.as_str()) {
                             keys.push(text.clone());
                         }
+                    }
+                    continue;
+                }
+                // An object literal's key table (D-476), likewise.
+                Op::CreateLiteral { keys: names, .. } => {
+                    let table = crisol_ir::literal_key_table(names);
+                    if !seen.contains(table.as_str()) && tables.insert(table.clone()) {
+                        keys.push(table);
                     }
                     continue;
                 }
@@ -1366,6 +1401,8 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         PROPERTY_STORE_IC_STRICT_SYMBOL,
         CELL_CHUNKS_SYMBOL,
         MULTI_REALM_SYMBOL,
+        fast::CREATE_LITERAL_SYMBOL,
+        fast::LITERAL_FILL_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols
@@ -3320,6 +3357,7 @@ impl Lowering<'_> {
                 let call = self.builder.ins().call(self.objects.pending, &[]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::CreateLiteral { keys, values } => Some(self.create_literal(keys, values)?),
             Op::CreateObject { .. } => {
                 // No shape argument: an object literal is empty until its first property is
                 // stored, and the lowering says so by allocating at the root shape and then
