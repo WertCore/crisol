@@ -156,10 +156,14 @@ pub(crate) struct Ext {
     /// The byte store.
     pub(crate) bytes: Option<Box<[u8]>>,
     /// What each property permits, for the ones that are not the default.
-    pub(crate) attributes: Option<HashMap<u32, Attributes>>,
+    pub(crate) attributes: Option<Box<HashMap<u32, Attributes>>>,
     /// Slots a `delete` has removed, though the shape still names them.
-    pub(crate) deleted: Option<HashSet<u32>>,
+    pub(crate) deleted: Option<Box<HashSet<u32>>>,
 }
+
+// Every object with more properties than its body holds, and every array, has one: the two maps
+// few objects need are boxed so the rest do not carry 80 bytes of empty tables (D-478).
+const _: () = assert!(size_of::<Ext>() == 120);
 
 /// The layout of one chunk's memory.
 fn chunk_layout() -> Layout {
