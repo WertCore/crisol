@@ -764,7 +764,7 @@ impl Heap {
     /// and needs no allocation (D-477).
     pub fn make_string(&self, handle: GcRef, text: &str) -> bool {
         with_cell_mut!(self, handle, |cell| {
-            Self::clear_string(cell);
+            Self::clear_string(cell, &self.ext_pool);
             if text.len() <= crate::cell::SHORT_TEXT_BYTES
                 && cell.text_fits(text)
                 && cell.inline_internals() == 0
@@ -784,7 +784,7 @@ impl Heap {
     /// cell's text without a copy (D-474).
     pub fn make_string_owned(&self, handle: GcRef, text: Box<str>) -> bool {
         with_cell_mut!(self, handle, |cell| {
-            Self::clear_string(cell);
+            Self::clear_string(cell, &self.ext_pool);
             if cell.text_fits(&text) {
                 cell.put_inline_text(text);
             } else {
@@ -796,9 +796,9 @@ impl Heap {
     }
 
     /// Drops whatever text, rope or WTF-8 a cell held, before it is given new contents.
-    fn clear_string(cell: &mut CellData) {
+    fn clear_string(cell: &mut CellData, pool: &crate::cell::ExtPool) {
         if cell.is_rope() {
-            cell.finish_rope(Box::default(), &self.ext_pool);
+            cell.finish_rope(Box::default(), pool);
         }
         cell.drop_inline_text();
         if let Some(ext) = cell.ext_mut() {
@@ -958,7 +958,7 @@ impl Heap {
     /// belongs in [`Heap::make_string`].
     pub fn make_wtf8_string(&self, handle: GcRef, bytes: &[u8]) -> bool {
         with_cell_mut!(self, handle, |cell| {
-            Self::clear_string(cell);
+            Self::clear_string(cell, &self.ext_pool);
             let ext = cell.ext_or_make_from(&self.ext_pool);
             ext.bytes = Some(bytes.into());
             true
