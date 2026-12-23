@@ -39,6 +39,18 @@ fn number(result: ValueId, value: f64) -> Instruction {
     }
 }
 
+/// `kept = <parameter 0>` — a value of unknown type, which may be a reference, so a safepoint it
+/// is live across has to record it. A number would not be (D-475).
+fn parameter(function: &mut Function, result: ValueId) -> Instruction {
+    function.parameters = vec![0];
+    Instruction {
+        result: Some(result),
+        ty: Type::Unknown,
+        op: Op::Load { slot: 0 },
+        safepoint: None,
+    }
+}
+
 /// `function f() { return <value>; }`
 fn returns_constant(value: f64) -> Function {
     let mut function = Function::new("returns_constant");
@@ -316,9 +328,10 @@ fn a_safepoint_produces_stack_map_entries() {
     let kept = function.value();
     let allocated = function.value();
     let after = function.value();
+    let load = parameter(&mut function, kept);
     let entry = function.get_mut(BlockId::ENTRY).expect("entry");
     entry.instructions = vec![
-        number(kept, 1.0),
+        load,
         Instruction {
             result: Some(allocated),
             ty: Type::Unknown,
@@ -412,14 +425,10 @@ fn a_safepoint_reports_where_live_values_sit() {
     let kept = function.value();
     let called = function.value();
     let after = function.value();
+    let load = parameter(&mut function, kept);
     let entry = function.get_mut(BlockId::ENTRY).expect("entry");
     entry.instructions = vec![
-        Instruction {
-            result: Some(kept),
-            ty: Type::Number,
-            op: Op::Const(Constant::Number(1.0)),
-            safepoint: None,
-        },
+        load,
         Instruction {
             result: Some(called),
             ty: Type::Unknown,
@@ -463,9 +472,10 @@ fn the_object_carries_a_stack_map_table() {
     let kept = function.value();
     let called = function.value();
     let after = function.value();
+    let load = parameter(&mut function, kept);
     let entry = function.get_mut(BlockId::ENTRY).expect("entry");
     entry.instructions = vec![
-        number(kept, 1.0),
+        load,
         Instruction {
             result: Some(called),
             ty: Type::Unknown,

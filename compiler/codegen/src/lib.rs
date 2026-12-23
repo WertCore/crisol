@@ -34,6 +34,8 @@ use cranelift_module::{Linkage, Module as _};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use crisol_ir::{BinaryOp, CompareOp, Constant, Function, Op, Terminator};
 
+mod numeric;
+
 /// Why a function could not be compiled.
 ///
 /// Every variant is a **refusal**, never a silent approximation. A backend that guessed at an
@@ -1673,6 +1675,27 @@ impl Cranelift {
 
 impl Backend for Cranelift {
     fn compile(&mut self, function: &Function) -> Result<Report, CodegenError> {
+        self.compile_with_facts(function, None)
+    }
+
+    fn finish(self) -> Result<Vec<u8>, CodegenError> {
+        self.finish_module()
+    }
+}
+
+impl Cranelift {
+    /// [`Backend::compile`] with what the typer (`crisol_opt`, D-475) found in `function`: its
+    /// int32 and number values get native registers and its number-only slots leave the stack
+    /// maps. `None` compiles exactly as [`Backend::compile`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`Backend::compile`].
+    pub fn compile_with_facts(
+        &mut self,
+        function: &Function,
+        facts: Option<&crisol_opt::Facts>,
+    ) -> Result<Report, CodegenError> {
         let mut signature = self.module.make_signature();
         push_fixed_params(&mut signature, self.module.target_config().pointer_type());
         signature.returns.push(AbiParam::new(types::I64));
@@ -1996,6 +2019,9 @@ impl Backend for Cranelift {
             // registers is indexed exactly that way.
             function_base: 0,
             track_calls: self.track_calls,
+            facts,
+            unboxed: HashMap::new(),
+            reference_slots: std::collections::HashSet::new(),
         };
         lowering.lower(function)?;
         // `finalize` needs the target's frontend config in this version — it is what decides
@@ -2039,7 +2065,7 @@ impl Backend for Cranelift {
         })
     }
 
-    fn finish(mut self) -> Result<Vec<u8>, CodegenError> {
+    fn finish_module(mut self) -> Result<Vec<u8>, CodegenError> {
         self.emit_stack_map_table()?;
         self.emit_function_table()?;
         // Only a program that wrote a function has source text to keep (D-431); the entry point
@@ -2106,6 +2132,15 @@ struct Lowering<'a> {
     function_base: u32,
     /// Record each sloppy function's activation for `f.caller`/`f.arguments` (D-450).
     track_calls: bool,
+    /// What the typer found (D-475), when the function went through it.
+    facts: Option<&'a crisol_opt::Facts>,
+    /// IR values that also exist unboxed — an `i32` or an `f64` — beside their boxed form in
+    /// `values` (D-475). The boxed form of a value defined unboxed is a conversion Cranelift drops
+    /// when nothing uses it.
+    unboxed: HashMap<u32, (numeric::Repr, ClifValue)>,
+    /// Slots that can hold a reference: filled by the prologue, or stored a value of a type that
+    /// can be one. Only these are in the stack maps (D-475).
+    reference_slots: std::collections::HashSet<u32>,
 }
 
 impl Lowering<'_> {
@@ -2167,6 +2202,7 @@ impl Lowering<'_> {
     }
 
     fn lower(&mut self, function: &Function) -> Result<(), CodegenError> {
+        self.prepare(function);
         // Every IR block gets a Cranelift block up front, because a jump may target a block
         // that has not been lowered yet.
         for index in 0..function.blocks.len() {
@@ -2370,8 +2406,15 @@ impl Lowering<'_> {
         if let Some(variable) = self.slots.get(&slot) {
             return *variable;
         }
-        // Cranelift hands out the variable; it is not constructed from the slot number.
-        let variable = self.builder.declare_var(types::I64);
+        // Cranelift hands out the variable; it is not constructed from the slot number. A slot
+        // the typer proved holds only int32s or only numbers is an `i32` or `f64` variable, and
+        // in no stack map: it never holds a reference (D-475).
+        let repr = self.slot_repr(slot);
+        let variable = self.builder.declare_var(repr.clif_type());
+        if repr != numeric::Repr::Boxed || !self.reference_slots.contains(&slot) {
+            self.slots.insert(slot, variable);
+            return variable;
+        }
         // **Every slot is declared as needing a stack map**, because any of them may hold a
         // reference and nothing here knows which. That sounds conservative and is not: a
         // NaN-boxed value carries its own tag (D-53), so the collector reads each slot and
@@ -2446,12 +2489,34 @@ impl Lowering<'_> {
         // collection during an allocation would miss live references (§3.1).
         if let Some(safepoint) = &instruction.safepoint {
             for live in &safepoint.live {
+                // A value proved a number or a boolean is never a reference (D-475).
+                if self
+                    .types
+                    .get(&live.index())
+                    .is_some_and(|ty| !may_hold_a_reference(*ty))
+                {
+                    continue;
+                }
                 if let Some(value) = self.values.get(&live.index()).copied() {
                     self.builder.declare_value_needs_stack_map(value);
                 }
             }
         }
 
+        let produced = if let Some(produced) = self.numeric(instruction) {
+            produced
+        } else {
+            self.general(instruction)?
+        };
+        self.record(instruction, produced);
+        Ok(())
+    }
+
+    /// The lowering of every operation [`Lowering::numeric`] did not take.
+    fn general(
+        &mut self,
+        instruction: &crisol_ir::Instruction,
+    ) -> Result<Option<ClifValue>, CodegenError> {
         let produced = match &instruction.op {
             Op::Const(Constant::Number(number)) => {
                 let bits = crisol_value::Value::number(*number).to_bits();
@@ -3494,7 +3559,11 @@ impl Lowering<'_> {
                 });
             }
         };
+        Ok(produced)
+    }
 
+    /// Records what an instruction produced: its boxed value, its type, and its stack-map need.
+    fn record(&mut self, instruction: &crisol_ir::Instruction, produced: Option<ClifValue>) {
         if let (Some(result), Some(id)) = (produced, instruction.result) {
             // A value that may hold a reference has to be in the stack map too, not only the
             // slots. `[{v: 1}]` never stores the object in a slot — it is an SSA value used
@@ -3507,7 +3576,6 @@ impl Lowering<'_> {
             self.values.insert(id.index(), result);
             self.types.insert(id.index(), instruction.ty);
         }
-        Ok(())
     }
 
     /// Boxed `undefined`, which several lowerings need.
@@ -3864,6 +3932,16 @@ impl Lowering<'_> {
                 else_block,
                 ..
             } => {
+                if let Some(is_true) = self.raw_condition(*condition) {
+                    // A native comparison's own condition, or a number's truth: no boxed boolean
+                    // and no call (D-475).
+                    let then_clif = self.block(then_block.index());
+                    let else_clif = self.block(else_block.index());
+                    self.builder
+                        .ins()
+                        .brif(is_true, then_clif, &[], else_clif, &[]);
+                    return Ok(());
+                }
                 let known_boolean = self.is_boolean(*condition);
                 let condition = self.value(*condition);
                 // A bit comparison against boxed `true` is right **only** when the IR has
@@ -4410,6 +4488,9 @@ impl Jit {
             uniform,
             function_base,
             track_calls: self.track_calls,
+            facts: None,
+            unboxed: HashMap::new(),
+            reference_slots: std::collections::HashSet::new(),
         };
         lowering.lower(function)?;
         lowering.builder.finalize(frontend_config);
