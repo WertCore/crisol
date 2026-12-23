@@ -27,4 +27,8 @@ log(parseInt("1".repeat(20) + "2".repeat(20)), Number("1".repeat(20) + "." + "5"
 log(("ab".repeat(20) + "cd").replace(/c/, "Z").length, /cd$/.test("ab".repeat(20) + "cd"));
 log(new String("x".repeat(40) + "y").length, ["x".repeat(40) + "y"].includes("x".repeat(40) + "y"));
 log(Symbol.for("q".repeat(40) + "r") === Symbol.for("q".repeat(40) + "r"));
+let keep = []; let ww = ""; for (let i = 0; i < 9000; i++) { ww += String.fromCharCode(97 + (i % 26)); if (i % 1000 === 999) keep.push(ww); }
+log(ww.length, keep.map((k) => k.length + k.slice(-3)).join(), ww.slice(4090, 4100), keep[4] === ww.slice(0, 5000));
+let v = ""; for (let i = 0; i < 9000; i++) v = (i % 10) + v; log(v.length, v.slice(0, 12), v.slice(-3));
+let mix = "start-".repeat(8); for (let i = 0; i < 6000; i++) mix += i % 3 ? "x" : "yy" + "z".repeat(i % 40); log(mix.length, mix.slice(-50));
 return "end";
