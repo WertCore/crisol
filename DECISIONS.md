@@ -16088,7 +16088,7 @@ isolated each phase; `bench/profile.py` with `CRISOL_KEEP_SYMBOLS=1` found where
    from a per-runtime cache keyed by the string's value bits and the receiver's masked header (no
    tombstone, accessor or exotic flag; writable, and no `READONLY` flag, for a store).
 
-### Measurements (release, wall seconds, median of 3; Node.js v22.15.0)
+### Measurements (release, wall seconds, median of 3; Node.js v22.15.0; D-476 at `fd7a47e`)
 
 | program | base | D-476 | Node.js | base vs Node | D-476 vs Node | RSS MiB base → D-476 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -16120,7 +16120,18 @@ subclasses all take the general path or are refused by the header they carry. Ac
 `inline_element_access_matches_the_general_path`,
 `construct_push_and_callbacks_match_the_general_path` and
 `chain_records_and_keyed_access_match_the_general_path` compare against Node.js output, with and
-without GC stress.
+without GC stress. The keyed cache spells a string key as `key_of` does — a string beginning with
+U+FDD0 names a property under an escaped spelling (D-395), which the workspace suite caught.
+
+Gates: `cargo fmt --check`, `cargo clippy --workspace --all-targets --all-features -D warnings`,
+`cargo doc --workspace --no-deps` with `-D warnings`, `cargo test --workspace --all-features`
+(1,744 passed after the corpus IR snapshot was updated to show `literal {…}`), the differential
+run with 300 generated programs (363 programs, 0 divergences), and test262 filtered to the areas
+touched — `Array.prototype` `map`/`filter`/`forEach`/`reduce`/`some`/`every`/`find*`/`push`/`sort`/
+`indexOf`, `Array/length`, `language/expressions/{object,new,property-accessors,assignment}`,
+`Object.freeze`/`seal`, `TypedArray.prototype.map`, `language/arguments-object`: 1,980 of 1,980
+passed; class subclassing, `Reflect.construct`, `Function.prototype.bind`, `Array.prototype`
+`pop`/`includes`, proxy `get`/`set` traps and `Object.get/setPrototypeOf`: 260 of 260.
 
 ### Not done
 
