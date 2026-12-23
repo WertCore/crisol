@@ -691,6 +691,7 @@ dependencies = [
  "crisol-dom",
  "crisol-frontend",
  "crisol-ir",
+ "crisol-opt",
  "crisol-render-wgpu",
  "crisol-value",
  "wgpu",
@@ -770,6 +771,7 @@ dependencies = [
  "crisol-abi",
  "crisol-gc",
  "crisol-ir",
+ "crisol-opt",
  "crisol-value",
  "target-lexicon",
 ]
@@ -892,6 +894,10 @@ dependencies = [
 [[package]]
 name = "crisol-opt"
 version = "0.0.0"
+dependencies = [
+ "crisol-frontend",
+ "crisol-ir",
+]
 
 [[package]]
 name = "crisol-paint"
