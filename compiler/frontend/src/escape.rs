@@ -20,13 +20,15 @@
 //!
 //! # It over-approximates, on purpose
 //!
-//! The test is by **name**, not by binding: a name assigned anywhere and mentioned inside any
-//! function anywhere is boxed. Shadowing makes that too eager — `let n = 1; function f() { let
-//! n = 2; n = 3; }` boxes both `n`s although neither is shared.
+//! The answer is still a set of **names**: a name assigned anywhere and mentioned, inside some
+//! function, where that function does not bind it itself, is boxed everywhere it is bound. Since
+//! D-479 a mention resolved to the innermost function's own parameter or local no longer counts,
+//! so `function f() { let n = 2; n = 3; }` boxes nothing; two bindings of one name, one captured,
+//! still both get a cell. A program with `eval` or `with`, whose scopes are not fixed by its text,
+//! keeps the plain by-name rule.
 //!
 //! Being too eager costs a heap cell and an indirection. Being too clever costs correctness,
-//! and the failure is a program that silently reads a stale value. Real scope resolution is
-//! worth having later; guessing at it is not.
+//! and the failure is a program that silently reads a stale value.
 
 use std::collections::HashSet;
 
