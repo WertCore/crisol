@@ -238,20 +238,51 @@ struct ShapeData {
     count: u32,
     /// The [`Attributes::bits`] of the property this shape adds (D-478).
     attributes: u8,
-    /// Shapes reached by adding one more property with [`Attributes::DATA`].
+    /// Shapes reached by adding one more property.
     ///
     /// This is what makes the second object of a given literal free: the names were compared
     /// when the first one was built, and never again.
-    transitions: HashMap<PropertyKey, ShapeId>,
-    /// Shapes reached by adding a property with other attributes (D-478): a function's `length`
-    /// and `name`. Each target's `added` and `attributes` say which key and attributes it is for.
-    fixed: Vec<ShapeId>,
+    transitions: Transitions,
     /// Whether property access on this object has to take the slow path (ROADMAP §3.2).
     exotic: bool,
     /// The [`ChainIndex`] that answers [`Shapes::lookup`] for this shape, once it has
     /// [`INDEX_FROM`] properties (D-443).
     index: Option<u32>,
 }
+
+/// A shape's transitions, in V8's `TransitionArray` forms (D-478): most shapes have none or one, so
+/// those cost no allocation; a handful are a short list; only a shape many keys are added to keeps
+/// a map. Each target's `added` and `attributes` say which key and attributes it is for, so a
+/// transition is just the target's number and the key is not stored twice.
+#[derive(Debug, Default)]
+enum Transitions {
+    /// A leaf: nothing was ever added to it.
+    #[default]
+    None,
+    /// The one shape reached from here, the common case.
+    One(ShapeId),
+    /// Up to [`FEW_TRANSITIONS`], searched in order; the unused end holds [`NO_SHAPE`]. One
+    /// allocation of 32 bytes.
+    Few(Box<[ShapeId; FEW_TRANSITIONS]>),
+    /// More: the `DATA` transitions by key, and any others in a list.
+    Many(Box<ManyTransitions>),
+}
+
+/// [`Transitions::Many`].
+#[derive(Debug)]
+struct ManyTransitions {
+    data: HashMap<PropertyKey, ShapeId>,
+    other: Vec<ShapeId>,
+}
+
+// A transition table is two words, whatever form it takes.
+const _: () = assert!(size_of::<Transitions>() == 16);
+
+/// How many transitions a shape keeps in a list before it keeps a map.
+const FEW_TRANSITIONS: usize = 8;
+/// An unused place in [`Transitions::Few`]: no table hands this number out, since a table's last
+/// local number is kept back.
+const NO_SHAPE: ShapeId = ShapeId(u32::MAX);
 
 /// Every property of one chain of shapes, by key (D-443).
 ///
@@ -264,7 +295,7 @@ struct ShapeData {
 /// cannot help on a shape that was just made — one hash probe.
 ///
 /// Each key maps to the shape that added it, whose `added` holds the slot: the same map type as
-/// [`ShapeData::transitions`], so no second instantiation of the hash table is linked.
+/// [`Transitions::Many`], so no second instantiation of the hash table is linked.
 #[derive(Debug)]
 struct ChainIndex {
     adders: HashMap<PropertyKey, ShapeId>,
@@ -473,14 +504,7 @@ impl Shapes {
             return shape;
         }
         let bits = attributes.bits();
-        if attributes == Attributes::DATA {
-            if let Some(existing) = self.data(shape).transitions.get(key) {
-                return *existing;
-            }
-        } else if let Some(existing) = self.data(shape).fixed.iter().copied().find(|target| {
-            let data = self.data(*target);
-            data.attributes == bits && data.added.as_ref().is_some_and(|(name, _)| name == key)
-        }) {
+        if let Some(existing) = self.transition(shape, key, bits) {
             return existing;
         }
 
@@ -491,7 +515,7 @@ impl Shapes {
 
         let local = u32::try_from(self.shapes.len())
             .ok()
-            .filter(|local| *local <= LOCAL_MASK)
+            .filter(|local| *local < LOCAL_MASK)
             .expect("a runtime's shapes fit in its number space");
         let id = ShapeId(self.space << LOCAL_BITS | local);
         let index = (count >= INDEX_FROM).then(|| self.index_for(shape, key, id));
@@ -500,19 +524,88 @@ impl Shapes {
             added: Some((key.clone(), slot)),
             count,
             attributes: bits,
-            transitions: HashMap::new(),
-            fixed: Vec::new(),
+            transitions: Transitions::None,
             exotic,
             index,
         });
-        let parent = &mut self.shapes[(shape.0 & LOCAL_MASK) as usize];
-        if attributes == Attributes::DATA {
-            parent.transitions.insert(key.clone(), id);
-        } else {
-            parent.fixed.push(id);
-        }
+        self.remember(shape, key, bits, id);
         self.fix_attributes(shape, id, slot, attributes);
         id
+    }
+
+    /// Whether `target` is what adding `key` with attribute bits `bits` makes.
+    fn reaches(&self, target: ShapeId, key: &PropertyKey, bits: u8) -> bool {
+        let data = self.data(target);
+        data.attributes == bits && data.added.as_ref().is_some_and(|(name, _)| name == key)
+    }
+
+    /// The shape adding `key` with attribute bits `bits` to `shape` made before, if any.
+    fn transition(&self, shape: ShapeId, key: &PropertyKey, bits: u8) -> Option<ShapeId> {
+        match &self.data(shape).transitions {
+            Transitions::None => None,
+            Transitions::One(target) => self.reaches(*target, key, bits).then_some(*target),
+            Transitions::Few(targets) => targets
+                .iter()
+                .copied()
+                .take_while(|target| *target != NO_SHAPE)
+                .find(|target| self.reaches(*target, key, bits)),
+            Transitions::Many(many) => {
+                if bits == Attributes::DATA.bits() {
+                    many.data.get(key).copied()
+                } else {
+                    many.other
+                        .iter()
+                        .copied()
+                        .find(|target| self.reaches(*target, key, bits))
+                }
+            }
+        }
+    }
+
+    /// Records that adding `key` with attribute bits `bits` to `shape` makes `target`.
+    fn remember(&mut self, shape: ShapeId, key: &PropertyKey, bits: u8, target: ShapeId) {
+        let at = (shape.0 & LOCAL_MASK) as usize;
+        let current = std::mem::take(&mut self.shapes[at].transitions);
+        let next = match current {
+            Transitions::None => Transitions::One(target),
+            Transitions::One(first) => {
+                let mut targets = Box::new([NO_SHAPE; FEW_TRANSITIONS]);
+                targets[0] = first;
+                targets[1] = target;
+                Transitions::Few(targets)
+            }
+            Transitions::Few(mut targets) if targets[FEW_TRANSITIONS - 1] == NO_SHAPE => {
+                if let Some(free) = targets.iter_mut().find(|place| **place == NO_SHAPE) {
+                    *free = target;
+                }
+                Transitions::Few(targets)
+            }
+            Transitions::Few(targets) => {
+                let mut many = ManyTransitions {
+                    data: HashMap::new(),
+                    other: Vec::new(),
+                };
+                for existing in targets.iter().copied().chain([target]) {
+                    let data = self.data(existing);
+                    match &data.added {
+                        Some((name, _)) if data.attributes == Attributes::DATA.bits() => {
+                            many.data.insert(name.clone(), existing);
+                        }
+                        _ => many.other.push(existing),
+                    }
+                }
+                Transitions::Many(Box::new(many))
+            }
+            Transitions::Many(mut many) => {
+                if bits == Attributes::DATA.bits() {
+                    many.data.insert(key.clone(), target);
+                } else {
+                    many.other.push(target);
+                }
+                Transitions::Many(many)
+            }
+        };
+        self.shapes[at].transitions = next;
     }
 
     /// Records what `child`, made from `parent` by adding `slot` with `attributes`, fixes
@@ -667,10 +760,19 @@ impl ShapeData {
             added: None,
             count: 0,
             attributes: Attributes::DATA.bits(),
-            transitions: HashMap::new(),
-            fixed: Vec::new(),
+            transitions: Transitions::None,
             exotic,
             index: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_shape_record_is_small() {
+        // D-478: the per-shape `HashMap` of transitions (48 bytes, and a bucket allocation once it
+        // held one) is a 16-byte enum; a record was 112 bytes.
+        assert_eq!(size_of::<super::ShapeData>(), 80);
     }
 }
