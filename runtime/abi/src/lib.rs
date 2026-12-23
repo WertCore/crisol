@@ -34474,6 +34474,27 @@ fn well_formed_key_name(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// Runs `body` with the text of string `key` where the string keeps it, when that text is the
+/// property name it spells — well-formed, and not [`ILL_FORMED_KEY`]'s spelling — and `None`
+/// otherwise (D-478). The string is rooted while `body` runs, so the text stays put whatever the
+/// access calls.
+///
+/// A computed access passed a fresh copy of the key's text: two allocations per access, and the
+/// key caches, which go by the text's address (D-459), saw the same reused buffer for every key —
+/// `bag[k]` over 64 keys evicted itself on every read, or not, as the allocator's reuse fell out.
+fn with_key_text<R>(key: u64, body: impl FnOnce(*const u8, u64) -> R) -> Option<R> {
+    let address = Value::from_bits(key).as_address()?;
+    let (pointer, length) = with_string_bytes(key, |bytes, well_formed| {
+        (well_formed && !bytes.starts_with(ILL_FORMED_KEY.encode_utf8(&mut [0; 4]).as_bytes()))
+            .then(|| (bytes.as_ptr(), bytes.len() as u64))
+    })??;
+    Some(with_runtime(|runtime| {
+        let scope = runtime.heap.scope();
+        let _key = scope.root(GcRef::from_address(address));
+        body(pointer, length)
+    }))
+}
+
 /// The property name for a string holding a lone surrogate. See [`ILL_FORMED_KEY`].
 fn ill_formed_key_name(bytes: &[u8]) -> String {
     let mut name = String::from(ILL_FORMED_KEY);
@@ -34791,6 +34812,12 @@ pub extern "C" fn crisol_computed_load(object: u64, key: u64) -> u64 {
     if let Some(value) = element {
         return value.to_bits();
     }
+    if let Some(result) = with_key_text(key.to_bits(), |pointer, length| {
+        // SAFETY: `with_key_text` hands over the key's own text, kept alive meanwhile.
+        unsafe { crisol_property_load(object, pointer, length) }
+    }) {
+        return result;
+    }
     let Some(name) = key_of(key) else {
         return Value::UNDEFINED.to_bits();
     };
@@ -34865,6 +34892,12 @@ fn computed_store<const STRICT: bool>(object: u64, key: u64, value: u64) -> u64 
             }
             ElementStore::NotElement => {}
         }
+    }
+    if let Some(result) = with_key_text(key.to_bits(), |pointer, length| {
+        // SAFETY: `with_key_text` hands over the key's own text, kept alive meanwhile.
+        unsafe { property_store::<STRICT>(object, pointer, length, value) }
+    }) {
+        return result;
     }
     let Some(name) = key_of(key) else {
         return Value::UNDEFINED.to_bits();
