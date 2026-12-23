@@ -1209,7 +1209,7 @@ fn caches_in_func<M: cranelift_module::Module>(
                 // A global read's site (D-479).
                 Op::GlobalLoad { .. } => 8 * GLOBAL_SITE_WORDS,
                 // An allocation site's record (D-480).
-                ref op if alloc::has_alloc_site(op) => alloc::ALLOC_SITE_BYTES,
+                op if alloc::has_alloc_site(op) => alloc::ALLOC_SITE_BYTES,
                 _ => continue,
             };
             let mut description = cranelift_module::DataDescription::new();
