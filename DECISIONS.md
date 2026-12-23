@@ -16492,6 +16492,79 @@ world: 2,250 → 2,266 KiB binary, 3.0 MiB peak RSS both. Interleaved `user+sys`
   fails the same way on the base build: D-452 accepts `\A`, and the local checkout's copy of the
   test predates the pin's.
 
+*After review* (commits 5–7).
+- **A rope's cells are bounded.** Each rope cell now records its tree's *weight*: the cells it
+  holds (itself, inner ropes and their leaves; a shared subtree counted at each use), as a number
+  in body word 2, which no slot or internal covers. Uncapped, `s += "ab"` held a rope cell and a
+  leaf cell (128 bytes) per two bytes of text until the first read: 713 MB resident for five
+  million appends. Two rules now apply once a rope holds `ROPE_FLOOR_WEIGHT` (4096) cells:
+  - **Tail join.** `rope + piece`, where the rope's right half is flat and the two pieces fit in
+    32 bytes, makes a new rope of the old left half and one short string of the two pieces. Two
+    cells then stand for up to 32 bytes. The old rope cell and tail become garbage and are not
+    changed, so anyone else holding them still sees the same text.
+  - **Write-out.** A `+` whose new rope's cells (64 bytes each, `ROPE_CELL_BYTES`) outweigh its
+    text flattens it at once. Cells kept alive by a rope are then at most about its text's size,
+    whatever pattern of `+` built it (prepends, alternation). Each write-out copies the text, and
+    the next comes only after a 1/64 growth in cells' worth, so the copying is proportional to
+    the final length.
+
+  Below the floor nothing changed, so short concatenation loops (the `strings` bench's 2000
+  appends) still pay one cell per `+`. A larger ratio (256) halved the CPU cost of tiny appends
+  but doubled peak RSS, because malloc keeps the freed write-out buffers. Measured, release, user+sys
+  seconds and peak RSS, before → after:
+
+  | loop | before | after |
+  |---|---|---|
+  | `s += "ab"` ×5M (10 MB) | 0.59 s, 713 MB | 0.80 s, 64 MB |
+  | `t += "x"; t += digit` ×2M | 0.65 s, 546 MB | 0.82 s, 22 MB |
+  | `s = "ab" + s` ×2M (prepend) | 0.17 s, 248 MB | 0.17 s, 135 MB |
+  | `bench/js/strings.js` | 1.79 s, 8.3 MB | 1.81 s, 8.4 MB |
+
+  Under `CRISOL_MAX_MEMORY=64` the first loop now completes; before, it ran out at 128.
+  `an_appending_loop_stays_near_its_text_size_d477` runs it under a 128 MiB ceiling.
+- **String receivers in load sites** (`ic.rs`). The old comment claimed a string's header
+  (`TEXT`) keeps object entries from matching it. That is false for ropes and lone-surrogate
+  strings: `TEXT` is clear, the shape is the root shape, and an object can have the same header.
+  The invariant that actually holds is about keys:
+  - `fill_load` never records an entry for `length` (only `LENGTH`, which needs an element store,
+    or a function's own slot, which needs `CLOSURE`) or for an index (`own_data` refuses both).
+  - So a string only hits entries for keys it does not own: `OWN` entries name non-root shapes,
+    and `CHAIN`/`GETTER` entries answer what the walk from its prototype would.
+
+  Generated code's `s.length` reads the lengths word and never the chain record. Tested by
+  `receivers.js`: `Object.create(String.prototype)`, an array iterator and a Map given
+  `String.prototype`, and short, rope and lone-surrogate strings, all through the same sites.
+- `JSON.stringify` pre-sizes its buffer from the last result only up to 64 KiB, not 16 MiB.
+- The global-load cache stores names of up to 32 bytes inline (no `Box` per miss) in two-way
+  sets, so two hot globals that hash to the same set both stay.
+- `mutation.js` covers the fast paths' assumptions:
+  - an array shrunk by `length =`, `splice`, `pop` and `shift` mid-loop;
+  - an index given a getter or deleted mid-loop, and a prototype element seen through a hole;
+  - a mapped `arguments`;
+  - `%ArrayIteratorPrototype%.next` replaced mid-loop;
+  - `toJSON` installed by a replacer and by a getter mid-stringify;
+  - `valueOf`/`toString` running `+` during a join;
+  - a rope as a property key and under `localeCompare`;
+  - `JSON.parse('{"\\u0031":1}')`.
+
+  The array walk relies on two invariants. Every shrink goes through `truncate_elements`:
+  `ArraySetLength` via `truncate_respecting_rules`, and `pop`/`shift`/`splice` directly. An
+  accessor element is a hole plus an index-named slot, so the element store never holds a value
+  `[[Get]]` would not return.
+
+- Gates after these fixes, on the branch with `main` merged:
+  - `cargo test --workspace --no-fail-fast` with `CRISOL_REQUIRE_BUILD=1`: 1770 pass, 0 fail.
+    That includes every acceptance program, plain and under `CRISOL_GC_STRESS`, and the six
+    `strings.rs` programs.
+  - Differential: 363 programs (300 generated), 0 divergences.
+  - `bench/run.py`: every program the same or faster than at commit 4 (geometric mean 0.22x
+    Node). Hello world: 2,266 KiB, 3.0 MiB.
+- `deep_recursion_throws_a_range_error`'s `recursion-native-chains` case depends on which
+  runtime archive links it, and is not flaky. Against the dev-profile archive, `p.x` through
+  300,000 trapless proxies throws `RangeError` as expected. Against the release archive, the
+  smaller frames fit and the case prints `no` (also at `22f1393`). The earlier failure came from a
+  run where only the release archive existed.
+
 *Not done.*
 - **RegExp** (0.24x Node): the engine (`regress` backtracking) is over a quarter of the profile;
   D-473's per-exec executor reuse, `match_subject` copy and a non-global `replace` fast path are
