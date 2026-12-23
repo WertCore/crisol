@@ -31353,7 +31353,8 @@ pub extern "C" fn crisol_create_cell() -> u64 {
 ///
 /// # Safety
 ///
-/// As for [`closure_name`].
+/// `name` points to `name_length` readable bytes of UTF-8 that stay put (a constant of the
+/// program's data, or of code compiled at run time, which is never freed).
 #[unsafe(no_mangle)]
 #[must_use]
 pub unsafe extern "C" fn crisol_create_named_closure(
@@ -34486,7 +34487,7 @@ fn with_key_text<R>(key: u64, body: impl FnOnce(*const u8, u64) -> R) -> Option<
     let address = Value::from_bits(key).as_address()?;
     let (pointer, length) = with_string_bytes(key, |bytes, well_formed| {
         (well_formed && !bytes.starts_with(ILL_FORMED_KEY.encode_utf8(&mut [0; 4]).as_bytes()))
-            .then(|| (bytes.as_ptr(), bytes.len() as u64))
+            .then_some((bytes.as_ptr(), bytes.len() as u64))
     })??;
     Some(with_runtime(|runtime| {
         let scope = runtime.heap.scope();

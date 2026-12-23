@@ -156,8 +156,16 @@ pub(crate) struct Ext {
     /// The byte store.
     pub(crate) bytes: Option<Box<[u8]>>,
     /// What each property permits, for the ones that are not the default.
+    #[expect(
+        clippy::box_collection,
+        reason = "boxed so the many records without one stay small (D-478)"
+    )]
     pub(crate) attributes: Option<Box<HashMap<u32, Attributes>>>,
     /// Slots a `delete` has removed, though the shape still names them.
+    #[expect(
+        clippy::box_collection,
+        reason = "boxed so the many records without one stay small (D-478)"
+    )]
     pub(crate) deleted: Option<Box<HashSet<u32>>>,
 }
 
