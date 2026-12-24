@@ -17042,3 +17042,11 @@ inliner with assertions on: none breaks it.
   receiver would let the property load itself be skipped.
 - The cold-layout threshold is a count of Cranelift instructions, standing in for code size; a
   function with unusually dense code could still cross 32 KiB below it.
+
+*Review follow-ups.*
+- **`f.caller` across a removed frame.** A tracked activation is `f.caller` only when its frame is
+  `f`'s direct parent, so inlining `h` into `c` in `c → h → f` made `c` the caller where it had been
+  `null` (a non-tracked `h` between). With call tracking on, nothing is inlined into a tracked
+  (sloppy ordinary) function; into a non-tracked one the answer is `null` with or without the frame
+  between. Tests: arrow, strict function, method and sloppy function between, plain and under both
+  stress modes, and `nothing_is_inlined_into_a_tracked_caller`.

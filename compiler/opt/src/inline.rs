@@ -75,7 +75,7 @@ pub fn inline_program(functions: &[Function], options: Options) -> Vec<Function>
         let mut any = false;
         for index in 0..current.len() {
             let caller = &current[index];
-            if bodies.contains(&caller.id.index()) || !may_inline_into(caller) {
+            if bodies.contains(&caller.id.index()) || !may_inline_into(caller, options) {
                 continue;
             }
             let size = size_of(caller);
@@ -197,8 +197,15 @@ struct Target {
 const MAX_TARGETS: usize = 4;
 
 /// Whether `function` may have bodies inlined into it: not a generator or async function's
-/// outer stub's machinery, which keeps state across suspensions in ways slots do not show.
-fn may_inline_into(function: &Function) -> bool {
+/// outer stub's machinery, which keeps state across suspensions in ways slots do not show; and
+/// not a function whose activations are tracked (D-450). `f.caller` answers a tracked activation
+/// only when its frame is the direct parent of `f`'s, so a callee frame removed between them
+/// would make `c` the caller of `f` in `c → h → f` where it was `null` (a non-tracked `h`).
+/// Into a non-tracked caller the answer is `null` with or without the frame in between.
+fn may_inline_into(function: &Function, options: Options) -> bool {
+    if options.track_calls && function.legacy_reflection {
+        return false;
+    }
     !function.blocks.iter().any(|block| {
         block.instructions.iter().any(|instruction| {
             matches!(

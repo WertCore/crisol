@@ -27,6 +27,38 @@ fn guards(function: &Function) -> usize {
     count(function, |op| matches!(op, Op::InlineGuard { .. }))
 }
 
+/// When activations are tracked, nothing is inlined into a tracked (sloppy ordinary) function:
+/// `f.caller` answers it only when its frame is `f`'s direct parent.
+#[test]
+fn nothing_is_inlined_into_a_tracked_caller() {
+    let source = "function f() { return f.caller; }
+         const h = () => f();
+         function c() { return h(); }
+         const k = () => h();
+         c(); k();";
+    let lowered = crisol_frontend::lower_program("test", source).expect("parses");
+    let tracked = inline_program(&lowered.functions, Options { track_calls: true });
+    let c = tracked
+        .iter()
+        .find(|function| function.name == "c")
+        .unwrap();
+    assert!(c.legacy_reflection);
+    assert_eq!(guards(c), 0);
+    // An arrow is not tracked, so `h` is still inlined into `k`.
+    let k = tracked
+        .iter()
+        .find(|function| function.name == "k")
+        .unwrap();
+    assert_eq!(guards(k), 1);
+    // Without tracking, `c` is an ordinary caller.
+    let untracked = inline_program(&lowered.functions, Options { track_calls: false });
+    let c = untracked
+        .iter()
+        .find(|function| function.name == "c")
+        .unwrap();
+    assert_eq!(guards(c), 1);
+}
+
 #[test]
 fn a_small_function_called_in_a_loop_is_inlined() {
     let functions = inlined(

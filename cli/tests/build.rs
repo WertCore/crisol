@@ -22727,3 +22727,33 @@ return [b, c, s].join(" ");"#,
         r#"5 10 5250"#,
     );
 }
+
+/// D-481: `f.caller` with an arrow, a strict function, a method or a sloppy function between it
+/// and a tracked caller: inlining never removes the frame between them.
+#[test]
+fn a_removed_frame_never_changes_caller() {
+    check_inline_stress(
+        "inline-caller",
+        r#"const out = [];
+function f() { return f.caller; }
+// An arrow between: whatever `f.caller` is, it is not `c`, whose frame is not `f`'s parent.
+const h = () => f();
+function c() { return h(); }
+// A strict function between: its frame is the parent, and a strict caller reads as null.
+function s() { "use strict"; return f(); }
+function c2() { return s(); }
+// A method between.
+const o = { m() { return f(); } };
+function c3() { return o.m(); }
+// A sloppy function between is itself the caller.
+function g() { return f(); }
+function c4() { return g(); }
+let n = 0;
+for (let i = 0; i < 50; i++) {
+  n += (c() === c) + (c2() !== null) + (c3() === c3) + (c4() !== g);
+}
+out.push(c() === c ? "c" : "not c", c2() === null, c3() === c3 ? "c3" : "not c3", c4() === g, n);
+return out.join(",");"#,
+        r#"not c,true,not c3,true,0"#,
+    );
+}
