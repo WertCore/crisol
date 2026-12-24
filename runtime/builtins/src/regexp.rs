@@ -156,6 +156,9 @@ pub struct JsRegExp {
     duplicate_names: Option<GroupNames>,
     /// `regexp.lastIndex` — mutable, and public in JavaScript, so a program may set it.
     last_index: usize,
+    /// The engine's buffers, kept from one search to the next (D-482): a search allocates
+    /// nothing of its own once they have grown to what the pattern needs.
+    scratch: regress::Scratch,
 }
 
 impl JsRegExp {
@@ -190,6 +193,7 @@ impl JsRegExp {
             flags,
             duplicate_names,
             last_index: 0,
+            scratch: regress::Scratch::default(),
         })
     }
 
@@ -338,11 +342,19 @@ impl JsRegExp {
         if unicode && mid_pair(units, start) {
             start -= 1;
         }
-        let found = if unicode {
-            self.regex.find_from_utf16(units, start).next()
-        } else {
-            self.regex.find_from_ucs2(units, start).next()
+        let mut found = None;
+        let names = self.duplicate_names.as_ref();
+        let mut first = |range: regress::Range, groups: &[Option<regress::Range>]| {
+            found = Some(Self::captured_of(&self.regex, names, range, groups));
+            false
         };
+        if unicode {
+            self.regex
+                .search_from_utf16(units, start, &mut self.scratch, &mut first);
+        } else {
+            self.regex
+                .search_from_ucs2(units, start, &mut self.scratch, &mut first);
+        }
         self.settle(found, start)
     }
 
@@ -364,7 +376,13 @@ impl JsRegExp {
             }
             return None;
         }
-        let found = self.regex.find_from(text, start).next();
+        let mut found = None;
+        let names = self.duplicate_names.as_ref();
+        self.regex
+            .search_from(text, start, &mut self.scratch, &mut |range, groups| {
+                found = Some(Self::captured_of(&self.regex, names, range, groups));
+                false
+            });
         self.settle(found, start)
     }
 
@@ -375,85 +393,98 @@ impl JsRegExp {
     /// ASCII, when `units` is `None` — or `units` as [`JsRegExp::exec_units`] does. `visit` is a
     /// trait object so the engine is instantiated here, once, and not again in every caller's crate.
     pub fn for_each_match(
-        &self,
+        &mut self,
         text: &str,
         units: Option<&[u16]>,
         start: usize,
         visit: &mut dyn FnMut(Captured) -> bool,
     ) {
+        let Self {
+            regex,
+            duplicate_names,
+            scratch,
+            flags,
+            ..
+        } = self;
+        let names = duplicate_names.as_ref();
+        let mut each = |range: regress::Range, groups: &[Option<regress::Range>]| {
+            visit(Self::captured_of(regex, names, range, groups))
+        };
         match units {
             None => {
                 if start > text.len() {
                     return;
                 }
-                for found in self.regex.find_from(text, start) {
-                    if !visit(self.captured(&found)) {
-                        return;
-                    }
-                }
+                regex.search_from(text, start, scratch, &mut each);
             }
             Some(units) => {
                 if start > units.len() {
                     return;
                 }
-                if self.flags.unicode || self.flags.unicode_sets {
-                    for found in self.regex.find_from_utf16(units, start) {
-                        if !visit(self.captured(&found)) {
-                            return;
-                        }
-                    }
+                if flags.unicode || flags.unicode_sets {
+                    regex.search_from_utf16(units, start, scratch, &mut each);
                 } else {
-                    for found in self.regex.find_from_ucs2(units, start) {
-                        if !visit(self.captured(&found)) {
-                            return;
-                        }
-                    }
+                    regex.search_from_ucs2(units, start, scratch, &mut each);
                 }
             }
         }
     }
 
-    /// The [`Captured`] of an engine match.
-    fn captured(&self, found: &regress::Match) -> Captured {
+    /// The [`Captured`] of a match the engine reported as offsets (D-482): the groups' ranges,
+    /// and the named ones as [`JsRegExp::named_of`] reads them from a [`regress::Match`].
+    fn captured_of(
+        regex: &Regex,
+        duplicate_names: Option<&GroupNames>,
+        range: regress::Range,
+        groups: &[Option<regress::Range>],
+    ) -> Captured {
+        let named = match duplicate_names {
+            Some(names) => names
+                .iter()
+                .map(|(name, indices)| {
+                    let range = indices.iter().find_map(|&index| {
+                        groups.get(index).and_then(|capture| {
+                            capture.as_ref().map(|range| (range.start, range.end))
+                        })
+                    });
+                    (name.clone(), range)
+                })
+                .collect(),
+            None if regex.has_named_groups() => regex
+                .named_groups_of(groups)
+                .map(|(name, range)| (name.to_owned(), range.map(|range| (range.start, range.end))))
+                .collect(),
+            None => Vec::new(),
+        };
         Captured {
-            start: found.range.start,
-            end: found.range.end,
-            groups: found
-                .captures
+            start: range.start,
+            end: range.end,
+            groups: groups
                 .iter()
                 .map(|capture| capture.as_ref().map(|range| (range.start, range.end)))
                 .collect(),
-            named: self.named_of(found),
+            named,
         }
     }
 
     /// The common tail of [`JsRegExp::exec_units`] and [`JsRegExp::exec_ascii`], whose offsets are
     /// code-unit indices: the `lastIndex` update and the [`Captured`] of a search from `start`.
     #[inline(always)]
-    fn settle(&mut self, found: Option<regress::Match>, start: usize) -> Option<Captured> {
+    fn settle(&mut self, found: Option<Captured>, start: usize) -> Option<Captured> {
         let Some(found) = found else {
             if self.flags.uses_last_index() {
                 self.last_index = 0;
             }
             return None;
         };
-        if self.flags.sticky && found.range.start != start {
+        if self.flags.sticky && found.start != start {
             self.last_index = 0;
             return None;
         }
         if self.flags.uses_last_index() {
-            self.last_index = found.range.end;
+            self.last_index = found.end;
         }
-        Some(Captured {
-            start: found.range.start,
-            end: found.range.end,
-            groups: found
-                .captures
-                .iter()
-                .map(|capture| capture.as_ref().map(|range| (range.start, range.end)))
-                .collect(),
-            named: self.named_of(&found),
-        })
+        Some(found)
     }
 
     /// `regexp.test(text)`.

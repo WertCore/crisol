@@ -364,7 +364,7 @@ fn for_each_match_walks_as_a_global_exec_loop_does() {
         ] {
             let units: Vec<u16> = text.encode_utf16().collect();
             let expected = by_exec(pattern, flags, &units);
-            let regex = re(pattern, flags);
+            let mut regex = re(pattern, flags);
             let mut walked = Vec::new();
             regex.for_each_match(text, Some(&units), 0, &mut |found| {
                 walked.push((found.start, found.end));
@@ -410,5 +410,49 @@ fn start_predicates_find_what_trying_every_position_finds() {
             assert!(found.end > found.start, "/{pattern}/{flags}");
         }
         assert_eq!(count, expected, "/{pattern}/{flags}");
+    }
+}
+
+#[test]
+fn one_matcher_reuses_its_buffers_across_subjects_and_encodings_d482() {
+    // A search keeps the engine's backtrack stack and its loop and group records for the next one
+    // (D-482), whatever input it ran over: ASCII text, code points, code units. The same matcher
+    // must find what a fresh one finds, after a search that left deep state behind (a long
+    // backtrack, then a match with groups set) and in any order of encodings.
+    let subjects: [(&str, bool); 6] = [
+        (
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab",
+            true,
+        ),
+        ("x1y22z333", true),
+        ("é1\u{1F600}22", false),
+        ("", true),
+        ("\u{1F600}a1", false),
+        ("zzz4", true),
+    ];
+    for (pattern, flags) in [
+        (r"(a+)+b|(\d+)", ""),
+        (r"((?:a|aa)*)(\d)?", "g"),
+        (r"(?<n>\d)(\d)?", "u"),
+        (r"(?<=(\d))(\d)", ""),
+    ] {
+        let mut reused = re(pattern, flags);
+        for round in 0..2 {
+            for (text, ascii) in subjects {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                reused.set_last_index(0);
+                let mut fresh = re(pattern, flags);
+                let expected = fresh.exec_units(&units);
+                let got = if ascii && round == 0 {
+                    reused.exec_ascii(text)
+                } else {
+                    reused.exec_units(&units)
+                };
+                assert_eq!(
+                    got, expected,
+                    "/{pattern}/{flags} on {text:?}, round {round}"
+                );
+            }
+        }
     }
 }
