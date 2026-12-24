@@ -38,6 +38,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use crisol_ir::{BinaryOp, CompareOp, Constant, Function, Op, Terminator};
 
 mod numeric;
+mod strings;
 
 /// Why a function could not be compiled.
 ///
@@ -4811,7 +4812,28 @@ impl Lowering<'_> {
             .builder
             .ins()
             .icmp_imm_u(IntCC::Equal, tag, (OBJECT_TAG >> 47) as i64);
-        self.builder.ins().brif(is_object, tagged, &[], miss, &[]);
+        if store.is_none() && key.as_str() == "length" {
+            // A primitive string's `length` from its cell (D-477).
+            let primitive = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(is_object, tagged, &[], primitive, &[]);
+            self.builder.switch_to_block(primitive);
+            self.string_length(object, join, miss);
+        } else if store.is_none()
+            && let Some((_, realms, _)) = self.direct
+        {
+            // A primitive string's method load reads the same chain record an object's does
+            // (D-477): its cell has a header and a prototype word like any object's.
+            let primitive = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(is_object, tagged, &[], primitive, &[]);
+            self.builder.switch_to_block(primitive);
+            self.string_receiver(object, realms, tagged, miss);
+        } else {
+            self.builder.ins().brif(is_object, tagged, &[], miss, &[]);
+        }
 
         self.builder.switch_to_block(tagged);
         let slot = self.builder.ins().band_imm_u(object, SLOT_MASK);

@@ -937,18 +937,16 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
     // one buffer, which becomes the result's text — nothing to root, since nothing allocates on
     // the heap until the result does, and by then the operands are read. A number is spelled
     // straight into the buffer (`"k" + i`), not through a string of its own.
-    if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
-        let joined = with_runtime(|runtime| {
-            let heap = &runtime.heap;
-            let mut text = String::with_capacity(
-                plain_text_hint(heap, left).saturating_add(plain_text_hint(heap, right)),
-            );
-            (push_plain_text(heap, &mut text, left) && push_plain_text(heap, &mut text, right))
-                .then_some(text)
-        });
-        if let Some(text) = joined {
-            return new_string_owned(text);
-        }
+    if left_kind == crisol_value::Kind::String
+        && right_kind == crisol_value::Kind::String
+        && let Some(rope) = rope_concat(left, right)
+    {
+        return rope;
+    }
+    if (left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String)
+        && let Some(bits) = join_plain(left, right)
+    {
+        return bits;
     }
     if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
         // **Both operands are rooted across the conversion.** `to_text` of an object allocates —
@@ -978,6 +976,39 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
     from_number(to_number(left) + to_number(right))
 }
 
+/// `left + right` for a well-formed string and a string or a number, written into one buffer
+/// (D-443, D-474): a per-thread scratch buffer, so the only allocation is the result's — none at all
+/// for a short one, which goes in its cell's body (D-477). Nothing to root: nothing allocates on the
+/// heap until the result does, and by then the operands are read.
+fn join_plain(left: u64, right: u64) -> Option<u64> {
+    thread_local! {
+        static SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+    }
+    SCRATCH.with(|scratch| {
+        let Ok(mut text) = scratch.try_borrow_mut() else {
+            // Re-entered (never in practice): a buffer of its own.
+            let joined = with_runtime(|runtime| {
+                let heap = &runtime.heap;
+                let mut text = String::new();
+                (push_plain_text(heap, &mut text, left) && push_plain_text(heap, &mut text, right))
+                    .then_some(text)
+            })?;
+            return Some(new_string_owned(joined));
+        };
+        text.clear();
+        let joined = with_runtime(|runtime| {
+            let heap = &runtime.heap;
+            push_plain_text(heap, &mut text, left) && push_plain_text(heap, &mut text, right)
+        });
+        let result = joined.then(|| new_string(&text));
+        if text.capacity() > 1 << 16 {
+            // A huge join once does not keep its buffer for the rest of the thread.
+            *text = String::new();
+        }
+        result
+    })
+}
+
 /// Appends what `ToString(value)` is when that needs no heap allocation and runs no code: a
 /// well-formed string's text, or a number's spelling (D-474). `false`, with `out` unspecified,
 /// for anything else — the caller then takes the general path.
@@ -1000,17 +1031,6 @@ fn push_plain_text(heap: &Heap, out: &mut String, value: u64) -> bool {
         })
         .unwrap_or(false)
     })
-}
-
-/// How many bytes [`push_plain_text`] is likely to append for `value`, to size the buffer once.
-fn plain_text_hint(heap: &Heap, value: u64) -> usize {
-    let held = Value::from_bits(value);
-    match held.as_address() {
-        Some(address) if held.kind() == crisol_value::Kind::String => heap
-            .with_wtf8(GcRef::from_address(address), |bytes, _| bytes.len())
-            .unwrap_or(0),
-        _ => 24,
-    }
 }
 
 /// A template literal's substitution: the string `left` followed by `ToString(right)` (D-398).
@@ -14290,6 +14310,96 @@ fn find_entry(array: GcRef, stride: usize, key: u64) -> Option<usize> {
     locate_entry(array, stride, key).0
 }
 
+/// What a Map or Set method needs of its receiver, found in one visit (D-477): the collection, its
+/// current backing array and that array's length, and where its size is kept.
+#[derive(Clone, Copy)]
+struct CollectionView {
+    handle: GcRef,
+    array: GcRef,
+    length: usize,
+    size: u32,
+}
+
+/// The receiver of a Map (`map`) or Set method as a [`CollectionView`], or `None` — for anything
+/// that is not one, or one whose slots are not where the shape says — when the caller takes its
+/// general path, which checks the brand and raises.
+fn collection_view(this_value: u64, map: bool) -> Option<CollectionView> {
+    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object {
+        return None;
+    }
+    let handle = handle_of(this_value)?;
+    with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let (entries, size) = runtime.collection_slots(heap.shape_of(handle)?, map)?;
+        let held = heap.get(handle, entries)?;
+        if held.kind() != crisol_value::Kind::Object {
+            return None;
+        }
+        let array = GcRef::from_address(held.as_address()?);
+        let length = heap.element_count(array)?;
+        Some(CollectionView {
+            handle,
+            array,
+            length,
+            size,
+        })
+    })
+}
+
+/// Adds `delta` to the size a [`CollectionView`] names.
+fn add_to_size(view: CollectionView, delta: f64) {
+    with_runtime(|runtime| {
+        let count = runtime
+            .heap
+            .get(view.handle, view.size)
+            .and_then(Value::as_number)
+            .unwrap_or(0.0);
+        runtime
+            .heap
+            .set(view.handle, view.size, Value::number(count + delta));
+    });
+}
+
+/// [`append_entry`] through a view: the entry written and indexed, the size counted in place.
+fn append_to_view(view: CollectionView, key: u64, value: u64, stride: usize, hash: Option<u64>) {
+    with_runtime(|runtime| {
+        runtime
+            .heap
+            .set_element(view.array, view.length, Value::from_bits(key));
+        if stride == 2 {
+            runtime
+                .heap
+                .set_element(view.array, view.length + 1, Value::from_bits(value));
+        }
+    });
+    index_appended(view.array, stride, view.length / stride, hash);
+    add_to_size(view, 1.0);
+}
+
+/// [`remove_entry`] through a view.
+fn remove_from_view(view: CollectionView, at: usize, stride: usize) {
+    with_runtime(|runtime| {
+        runtime.heap.set_element(view.array, at, Value::EMPTY);
+        if stride == 2 {
+            runtime.heap.set_element(view.array, at + 1, Value::EMPTY);
+        }
+    });
+    add_to_size(view, -1.0);
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a count this code wrote, always a non-negative whole number"
+    )]
+    let live = with_runtime(|runtime| runtime.heap.get(view.handle, view.size))
+        .and_then(Value::as_number)
+        .map_or(0, |count| count as usize);
+    let entries = view.length / stride;
+    if entries >= COMPACT_MIN_ENTRIES && entries - live > live {
+        let collection = view.handle.to_value().to_bits();
+        compact_entries(collection, view.array, stride);
+    }
+}
+
 /// `Map.prototype.get`.
 extern "C" fn map_get(
     _closure: u64,
@@ -14298,6 +14408,14 @@ extern "C" fn map_get(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    if let Some(view) = collection_view(this_value, true) {
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        let key = unsafe { argument(argc, argv, 0) };
+        return find_entry(view.array, 2, key).map_or_else(
+            || Value::UNDEFINED.to_bits(),
+            |at| element_at(view.array, at + 1),
+        );
+    }
     if let Some(thrown) = require_map(this_value) {
         return thrown;
     }
@@ -14322,6 +14440,21 @@ extern "C" fn map_set(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    if let Some(view) = collection_view(this_value, true) {
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        let key = canonical_key(unsafe { argument(argc, argv, 0) });
+        // SAFETY: as above.
+        let value = unsafe { argument(argc, argv, 1) };
+        match locate_entry(view.array, 2, key) {
+            (Some(at), _) => with_runtime(|runtime| {
+                runtime
+                    .heap
+                    .set_element(view.array, at + 1, Value::from_bits(value));
+            }),
+            (None, hash) => append_to_view(view, key, value, 2, hash),
+        }
+        return this_value;
+    }
     if let Some(thrown) = require_map(this_value) {
         return thrown;
     }
@@ -14355,6 +14488,11 @@ extern "C" fn map_has(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    if let Some(view) = collection_view(this_value, true) {
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        let key = unsafe { argument(argc, argv, 0) };
+        return boolean(find_entry(view.array, 2, key).is_some()).to_bits();
+    }
     if let Some(thrown) = require_map(this_value) {
         return thrown;
     }
@@ -14449,6 +14587,15 @@ extern "C" fn map_delete(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    if let Some(view) = collection_view(this_value, true) {
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        let key = unsafe { argument(argc, argv, 0) };
+        let Some(at) = find_entry(view.array, 2, key) else {
+            return Value::FALSE.to_bits();
+        };
+        remove_from_view(view, at, 2);
+        return Value::TRUE.to_bits();
+    }
     if let Some(thrown) = require_map(this_value) {
         return thrown;
     }
@@ -14738,12 +14885,21 @@ fn set_elements(set: u64) -> Vec<u64> {
 
 /// Whether a set currently holds `value` (`SetDataHas`).
 fn set_data_has(set: u64, value: u64) -> bool {
+    if let Some(view) = collection_view(set, false) {
+        return find_entry(view.array, 1, value).is_some();
+    }
     entries_of(set).is_some_and(|(array, _)| find_entry(array, 1, value).is_some())
 }
 
 /// Adds `value` (already canonical) to a set unless it holds it (D-455). Allocates nothing on the
 /// collector's heap.
 fn set_store(set: u64, value: u64) {
+    if let Some(view) = collection_view(set, false) {
+        if let (None, hash) = locate_entry(view.array, 1, value) {
+            append_to_view(view, value, value, 1, hash);
+        }
+        return;
+    }
     let Some((array, length)) = entries_of(set) else {
         return;
     };
@@ -14754,6 +14910,13 @@ fn set_store(set: u64, value: u64) {
 
 /// Removes `value` from a set; whether it was there.
 fn set_remove(set: u64, value: u64) -> bool {
+    if let Some(view) = collection_view(set, false) {
+        let Some(at) = find_entry(view.array, 1, value) else {
+            return false;
+        };
+        remove_from_view(view, at, 1);
+        return true;
+    }
     let Some((array, _)) = entries_of(set) else {
         return false;
     };
@@ -26657,6 +26820,57 @@ pub struct Runtime {
     hidden_slots: RefCell<Vec<Option<HiddenSlot>>>,
     /// The memos of the allocation and array fast paths (D-476).
     fast: fastpath::FastCaches,
+    /// [`global_cached`]'s cache (D-477): by the name's address, the slot of a global data property.
+    global_slots: RefCell<Vec<Option<GlobalSlot>>>,
+    /// [`Runtime::collection_slots`]'s cache (D-477): by a Map's or Set's shape, where its entries
+    /// and size are.
+    collection_slots: std::cell::Cell<[Option<CollectionSlots>; 4]>,
+}
+
+/// Where a Map's or Set's internal slots are in one shape (D-477).
+#[derive(Clone, Copy, Debug)]
+struct CollectionSlots {
+    shape: crisol_value::ShapeId,
+    map: bool,
+    entries: u32,
+    size: u32,
+}
+
+/// One remembered global data property (D-477): the name (its address, length and bytes, kept in
+/// place so remembering one allocates nothing), the global object and its masked header then, the
+/// heap's layout epoch then, and the slot.
+#[derive(Clone, Copy, Debug)]
+struct GlobalSlot {
+    address: usize,
+    length: u8,
+    name: [u8; GLOBAL_NAME_BYTES],
+    globals: GcRef,
+    word: u64,
+    epoch: u64,
+    slot: u32,
+}
+
+/// How many entries [`Runtime::global_slots`] holds (a power of two): 128 sets of two ways.
+const GLOBAL_SLOTS: usize = 256;
+
+/// The longest global name [`Runtime::global_slots`] remembers; a longer one is always looked up.
+const GLOBAL_NAME_BYTES: usize = 32;
+
+impl GlobalSlot {
+    /// Whether this entry is for the name of `length` bytes at `name`.
+    ///
+    /// # Safety
+    ///
+    /// `name` must point to `length` readable bytes.
+    unsafe fn names(&self, name: *const u8, length: usize) -> bool {
+        if self.address != name as usize || usize::from(self.length) != length {
+            return false;
+        }
+        // SAFETY: the caller's promise; the bytes are compared, since a key from a temporary buffer
+        // may reuse an address.
+        let bytes = unsafe { std::slice::from_raw_parts(name, length) };
+        self.name.get(..length) == Some(bytes)
+    }
 }
 
 /// One remembered internal-slot lookup (D-474): the shape, the slot name's address and length,
@@ -26736,6 +26950,8 @@ impl Runtime {
             own_slots: RefCell::new(Vec::new()),
             hidden_slots: RefCell::new(Vec::new()),
             fast: fastpath::FastCaches::default(),
+            global_slots: RefCell::new(Vec::new()),
+            collection_slots: std::cell::Cell::new([None; 4]),
         };
         runtime.build_intrinsics();
         // The program's own `$262` carries `global` and `evalScript` too, as a created realm's
@@ -26749,6 +26965,74 @@ impl Runtime {
             }
         }
         runtime
+    }
+
+    /// Where a Map's (`map`) or Set's entries and size are in `shape` — `None` when an object of
+    /// that shape is not one (D-477). Three internal-slot lookups made once per shape: every
+    /// `get`/`set`/`has`/`add`/`delete` asked for the brand, the entries and the size separately.
+    fn collection_slots(&self, shape: crisol_value::ShapeId, map: bool) -> Option<(u32, u32)> {
+        let at = shape.index() as usize & 3;
+        let mut known = self.collection_slots.get();
+        if let Some(entry) = known[at]
+            && entry.shape == shape
+            && entry.map == map
+        {
+            return Some((entry.entries, entry.size));
+        }
+        self.hidden_slot(shape, if map { MAP_BRAND } else { SET_BRAND })?;
+        let entries = self.hidden_slot(shape, COLLECTION_ENTRIES)?;
+        let size = self.hidden_slot(shape, COLLECTION_SIZE)?;
+        known[at] = Some(CollectionSlots {
+            shape,
+            map,
+            entries,
+            size,
+        });
+        self.collection_slots.set(known);
+        Some((entries, size))
+    }
+
+    /// Records that the global named `text`, passed at `name`, is the data property in `slot` of
+    /// `globals` (D-477), for [`global_cached`].
+    fn remember_global(&self, name: *const u8, text: &str, globals: GcRef, slot: u32) {
+        let Some(word) = self.heap.cache_word(globals) else {
+            return;
+        };
+        let Ok(mut cache) = self.global_slots.try_borrow_mut() else {
+            return;
+        };
+        let Ok(length) = u8::try_from(text.len()) else {
+            return;
+        };
+        if text.len() > GLOBAL_NAME_BYTES {
+            return;
+        }
+        if cache.is_empty() {
+            cache.resize(GLOBAL_SLOTS, None);
+        }
+        let mut bytes = [0; GLOBAL_NAME_BYTES];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        let entry = GlobalSlot {
+            address: name as usize,
+            length,
+            name: bytes,
+            globals,
+            word,
+            epoch: self.heap.layout_epoch(),
+            slot,
+        };
+        // Two ways per set: the same name, or an empty way, is overwritten first; otherwise the
+        // second way is, so two hot names that share a set both stay.
+        let set = global_slot_index(name);
+        let way = [set, set + 1]
+            .into_iter()
+            .find(|&at| {
+                cache[at].as_ref().is_none_or(|known| {
+                    known.address == entry.address && known.length == entry.length
+                })
+            })
+            .unwrap_or(set + 1);
+        cache[way] = Some(entry);
     }
 
     /// Builds every intrinsic of the current realm into the cells, ending with its global object.
@@ -34237,8 +34521,11 @@ fn closure_code(closure: u64) -> *const u8 {
     let Some(handle) = handle_of(closure) else {
         return fallback;
     };
-    let index =
-        with_runtime(|runtime| runtime.heap.internal(handle, 0).and_then(|v| v.as_number()));
+    // Read without looking up the runtime (D-477): a callee a frame or a built-in holds is a cell
+    // of this thread's heap.
+    // SAFETY: as just said.
+    let index = unsafe { crisol_gc::cell::raw::internal(handle.to_address().get(), 0) }
+        .and_then(|v| v.as_number());
     let Some(index) = index else {
         // A callable proxy runs its `apply`/`construct` trap, or forwards to its target.
         if is_callable(closure) && proxy_parts(closure).is_some() {
@@ -34275,113 +34562,11 @@ fn closure_code(closure: u64) -> *const u8 {
                 .and_then(|hooks| hooks.natives.get(native - INTL_NATIVES_BASE))
                 .map_or(fallback, |function| *function as *const u8);
         }
-        if let Some((_, function)) = NATIVES.iter().chain(GLOBAL_NATIVES.iter()).nth(native) {
-            return *function as *const u8;
-        }
-        let offset = NATIVES.len() + GLOBAL_NATIVES.len();
-        if let Some((_, _, function)) = NAMESPACE_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + NAMESPACE_NATIVES.len();
-        if let Some(function) = ANONYMOUS_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + ANONYMOUS_NATIVES.len();
-        if let Some((_, function)) = FUNCTION_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + FUNCTION_NATIVES.len();
-        if let Some((_, function)) = STRING_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + STRING_NATIVES.len();
-        if let Some((_, function)) = REGEXP_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + REGEXP_NATIVES.len();
-        if let Some((_, function)) = DATE_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + DATE_NATIVES.len();
-        if let Some((_, function)) = OBJECT_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + OBJECT_NATIVES.len();
-        // **In the same order the prototypes are built**, because the two share one index
-        // space — a table inserted here and not there resolves every later method to its
-        // neighbour, which is a call to the wrong function rather than an error.
-        if let Some((_, function)) = PROMISE_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + PROMISE_NATIVES.len();
-        if let Some((_, function)) = MAP_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + MAP_NATIVES.len();
-        if let Some((_, function)) = SET_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + SET_NATIVES.len();
-        if let Some((_, function)) = SYMBOL_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + SYMBOL_NATIVES.len();
-        if let Some((_, function)) = ARRAY_ITERATOR_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + ARRAY_ITERATOR_NATIVES.len();
-        if let Some((_, function)) = NUMBER_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + NUMBER_NATIVES.len();
-        if let Some((_, function)) = BOOLEAN_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + BOOLEAN_NATIVES.len();
-        // A plain list: `TYPED_NATIVES` is addressed by the `AB_*`/`TA_*` constants, not by name,
-        // so it holds bare functions rather than `(name, function)` pairs.
-        if let Some(function) = TYPED_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + TYPED_NATIVES.len();
-        if let Some((_, function)) = GENERATOR_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + GENERATOR_NATIVES.len();
-        if let Some((_, function)) = BIGINT_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + BIGINT_NATIVES.len();
-        if let Some((_, function)) = ITERATOR_PROTOTYPE_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + ITERATOR_PROTOTYPE_NATIVES.len();
-        if let Some((_, function)) = ITERATOR_HELPER_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + ITERATOR_HELPER_NATIVES.len();
-        if let Some((_, function)) = ITERATOR_STATIC_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + ITERATOR_STATIC_NATIVES.len();
-        if let Some((_, function)) = ASYNC_ITERATOR_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + ASYNC_ITERATOR_NATIVES.len();
-        if let Some(function) = ASYNC_ITERATOR_INTERNAL_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + ASYNC_ITERATOR_INTERNAL_NATIVES.len();
-        if let Some((_, function)) = REGEXP_GETTER_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + REGEXP_GETTER_NATIVES.len();
-        if let Some((_, function)) = COLLECTION_GETTER_NATIVES.get(native.wrapping_sub(offset)) {
-            return *function as *const u8;
-        }
-        let offset = offset + COLLECTION_GETTER_NATIVES.len();
-        return DISPOSABLE_NATIVES
-            .get(native.wrapping_sub(offset))
+        // One flat table, built on the first call (D-477): the tables below were searched one after
+        // another, and `NATIVES` through an `Iterator::nth` over a chain — a walk of a few hundred
+        // entries for every call of a built-in.
+        return flat_natives()
+            .get(native)
             .map_or(fallback, |function| *function as *const u8);
     }
     #[expect(
@@ -34397,6 +34582,60 @@ fn closure_code(closure: u64) -> *const u8 {
     // SAFETY: written once by `crisol_register_functions` before any compiled code runs.
     let functions = unsafe { FUNCTIONS };
     functions.get(index).copied().unwrap_or(fallback)
+}
+
+/// Every built-in in the one index space negative function indices name, in the order the
+/// prototypes are built (see [`closure_code`]): `NATIVES`, `GLOBAL_NATIVES`, `NAMESPACE_NATIVES`,
+/// and so on to `DISPOSABLE_NATIVES`. Made once per process (D-477).
+fn flat_natives() -> &'static [Native] {
+    static TABLE: std::sync::OnceLock<Box<[Native]>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table: Vec<Native> = Vec::new();
+        table.extend(NATIVES.iter().map(|(_, function)| *function));
+        table.extend(GLOBAL_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(NAMESPACE_NATIVES.iter().map(|(_, _, function)| *function));
+        table.extend(ANONYMOUS_NATIVES.iter().copied());
+        table.extend(FUNCTION_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(STRING_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(REGEXP_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(DATE_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(OBJECT_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(PROMISE_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(MAP_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(SET_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(SYMBOL_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(ARRAY_ITERATOR_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(NUMBER_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(BOOLEAN_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(TYPED_NATIVES.iter().copied());
+        table.extend(GENERATOR_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(BIGINT_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(
+            ITERATOR_PROTOTYPE_NATIVES
+                .iter()
+                .map(|(_, function)| *function),
+        );
+        table.extend(
+            ITERATOR_HELPER_NATIVES
+                .iter()
+                .map(|(_, function)| *function),
+        );
+        table.extend(
+            ITERATOR_STATIC_NATIVES
+                .iter()
+                .map(|(_, function)| *function),
+        );
+        table.extend(ASYNC_ITERATOR_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(ASYNC_ITERATOR_INTERNAL_NATIVES.iter().copied());
+        table.extend(REGEXP_GETTER_NATIVES.iter().map(|(_, function)| *function));
+        table.extend(
+            COLLECTION_GETTER_NATIVES
+                .iter()
+                .map(|(_, function)| *function),
+        );
+        table.extend(DISPOSABLE_NATIVES.iter().copied());
+        table.into_boxed_slice()
+    })
 }
 
 /// How JavaScript spells a number.
@@ -35525,24 +35764,38 @@ fn bigint_cmp_number(a: &BigInt, n: f64) -> Option<std::cmp::Ordering> {
     })
 }
 
-/// Allocates a string cell holding `text`.
+/// Allocates a string cell holding `text`: a short one in the cell's body, with no allocation of
+/// its own (D-477).
 fn new_string(text: &str) -> u64 {
-    new_string_owned_or_copied(text.into())
+    new_string_with(|heap, handle| heap.make_string(handle, text))
 }
 
 /// Allocates a string cell whose text is `text`'s own buffer (D-474): a builder's result becomes
-/// the string without being copied again.
+/// the string without being copied again — unless it is short, when it is copied into the cell's
+/// body and the buffer freed (D-477).
 fn new_string_owned(text: String) -> u64 {
+    if text.len() <= crisol_gc::cell::SHORT_TEXT_BYTES {
+        return new_string(&text);
+    }
     new_string_owned_or_copied(text.into_boxed_str())
 }
 
-/// What [`new_string`] and [`new_string_owned`] share.
+/// [`new_string_owned`] for a boxed text.
 fn new_string_owned_or_copied(text: Box<str>) -> u64 {
+    if text.len() <= crisol_gc::cell::SHORT_TEXT_BYTES {
+        return new_string(&text);
+    }
+    new_string_with(move |heap, handle| heap.make_string_owned(handle, text))
+}
+
+/// Allocates a string cell at the root shape with `%String.prototype%`, and lets `fill` give it
+/// its contents.
+fn new_string_with(fill: impl FnOnce(&Heap, GcRef) -> bool) -> u64 {
     with_runtime(|runtime| {
         let shape = runtime.shapes.borrow().root();
         let scope = runtime.heap.scope();
         let cell = scope.alloc(shape, 0);
-        runtime.heap.make_string_owned(cell.handle(), text);
+        fill(&runtime.heap, cell.handle());
         if let Some(prototype) = STRING_PROTOTYPE.with(std::cell::Cell::get) {
             runtime.heap.set_prototype(cell.handle(), Some(prototype));
         }
@@ -35552,6 +35805,141 @@ fn new_string_owned_or_copied(text: Box<str>) -> u64 {
             || Value::UNDEFINED.to_bits(),
             |address| Value::string(address).to_bits(),
         )
+    })
+}
+
+/// The fewest bytes a `+` of two strings makes a rope of rather than copying (D-477): a result
+/// that fits a cell's body is cheaper copied.
+const ROPE_MIN_BYTES: usize = crisol_gc::cell::SHORT_TEXT_BYTES + 1;
+
+/// The fewest cells a rope's tree holds before `+` may write it out (D-477): below this its
+/// overhead is a few hundred KiB at most, and every read flattens it anyway.
+const ROPE_FLOOR_WEIGHT: u32 = 4096;
+
+/// What one cell of a rope's tree costs, in bytes of text it must stand for (D-477). Past the floor,
+/// a rope whose cells outweigh its text this way is written out by the `+` that made it, so a rope
+/// never keeps much more than its own text's size alive in cells, whatever the pattern of `+`
+/// that built it. Each write-out copies the text, but the next one comes only once the text has
+/// grown by a sixty-fourth of itself in new cells' worth, so the copying stays proportional to the
+/// final length.
+const ROPE_CELL_BYTES: u64 = 64;
+
+/// The longest flat right half `+` extends in place of adding a rope cell (D-477; see
+/// [`rope_append_tail`]).
+const ROPE_TAIL_BYTES: usize = crisol_gc::cell::SHORT_TEXT_BYTES;
+
+/// `left + right` for two strings as a rope (D-477, V8's `ConsString`): one cell naming the two,
+/// written out the first time anything reads its text. `s += x` in a loop then costs a cell per
+/// step instead of a copy of everything so far. `None` — the caller copies — for a short result,
+/// a lone surrogate on either side (their join may pair them), or an empty side, whose answer is the
+/// other string.
+fn rope_concat(left: u64, right: u64) -> Option<u64> {
+    let (left_handle, right_handle) = (handle_of(left)?, handle_of(right)?);
+    let (left_bytes, left_units, right_bytes, right_units, left_weight, right_weight) =
+        with_runtime(|runtime| {
+            let heap = &runtime.heap;
+            let (left_bytes, left_units) = heap.well_formed_lengths(left_handle)?;
+            let (right_bytes, right_units) = heap.well_formed_lengths(right_handle)?;
+            Some((
+                left_bytes,
+                left_units,
+                right_bytes,
+                right_units,
+                heap.rope_weight(left_handle),
+                heap.rope_weight(right_handle),
+            ))
+        })?;
+    if right_bytes == 0 {
+        return Some(left);
+    }
+    if left_bytes == 0 {
+        return Some(right);
+    }
+    let bytes = left_bytes + right_bytes;
+    let units = left_units + right_units;
+    if bytes < ROPE_MIN_BYTES || units > MAX_STRING_UNITS {
+        return None;
+    }
+    // A small rope is cheaper left as it is: one cell per `+`, no copy, no garbage.
+    if right_bytes <= ROPE_TAIL_BYTES
+        && left_weight >= ROPE_FLOOR_WEIGHT
+        && let Some(rope) = rope_append_tail(left, left_handle, right, right_bytes, bytes, units)
+    {
+        return Some(rope);
+    }
+    let weight = left_weight.saturating_add(right_weight).saturating_add(1);
+    new_rope(left, right, bytes, units, weight)
+}
+
+/// `rope + piece` where the rope already holds [`ROPE_FLOOR_WEIGHT`] cells, its right half is a
+/// flat string and the two pieces together fit a cell's body (D-477): a new rope of the old one's
+/// left half and the two pieces copied into one short string. Without this, `s += "ab"` in a loop
+/// holds a rope cell and a leaf cell — 128 bytes — per two bytes of text, and the write-outs
+/// [`ROPE_CELL_BYTES`] then forces come every few appends; with it, two cells stand for up to 32
+/// bytes, and the old rope cell and tail are garbage. Neither old cell is changed, so anything else
+/// holding them still sees its own text.
+fn rope_append_tail(
+    left: u64,
+    left_handle: GcRef,
+    right: u64,
+    right_bytes: usize,
+    bytes: usize,
+    units: usize,
+) -> Option<u64> {
+    let (head, tail, head_weight) = with_runtime(|runtime| {
+        let (head, tail) = runtime.heap.rope_parts(left_handle)?;
+        let tail_handle = tail.as_address().map(GcRef::from_address)?;
+        if runtime.heap.is_rope(tail_handle) {
+            return None;
+        }
+        let (tail_bytes, _) = runtime.heap.well_formed_lengths(tail_handle)?;
+        let head_weight = head.as_address().map_or(1, |head| {
+            runtime.heap.rope_weight(GcRef::from_address(head))
+        });
+        (tail_bytes + right_bytes <= ROPE_TAIL_BYTES).then_some((head, tail, head_weight))
+    })?;
+    // `left` keeps `head` and `tail` alive while the joined tail is made; then `new_rope` roots
+    // both halves.
+    let joined = with_rooted(&[left, right], || join_plain(tail.to_bits(), right))?;
+    // The joined tail is one cell; the new rope is another.
+    let weight = head_weight.saturating_add(2);
+    with_rooted(&[left, joined], || {
+        new_rope(head.to_bits(), joined, bytes, units, weight)
+    })
+}
+
+/// A rope cell of `left` and `right` (two well-formed strings, neither empty, `bytes` and `units`
+/// long together, their trees and this cell `weight` cells), written out at once if those cells
+/// outweigh its text (see [`ROPE_CELL_BYTES`]).
+fn new_rope(left: u64, right: u64, bytes: usize, units: usize, weight: u32) -> Option<u64> {
+    let (left_handle, right_handle) = (handle_of(left)?, handle_of(right)?);
+    with_runtime(|runtime| {
+        let shape = runtime.shapes.borrow().root();
+        let scope = runtime.heap.scope();
+        // The operands came as arguments, which no stack map covers during this call.
+        scope.root(left_handle);
+        scope.root(right_handle);
+        let cell = scope.alloc_with_internals(shape, 0, 2);
+        if !runtime.heap.make_rope(
+            cell.handle(),
+            Value::from_bits(left),
+            Value::from_bits(right),
+            bytes,
+            units,
+            weight,
+        ) {
+            return None;
+        }
+        if let Some(prototype) = STRING_PROTOTYPE.with(std::cell::Cell::get) {
+            runtime.heap.set_prototype(cell.handle(), Some(prototype));
+        }
+        if weight > ROPE_FLOOR_WEIGHT && u64::from(weight) * ROPE_CELL_BYTES > bytes as u64 {
+            runtime.heap.flatten(cell.handle());
+        }
+        cell.handle()
+            .to_value()
+            .as_address()
+            .map(|address| Value::string(address).to_bits())
     })
 }
 
@@ -36048,6 +36436,10 @@ pub extern "C" fn crisol_truthy(value: u64) -> u64 {
 #[unsafe(no_mangle)]
 #[must_use]
 pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64 {
+    // SAFETY: the caller promises `length` readable bytes at `name`.
+    if let Some(value) = unsafe { global_cached(name, length) } {
+        return value;
+    }
     // SAFETY: the caller promises `length` readable UTF-8 bytes at `name`.
     let Some(text) = (unsafe { key_text(name, length) }) else {
         return Value::UNDEFINED.to_bits();
@@ -36094,6 +36486,7 @@ pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64
             return Found::Walk;
         };
         if !runtime.heap.attributes_of(globals, slot).accessor {
+            runtime.remember_global(name, text, globals, slot);
             return Found::Value(value.to_bits());
         }
         // The pair's third element is the binding's cell; read here so `with_runtime` is not
@@ -36126,6 +36519,44 @@ pub unsafe extern "C" fn crisol_global_load(name: *const u8, length: u64) -> u64
             with_rooted(&[global], || property_of(global, text))
         }
     }
+}
+
+/// [`crisol_global_load`] answered from [`Runtime::global_slots`] (D-477): a global data property
+/// read by a name already looked up, while the global object's masked header and the heap's
+/// layout epoch are what they were then — same shape and flags, so the name is in the same slot;
+/// no attribute changed and nothing was deleted since, so it is still a data property. `None`
+/// sends the caller the long way.
+///
+/// # Safety
+///
+/// `name` must point to `length` readable bytes.
+unsafe fn global_cached(name: *const u8, length: u64) -> Option<u64> {
+    let length = usize::try_from(length).ok()?;
+    with_runtime(|runtime| {
+        let globals = GLOBALS.with(std::cell::Cell::get)?;
+        let set = global_slot_index(name);
+        let cache = runtime.global_slots.try_borrow().ok()?;
+        let known = cache
+            .get(set..set + 2)?
+            .iter()
+            .flatten()
+            // SAFETY: the caller's promise.
+            .find(|known| unsafe { known.names(name, length) })?;
+        if known.globals != globals
+            || known.epoch != runtime.heap.layout_epoch()
+            || runtime.heap.cache_word(globals) != Some(known.word)
+        {
+            return None;
+        }
+        runtime.heap.get(globals, known.slot).map(Value::to_bits)
+    })
+}
+
+/// The first of the two ways in [`Runtime::global_slots`] the name at `name` may be in.
+fn global_slot_index(name: *const u8) -> usize {
+    let mixed = (name as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let sets = GLOBAL_SLOTS / 2;
+    2 * usize::try_from(mixed >> (64 - sets.trailing_zeros())).unwrap_or(0)
 }
 
 /// Throws a fresh error of `kind` carrying `message`.
@@ -37045,9 +37476,60 @@ fn default_array_iteration(value: u64) -> bool {
             runtime.heap.get(object, slot.index())
         })
     };
-    if with_runtime(|runtime| runtime.heap.prototype_of(handle)) != Some(array_prototype)
-        || own(array_prototype, &key) != Some(values.to_value())
-    {
+    if with_runtime(|runtime| runtime.heap.prototype_of(handle)) != Some(array_prototype) {
+        return false;
+    }
+    // Where the two methods are, remembered by the two prototypes' masked headers (D-477): those
+    // fix the slots — and that neither is deleted — so a hit reads the two values and compares.
+    thread_local! {
+        static SLOTS: std::cell::Cell<Option<(u64, u64, u32, u32)>> =
+            const { std::cell::Cell::new(None) };
+    }
+    let iterator_prototype = ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get);
+    let next_intrinsic = ARRAY_ITERATOR_NEXT_INTRINSIC.with(std::cell::Cell::get);
+    if let (Some(iterator_prototype), Some(next)) = (iterator_prototype, next_intrinsic) {
+        let words = with_runtime(|runtime| {
+            Some((
+                runtime.heap.cache_word(array_prototype)?,
+                runtime.heap.cache_word(iterator_prototype)?,
+            ))
+        });
+        if let Some((array_word, iterator_word)) = words
+            && let Some((known_array, known_iterator, values_slot, next_slot)) =
+                SLOTS.with(std::cell::Cell::get)
+            && known_array == array_word
+            && known_iterator == iterator_word
+        {
+            return with_runtime(|runtime| {
+                runtime.heap.get(array_prototype, values_slot) == Some(values.to_value())
+                    && runtime.heap.get(iterator_prototype, next_slot) == Some(next.to_value())
+            });
+        }
+        let slots = with_runtime(|runtime| {
+            let shapes = runtime.shapes.borrow();
+            let values_slot = shapes.lookup(runtime.heap.shape_of(array_prototype)?, &key)?;
+            let next_slot = shapes.lookup(
+                runtime.heap.shape_of(iterator_prototype)?,
+                &named_key("next"),
+            )?;
+            let deleted = runtime
+                .heap
+                .is_deleted(array_prototype, values_slot.index())
+                || runtime
+                    .heap
+                    .is_deleted(iterator_prototype, next_slot.index());
+            (!deleted).then(|| (values_slot.index(), next_slot.index()))
+        });
+        if let (Some((array_word, iterator_word)), Some((values_slot, next_slot))) = (words, slots)
+            && array_word & crisol_gc::cell::DELETED == 0
+            && iterator_word & crisol_gc::cell::DELETED == 0
+        {
+            SLOTS.with(|known| {
+                known.set(Some((array_word, iterator_word, values_slot, next_slot)));
+            });
+        }
+    }
+    if own(array_prototype, &key) != Some(values.to_value()) {
         return false;
     }
     match (
@@ -37067,7 +37549,31 @@ fn default_array_iteration(value: u64) -> bool {
 #[unsafe(no_mangle)]
 #[must_use]
 pub extern "C" fn crisol_iterate_step(record: u64, index: u64) -> u64 {
-    let Some((iterator, next)) = iteration_record(record) else {
+    // An array walk (D-477): an array is never an iteration record, so its internal slots need not
+    // be looked for; a present element below the element count is what the general `Get` below
+    // would read — that count is at most the array's length.
+    let walked = handle_of(record)
+        .filter(|_| Value::from_bits(record).kind() == crisol_value::Kind::Object)
+        .and_then(|handle| {
+            with_runtime(|runtime| {
+                let count = runtime.heap.element_count(handle)?;
+                Some(
+                    as_index(Value::from_bits(index))
+                        .filter(|at| *at < count)
+                        .and_then(|at| runtime.heap.element(handle, at))
+                        .filter(|element| !element.is_empty()),
+                )
+            })
+        });
+    if let Some(Some(element)) = walked {
+        return element.to_bits();
+    }
+    let record_parts = if walked.is_some() {
+        None
+    } else {
+        iteration_record(record)
+    };
+    let Some((iterator, next)) = record_parts else {
         let length = match indexed_length(record) {
             Ok(length) => length,
             Err(thrown) => return thrown,
@@ -43643,20 +44149,6 @@ fn is_constructor_itself(value: u64) -> bool {
     false
 }
 
-/// A JSON value's heap shell: a primitive as itself, a container empty (an array already sized).
-fn json_shell(json: &crisol_builtins::Json) -> u64 {
-    match json {
-        crisol_builtins::Json::Null => Value::NULL.to_bits(),
-        crisol_builtins::Json::Bool(flag) => boolean(*flag).to_bits(),
-        crisol_builtins::Json::Number(number) => from_number(*number),
-        crisol_builtins::Json::String(text) => new_string(text),
-        crisol_builtins::Json::Array(items) => {
-            with_new_array(items.len(), |array| array.to_value().to_bits())
-        }
-        crisol_builtins::Json::Object(_) => crisol_create_object(),
-    }
-}
-
 /// The shape transitions one `JSON.parse` has taken, by the shape and the member's name (D-474).
 ///
 /// A document is mostly objects with the same members in the same order, and each member used to
@@ -43732,47 +44224,97 @@ impl<'a> JsonTransitions<'a> {
     }
 }
 
-/// JSON as a heap value — **iteratively** (D-439): an explicit stack of the containers being
-/// filled, so the depth of the document costs heap, not native frames. Each value is stored into
-/// its container the moment it is made — before the next allocation — and every container hangs
-/// off the root, which is the one value rooted.
-fn from_json(json: &crisol_builtins::Json) -> u64 {
-    let root = json_shell(json);
-    let Some(handle) = handle_of(root) else {
-        return root;
-    };
-    with_rooted(&[root], || {
-        let mut transitions = JsonTransitions::default();
-        let mut open = vec![(handle, json, 0usize)];
-        while let Some((container, node, next)) = open.last_mut() {
-            let child = match node {
-                crisol_builtins::Json::Array(items) => items.get(*next).map(|item| (None, item)),
-                crisol_builtins::Json::Object(entries) => entries
-                    .get(*next)
-                    .map(|(name, item)| (Some(name.as_str()), item)),
-                _ => None,
-            };
-            let Some((name, child)) = child else {
-                open.pop();
-                continue;
-            };
-            let (container, index) = (*container, *next);
-            *next += 1;
-            let value = json_shell(child);
-            with_runtime(|runtime| match name {
-                None => {
-                    runtime
-                        .heap
-                        .set_element(container, index, Value::from_bits(value));
-                }
-                Some(name) => transitions.define(runtime, container, name, Value::from_bits(value)),
-            });
-            if let Some(inner) = handle_of(value) {
-                open.push((inner, child, 0));
+/// `JSON.parse(text)` built straight onto the heap (D-477): no [`crisol_builtins::Json`] tree is
+/// made and dropped. Each value is attached to its container the moment it is made, so only the
+/// outermost container needs a root (see [`crisol_builtins::JsonSink`]); members go through
+/// [`JsonTransitions`], keyed by the document's own text for keys without an escape.
+fn parse_to_heap(text: &str) -> Result<u64, crisol_builtins::ParseError> {
+    with_runtime(|runtime| {
+        let scope = runtime.heap.scope();
+        let mut sink = HeapSink {
+            runtime,
+            scope: &scope,
+            rooted: false,
+            transitions: JsonTransitions::default(),
+        };
+        crisol_builtins::parse_into(text, &mut sink)
+    })
+}
+
+/// The [`crisol_builtins::JsonSink`] [`parse_to_heap`] builds with.
+struct HeapSink<'r, 'a> {
+    runtime: &'r Runtime,
+    scope: &'r crisol_gc::Scope<'r>,
+    /// Whether the outermost container has been made, and rooted in `scope`.
+    rooted: bool,
+    transitions: JsonTransitions<'a>,
+}
+
+impl HeapSink<'_, '_> {
+    /// Roots the first container made: the outermost one, which every other value hangs off.
+    fn container(&mut self, value: u64) -> u64 {
+        if !self.rooted
+            && let Some(handle) = handle_of(value)
+        {
+            let _ = self.scope.root(handle);
+            self.rooted = true;
+        }
+        value
+    }
+}
+
+impl<'a> crisol_builtins::JsonSink<'a> for HeapSink<'_, 'a> {
+    type Value = u64;
+
+    fn null(&mut self) -> u64 {
+        Value::NULL.to_bits()
+    }
+
+    fn boolean(&mut self, value: bool) -> u64 {
+        boolean(value).to_bits()
+    }
+
+    fn number(&mut self, value: f64) -> u64 {
+        from_number(value)
+    }
+
+    fn string(&mut self, text: &str) -> u64 {
+        new_string(text)
+    }
+
+    fn array(&mut self) -> u64 {
+        let array = with_new_array(0, |array| array.to_value().to_bits());
+        self.container(array)
+    }
+
+    fn object(&mut self) -> u64 {
+        let object = crisol_create_object();
+        self.container(object)
+    }
+
+    fn element(&mut self, array: u64, index: usize, value: u64) {
+        if let Some(array) = handle_of(array) {
+            self.runtime
+                .heap
+                .set_element(array, index, Value::from_bits(value));
+        }
+    }
+
+    fn member(&mut self, object: u64, key: std::borrow::Cow<'a, str>, value: u64) {
+        let Some(object) = handle_of(object) else {
+            return;
+        };
+        match key {
+            std::borrow::Cow::Borrowed(name) => {
+                self.transitions
+                    .define(self.runtime, object, name, Value::from_bits(value));
+            }
+            // A key with an escape is a temporary: defined without being remembered.
+            std::borrow::Cow::Owned(name) => {
+                self.runtime.define(object, &name, Value::from_bits(value));
             }
         }
-        root
-    })
+    }
 }
 
 /// The JSON parse records (`JSON.parse` source text access, D-390), one per position of the parsed
@@ -43981,8 +44523,8 @@ extern "C" fn json_parse(
     // **`reviver` is rooted across `from_json`**, which allocates the whole parsed tree: without it the
     // reviver — held only in this frame, which unlike most builtins takes no `live_values` guard — was
     // collected under GC stress, and `is_callable` below then read it as absent and skipped the walk.
-    let parsed = match crisol_builtins::parse(&text) {
-        Ok(json) => with_rooted(&[reviver], || from_json(&json)),
+    let parsed = match with_rooted(&[reviver], || parse_to_heap(&text)) {
+        Ok(parsed) => parsed,
         Err(error) => return raise(&format!("{error}"), "SyntaxError"),
     };
     if !is_callable(reviver) {
@@ -44086,11 +44628,19 @@ struct JsonSerializer {
     /// object of that shape can enumerate — `None` when the shape cannot say (an index-like key,
     /// which enumerates first, or an exotic shape). See [`JsonSerializer::plain_members`].
     members: std::collections::HashMap<crisol_value::ShapeId, Option<JsonMembers>>,
+    /// Receivers known to have no `toJSON` (D-477): by masked header and prototype word, with the
+    /// prototype epoch and the heap's layout epoch then. The header decides the receiver's own
+    /// properties; the prototype and the epoch, unchanged, decide the chain's.
+    no_to_json: std::collections::HashMap<(u64, u64), (u64, u64)>,
+    /// Per shape, whether every property an object of that shape has is enumerable, when the
+    /// object has no attribute map of its own — which makes it the shape's answer (D-477).
+    shape_enumerable: std::collections::HashMap<crisol_value::ShapeId, bool>,
 }
 
 /// A plain object's string keys and their slots, in order, shared by every object of its shape
-/// for one `JSON.stringify` walk (D-474).
-type JsonMembers = std::rc::Rc<[(PropertyKey, u32)]>;
+/// for one `JSON.stringify` walk (D-474), each with its key already written out as JSON with the
+/// walk's colon (D-477) — escaped once per shape, not once per member.
+type JsonMembers = std::rc::Rc<[(PropertyKey, u32, Box<str>)]>;
 
 /// How deeply `JSON.stringify` nests before it is a `RangeError` (D-435).
 const JSON_DEPTH_LIMIT: usize = 4096;
@@ -44136,6 +44686,34 @@ fn lacks_to_json(value: u64) -> bool {
 }
 
 impl JsonSerializer {
+    /// [`lacks_to_json`], remembered for the walk by the receiver's masked header and prototype
+    /// (D-477): a document's objects mostly share a few shapes and one prototype, and each asked
+    /// its own shape and the whole chain again.
+    fn lacks_to_json(&mut self, value: u64) -> bool {
+        let Some(handle) = handle_of(value) else {
+            return lacks_to_json(value);
+        };
+        let key = with_runtime(|runtime| {
+            let heap = &runtime.heap;
+            let word = heap.cache_word(handle)?;
+            let prototype = heap
+                .prototype_of(handle)
+                .map_or(u64::MAX, |prototype| prototype.to_address().get());
+            Some(((word, prototype), heap.layout_epoch()))
+        });
+        let epoch = crisol_gc::cell::PROTO_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+        if let Some((key, layout)) = key
+            && self.no_to_json.get(&key) == Some(&(epoch, layout))
+        {
+            return true;
+        }
+        let lacks = lacks_to_json(value);
+        if lacks && let Some((key, layout)) = key {
+            self.no_to_json.insert(key, (epoch, layout));
+        }
+        lacks
+    }
+
     /// Everything this walk holds that the collector must see across a call into user code.
     fn live(&self, extra: &[u64]) -> Vec<u64> {
         let mut live = Vec::with_capacity(self.stack.len() + extra.len() + 1);
@@ -44192,7 +44770,8 @@ impl JsonSerializer {
         // `BigInt.prototype.toJSON` with itself as the receiver) — unless the shapes already say
         // there is none.
         let held = Value::from_bits(value);
-        if (held.kind() == crisol_value::Kind::Object || held.is_bigint()) && !lacks_to_json(value)
+        if (held.kind() == crisol_value::Kind::Object || held.is_bigint())
+            && !self.lacks_to_json(value)
         {
             let key_value = self.key_value(&mut key_value, key, &[holder, value]);
             let live = self.live(&[holder, key_value, value]);
@@ -44352,6 +44931,7 @@ impl JsonSerializer {
             }
             Some((word, heap.shape_of(handle)?))
         })?;
+        let colon = if self.gap.is_empty() { ":" } else { ": " };
         let members = match self.members.get(&shape) {
             Some(known) => known.clone()?,
             None => {
@@ -44373,7 +44953,10 @@ impl JsonSerializer {
                         {
                             return None;
                         }
-                        members.push((key, slot.index()));
+                        let mut written = String::new();
+                        crisol_builtins::write_json_wtf8(&mut written, &name_wtf8(key.as_str()));
+                        written.push_str(colon);
+                        members.push((key, slot.index(), written.into_boxed_str()));
                     }
                     Some(JsonMembers::from(members))
                 });
@@ -44382,9 +44965,16 @@ impl JsonSerializer {
             }
         };
         let enumerable = with_runtime(|runtime| {
-            members
-                .iter()
-                .all(|(_, slot)| runtime.heap.attributes_of(handle, *slot).enumerable)
+            let all = || {
+                members
+                    .iter()
+                    .all(|(_, slot, _)| runtime.heap.attributes_of(handle, *slot).enumerable)
+            };
+            if runtime.heap.has_attribute_map(handle) {
+                return all();
+            }
+            // Without a map of its own an object's attributes are its shape's (D-478).
+            *self.shape_enumerable.entry(shape).or_insert_with(all)
         });
         enumerable.then_some((handle, word, members))
     }
@@ -44406,12 +44996,11 @@ impl JsonSerializer {
             None
         };
         if let Some((handle, word, members)) = plain {
-            for (key, slot) in members.iter() {
+            for (key, slot, written_key) in members.iter() {
                 let mark = out.len();
                 self.separate(out, written);
                 let name = key.as_str();
-                crisol_builtins::write_json_wtf8(out, &name_wtf8(name));
-                out.push_str(colon);
+                out.push_str(written_key);
                 let current = with_runtime(|runtime| {
                     (runtime.heap.cache_word(handle) == Some(word))
                         .then(|| runtime.heap.get(handle, *slot))
@@ -44552,7 +45141,14 @@ fn raw_json_text(value: u64) -> Option<String> {
     // The text validated at creation, from the side table — never the (frozen, but still a
     // property) `rawJSON` read back.
     let handle = handle_of(value)?;
-    RAW_JSON.with(|table| table.borrow().get(&handle).cloned())
+    RAW_JSON.with(|table| {
+        let table = table.borrow();
+        // Nearly always empty: no hashing then (D-477).
+        if table.is_empty() {
+            return None;
+        }
+        table.get(&handle).cloned()
+    })
 }
 
 /// `JSON.stringify(value, replacer, space)` (§25.5.2), emitting text directly as the specification's
@@ -44672,11 +45268,21 @@ fn json_stringify_inner(
         indent: String::new(),
         stack: Vec::new(),
         members: std::collections::HashMap::new(),
+        no_to_json: std::collections::HashMap::new(),
+        shape_enumerable: std::collections::HashMap::new(),
     };
-    let mut out = String::new();
+    // Sized from the last result on this thread (D-477): a program stringifying the same kind of
+    // document again writes it without growing the buffer step by step. Capped at 64 KiB, so one
+    // huge document does not make every later small one reserve (and then shrink) its size; a
+    // bigger result grows from there by doubling.
+    thread_local! {
+        static LAST_LENGTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let mut out = String::with_capacity(LAST_LENGTH.with(std::cell::Cell::get).min(1 << 16));
     let wrote = with_rooted(&[wrapper, replacer], || {
         serializer.property(wrapper, JsonKey::Name(""), &mut out)
     })?;
+    LAST_LENGTH.with(|last| last.set(out.len()));
     Ok(wrote.then_some(out))
 }
 

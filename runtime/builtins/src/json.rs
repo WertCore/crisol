@@ -300,13 +300,160 @@ fn parse_tree<T: Tree>(text: &str) -> Result<T, ParseError> {
     }
 }
 
+/// What [`parse_into`] hands each value to as it reads it (D-477): the caller builds its own
+/// representation directly, with no intermediate [`Json`] tree to build and drop.
+///
+/// A container is made when its opening bracket is read and attached to its parent at once, before
+/// any of its members is made; a primitive is made and attached at once too. So a caller whose
+/// values live on a collected heap need root only the outermost container: everything else hangs off
+/// it from the moment it exists.
+pub trait JsonSink<'a> {
+    /// A value as the sink represents it.
+    type Value: Copy;
+    /// `null`.
+    fn null(&mut self) -> Self::Value;
+    /// `true` or `false`.
+    fn boolean(&mut self, value: bool) -> Self::Value;
+    /// A number.
+    fn number(&mut self, value: f64) -> Self::Value;
+    /// A string's text, unescaped.
+    fn string(&mut self, text: &str) -> Self::Value;
+    /// A fresh, empty array.
+    fn array(&mut self) -> Self::Value;
+    /// A fresh, empty object.
+    fn object(&mut self) -> Self::Value;
+    /// Stores `value` as element `index` of `array`; indices come in order from zero.
+    fn element(&mut self, array: Self::Value, index: usize, value: Self::Value);
+    /// Stores `value` as member `key` of `object`. A repeated key keeps the last value in the first
+    /// position — what defining the member again does. `key` borrows the document when it had no
+    /// escape, so a sink may remember it for the rest of the parse.
+    fn member(&mut self, object: Self::Value, key: std::borrow::Cow<'a, str>, value: Self::Value);
+}
+
+/// An open container while [`parse_into`] reads its members: the sink's value, and the next index
+/// (for an array) or the key of the value being read (for an object).
+enum Building<'a, V> {
+    Array(V, usize),
+    Object(V, std::borrow::Cow<'a, str>),
+}
+
+/// `JSON.parse` into `sink` (D-477): the grammar and the errors of [`parse`], each value handed over
+/// as it is read. Iterative, as [`parse`] is.
+///
+/// # Errors
+///
+/// [`ParseError`] exactly where [`parse`] would report it. The sink may have been handed part of
+/// the document by then.
+pub fn parse_into<'a, S: JsonSink<'a>>(
+    text: &'a str,
+    sink: &mut S,
+) -> Result<S::Value, ParseError> {
+    let mut parser = Parser {
+        bytes: text.as_bytes(),
+        text,
+        at: 0,
+    };
+    let mut open: Vec<Building<'a, S::Value>> = Vec::new();
+    // Attaches a value just made to the innermost open container.
+    let attach = |sink: &mut S, open: &mut Vec<Building<'a, S::Value>>, value: S::Value| match open
+        .last_mut()
+    {
+        Some(Building::Array(array, index)) => {
+            sink.element(*array, *index, value);
+            *index += 1;
+        }
+        Some(Building::Object(object, key)) => {
+            let key = std::mem::take(key);
+            sink.member(*object, key, value);
+        }
+        None => {}
+    };
+    let mut root = None;
+    'value: loop {
+        parser.skip_whitespace();
+        match parser.peek() {
+            Some(b'[') => {
+                parser.at += 1;
+                let array = sink.array();
+                attach(sink, &mut open, array);
+                root.get_or_insert(array);
+                parser.skip_whitespace();
+                if parser.peek() != Some(b']') {
+                    open.push(Building::Array(array, 0));
+                    continue 'value;
+                }
+                parser.at += 1;
+            }
+            Some(b'{') => {
+                parser.at += 1;
+                let object = sink.object();
+                attach(sink, &mut open, object);
+                root.get_or_insert(object);
+                parser.skip_whitespace();
+                if parser.peek() != Some(b'}') {
+                    let key = parser.key_cow()?;
+                    open.push(Building::Object(object, key));
+                    continue 'value;
+                }
+                parser.at += 1;
+            }
+            Some(b'"') => {
+                let text = parser.string_cow()?;
+                let value = sink.string(&text);
+                attach(sink, &mut open, value);
+                root.get_or_insert(value);
+            }
+            _ => {
+                let value = match parser.primitive()? {
+                    Json::Null => sink.null(),
+                    Json::Bool(flag) => sink.boolean(flag),
+                    Json::Number(number) => sink.number(number),
+                    _ => return Err(parser.error("unexpected character")),
+                };
+                attach(sink, &mut open, value);
+                root.get_or_insert(value);
+            }
+        }
+        loop {
+            parser.skip_whitespace();
+            let next = parser.peek();
+            match open.last_mut() {
+                None => {
+                    if next.is_some() {
+                        return Err(parser.error("unexpected trailing characters"));
+                    }
+                    return root.ok_or_else(|| parser.error("unexpected end of input"));
+                }
+                Some(Building::Array(..)) => match next {
+                    Some(b',') => {
+                        parser.at += 1;
+                        continue 'value;
+                    }
+                    Some(b']') => parser.at += 1,
+                    _ => return Err(parser.error("expected ',' or ']'")),
+                },
+                Some(Building::Object(_, key)) => match next {
+                    Some(b',') => {
+                        parser.at += 1;
+                        *key = parser.key_cow()?;
+                        continue 'value;
+                    }
+                    Some(b'}') => parser.at += 1,
+                    _ => return Err(parser.error("expected ',' or '}'")),
+                },
+            }
+            open.pop();
+        }
+    }
+}
+
 struct Parser<'a> {
     bytes: &'a [u8],
     text: &'a str,
     at: usize,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn error(&self, message: &str) -> ParseError {
         ParseError {
             message: message.to_owned(),
@@ -374,6 +521,35 @@ impl Parser<'_> {
         self.skip_whitespace();
         self.expect(b':')?;
         Ok(key)
+    }
+
+    /// [`Parser::key`] borrowing the document when the key has no escape (D-477).
+    fn key_cow(&mut self) -> Result<std::borrow::Cow<'a, str>, ParseError> {
+        self.skip_whitespace();
+        if self.peek() != Some(b'"') {
+            return Err(self.error("object keys must be quoted"));
+        }
+        let key = self.string_cow()?;
+        self.skip_whitespace();
+        self.expect(b':')?;
+        Ok(key)
+    }
+
+    /// [`Parser::string`] borrowing the document when the string has no escape (D-477).
+    fn string_cow(&mut self) -> Result<std::borrow::Cow<'a, str>, ParseError> {
+        let start = self.at + 1;
+        if self.peek() == Some(b'"')
+            && let Some(run) = self.bytes[start..]
+                .iter()
+                .position(|&byte| byte == b'"' || byte == b'\\' || byte < 0x20)
+            && self.bytes[start + run] == b'"'
+        {
+            // Ends at an ASCII byte, so both ends are character boundaries.
+            self.at = start + run + 1;
+            let text: &'a str = self.text;
+            return Ok(std::borrow::Cow::Borrowed(&text[start..start + run]));
+        }
+        self.string().map(std::borrow::Cow::Owned)
     }
 
     fn number(&mut self) -> Result<Json, ParseError> {

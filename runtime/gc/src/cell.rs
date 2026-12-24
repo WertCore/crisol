@@ -89,9 +89,40 @@ pub const CELL_VARIABLE_MASK: u64 = 0x0000_FFFF_00FF_FFFF & !MARKED;
 /// that property's slot in body word 0. Any object with this header holds `value` there, which is
 /// why generated code may read and write it in place.
 pub const CELL_VARIABLE_HEADER: u64 = LIVE | 1 << INLINE_SHIFT | crisol_value::CELL_LOCAL as u64;
-/// The body word a string with its text in the body keeps its UTF-16 length in, once counted
-/// (D-478): after the text's two words, before any internal.
-const UNITS_WORD: usize = 2;
+/// How a string keeps its text in the body (D-477), when [`TEXT`] is set. Body word 0 says which
+/// of two forms it is:
+///
+/// - **short**: bit 63 of word 0 is set, and word 0 is the text's lengths word; the bytes
+///   themselves are in words 1 to 4, so a string of up to [`SHORT_TEXT_BYTES`] bytes needs no
+///   allocation of its own (V8 keeps short strings in their object the same way). Only in a cell
+///   with no internals.
+/// - **boxed**: word 0 is the address of a `Box<str>` the cell owns, and word 1 its lengths word.
+///
+/// A lengths word is the byte length in the low 32 bits and the UTF-16 length in bits 32 to 62,
+/// [`UNITS_UNKNOWN`] there until counted. So the UTF-16 length of any string with its text in the
+/// body is a load or two, never a scan once counted, and generated code can read it.
+pub const SHORT_TEXT: u64 = 1 << 63;
+/// The most bytes a short string holds: body words 1 to 4.
+pub const SHORT_TEXT_BYTES: usize = 8 * (BODY_WORDS - 1);
+/// The shift of the UTF-16 length in a lengths word.
+pub const TEXT_UNITS_SHIFT: u32 = 32;
+/// The UTF-16 length field of a lengths word whose count is not known yet.
+pub const UNITS_UNKNOWN: u64 = 0x7FFF_FFFF;
+/// The lengths word of the text in a string cell (see [`SHORT_TEXT`]).
+#[must_use]
+pub const fn text_lengths(bytes: usize, units: Option<usize>) -> u64 {
+    let units = match units {
+        Some(units) if (units as u64) < UNITS_UNKNOWN => units as u64,
+        _ => UNITS_UNKNOWN,
+    };
+    (bytes as u64 & 0xFFFF_FFFF) | units << TEXT_UNITS_SHIFT
+}
+/// Body word 0 of a string that is a rope (D-477): the concatenation of its internals 0 and 1, both
+/// strings, not yet written out. Word 1 is its lengths word, word 2 its weight (the cells its tree
+/// holds, as a number value; see `Heap::rope_weight`). A rope has [`TEXT`] clear, no slots and
+/// exactly two internals in the body; it is flattened — its text made, its internals dropped — the
+/// first time anything reads its text.
+pub const ROPE_MARK: u64 = 0x524F_5045_524F_5045;
 /// Where the generation starts.
 pub(crate) const GENERATION_SHIFT: u32 = 48;
 
@@ -587,10 +618,20 @@ impl Cell {
         if !self.has(TEXT) {
             return None;
         }
-        let pointer = std::ptr::with_exposed_provenance::<u8>(self.body[0] as usize);
-        let length = self.body[1] as usize;
-        // SAFETY: with `TEXT` set, body words 0 and 1 are the parts of a `Box<str>` this cell owns,
-        // whose address was exposed when it was stored.
+        let first = self.body[0];
+        if first & SHORT_TEXT != 0 {
+            let length = (first & 0xFFFF_FFFF) as usize;
+            let pointer = self.body[1..].as_ptr().cast::<u8>();
+            // SAFETY: a short string's `length` (at most `SHORT_TEXT_BYTES`) bytes of UTF-8 are in
+            // body words 1 to 4, which `put_inline_text` wrote.
+            return Some(unsafe {
+                std::str::from_utf8_unchecked(std::slice::from_raw_parts(pointer, length))
+            });
+        }
+        let pointer = std::ptr::with_exposed_provenance::<u8>(first as usize);
+        let length = (self.body[1] & 0xFFFF_FFFF) as usize;
+        // SAFETY: with `TEXT` set and the short bit clear, body word 0 is the address of a
+        // `Box<str>` this cell owns, exposed when it was stored, and word 1 holds its length.
         Some(unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(pointer, length)) })
     }
 
@@ -599,59 +640,219 @@ impl Cell {
         if !self.has(TEXT) {
             return None;
         }
-        let pointer = std::ptr::with_exposed_provenance_mut::<u8>(self.body[0] as usize);
-        let length = self.body[1] as usize;
+        let first = self.body[0];
+        let taken: Box<str> = if first & SHORT_TEXT != 0 {
+            self.inline_text().map(Box::from).unwrap_or_default()
+        } else {
+            let pointer = std::ptr::with_exposed_provenance_mut::<u8>(first as usize);
+            let length = (self.body[1] & 0xFFFF_FFFF) as usize;
+            // SAFETY: the parts of the `Box<str>` `put_inline_text` stored, now no longer referenced.
+            unsafe {
+                Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, length) as *mut str)
+            }
+        };
+        self.clear_inline_text();
+        Some(taken)
+    }
+
+    /// Frees the text kept in the body, if any, clearing `TEXT`.
+    pub(crate) fn drop_inline_text(&mut self) {
+        if !self.has(TEXT) {
+            return;
+        }
+        if self.body[0] & SHORT_TEXT == 0 {
+            drop(self.take_inline_text());
+        } else {
+            self.clear_inline_text();
+        }
+    }
+
+    /// Clears `TEXT` and the words the text used, leaving them `undefined`.
+    fn clear_inline_text(&mut self) {
         self.set_flag(TEXT, false);
-        self.body[0] = Value::UNDEFINED.to_bits();
-        self.body[1] = Value::UNDEFINED.to_bits();
-        // SAFETY: the parts of the `Box<str>` `put_text` stored, now no longer referenced.
-        Some(unsafe {
-            Box::from_raw(std::ptr::slice_from_raw_parts_mut(pointer, length) as *mut str)
-        })
+        let free = BODY_WORDS - self.inline_internals_or_zero();
+        for word in &mut self.body[..free] {
+            *word = Value::UNDEFINED.to_bits();
+        }
     }
 
-    /// Keeps `text` in the body. The body must hold no slots and at most three internals.
-    pub(crate) fn put_inline_text(&mut self, text: Box<str>) {
-        debug_assert!(self.inline_slots() == 0 && self.inline_internals() <= 3);
-        let length = text.len();
-        let pointer = Box::into_raw(text).cast::<u8>();
-        self.body[0] = pointer.expose_provenance() as u64;
-        self.body[1] = length as u64;
-        if self.inline_internals() <= 2 {
-            // No length known yet for this text (D-478).
-            self.body[UNITS_WORD] = Value::UNDEFINED.to_bits();
+    /// The internals in the body, zero when they are in `Ext`.
+    fn inline_internals_or_zero(&self) -> usize {
+        if self.has(INTERNALS_OUT) {
+            0
+        } else {
+            self.inline_internals()
         }
-        self.set_flag(TEXT, true);
     }
 
-    /// The UTF-16 length of the text kept in the body, counted once and kept in body word 2 while
-    /// nothing else uses it (D-478): `.length` of a string was a scan of its text every time.
-    /// `None` when the body holds no text.
-    pub(crate) fn inline_text_units(&mut self) -> Option<usize> {
-        let text = self.inline_text()?;
-        let cacheable = self.inline_internals() <= 2;
-        if cacheable && let Some(known) = Value::from_bits(self.body[UNITS_WORD]).as_number() {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "a count this cell stored"
-            )]
-            return Some(known as usize);
-        }
+    /// Whether `text` could be kept in the body of this cell: no slots, internals out of the way of
+    /// words 0 and 1 (and of words 1 to 4 for a short string, which needs none), and lengths that fit
+    /// a lengths word.
+    pub(crate) fn text_fits(&self, text: &str) -> bool {
+        self.inline_slots() == 0
+            && !self.has(INTERNALS_OUT)
+            && self.inline_internals() <= 3
+            && u32::try_from(text.len()).is_ok()
+    }
+
+    /// Keeps a copy of `text` in the body as a short string. Needs [`Cell::text_fits`], no
+    /// internals and at most [`SHORT_TEXT_BYTES`] bytes.
+    pub(crate) fn put_short_text(&mut self, text: &str) {
+        debug_assert!(
+            self.text_fits(text) && self.inline_internals() == 0 && text.len() <= SHORT_TEXT_BYTES
+        );
         let units = if text.is_ascii() {
             text.len()
         } else {
             text.encode_utf16().count()
         };
-        if cacheable {
-            #[expect(
-                clippy::cast_precision_loss,
-                reason = "a string this long cannot be allocated"
-            )]
-            let counted = Value::number(units as f64);
-            self.body[UNITS_WORD] = counted.to_bits();
+        let mut words = [0u64; BODY_WORDS - 1];
+        // SAFETY: `words` has `SHORT_TEXT_BYTES` bytes and the text at most that many.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                text.as_ptr(),
+                words.as_mut_ptr().cast::<u8>(),
+                text.len(),
+            );
+        }
+        self.body[0] = SHORT_TEXT | text_lengths(text.len(), Some(units));
+        self.body[1..].copy_from_slice(&words);
+        self.set_flag(TEXT, true);
+    }
+
+    /// Keeps `text` in the body: as a short string when it is short and the cell has no internals,
+    /// else boxed. Needs [`Cell::text_fits`].
+    pub(crate) fn put_inline_text(&mut self, text: Box<str>) {
+        debug_assert!(self.text_fits(&text));
+        if text.len() <= SHORT_TEXT_BYTES && self.inline_internals() == 0 {
+            self.put_short_text(&text);
+            return;
+        }
+        let lengths = text_lengths(text.len(), text.is_ascii().then_some(text.len()));
+        let pointer = Box::into_raw(text).cast::<u8>();
+        self.body[0] = pointer.expose_provenance() as u64;
+        self.body[1] = lengths;
+        self.set_flag(TEXT, true);
+    }
+
+    /// The lengths word of the text kept in the body (see [`SHORT_TEXT`]), or of a rope.
+    #[inline]
+    pub(crate) fn lengths_word(&self) -> Option<u64> {
+        if self.has(TEXT) {
+            let first = self.body[0];
+            return Some(if first & SHORT_TEXT != 0 {
+                first
+            } else {
+                self.body[1]
+            });
+        }
+        self.is_rope().then(|| self.body[1])
+    }
+
+    /// The UTF-16 length of the text kept in the body or of a rope, counted once and kept in the
+    /// lengths word (D-478, D-477). `None` when the body holds neither.
+    pub(crate) fn inline_text_units(&mut self) -> Option<usize> {
+        let word = self.lengths_word()?;
+        let known = (word >> TEXT_UNITS_SHIFT) & UNITS_UNKNOWN;
+        if known != UNITS_UNKNOWN {
+            return Some(known as usize);
+        }
+        let text = self.inline_text()?;
+        let units = text.encode_utf16().count();
+        let lengths = text_lengths(text.len(), Some(units));
+        // Only a boxed text's count can be unknown: a short one is counted when it is made.
+        if self.body[0] & SHORT_TEXT == 0 {
+            self.body[1] = lengths;
         }
         Some(units)
+    }
+
+    /// Whether the cell is a rope (see [`ROPE_MARK`]).
+    #[inline]
+    pub(crate) fn is_rope(&self) -> bool {
+        !self.has(TEXT)
+            && self.body[0] == ROPE_MARK
+            && self.inline_slots() == 0
+            && !self.has(INTERNALS_OUT)
+            && self.inline_internals() == 2
+    }
+
+    /// Makes this freshly allocated cell (no slots, two internals) a rope of `left` and `right`,
+    /// whose combined text has `bytes` bytes and `units` UTF-16 code units, and whose tree holds
+    /// `weight` cells.
+    pub(crate) fn make_rope(
+        &mut self,
+        left: Value,
+        right: Value,
+        bytes: usize,
+        units: usize,
+        weight: u32,
+    ) {
+        debug_assert!(self.inline_slots() == 0 && self.inline_internals() == 2);
+        self.body[0] = ROPE_MARK;
+        self.body[1] = text_lengths(bytes, Some(units));
+        // A number, so the word is never mistaken for a reference by anything that reads it as a
+        // value; no slot or internal covers it.
+        self.body[2] = Value::number(f64::from(weight)).to_bits();
+        self.body[BODY_WORDS - 1] = left.to_bits();
+        self.body[BODY_WORDS - 2] = right.to_bits();
+    }
+
+    /// The two halves of a rope.
+    #[inline]
+    pub(crate) fn rope_parts(&self) -> Option<(Value, Value)> {
+        self.is_rope().then(|| {
+            (
+                Value::from_bits(self.body[BODY_WORDS - 1]),
+                Value::from_bits(self.body[BODY_WORDS - 2]),
+            )
+        })
+    }
+
+    /// How many cells a rope's tree holds — itself, its inner ropes and their flat leaves, a
+    /// shared subtree counted each time it appears — or 1 for anything that is not a rope.
+    #[inline]
+    pub(crate) fn rope_weight(&self) -> u32 {
+        if !self.is_rope() {
+            return 1;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "written by make_rope from a u32"
+        )]
+        Value::from_bits(self.body[2])
+            .as_number()
+            .map_or(1, |weight| weight as u32)
+    }
+
+    /// A rope's byte length.
+    #[inline]
+    pub(crate) fn rope_bytes(&self) -> usize {
+        (self.body[1] & 0xFFFF_FFFF) as usize
+    }
+
+    /// Turns a rope into a flat string holding `text`: its internals go, so the halves are no
+    /// longer reachable through it.
+    pub(crate) fn finish_rope(&mut self, text: Box<str>, pool: &ExtPool) {
+        debug_assert!(self.is_rope());
+        let units = (self.body[1] >> TEXT_UNITS_SHIFT) & UNITS_UNKNOWN;
+        self.header &= !INTERNALS_MASK;
+        for word in &mut self.body {
+            *word = Value::UNDEFINED.to_bits();
+        }
+        if text.len() <= SHORT_TEXT_BYTES {
+            self.put_short_text(&text);
+        } else if u32::try_from(text.len()).is_ok() {
+            let length = text.len();
+            let pointer = Box::into_raw(text).cast::<u8>();
+            self.body[0] = pointer.expose_provenance() as u64;
+            let units = (units != UNITS_UNKNOWN).then_some(units as usize);
+            self.body[1] = text_lengths(length, units);
+            self.set_flag(TEXT, true);
+        } else {
+            self.ext_or_make_from(pool).text = Some(text);
+        }
     }
 
     /// Every reference the cell holds, for the collector.
@@ -686,7 +887,7 @@ impl Cell {
 
     /// Releases everything the cell owns and marks it free.
     pub(crate) fn empty(&mut self) {
-        drop(self.take_inline_text());
+        self.drop_inline_text();
         if !self.ext.is_null() {
             // SAFETY: a `Box<Ext>` this cell owns, released exactly once and then forgotten.
             drop(unsafe { Box::from_raw(self.ext) });
@@ -837,6 +1038,20 @@ pub mod raw {
         unsafe { (*cell).slot(slot as usize) }
     }
 
+    /// Internal `index`, if the object has it.
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`].
+    #[inline]
+    #[must_use]
+    pub unsafe fn internal(packed: u64, index: usize) -> Option<Value> {
+        // SAFETY: the caller's promise.
+        let cell = unsafe { cell(packed)? };
+        // SAFETY: a live cell, only read.
+        unsafe { (*cell).internal(index) }
+    }
+
     /// How many elements the object has, if it has an element store.
     ///
     /// # Safety
@@ -885,6 +1100,9 @@ pub mod raw {
         let cell = unsafe { &mut *cell };
         if let Some(units) = cell.inline_text_units() {
             return Some(units);
+        }
+        if cell.ext().is_some_and(|ext| ext.bytes.is_some()) {
+            return None;
         }
         let text = cell.ext().and_then(|ext| ext.text.as_deref())?;
         Some(if text.is_ascii() {
