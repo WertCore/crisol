@@ -17490,12 +17490,19 @@ extern "C" fn regexp_exec(
     argv: *const u64,
 ) -> u64 {
     // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let given = unsafe { argument(argc, argv, 0) };
+    regexp_builtin_exec(this_value, given).0
+}
+
+/// `RegExpBuiltinExec(R, ToString(given))`, as `RegExp.prototype.exec` answers it, with whether the
+/// match found was empty (`None` when there was none, or it threw) — which a caller stepping over
+/// an empty match would otherwise read back out of the result (D-482).
+fn regexp_builtin_exec(this_value: u64, given: u64) -> (u64, Option<bool>) {
     // **`ToString(string)` propagates** (spec step 3): a subject whose `toString` throws is the
     // answer, not swallowed to `""` (`exec`/`test` `A1_T7`/`A1_T8`, which `throw` a string).
-    let given = unsafe { argument(argc, argv, 0) };
     let (text, string) = match with_rooted(&[this_value, given], || match_subject(given)) {
         Ok(subject) => subject,
-        Err(thrown) => return thrown,
+        Err(thrown) => return (thrown, None),
     };
     // Rooted across the array's allocation: `this_value` reached here in a register and the
     // text came out of it. `S` too, which a coerced argument made, across a `lastIndex` whose
@@ -17512,20 +17519,24 @@ extern "C" fn regexp_exec(
             let result = with_rooted(&[this_value, string], || {
                 match_result(text.view(), &found, has_indices, string)
             });
+            let empty = found.start == found.end;
             if !Value::from_bits(result).is_exception()
                 && let Some(hooks) = extensions::LEGACY_REGEXP_HOOKS.get()
             {
                 (hooks.record)(this_value, text, found);
             }
-            result
+            (result, Some(empty))
         }
         // **`null`, not `undefined`**, which is what `while ((m = re.exec(s)) !== null)` tests.
-        Some(Ok((None, _))) => Value::NULL.to_bits(),
+        Some(Ok((None, _))) => (Value::NULL.to_bits(), None),
         // A throwing write-back of `lastIndex` is the answer.
-        Some(Err(thrown)) => thrown,
+        Some(Err(thrown)) => (thrown, None),
         // **A receiver with no `[[RegExpMatcher]]` is a `TypeError`, not a null match** — calling
         // `RegExp.prototype.exec` as a plain function (`this` undefined) must throw, not answer null.
-        None => raise("RegExp.prototype.exec needs a RegExp receiver", "TypeError"),
+        None => (
+            raise("RegExp.prototype.exec needs a RegExp receiver", "TypeError"),
+            None,
+        ),
     }
 }
 
@@ -19907,20 +19918,53 @@ extern "C" fn regexp_string_iterator_next(
     _argc: u64,
     _argv: *const u64,
 ) -> u64 {
+    match regexp_string_iterator_step(this_value) {
+        Ok(Some(value)) => with_rooted(&[value], || regexp_iter_result_value(value)),
+        Ok(None) => regexp_iter_result_done(),
+        Err(thrown) => thrown,
+    }
+}
+
+/// One step of a RegExp String Iterator — what its `next` answers, before it is put in an iterator
+/// result: `Some(match)`, `None` once done, or the thrown value. A `for-of` over the iterator whose
+/// `next` is the built-in one reads this directly (D-482), as it does a Map or Set iterator's
+/// (D-474): the `{ value, done }` object `next` makes is fresh and read back only there.
+fn regexp_string_iterator_step(this_value: u64) -> Result<Option<u64>, u64> {
     // The state is the receiver's own: an object merely inheriting from an iterator has none of
-    // its internal slots (`next-missing-internal-slots`).
-    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object
-        || own_slot(this_value, REGEXP_ITER_MATCHER).is_none()
-    {
-        return raise("this is not a RegExp String Iterator", "TypeError");
+    // its internal slots (`next-missing-internal-slots`). Read like the array iterator reads
+    // `__target`: hidden object slots are not named lookups, and one shape answers all four.
+    let state = (Value::from_bits(this_value).kind() == crisol_value::Kind::Object)
+        .then(|| handle_of(this_value))
+        .flatten()
+        .and_then(|handle| {
+            with_runtime(|runtime| {
+                let shape = runtime.heap.shape_of(handle)?;
+                let read = |slot: Slot| {
+                    let index = runtime.hidden_slot(shape, slot)?;
+                    if runtime.heap.is_deleted(handle, index) {
+                        return None;
+                    }
+                    runtime.heap.get(handle, index)
+                };
+                let matcher = read(REGEXP_ITER_MATCHER)?;
+                Some((
+                    matcher.to_bits(),
+                    read(REGEXP_ITER_SUBJECT).map_or(Value::UNDEFINED.to_bits(), Value::to_bits),
+                    read(REGEXP_ITER_GLOBAL)
+                        .and_then(Value::as_number)
+                        .unwrap_or(0.0),
+                    read(REGEXP_ITER_DONE)
+                        .and_then(Value::as_number)
+                        .unwrap_or(0.0),
+                ))
+            })
+        });
+    let Some((matcher, subject, modes, done)) = state else {
+        return Err(raise("this is not a RegExp String Iterator", "TypeError"));
+    };
+    if done != 0.0 {
+        return Ok(None);
     }
-    if slot_number(this_value, REGEXP_ITER_DONE).unwrap_or(0.0) != 0.0 {
-        return regexp_iter_result_done();
-    }
-    // Read like the array iterator reads `__target`: hidden object slots are not named lookups.
-    let matcher = slot_of(this_value, REGEXP_ITER_MATCHER);
-    let subject = slot_of(this_value, REGEXP_ITER_SUBJECT);
-    let modes = slot_number(this_value, REGEXP_ITER_GLOBAL).unwrap_or(0.0);
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
@@ -19930,38 +19974,43 @@ extern "C" fn regexp_string_iterator_next(
     let (global, unicode) = (modes & 1 != 0, modes & 2 != 0);
     with_rooted(&[this_value, matcher, subject], || {
         // `RegExpExec`: the built-in `exec` is called directly when it is the one `Get(R, "exec")`
-        // would find (D-473) — the same call, without the lookup.
-        let result = if exec_is_pristine(matcher) {
-            let arguments = [subject];
-            regexp_exec(0, matcher, 0, 1, arguments.as_ptr())
+        // would find (D-473) — the same call, without the lookup — and then whether its match was
+        // empty is known without reading `result[0]` back (D-482).
+        let (result, empty) = if exec_is_pristine(matcher) {
+            regexp_builtin_exec(matcher, subject)
         } else {
-            regexp_exec_value(matcher, subject)
+            (regexp_exec_value(matcher, subject), None)
         };
         if Value::from_bits(result).is_exception() {
-            return result;
+            return Err(result);
         }
         if Value::from_bits(result).kind() == crisol_value::Kind::Null {
             regexp_iter_mark_done(this_value);
-            return regexp_iter_result_done();
+            return Ok(None);
         }
         if global {
             // **An empty match is stepped over by hand**, or `lastIndex` stays put and the next
             // call finds it again for ever — the correction the global `@@match` loop makes.
-            let first = with_rooted(&[this_value, result, matcher], || indexed_get(result, 0));
-            // `ToString(first)`: a string is itself, read in place rather than copied (D-473).
-            let empty = match with_string_bytes(first, |bytes, _| bytes.is_empty()) {
+            let empty = match empty {
                 Some(empty) => empty,
                 None => {
-                    match with_rooted(&[this_value, result, matcher], || string_argument(first)) {
-                        Ok(matched) => matched.is_empty(),
-                        Err(thrown) => return thrown,
+                    let first =
+                        with_rooted(&[this_value, result, matcher], || indexed_get(result, 0));
+                    // `ToString(first)`: a string is itself, read in place rather than copied
+                    // (D-473).
+                    match with_string_bytes(first, |bytes, _| bytes.is_empty()) {
+                        Some(empty) => empty,
+                        None => {
+                            with_rooted(&[this_value, result, matcher], || string_argument(first))?
+                                .is_empty()
+                        }
                     }
                 }
             };
             if empty {
                 // `ToLength(? Get(R, "lastIndex"))`, then a throwing `Set` — a `lastIndex` whose
                 // coercion throws, or one made non-writable, is the answer.
-                let stepped = with_rooted(&[result, matcher], || {
+                with_rooted(&[result, matcher], || {
                     let held = property_of(matcher, "lastIndex");
                     if Value::from_bits(held).is_exception() {
                         return Err(held);
@@ -19976,16 +20025,13 @@ extern "C" fn regexp_string_iterator_next(
                     #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
                     let next = Value::number(next as f64).to_bits();
                     set_honoring(matcher, "lastIndex", next).map_or(Ok(()), Err)
-                });
-                if let Err(thrown) = stepped {
-                    return thrown;
-                }
+                })?;
             }
         } else {
             // A non-global pattern yields this one match and then stops.
             regexp_iter_mark_done(this_value);
         }
-        with_rooted(&[result], || regexp_iter_result_value(result))
+        Ok(Some(result))
     })
 }
 
@@ -37728,6 +37774,16 @@ pub extern "C" fn crisol_iterate_step(record: u64, index: u64) -> u64 {
     if let Some((handle, kind)) = native_collection_next(iterator, next) {
         return with_rooted(&[record], || {
             collection_iterator_item(handle, kind).unwrap_or(Value::EMPTY.to_bits())
+        });
+    }
+    // A RegExp String Iterator whose cached `next` is the built-in one, the same way (D-482).
+    let regexp_next: Native = regexp_string_iterator_next;
+    if is_native_function(next) && std::ptr::eq(crisol_closure_code(next), regexp_next as *const u8)
+    {
+        return with_rooted(&[record], || match regexp_string_iterator_step(iterator) {
+            Ok(Some(value)) => value,
+            Ok(None) => Value::EMPTY.to_bits(),
+            Err(thrown) => thrown,
         });
     }
     with_rooted(&[record, iterator, next], || {
