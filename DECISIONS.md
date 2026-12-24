@@ -16876,3 +16876,147 @@ unchanged.
   it.
 - Watched slots cover globals and namespace members only; other overflow own slots still go
   through the runtime channel.
+
+## D-482
+
+**RegExp, M20: regress searches reuse their buffers and report offsets; an unmodified RegExp is
+recognised by its header; `for-of` over `matchAll` skips the result object; `exec` reuses its
+subject buffer; and patterns that never need to backtrack run in a single pass over ASCII.
+`regexp.js` takes 0.59 s of CPU instead of 0.89 (-34%); against Node.js it went from 0.24x to
+0.35–0.39x. It does not beat Node.js; what is left is mostly allocation and the collector.**
+
+Status: Accepted (M20; the leftovers below are not done).
+
+*Where the time went* (`bench/profile.py`, `CRISOL_KEEP_SYMBOLS=1`, base `9b1f69e`; each part of
+`regexp.js` was also run on its own, 900 rounds, against Node.js). `exec` with the email pattern
+was 7.6x Node's time, `test` 15x, `matchAll` 9x, `split` 3.4x, the replacer-function `replace` 3.2x;
+the global string `replace` was already at parity. Over `exec`:
+- regress's `try_at_pos` 26%, but `Vec` growth of the backtrack stack another 12%: each search
+  made an executor with three vectors (`bts` from capacity one), and each match a `Match` (a
+  capture vector and a clone of the group-name table).
+- Allocation of the result (three strings, the array and its `Ext`) and the young collections
+  that free them: about 40%.
+- `match_subject` 10%: a copy of each new subject and an `Rc`.
+- In `matchAll`, `exec_is_pristine`'s four property lookups 11%, `lastIndex`'s `Get`/`Set` 7%,
+  the iterator's four slot reads 9%, and the `{ value, done }` result 7%.
+
+*The changes, in order* (each its own commit; release, macOS arm64):
+1. **regress keeps its buffers** (`vendor/regress`, marked `crisol:`). `Regex::search_from` /
+   `search_from_utf16` / `search_from_ucs2` take a `Scratch` — the backtrack stack, loop and
+   group records and the capture offsets — and hand each match to a visitor as its range and its
+   groups' ranges; no `Match` is built. The records are typed by a position that borrows the
+   input, so only their allocations outlive a search: `RawBuf` keeps a pointer and capacity and
+   gives it back only to a `Vec` of an element of the same size and alignment (the layout it was
+   allocated with). A stack past 16,384 entries is freed, not kept. `JsRegExp` owns one `Scratch`;
+   `exec_ascii`, `exec_units` and `for_each_match` all go through it, and `named_groups_of` names
+   groups from the offsets. Parts alone (wall ms, 900 rounds): exec 259→187, test 136→86, replace
+   101→74, split 148→126, matchAll 381→302, replacer 168→141.
+2. **The unmodified-RegExp check is a header compare** (V8's "unmodified RegExp" check).
+   `exec_is_pristine`, when it accepts a RegExp, remembers its masked header (shape, attribute
+   summary, slot layout — with no accessor, read-only or deleted slot) and the slot of its
+   `lastIndex`, and `%RegExp.prototype%`'s header, `exec` slot and the heap's layout epoch.
+   `pristine_regexp` then answers with no lookup: an equal instance header is the same shape (no
+   own `exec`; `lastIndex` in the same slot, writable data), the prototype's equal header and
+   unchanged epoch mean `exec` is still a data property in its slot, and its value is read and
+   checked to be the built-in every time (a plain write changes neither header nor epoch).
+   `RegExpBuiltinExec` reads and writes such a RegExp's `lastIndex` slot directly (no program
+   code can run between the two), and `test` and `RegExpExec` call the built-in `exec` without
+   `Get(R, "exec")`. Four layouts are kept per thread; the realm's current prototype is compared.
+3. **`for-of` over a RegExp String Iterator** whose cached `next` is the built-in reads the step
+   directly (`regexp_string_iterator_step`), as Map and Set iterators are read (D-474): the
+   `{ value, done }` that `next` makes is fresh and read back only there. The iterator's four
+   slots are read under one shape, and `regexp_builtin_exec` reports whether the match was
+   empty, so the step does not read `result[0]` back. matchAll 0.48→0.38 s CPU (5 runs, loaded).
+4. **`exec` refills the last subject.** When the cached `MatchSubject`'s `Rc` is unshared, a new
+   well-formed subject is copied into its buffers (text, and code units when not ASCII) instead of
+   a new subject and copy. The legacy statics hold the last match's subject when a program uses
+   them, and then a new one is made as before; a buffer more than four times (and 64 KiB over)
+   the new string's size is let go.
+5. **A matcher that never backtracks** (`runtime/builtins/src/regexp_simple.rs`). Most patterns
+   programs write — `\d+`, `\s+`, `(\d+)ms`, `([a-z0-9]+)@([a-z0-9]+)\.example\.com`,
+   `^[a-z_][a-z0-9_]*$`, all of `regexp.js`'s — are runs of characters and classes with greedy
+   quantifiers. When everything after a run that can stop short cannot begin with one of its
+   characters, giving characters back can only put one of them where the rest needs something
+   else, so the backtracking matcher of §22.2.2 has one way to succeed from each start: the
+   greedy one. `Simple::compile` accepts such a pattern and compiles it to a list of runs (a
+   128-bit ASCII set, `min`, `max`), group boundaries and `^`/`$`, matched in one pass, for ASCII
+   subjects only (where a byte is a code unit and a code point). Searches start with a memmem
+   for a literal prefix or a scan for the first character's set; behind an unbounded leading run
+   a failed attempt at `p` whose run stopped at `q` skips to `q` (every start in between would run
+   to the same `q` and fail the same way).
+
+   *What it accepts*, everything else being left to regress:
+   - flags `g`, `y`, `d`, `s`, `u` (not `i`, `m`, `v`);
+   - ASCII printable literals and tab; `.`; `\d \D \w \W \s \S`; `\t \n \r \f \v`; an escaped
+     syntax character (`^ $ \ . * + ? ( ) [ ] { } | /`);
+   - classes `[…]`/`[^…]` of ASCII literals, those escapes and `\-`, and ranges between two
+     literals; a class escape followed by `-` and more is refused (Annex B reads `[\w-z]` as
+     `\w`, `-`, `z`; a Unicode mode rejects it — the first cut read a range there, found by the
+     review); `[` inside a class is refused;
+   - quantifiers `* + ? {n} {n,} {n,m}` on a single atom, greedy only;
+   - capturing `( )` and `(?: )` groups, not quantified; `^` only first; `$`;
+   - and the determinism condition above; the capture count must equal the engine's.
+   Not: alternation, backreferences, lookaround, named groups, `\b`, `\x`/`\u`/`\c`/`\0`, literal
+   `{ } ]`, non-ASCII characters.
+
+   *Checked*: unit tests compare it with the engine over chosen patterns (every flag set, every
+   step of a global and sticky walk, `lastIndex`), 4,000 random patterns over a small alphabet,
+   and the class edge cases (`[\w-z]`, `[\d-a-z]`, `[\w--/]`, `[a-\d]`, `[\s-]`, `[-\w]`, with
+   and without `u`; also against Node.js end to end). **A debug build runs the engine beside every
+   single-pass search and asserts the same answer**, so every test262 and acceptance run against
+   the debug runtime cross-checks the two.
+
+*Measured.* Interleaved CPU (user+sys, min of 5, base `9b1f69e` vs this branch, same machine):
+
+| program | base | D-482 |
+|---|---:|---:|
+| regexp | 0.89 | 0.59 |
+| alloc | 0.66 | 0.65 |
+| arrays | 0.80 | 0.80 |
+| calls | 1.07 | 1.07 |
+| collections | 2.22 | 2.22 |
+| json | 0.76 | 0.73 |
+| numeric | 0.43 | 0.42 |
+| objects | 0.72 | 0.72 |
+| strings | 1.35 | 1.35 |
+
+`bench/run.py --runs 3` (wall, the machine shared with other builds, so Node's own times moved by
+up to 10% between the two runs; the ratios are the comparable figure): regexp 0.909 s (0.24x
+Node.js) → 0.675 s (0.35x; 0.39x against the QuickJS column, which is Node again). Peak RSS of
+regexp 11.7 → 11.3 MiB. Hello world 2,338,328 → 2,354,104 bytes (+15.4 KiB: the single-pass
+matcher, the scratch handover and three search instantiations, which every binary carries since
+the RegExp natives always link), peak RSS 3,162,112 → 3,194,880 bytes (3.02 → 3.05 MiB).
+
+*Verified.*
+- Filtered test262 (`CRISOL_TEST262_SCOPE=all`, debug runtime, so with the cross-check):
+  `built-ins/RegExp`, `String.prototype.{match,matchAll,replace,replaceAll,split,search}`,
+  `annexB/built-ins/RegExp`, `language/literals/regexp`: 2537 of 2538 pass, 0 crashes. The one
+  failure, `RegExp/unicode_restricted_identity_escape_alpha.js`, is the local checkout's older
+  copy of the test (D-452 accepts `\A`); it fails the same way on the base build (D-473, D-477).
+- `cli/tests/strings.rs`'s new `regexp_fast_paths_d482`: the guard under every way of changing
+  `exec` (prototype data, own, deleted, getter, restored), a read-only and an object `lastIndex`,
+  a changed prototype, `for-of` over `matchAll` with the built-in and a replaced `next`, empty
+  matches with and without `u`, `exec` over ASCII, BMP, astral and lone-surrogate subjects with
+  the legacy statics, and the class cases — Node.js's output, plain and under `CRISOL_GC_STRESS`
+  (also run by hand under `CRISOL_GC_STRESS=inline`).
+- regress's own tests (with `utf16`), the builtins' RegExp tests (34).
+- Gates: `cargo fmt --check`, clippy `-D warnings` (all targets, all features), `cargo doc -D
+  warnings`, `cargo test --workspace` (1,788 passed, 0 failed, including the CLI acceptance
+  tests), differential harness 363 programs (300 generated), 0 divergences.
+
+*Leftovers.*
+- **Allocation is now the largest share** (about 45% of `exec`): three strings, an array with an
+  `Ext`, and the young collections that sweep them. V8 bump-allocates these in generated code; the
+  runtime's `new_string` takes `with_runtime`, a scope, the free list and `set_prototype` per
+  string. A batched result builder (one scope, the array and its strings together) is the next
+  step, and an exec result without an `Ext` (its three named properties in the body) after that.
+- **The engine on patterns the single-pass matcher refuses** (alternation, lookaround, `i`,
+  non-ASCII subjects) is regress as before, minus its allocations. Compiling regexp literals at
+  build time is possible — the pattern and flags are static — but the single-pass matcher already
+  covers the patterns where it would pay most; the next engine step is extending it (case-
+  insensitive ASCII; alternation of literals by first character; non-ASCII subjects by UTF-16
+  units), each with the debug cross-check.
+- Sticky searches still scan past `lastIndex` and discard a later match; the single-pass matcher
+  could anchor them.
+- A non-global `replace` takes the specification's single-`RegExpExec` path, now with the
+  header guard; it was not in a measured profile.
