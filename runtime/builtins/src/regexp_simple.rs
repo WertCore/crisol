@@ -41,6 +41,8 @@ pub struct Simple {
     groups: usize,
     /// The characters a match can begin with; `None` when it can be empty.
     first: Option<Set>,
+    /// The literal text every match begins with, when it begins with one, searched for directly.
+    prefix: Option<memchr::memmem::Finder<'static>>,
     /// Led by `^`: a match can only start at 0.
     anchored: bool,
     /// The index of the run that leads the pattern, when it is unbounded: a failed attempt at `p`
@@ -50,6 +52,18 @@ pub struct Simple {
 }
 
 const UNBOUNDED: u32 = u32::MAX;
+
+/// Whether `byte` is in `set`: a pick of one of its halves and a shift, not a 128-bit shift.
+#[inline(always)]
+fn has(set: Set, byte: u8) -> bool {
+    #[expect(clippy::cast_possible_truncation, reason = "the halves of the set")]
+    let half = if byte < 64 {
+        set as u64
+    } else {
+        (set >> 64) as u64
+    };
+    byte < 128 && (half >> (byte & 63)) & 1 != 0
+}
 
 fn bit(byte: u8) -> Set {
     if byte < 128 { 1 << byte } else { 0 }
@@ -127,6 +141,12 @@ fn class(chars: &[char], at: &mut usize) -> Option<Set> {
                     Some(point) => point,
                     None => {
                         set |= escape(e).filter(|_| e.is_ascii_alphabetic())?;
+                        // `\w-z`: Annex B makes the `-` a member of its own; a Unicode mode makes
+                        // it a SyntaxError. Neither is a range, so leave it to the engine rather
+                        // than read one (the members after a class escape must not start a range).
+                        if chars.get(*at) == Some(&'-') && chars.get(*at + 1) != Some(&']') {
+                            return None;
+                        }
                         continue;
                     }
                 }
@@ -310,6 +330,25 @@ impl Simple {
         }) {
             first = None;
         }
+        // The literal characters a match must begin with: single-character runs of exactly one,
+        // with nothing but group boundaries between them.
+        let mut literal = Vec::new();
+        for atom in &atoms {
+            match *atom {
+                Atom::Run {
+                    set,
+                    min: 1,
+                    max: 1,
+                } if set.count_ones() == 1 => {
+                    #[expect(clippy::cast_possible_truncation, reason = "an ASCII character")]
+                    literal.push(set.trailing_zeros() as u8);
+                }
+                Atom::Open(_) | Atom::Close(_) => {}
+                _ => break,
+            }
+        }
+        let prefix =
+            (!literal.is_empty()).then(|| memchr::memmem::Finder::new(&literal).into_owned());
         let lead = atoms.iter().position(|atom| !matches!(atom, Atom::Open(_)));
         let lead_atom = lead.and_then(|index| atoms.get(index)).copied();
         Some(Self {
@@ -318,6 +357,7 @@ impl Simple {
             atoms,
             groups,
             first,
+            prefix,
         })
     }
 
@@ -334,11 +374,10 @@ impl Simple {
             if self.anchored && at != 0 {
                 return None;
             }
-            if let Some(first) = self.first {
-                at += text
-                    .get(at..)?
-                    .iter()
-                    .position(|&byte| bit(byte) & first != 0)?;
+            if let Some(prefix) = &self.prefix {
+                at += prefix.find(text.get(at..)?)?;
+            } else if let Some(first) = self.first {
+                at += text.get(at..)?.iter().position(|&byte| has(first, byte))?;
             }
             match self.at(text, at, groups) {
                 Ok(end) => return Some((at, end)),
@@ -368,7 +407,7 @@ impl Simple {
                     } else {
                         text.len().min(at.saturating_add(max as usize))
                     };
-                    while at < limit && bit(text[at]) & set != 0 {
+                    while at < limit && has(set, text[at]) {
                         at += 1;
                     }
                     if self.skips == Some(index) {

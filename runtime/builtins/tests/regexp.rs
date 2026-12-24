@@ -491,7 +491,6 @@ fn the_matcher_that_never_backtracks_agrees_with_the_engine_d482() {
         r"$",
         r"^",
         r"((x)?)z",
-        r"[\w-z]+;",
     ];
     let refused = [
         r"a|b", r"(a)+", r"a+?", r"(a)\1", r"(?=a)a", r"\d+\d", r"a*a", r"\bx", r"(?<n>a)", r"x{",
@@ -631,4 +630,59 @@ fn random_patterns_agree_on_both_matchers_d482() {
         }
     }
     assert!(taken > 500, "only {taken} patterns were taken");
+}
+
+#[test]
+fn class_members_after_a_class_escape_are_left_to_the_engine_d482() {
+    // `[\w-z]` is \w, `-` and `z` under Annex B and a SyntaxError in a Unicode mode: never a
+    // range. The single-pass matcher refuses such a class (D-482); whatever takes it, the answer
+    // over ASCII must be the engine's.
+    let texts = [
+        "",
+        "a-z.+/,",
+        "0-9 a b",
+        "--//..",
+        "\t x\ty",
+        "!@#$%^&*()_+=-",
+    ];
+    for pattern in [
+        r"[\w-z]+",
+        r"[\d-a-z]+",
+        r"[\w--/]+",
+        r"[a-\d]+",
+        r"[\s-]+",
+        r"[-\w]+",
+        r"[\w-]+",
+        r"[+--]+",
+        r"[a-z-0]+",
+        r"[--]+",
+        r"[\--/]+",
+        r"[\d\-x]+",
+    ] {
+        for flags in ["g", "gu"] {
+            let Ok(mut fast) = JsRegExp::new(pattern, Flags::parse(flags).expect("valid flags"))
+            else {
+                continue;
+            };
+            for text in texts {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let mut slow = re(pattern, flags);
+                let (mut walked, mut expected) = (Vec::new(), Vec::new());
+                fast.for_each_match(text, None, 0, &mut |found| {
+                    walked.push(found);
+                    true
+                });
+                slow.for_each_match(text, Some(&units), 0, &mut |found| {
+                    expected.push(found);
+                    true
+                });
+                assert_eq!(walked, expected, "/{pattern}/{flags} over {text:?}");
+            }
+        }
+    }
+    // `[-\w]` is `-` and \w in every mode: taken.
+    assert!(re(r"[-\w]+", "g").is_simple());
+    for pattern in [r"[\w-z]+", r"[\d-a-z]+", r"[\w--/]+"] {
+        assert!(!re(pattern, "g").is_simple(), "/{pattern}/ is refused");
+    }
 }

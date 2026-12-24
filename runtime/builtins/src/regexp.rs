@@ -391,6 +391,8 @@ impl JsRegExp {
             let found = simple
                 .find(text.as_bytes(), start, &mut self.spans)
                 .map(|(from, to)| self.simple_captured(from, to));
+            #[cfg(debug_assertions)]
+            Self::cross_check(&self.regex, &mut self.scratch, text, start, found.as_ref());
             return self.settle(found, start);
         }
         let mut found = None;
@@ -438,8 +440,17 @@ impl JsRegExp {
                     // Each search goes on where the last match ended, past an empty one by a
                     // character, as the engine's iteration does.
                     let mut at = start;
-                    while let Some((from, to)) = simple.find(text.as_bytes(), at, spans) {
-                        if !visit(Self::spans_captured(from, to, spans)) {
+                    loop {
+                        let found = simple
+                            .find(text.as_bytes(), at, spans)
+                            .map(|(from, to)| Self::spans_captured(from, to, spans));
+                        #[cfg(debug_assertions)]
+                        Self::cross_check(regex, scratch, text, at, found.as_ref());
+                        let Some(found) = found else {
+                            return;
+                        };
+                        let (from, to) = (found.start, found.end);
+                        if !visit(found) {
                             return;
                         }
                         at = if to == from { to + 1 } else { to };
@@ -447,7 +458,6 @@ impl JsRegExp {
                             return;
                         }
                     }
-                    return;
                 }
                 regex.search_from(text, start, scratch, &mut each);
             }
@@ -477,6 +487,29 @@ impl JsRegExp {
             groups: spans.to_vec(),
             named: Vec::new(),
         }
+    }
+
+    /// In a debug build, the engine's first match from `start` — which must be what the matcher
+    /// that never backtracks found (D-482): every test262 and acceptance run against a debug
+    /// runtime checks the two against each other.
+    #[cfg(debug_assertions)]
+    fn cross_check(
+        regex: &Regex,
+        scratch: &mut regress::Scratch,
+        text: &str,
+        start: usize,
+        found: Option<&Captured>,
+    ) {
+        let mut engine = None;
+        regex.search_from(text, start, scratch, &mut |range, groups| {
+            engine = Some(Self::captured_of(regex, None, range, groups));
+            false
+        });
+        assert_eq!(
+            found,
+            engine.as_ref(),
+            "the single-pass matcher disagrees with the engine on {text:?} from {start}"
+        );
     }
 
     /// Whether the pattern runs on the matcher that never backtracks for ASCII subjects (D-482).
