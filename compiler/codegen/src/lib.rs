@@ -30,6 +30,7 @@ use std::collections::HashMap;
 mod alloc;
 mod collections;
 mod fast;
+mod inline;
 
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Value as ClifValue, types};
 use cranelift_codegen::settings::{self, Configurable as _};
@@ -2519,6 +2520,7 @@ impl Cranelift {
         // `finalize` needs the target's frontend config in this version — it is what decides
         // pointer width for the safepoint spill slots it inserts.
         lowering.builder.finalize(frontend_config);
+        warm_large_layout(&mut context.func);
 
         // Counted before `define_function` consumes the context. Read from the DFG, which is
         // where `declare_value_needs_stack_map` actually records them.
@@ -2713,6 +2715,20 @@ impl Lowering<'_> {
             let block = self.builder.create_block();
             self.blocks
                 .insert(u32::try_from(index).unwrap_or(u32::MAX), block);
+        }
+        // A block's parameters (the frontend makes none; an inlined call's continuation takes the
+        // value it answers, D-481) are boxed values, made up front: a jump may pass them before
+        // their block is lowered, and every use is in a block the parameter's block dominates.
+        for (index, block) in function.blocks.iter().enumerate() {
+            let clif = self.block(u32::try_from(index).unwrap_or(u32::MAX));
+            for (param, ty) in &block.params {
+                let value = self.builder.append_block_param(clif, types::I64);
+                if may_hold_a_reference(*ty) {
+                    self.builder.declare_value_needs_stack_map(value);
+                }
+                self.values.insert(param.index(), value);
+                self.types.insert(param.index(), *ty);
+            }
         }
 
         // The prologue gets a block of its own, ahead of the IR's entry block.
@@ -4151,6 +4167,14 @@ impl Lowering<'_> {
                 Some(self.builder.inst_results(call)[0])
             }
             Op::CellCreate => Some(self.create_cell_at(instruction)),
+            Op::InlineGuard {
+                callee,
+                function,
+                receiver,
+            } => Some(self.inline_guard(*callee, *function, *receiver, instruction.result)),
+            Op::ClosureCapture { closure, index, .. } => {
+                Some(self.closure_capture(*closure, *index))
+            }
             Op::CellLoad { cell } => {
                 let cell = self.value(*cell);
                 Some(self.cell_access(cell, None)?)
@@ -5010,9 +5034,18 @@ impl Lowering<'_> {
             Terminator::Branch {
                 condition,
                 then_block,
+                then_args,
                 else_block,
-                ..
+                else_args,
             } => {
+                let then_args: Vec<cranelift_codegen::ir::BlockArg> = then_args
+                    .iter()
+                    .map(|arg| cranelift_codegen::ir::BlockArg::Value(self.value(*arg)))
+                    .collect();
+                let else_args: Vec<cranelift_codegen::ir::BlockArg> = else_args
+                    .iter()
+                    .map(|arg| cranelift_codegen::ir::BlockArg::Value(self.value(*arg)))
+                    .collect();
                 if let Some(is_true) = self.raw_condition(*condition) {
                     // A native comparison's own condition, or a number's truth: no boxed boolean
                     // and no call (D-475).
@@ -5020,7 +5053,7 @@ impl Lowering<'_> {
                     let else_clif = self.block(else_block.index());
                     self.builder
                         .ins()
-                        .brif(is_true, then_clif, &[], else_clif, &[]);
+                        .brif(is_true, then_clif, &then_args, else_clif, &else_args);
                     return Ok(());
                 }
                 let known_boolean = self.is_boolean(*condition);
@@ -5048,7 +5081,7 @@ impl Lowering<'_> {
                 let else_clif = self.block(else_block.index());
                 self.builder
                     .ins()
-                    .brif(is_true, then_clif, &[], else_clif, &[]);
+                    .brif(is_true, then_clif, &then_args, else_clif, &else_args);
             }
             Terminator::Return(value) => {
                 let value = match value {
@@ -5601,6 +5634,7 @@ impl Jit {
         };
         lowering.lower(function)?;
         lowering.builder.finalize(frontend_config);
+        warm_large_layout(&mut context.func);
 
         let stack_map_entries: usize = context
             .func
@@ -5630,5 +5664,32 @@ impl Jit {
     #[must_use]
     pub fn address(&self, name: &str) -> Option<*const u8> {
         self.compiled.get(name).copied()
+    }
+}
+
+/// A function with more Cranelift instructions than this is laid out with no block cold (D-481).
+///
+/// Cold blocks are emitted after the whole function, so every branch to one stays an unresolved
+/// fixup until the end. Cranelift's island check assumes each pending fixup may need a 20-byte
+/// veneer; once a function nears the ±32 KiB reach of AArch64's `tbz`/`tbnz`, that estimate
+/// passes the nearest deadline after every instruction, and it emits an island — with a jump
+/// around it — after each one, which also stops it folding branches. On `bench/js/objects.js`
+/// the top level crossed that size once calls were inlined into it and ran 12% more cycles on
+/// fewer instructions; laid out in order it ran 6% fewer cycles than before inlining. Below this
+/// size moving slow paths out of line is what pays, so it stays.
+const COLD_LAYOUT_MAX_INSTRUCTIONS: usize = 7_500;
+
+/// Clears every cold mark when `func` is larger than [`COLD_LAYOUT_MAX_INSTRUCTIONS`]: the layout
+/// is rebuilt in the same order, since Cranelift can set the mark but not clear it.
+fn warm_large_layout(func: &mut cranelift_codegen::ir::Function) {
+    if func.dfg.num_insts() <= COLD_LAYOUT_MAX_INSTRUCTIONS {
+        return;
+    }
+    let old = std::mem::replace(&mut func.layout, cranelift_codegen::ir::Layout::new());
+    for block in old.blocks() {
+        func.layout.append_block(block);
+        for inst in old.block_insts(block) {
+            func.layout.append_inst(inst, block);
+        }
     }
 }

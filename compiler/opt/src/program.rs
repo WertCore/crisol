@@ -540,6 +540,35 @@ pub(crate) fn cell_facts(functions: &[Function]) -> Vec<CellFacts> {
                                 changed |=
                                     join_origin(&mut slots[index], *slot, origin, &mut escaped);
                             }
+                            // A capture read off a closure of `callee` by a body inlined from it
+                            // (D-481) is what that function's capture slot holds: the closures
+                            // made of it were given exactly what the slot was joined from.
+                            Op::ClosureCapture {
+                                function: callee,
+                                index: position,
+                                ..
+                            } => {
+                                let Some(result) = instruction.result else {
+                                    continue;
+                                };
+                                let held = index_of
+                                    .get(&callee.index())
+                                    .and_then(|&target| {
+                                        functions[target]
+                                            .captures
+                                            .get(*position as usize)
+                                            .map(|slot| (target, *slot))
+                                    })
+                                    .and_then(|(target, slot)| slots[target].get(&slot).copied());
+                                let origin = match held {
+                                    Some(origin) => origin,
+                                    None if others => Origin::Other,
+                                    None => continue,
+                                };
+                                if values[index].insert(result, origin) != Some(origin) {
+                                    changed = true;
+                                }
+                            }
                             Op::Closure {
                                 function: callee,
                                 captures,

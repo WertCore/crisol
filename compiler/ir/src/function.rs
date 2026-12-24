@@ -1054,6 +1054,31 @@ pub enum Op {
         /// What to write.
         value: ValueId,
     },
+    /// Whether a call inlined from `function` may run its inlined body (D-481): the process has one
+    /// realm (a second one's closures switch realms through the runtime's call path), and — with a
+    /// `callee` — that value is a compiled closure of `function` (without one the callee was proved
+    /// to be such a closure), and — with a `receiver` — that value is an object. Answers a boolean; reads, never fails,
+    /// never collects. The branch on it leads to the inlined body or to the original call.
+    InlineGuard {
+        /// The value the call reaches, when it has to be checked.
+        callee: Option<ValueId>,
+        /// The function inlined.
+        function: FunctionId,
+        /// The call's receiver, when the function binds a sloppy `this`: it must be an object,
+        /// the one kind of receiver `OrdinaryCallBindThis` binds unchanged.
+        receiver: Option<ValueId>,
+    },
+    /// Captured value `index` of `closure`, a closure of `function` (D-481) — what that function's
+    /// prologue binds its capture slot `index` to, for a body inlined behind an
+    /// [`Op::InlineGuard`] on that closure. A read; never fails, never collects.
+    ClosureCapture {
+        /// The closure.
+        closure: ValueId,
+        /// The function it is a closure of.
+        function: FunctionId,
+        /// Which capture.
+        index: u32,
+    },
     /// Allocates an object.
     CreateObject {
         /// Its initial shape.
@@ -1292,6 +1317,10 @@ impl Op {
             | Self::GlobalLoadOptional { .. } => Vec::new(),
             Self::CellLoad { cell } => vec![*cell],
             Self::CellStore { cell, value } => vec![*cell, *value],
+            Self::InlineGuard {
+                callee, receiver, ..
+            } => callee.iter().chain(receiver.iter()).copied().collect(),
+            Self::ClosureCapture { closure, .. } => vec![*closure],
             Self::Store { value, .. }
             | Self::Await { value }
             | Self::GlobalStore {
@@ -1444,6 +1473,10 @@ impl Op {
             | Self::GlobalLoadOptional { .. } => Vec::new(),
             Self::CellLoad { cell } => vec![cell],
             Self::CellStore { cell, value } => vec![cell, value],
+            Self::InlineGuard {
+                callee, receiver, ..
+            } => callee.iter_mut().chain(receiver.iter_mut()).collect(),
+            Self::ClosureCapture { closure, .. } => vec![closure],
             Self::Store { value, .. }
             | Self::Await { value }
             | Self::GlobalStore {

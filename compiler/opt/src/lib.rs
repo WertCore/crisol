@@ -22,6 +22,7 @@
 #![doc(html_root_url = "https://docs.rs/crisol-opt/0.0.0")]
 
 mod fact;
+mod inline;
 mod program;
 mod transfer;
 
@@ -30,6 +31,7 @@ use std::collections::HashMap;
 use crisol_ir::{Constant, Function, Op, Terminator, Type, UnaryOp, ValueId};
 
 pub use fact::Fact;
+pub use inline::inline_program;
 pub use program::{Options, Program, Special, direct_callee, fits, optimize_program};
 
 /// How codegen keeps a slot.
