@@ -274,6 +274,30 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         Op::CellCreate => write!(f, "cell"),
         Op::CellLoad { cell } => write!(f, "cell.load {cell}"),
         Op::CellStore { cell, value } => write!(f, "cell.store {cell}, {value}"),
+        Op::InlineGuard {
+            callee,
+            function,
+            receiver,
+        } => {
+            write!(f, "inline-guard")?;
+            if let Some(callee) = callee {
+                write!(f, " {callee}")?;
+            }
+            write!(f, " @{}", function.index())?;
+            if let Some(receiver) = receiver {
+                write!(f, " this={receiver}")?;
+            }
+            Ok(())
+        }
+        Op::ClosureCapture {
+            closure,
+            function,
+            index,
+        } => write!(
+            f,
+            "closure.capture {closure} @{} #{index}",
+            function.index()
+        ),
         Op::CaughtValue => write!(f, "caught"),
         Op::GlobalLoad { name } => write!(f, "global {name:?}"),
         Op::GlobalLoadOptional { name } => write!(f, "global? {name:?}"),

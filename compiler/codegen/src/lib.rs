@@ -29,6 +29,7 @@ use std::collections::HashMap;
 
 mod alloc;
 mod fast;
+mod inline;
 
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Value as ClifValue, types};
 use cranelift_codegen::settings::{self, Configurable as _};
@@ -2701,6 +2702,20 @@ impl Lowering<'_> {
             self.blocks
                 .insert(u32::try_from(index).unwrap_or(u32::MAX), block);
         }
+        // A block's parameters (the frontend makes none; an inlined call's continuation takes the
+        // value it answers, D-481) are boxed values, made up front: a jump may pass them before
+        // their block is lowered, and every use is in a block the parameter's block dominates.
+        for (index, block) in function.blocks.iter().enumerate() {
+            let clif = self.block(u32::try_from(index).unwrap_or(u32::MAX));
+            for (param, ty) in &block.params {
+                let value = self.builder.append_block_param(clif, types::I64);
+                if may_hold_a_reference(*ty) {
+                    self.builder.declare_value_needs_stack_map(value);
+                }
+                self.values.insert(param.index(), value);
+                self.types.insert(param.index(), *ty);
+            }
+        }
 
         // The prologue gets a block of its own, ahead of the IR's entry block.
         //
@@ -4129,6 +4144,14 @@ impl Lowering<'_> {
                 Some(self.builder.inst_results(call)[0])
             }
             Op::CellCreate => Some(self.create_cell_at(instruction)),
+            Op::InlineGuard {
+                callee,
+                function,
+                receiver,
+            } => Some(self.inline_guard(*callee, *function, *receiver, instruction.result)),
+            Op::ClosureCapture { closure, index, .. } => {
+                Some(self.closure_capture(*closure, *index))
+            }
             Op::CellLoad { cell } => {
                 let cell = self.value(*cell);
                 Some(self.cell_access(cell, None)?)
@@ -4988,9 +5011,18 @@ impl Lowering<'_> {
             Terminator::Branch {
                 condition,
                 then_block,
+                then_args,
                 else_block,
-                ..
+                else_args,
             } => {
+                let then_args: Vec<cranelift_codegen::ir::BlockArg> = then_args
+                    .iter()
+                    .map(|arg| cranelift_codegen::ir::BlockArg::Value(self.value(*arg)))
+                    .collect();
+                let else_args: Vec<cranelift_codegen::ir::BlockArg> = else_args
+                    .iter()
+                    .map(|arg| cranelift_codegen::ir::BlockArg::Value(self.value(*arg)))
+                    .collect();
                 if let Some(is_true) = self.raw_condition(*condition) {
                     // A native comparison's own condition, or a number's truth: no boxed boolean
                     // and no call (D-475).
@@ -4998,7 +5030,7 @@ impl Lowering<'_> {
                     let else_clif = self.block(else_block.index());
                     self.builder
                         .ins()
-                        .brif(is_true, then_clif, &[], else_clif, &[]);
+                        .brif(is_true, then_clif, &then_args, else_clif, &else_args);
                     return Ok(());
                 }
                 let known_boolean = self.is_boolean(*condition);
@@ -5026,7 +5058,7 @@ impl Lowering<'_> {
                 let else_clif = self.block(else_block.index());
                 self.builder
                     .ins()
-                    .brif(is_true, then_clif, &[], else_clif, &[]);
+                    .brif(is_true, then_clif, &then_args, else_clif, &else_args);
             }
             Terminator::Return(value) => {
                 let value = match value {
