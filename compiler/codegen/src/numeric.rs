@@ -833,8 +833,10 @@ impl Lowering<'_> {
     /// built-in's own (`crisol_intrinsic_ids`): any function carrying it runs that built-in's code,
     /// whichever object holds it and in whichever realm, and none of these reads `this` or can
     /// throw on numbers. A replaced `Math.sqrt`, a proxy, a bound function or anything else takes
-    /// the ordinary call. Arguments past the ones read are evaluated already and ignored, as the
-    /// built-in ignores them.
+    /// the ordinary call. Only a function holds a number in internal 0 — `Heap::set_code` is its
+    /// one writer (D-483) — so no wrapper or other object whose value the program chose can
+    /// match. Arguments past the ones read are evaluated already and ignored, as the built-in
+    /// ignores them.
     pub(crate) fn intrinsic_call(
         &mut self,
         callee_id: ValueId,
@@ -885,11 +887,12 @@ impl Lowering<'_> {
         self.builder.ins().brif(chunk, found, &[], slow, &[]);
 
         // Internals in the body (a count of one to five, not out of line), so internal 0 is the
-        // body's last word.
+        // body's last word, and no `CLOSURE` bit: a built-in, not a compiled closure (whose word
+        // is a table index, never a built-in's). The layout byte is 0x01 to 0x05.
         self.builder.switch_to_block(found);
         let header = self.builder.ins().load(types::I64, flags, cell, 0);
         let layout = self.builder.ins().ushr_imm_u(header, 40);
-        let layout = self.builder.ins().band_imm_u(layout, 0xF);
+        let layout = self.builder.ins().band_imm_u(layout, 0x8F);
         let less = self.builder.ins().iadd_imm_s(layout, -1);
         let in_body = self
             .builder

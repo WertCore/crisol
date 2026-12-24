@@ -28163,8 +28163,7 @@ impl Runtime {
                 + NAMESPACE_NATIVES.len()
                 + CONSTRUCT_PLAIN_OBJECT) as f64
                 + 1.0);
-            self.heap
-                .set_internal(object.handle(), 0, Value::number(encoded));
+            self.heap.set_code(object.handle(), Value::number(encoded));
             self.stamp_realm(object.handle(), realm);
             // A function's own name and arity. A namespace has neither: `Math.name` is
             // `undefined`, and a `length` on it would be a property the specification does
@@ -28196,7 +28195,7 @@ impl Runtime {
             let encoded = -((NATIVES.len() + index) as f64 + 1.0);
             let function = scope.alloc_with_internals(shape, 0, native_internals(realm));
             self.heap
-                .set_internal(function.handle(), 0, Value::number(encoded));
+                .set_code(function.handle(), Value::number(encoded));
             self.stamp_realm(function.handle(), realm);
             // A constructor needs a `prototype` for `instanceof` to find, exactly as a compiled
             // function does — and not enumerable, exactly as a compiled function's is not.
@@ -28324,7 +28323,7 @@ impl Runtime {
                 + NAMESPACE_NATIVES.len()
                 + CONSTRUCT_ARRAY) as f64
                 + 1.0);
-            self.heap.set_internal(array, 0, Value::number(encoded));
+            self.heap.set_code(array, Value::number(encoded));
         }
 
         // Each constructor's `prototype` is the object its instances already inherit from, not
@@ -28871,7 +28870,7 @@ impl Runtime {
         )]
         let encoded = -((index as f64) + 1.0);
         self.heap
-            .set_internal(function.handle(), 0, Value::number(encoded));
+            .set_code(function.handle(), Value::number(encoded));
         self.stamp_realm(function.handle(), realm);
         if let Some(prototype) = FUNCTION_PROTOTYPE.with(std::cell::Cell::get) {
             self.heap.set_prototype(function.handle(), Some(prototype));
@@ -31510,7 +31509,7 @@ pub extern "C" fn crisol_create_closure(function: u64, captures: u64) -> u64 {
         let index = Value::number(function as f64);
         // The mark a call checks before taking the code from the function table (D-463).
         runtime.heap.set_closure(closure.handle());
-        runtime.heap.set_internal(closure.handle(), 0, index);
+        runtime.heap.set_code(closure.handle(), index);
         if !constructor {
             runtime
                 .heap
@@ -31786,7 +31785,7 @@ pub unsafe extern "C" fn crisol_create_named_closure(
             let index = Value::number(function as f64);
             // The mark a call checks before taking the code from the function table (D-463).
             runtime.heap.set_closure(handle);
-            runtime.heap.set_internal(handle, 0, index);
+            runtime.heap.set_code(handle, index);
             if !constructor {
                 runtime
                     .heap

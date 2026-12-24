@@ -11148,6 +11148,66 @@ return r.join("|");"#,
     );
 }
 
+/// **Only a function passes the inline `Math` guard or a hinted direct call's** (D-483): a
+/// wrapper of every kind — `Number`, `String`, `Boolean`, `Date`, `BigInt`, `Symbol` — holding
+/// each candidate built-in index the program could choose, an array, a typed array and other
+/// objects, put over `Math.floor`, `sqrt`, `min`, `max`, `imul`, `ceil`, `trunc` and `abs`, is a
+/// `TypeError` at every inlined call; so is a `Number` holding each function index over a global
+/// function whose calls are hinted. The built-in bound or behind a proxy still computes.
+#[test]
+fn only_functions_pass_the_intrinsic_and_hint_guards() {
+    check(
+        "intrinsic-and-hint-guards",
+        r#"var kinds = {
+  Number: k => Object(-k), NumberPos: k => new Number(k), String: k => new String(String(-k)),
+  Boolean: k => new Boolean(k & 1), Date: k => new Date(-k), BigInt: k => Object(BigInt(-k)),
+  Array: k => [-k], Float64Array: k => new Float64Array([-k]), Error: k => new Error(String(-k)),
+  Map: k => new Map([[0, -k]]), Symbol: k => Object(Symbol(String(k))), Plain: k => ({ 0: -k, valueOf() { return -k; } }),
+  Args: k => (function () { return arguments; })(-k), RegExp: k => /x/, Promise: k => Promise.resolve(-k),
+};
+var saved = {};
+var names = ["floor", "sqrt", "min", "max", "imul", "ceil", "trunc", "abs"];
+for (var n of names) saved[n] = Math[n];
+function callAll(x, y) {
+  var out = 0;
+  try { Math.floor(x); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.sqrt(x); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.min(x, y); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.max(x, y); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.imul(x | 0, y | 0); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.ceil(x); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.trunc(x); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.abs(x); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  return out;
+}
+var r = [];
+for (var kind in kinds) {
+  var thrown = 0, total = 0, LIMIT = kind == "Number" || kind == "NumberPos" ? 1500 : 60;
+  for (var k = 0; k < LIMIT; k++) {
+    for (var n of names) Math[n] = kinds[kind](k);
+    thrown += callAll(1.5, 2.5); total += 8;
+  }
+  r.push(kind + ":" + (thrown == total));
+}
+for (var n of names) Math[n] = saved[n];
+r.push(callAll(1.5, 2.5), Math.floor(1.5), Math.sqrt(16), Math.min(1, 2), Math.max(1, 2), Math.imul(3, 4));
+// The built-in reached other ways still computes.
+var b = Math.floor.bind(null); Math.floor = b; r.push(Math.floor(2.5));
+Math.floor = new Proxy(saved.floor, {}); r.push(Math.floor(3.5));
+Math.floor = saved.floor;
+// A hinted direct call: a global function whose cell escapes through the global object.
+function f(x) { return x + 1; }
+var g = globalThis, hint = [];
+for (var i = 0; i < 40; i++) {
+  if (i >= 3) g.f = (i & 1 ? Object(i - 3) : new Number(i - 3));
+  try { hint.push(f(i)); } catch (e) { hint.push(e.constructor.name); }
+}
+r.push(hint.filter(v => v === "TypeError").length, hint.slice(0, 3).join());
+return r.join("|");"#,
+        "Number:true|NumberPos:true|String:true|Boolean:true|Date:true|BigInt:true|Array:true|Float64Array:true|Error:true|Map:true|Symbol:true|Plain:true|Args:true|RegExp:true|Promise:true|0|1|4|1|2|12|2|3|37|1,2,3",
+    );
+}
+
 /// **A rest parameter is gathered from the call, not from `arguments`** — a real `Array` that
 /// replacing `Array.prototype.slice` cannot reach — and an arrow's rest works the same way.
 #[test]

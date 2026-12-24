@@ -1371,18 +1371,41 @@ impl Heap {
 
     /// Writes engine-private state, returning whether the index existed.
     pub fn set_internal(&self, handle: GcRef, index: u32, value: Value) -> bool {
-        with_cell_mut!(self, handle, |cell| {
-            // Internal 0 holds a non-negative number only in a compiled closure, which calls trust
-            // to find their code (D-463); every other number there is a built-in's negative index.
+        // A number in internal 0 is what makes an object a function: only `set_code` writes one
+        // (D-483). Refused in every build, so no other object ever carries one.
+        if index == 0 && value.as_number().is_some() {
             debug_assert!(
-                index != 0 || cell.has(CLOSURE) || value.as_number().is_none_or(|n| n < 0.0),
-                "a non-negative number in internal 0 of a cell not marked as a compiled closure"
+                false,
+                "a number written to internal 0 other than by set_code"
             );
+            return false;
+        }
+        with_cell_mut!(self, handle, |cell| {
             let stored = cell.set_internal(index as usize, value);
             self.barrier(handle.slot(), cell, value);
             stored
         })
         .unwrap_or(false)
+    }
+
+    /// Writes a function's code word, internal 0 (D-483): a compiled closure's index in the
+    /// program's function table (non-negative, and only in a cell already marked [`CLOSURE`],
+    /// D-463), or a built-in's negative native index. **The one writer of a number there**, so
+    /// a number in internal 0 proves the object a function that runs that code — which is what
+    /// `typeof`, every call, and generated code's inline `Math` guards rest on: no wrapper, date
+    /// or other object can hold one, whatever value the program chose.
+    pub fn set_code(&self, handle: GcRef, code: Value) -> bool {
+        debug_assert!(
+            code.as_number()
+                .is_some_and(|n| n.fract() == 0.0 && (n < 0.0 || self.has_closure_bit(handle))),
+            "a function's code word is an integer, non-negative only in a compiled closure"
+        );
+        with_cell_mut!(self, handle, |cell| cell.set_internal(0, code)).unwrap_or(false)
+    }
+
+    /// Whether `handle`'s cell carries [`CLOSURE`].
+    fn has_closure_bit(&self, handle: GcRef) -> bool {
+        with_cell!(self, handle, |cell| cell.has(CLOSURE)).unwrap_or(false)
     }
 
     /// Marks `handle` a compiled closure (D-463): the bit a call checks before it reads the code
