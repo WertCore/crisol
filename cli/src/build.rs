@@ -866,8 +866,15 @@ fn compile_and_link(
     backend.set_call_tracking(track_calls);
     // The typer (D-475) and interprocedural specialisation (D-479) work on copies: the build's
     // other questions read the IR as lowered.
-    let program =
-        crisol_opt::optimize_program(&lowered.functions, crisol_opt::Options { track_calls });
+    let options = crisol_opt::Options { track_calls };
+    // Small known callees are inlined first (D-481), and the result typed and specialised.
+    // `CRISOL_INLINE=0` builds without inlining, for measuring what it is worth.
+    let inlined = if std::env::var_os("CRISOL_INLINE").is_some_and(|value| value == "0") {
+        lowered.functions.clone()
+    } else {
+        crisol_opt::inline_program(&lowered.functions, options)
+    };
+    let program = crisol_opt::optimize_program(&inlined, options);
     let codegen = |name: &str, error: crisol_codegen::CodegenError| BuildError::Codegen {
         message: format!("{name}: {error}"),
     };

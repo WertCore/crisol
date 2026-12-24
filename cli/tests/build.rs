@@ -22645,3 +22645,301 @@ return out.join(",");"#,
         r#"true,from-parent,getter,setter:7,false,ro,false,own-on-proto,second-parent,second:3,false"#,
     );
 }
+
+/// D-481: functions inlined into their callers keep missing and extra arguments, sloppy and
+/// strict `this`, exceptions caught by the caller, recursion, captured variables, closure
+/// identity, `toString`, a reassigned callee and `valueOf` order.
+#[test]
+fn calls_inlined_keep_arguments_this_exceptions_and_identity() {
+    check_inline_stress(
+        "inline-calls",
+        r#"// Inlining: this, missing args, extra args, exceptions, recursion, captures, reassigned params.
+function add(a, b) { return (a + b) | 0; }
+function apply3(f, a, b, c) { return f(f(a, b), c); }
+function miss(a, b, c) { return [a, b, c === undefined, typeof c].join(","); }
+function thrower(x) { if (x > 2) throw new Error("big " + x); return x * 2; }
+function reassign(a) { a = a + 1; return a; }
+function strictThis() { "use strict"; return this; }
+function sloppyThis() { return typeof this; }
+function fib(n) { return n < 2 ? n : fib(n - 1) + fib(n - 2); }
+let out = [];
+let s = 0;
+for (let i = 0; i < 10; i++) {
+  s = (s + apply3(add, i, 1, 2)) | 0;
+  s = (s + apply3((a, b) => (a ^ b) | 0, i, 3, 5)) | 0;
+  try { s += thrower(i); } catch (e) { out.push(e.message); }
+  s += reassign(i);
+}
+out.push(s);
+out.push(miss(1), miss(1, 2, 3, 4));
+out.push(strictThis() === undefined, sloppyThis());
+out.push(fib(15));
+// A captured variable, read and written through the inlined body.
+function counter() { let c = 0; return function () { c = c + 1; return c; }; }
+const k = counter();
+let t = 0;
+for (let i = 0; i < 5; i++) t += k();
+out.push(t);
+// A closure passed and kept: identity must hold.
+let kept = [];
+function keep(f) { kept.push(f); return f(); }
+for (let i = 0; i < 3; i++) keep(() => i);
+out.push(kept.length, kept[0] === kept[1], kept.map((f) => f()).join(""));
+// The same closure passed twice is the same object.
+function same(f, g) { return f === g; }
+for (let i = 0; i < 2; i++) { const h = () => 1; out.push(same(h, h)); }
+// toString of a closure that escapes through a call.
+function str(f) { return String(f); }
+out.push(str((x) => x + 1));
+// Callee replaced after first calls (global function reassigned).
+function g1() { return "g1"; }
+function callG() { return g1(); }
+out.push(callG());
+g1 = function () { return "g2"; };
+out.push(callG());
+// valueOf side-effect order through inlined arithmetic.
+let order = [];
+const va = { valueOf() { order.push("a"); return 1; } };
+const vb = { valueOf() { order.push("b"); return 2; } };
+out.push(add(va, vb), order.join(""));
+// -0 and NaN through inlined bodies.
+function neg(x) { return -x; }
+out.push(Object.is(neg(0), -0), neg(NaN));
+// Exceptions thrown out of an inlined callee into a caller's catch, nested.
+function inner(x) { if (x) throw x; return 1; }
+function outer(x) { try { return inner(x); } catch (e) { return "caught " + e; } }
+out.push(outer(0), outer("boom"));
+return out.join("|");"#,
+        r#"big 3|big 4|big 5|big 6|big 7|big 8|big 9|193|1,,true,undefined|1,2,false,number|true|object|610|15|3|false|012|true|true|(x) => x + 1|g1|g2|3|ab|true|NaN|1|caught boom"#,
+    );
+}
+
+/// D-481: method calls inlined by receiver guess stay right when the prototype method is replaced,
+/// the receiver is a primitive, a proxy or the wrong shape, and when methods throw or recurse.
+#[test]
+fn inlined_methods_follow_the_receiver() {
+    check_inline_stress(
+        "inline-methods",
+        r#"const out = [];
+// Polymorphic methods, replaced at run time, on primitives (sloppy this), and getters.
+class Shape { constructor(id) { this.id = id; } area() { return 0; } describe() { return this.area() + this.id; } }
+class Rect extends Shape { constructor(id, w, h) { super(id); this.w = w; this.h = h; } area() { return this.w * this.h; } }
+class Tri extends Shape { constructor(id, b, h) { super(id); this.b = b; this.h = h; } area() { return (this.b * this.h) >> 1; } }
+class Circle extends Shape { constructor(id, r) { super(id); this.r = r; } area() { return 3 * this.r * this.r; } }
+class Odd extends Shape { area() { return "odd"; } }
+const shapes = [new Rect(1, 2, 3), new Tri(2, 4, 5), new Circle(3, 2), new Odd(4), new Shape(5)];
+let s = "";
+for (let r = 0; r < 3; r++) {
+  for (let i = 0; i < shapes.length; i++) s += shapes[i].describe() + ",";
+  if (r === 1) Rect.prototype.area = function () { return -1; };
+}
+out.push(s);
+// Object-literal method with sloppy this, called on objects and on primitives.
+const calc = { total: 0, bump(x) { this.total = (this.total + x) | 0; return this; } };
+for (let i = 0; i < 20; i++) calc.bump(i & 15).bump(1);
+out.push(calc.total);
+const prim = { kind() { return typeof this; } };
+String.prototype.kind = prim.kind;
+Number.prototype.kind = prim.kind;
+out.push("abc".kind(), (5).kind(), prim.kind());
+// A strict method on a primitive keeps the primitive.
+const strict = { kind() { "use strict"; return typeof this; } };
+String.prototype.skind = strict.kind;
+out.push("abc".skind());
+// A method that throws, caught by the caller.
+const thrower = { go(x) { if (x > 1) throw new RangeError("r" + x); return x; } };
+for (let i = 0; i < 4; i++) { try { out.push(thrower.go(i)); } catch (e) { out.push(e.name + e.message); } }
+// Same name, a method that is not a function at the call site.
+const notfn = { go: 5 };
+try { notfn.go(); } catch (e) { out.push(e instanceof TypeError); }
+// A method using arguments is not inlined but still works.
+const args = { count() { return arguments.length; } };
+out.push(args.count(1, 2, 3));
+// A getter named like a method.
+const g = { get m() { return () => "got"; } };
+out.push(g.m());
+// Proxy receiver.
+const p = new Proxy({ v: 7, get() { return this.v; } }, {});
+out.push(p.get());
+// Recursion through methods.
+const rec = { f(n) { return n <= 0 ? 0 : 1 + this.f(n - 1); } };
+out.push(rec.f(50));
+// Mutual recursion.
+function even(n) { return n === 0 ? true : odd(n - 1); }
+function odd(n) { return n === 0 ? false : even(n - 1); }
+out.push(even(20), odd(7));
+// new.target in a plain call.
+function nt() { return new.target === undefined; }
+out.push(nt());
+// Class constructor called without new.
+class K { constructor() {} }
+function callK() { return K(); }
+try { callK(); } catch (e) { out.push(e instanceof TypeError); }
+return out.join("|");"#,
+        r#"7,12,15,odd4,5,7,12,15,odd4,5,0,12,15,odd4,5,|146|object|object|object|string|0|1|RangeErrorr2|RangeErrorr3|true|3|got|7|50|true|true|true|true"#,
+    );
+}
+
+/// D-481: generators, `eval`, `arguments`, rest parameters and `caller` are never inlined; stack
+/// order, getter/`valueOf` order, closures that stay local, `toString` and -0/NaN hold.
+#[test]
+fn callees_the_inliner_skips_still_run() {
+    check_inline_stress(
+        "inline-excluded",
+        r#"const out = [];
+// Callees the inliner must leave alone, still called correctly from hot loops.
+function* gen(n) { for (let i = 0; i < n; i++) yield i; }
+async function asy(x) { return x + 1; }
+function withEval(x) { return eval("x * 2"); }
+function usesArgs() { return arguments.length; }
+function rest(...r) { return r.length; }
+function sloppyCaller() { return sloppyCaller.caller; }
+function callsIt() { return sloppyCaller() === callsIt; }
+function argsCallee() { return arguments.callee === argsCallee; }
+let g = 0, e = 0, a = 0, r = 0;
+for (let i = 0; i < 200; i++) {
+  for (const v of gen(3)) g += v;
+  e += withEval(i);
+  a += usesArgs(i, i, i);
+  r += rest(i, i);
+}
+let c = 0;
+for (let i = 0; i < 50; i++) c += callsIt() + argsCallee();
+out.push(g, e, a, r, c);
+// Error stack and message from an inlined thrower.
+function boom(m) { throw new TypeError(m); }
+function wrap(m) { try { boom(m); } catch (x) { return (x instanceof TypeError) + x.message; } }
+for (let i = 0; i < 3; i++) out.push(wrap("m" + i));
+// Getter and valueOf order: the property read and the conversion happen in program order.
+const order = [];
+const o = { get p() { order.push("get"); return { valueOf() { order.push("val"); return 2; } }; } };
+function mul(x, y) { return x * y; }
+function readP(obj) { return obj.p; }
+for (let i = 0; i < 2; i++) order.push(mul(readP(o), { valueOf() { order.push("rhs"); return 3; } }));
+out.push(order.join(","));
+// A closure made, inlined and never escaping; and one that escapes after an inlined call.
+function make(k) { return (x) => x + k; }
+let t = 0;
+const fs = [];
+for (let i = 0; i < 100; i++) { const f = make(i); t += f(1); if (i % 50 === 0) fs.push(f); }
+out.push(t, fs.length, fs[1](0), typeof fs[0], fs[0].name, fs[0].length);
+// Function.prototype.toString of an inlined callee.
+function tiny(x) { return x; }
+let q = 0;
+for (let i = 0; i < 10; i++) q += tiny(i);
+out.push(q, tiny.toString());
+// -0 and NaN preserved through inlined arithmetic.
+function half(x) { return x / 2; }
+function mod(x, y) { return x % y; }
+out.push(Object.is(half(-0), -0), Object.is(mod(-4, 2), -0), Number.isNaN(half(undefined)));
+return out.join("|");"#,
+        r#"600|39800|600|400|100|truem0|truem1|truem2|get,val,rhs,6,get,val,rhs,6|5050|2|50|function||1|45|function tiny(x) { return x; }|true|true|true"#,
+    );
+}
+
+/// D-481: a body inlined from a body inlined before it (a function expression in a static block,
+/// an arrow returned and called at once) reads its captures through both closures.
+#[test]
+fn nested_inlined_bodies_read_their_captures() {
+    check_inline_stress(
+        "inline-nested",
+        r#"var a = 5, b, c;
+class C { static { (function (x = b = a) { c = a + x; })(); } }
+function outer(k) { const inner = (y) => (z) => y + z + k; return inner(1)(2); }
+let s = 0;
+for (let i = 0; i < 100; i++) s += outer(i);
+return [b, c, s].join(" ");"#,
+        r#"5 10 5250"#,
+    );
+}
+
+/// D-481: `f.caller` with an arrow, a strict function, a method or a sloppy function between it
+/// and a tracked caller: inlining never removes the frame between them.
+#[test]
+fn a_removed_frame_never_changes_caller() {
+    check_inline_stress(
+        "inline-caller",
+        r#"const out = [];
+function f() { return f.caller; }
+// An arrow between: whatever `f.caller` is, it is not `c`, whose frame is not `f`'s parent.
+const h = () => f();
+function c() { return h(); }
+// A strict function between: its frame is the parent, and a strict caller reads as null.
+function s() { "use strict"; return f(); }
+function c2() { return s(); }
+// A method between.
+const o = { m() { return f(); } };
+function c3() { return o.m(); }
+// A sloppy function between is itself the caller.
+function g() { return f(); }
+function c4() { return g(); }
+let n = 0;
+for (let i = 0; i < 50; i++) {
+  n += (c() === c) + (c2() !== null) + (c3() === c3) + (c4() !== g);
+}
+out.push(c() === c ? "c" : "not c", c2() === null, c3() === c3 ? "c3" : "not c3", c4() === g, n);
+return out.join(",");"#,
+        r#"not c,true,not c3,true,0"#,
+    );
+}
+
+/// D-481: a guessed-method site handed closures made by `eval` and `Function` (another index
+/// space), bound functions and proxies (no `CLOSURE` bit) calls each of them, not an inlined body.
+#[test]
+fn guessed_method_guards_reject_other_function_kinds() {
+    check_inline_stress(
+        "inline-index-space",
+        r#"const out = [];
+// A method name whose stored closures are small and inlinable, so `x.run(...)` is a guessed site.
+const a = { k: 1, run(v) { return "a" + (v + this.k); } };
+const b = { k: 2, run(v) { return "b" + (v * this.k); } };
+const evalRun = eval("(function (v) { return 'e' + (v - 1); })");
+const fnRun = new Function("v", "return 'f' + (v + 100);");
+const many = [];
+for (let i = 0; i < 40; i++) many.push(eval("(function (v) { return 'm" + i + "' + v; })"));
+const objs = [
+  a, b,
+  { k: 3, run: evalRun },
+  { k: 4, run: fnRun },
+  { k: 5, run: a.run.bind({ k: 50 }) },
+  { k: 6, run: b.run.bind(b, 7) },
+  { k: 7, run: new Proxy(a.run, {}) },
+  { k: 8, run: new Proxy(b.run, { apply(t, self, args) { return "p" + t.apply(self, args); } }) },
+  { k: 9, run: many[0] },
+  { k: 10, run: many[39] },
+];
+for (let r = 0; r < 3; r++) {
+  const row = [];
+  for (let i = 0; i < objs.length; i++) row.push(objs[i].run(i));
+  out.push(row.join(" "));
+}
+return out.join("|");"#,
+        r#"a1 b2 e1 f103 a54 b14 a13 pb56 m08 m399|a1 b2 e1 f103 a54 b14 a13 pb56 m08 m399|a1 b2 e1 f103 a54 b14 a13 pb56 m08 m399"#,
+    );
+}
+
+/// D-481: deep recursion through a function with many calls inlined into it still throws
+/// `RangeError`, and the program goes on.
+#[test]
+fn deep_recursion_through_inlined_calls_throws() {
+    check_inline_stress(
+        "inline-deep",
+        r#"// Deep recursion through a function with many calls inlined into it still throws RangeError.
+function sq(x) { return x * x; }
+function add(x, y) { return x + y; }
+function mix(x) { return add(sq(x), add(x, 1)) | 0; }
+function heavy(n) {
+  let s = mix(n) + mix(n + 1) + mix(n + 2) + mix(n + 3) + mix(n + 4) + mix(n + 5);
+  s = s + add(mix(s), sq(n)) + add(mix(n * 2), mix(n * 3)) + mix(s ^ n) + mix(s & 7);
+  return n <= 0 ? s : (heavy(n - 1) + s) | 0;
+}
+const out = [];
+out.push(heavy(10));
+for (const depth of [1e6, 1e7]) {
+  try { out.push(heavy(depth)); } catch (e) { out.push(e instanceof RangeError ? "RangeError" : String(e)); }
+}
+out.push(heavy(20));
+return out.join(" ");"#,
+        r#"6867160 RangeError RangeError 105379331"#,
+    );
+}
