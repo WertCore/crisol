@@ -31,6 +31,8 @@ pub(super) const ELEMENT_SITE_BYTES: usize = crisol_gc::cell::IC_SITE_BYTES;
 pub(super) const SOLE_RUNTIME_SYMBOL: &str = "crisol_sole_runtime";
 /// `crisol_proto_epoch`: what moves when any prototype changes.
 pub(super) const PROTO_EPOCH_SYMBOL: &str = "crisol_proto_epoch";
+/// `crisol_watch_epoch`: what moves when a cell a watched-slot record reads changes (D-483).
+pub(super) const WATCH_EPOCH_SYMBOL: &str = "crisol_watch_epoch";
 
 /// The handle bits of an object value: its slot.
 const SLOT_MASK: i64 = 0x7FFF_FFFF;
@@ -422,8 +424,8 @@ impl Lowering<'_> {
     }
 
     /// A read through a watched-slot record (D-479): a global (`receiver` is `None`) or a member
-    /// of a namespace global. While the process has one runtime and one realm, the prototype epoch
-    /// is the one the record was filled under, and (for a member) the receiver is the object the
+    /// of a namespace global. While the process has one runtime and one realm, the watch epoch
+    /// (D-483) is the one the record was filled under, and (for a member) the receiver is the object the
     /// record names, the property is an own data property in the slot whose address the record
     /// holds — one load, no call, so no safepoint. Anything else calls the runtime, which reads
     /// it the general way and fills the record.
@@ -478,7 +480,7 @@ impl Lowering<'_> {
         let epoch_address = self
             .builder
             .ins()
-            .symbol_value(self.pointer, self.caches.helpers.epoch);
+            .symbol_value(self.pointer, self.caches.helpers.watch_epoch);
         let epoch = self.builder.ins().load(types::I64, flags, epoch_address, 0);
         let recorded = self.builder.ins().load(types::I64, flags, record, 8);
         let same = self.builder.ins().icmp(IntCC::Equal, epoch, recorded);

@@ -111,6 +111,9 @@ oxc_resolver = "11.13.1"
 # engine would reject patterns that work everywhere else.
 # `utf16` for matching a subject that holds a lone surrogate as code units (D-395).
 regress = { path = "vendor/regress", version = "0.12.0", features = ["utf16"] }
+# Byte and substring search: regress's own, named here for the RegExp matcher that never backtracks
+# (D-482) to find a literal first character or prefix. No new download.
+memchr = { version = "2.4", default-features = false, features = ["std"] }
 
 # Arbitrary-precision integers for BigInt (D-248). JavaScript's `BigInt` is unbounded, so it
 # cannot be a machine word; `num-bigint` owns the representation and the arithmetic, and

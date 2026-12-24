@@ -755,6 +755,7 @@ name = "crisol-builtins"
 version = "0.0.0"
 dependencies = [
  "crisol-value",
+ "memchr",
  "regress",
 ]
 

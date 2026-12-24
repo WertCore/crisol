@@ -89,7 +89,7 @@ pub fn optimize_program(functions: &[Function], options: Options) -> Program {
         };
         let facts = crate::infer(function, &context);
         let mut found = HashMap::new();
-        collect_calls(function, &facts, &eligible, &mut found);
+        collect_calls(function, &facts, &eligible, &HashSet::new(), &mut found);
         for (target, passed) in found {
             params.insert(target, vec![Fact::of(Type::Never); passed.len()]);
         }
@@ -119,7 +119,7 @@ pub fn optimize_program(functions: &[Function], options: Options) -> Program {
             // specialised entry assumes. Codegen calls one directly from there only when the
             // arguments happen to fit (`fits`).
             if !params.contains_key(&id) {
-                collect_calls(function, &facts, &eligible, &mut next_params);
+                collect_calls(function, &facts, &eligible, &abandoned, &mut next_params);
             }
             if let Some(known) = params.get(&id) {
                 let context = Context {
@@ -133,7 +133,7 @@ pub fn optimize_program(functions: &[Function], options: Options) -> Program {
                     abandoned.insert(id);
                     continue;
                 }
-                collect_calls(function, &facts, &eligible, &mut next_params);
+                collect_calls(function, &facts, &eligible, &abandoned, &mut next_params);
                 let answer = coarsen(returned(function, &facts));
                 let joined = next_returns
                     .get(&id)
@@ -141,6 +141,7 @@ pub fn optimize_program(functions: &[Function], options: Options) -> Program {
                 next_returns.insert(id, joined);
             }
         }
+        // Calls collected earlier in the round than their callee gave up still named it.
         for id in &abandoned {
             next_params.remove(id);
             next_returns.remove(id);
@@ -302,11 +303,13 @@ fn coarsen(fact: Fact) -> Fact {
     }
 }
 
-/// Joins into `params` what every reachable call of a function with a specialised entry passes.
+/// Joins into `params` what every reachable call of a function with a specialised entry passes,
+/// skipping calls of the functions in `abandoned`, which never get one.
 fn collect_calls(
     function: &Function,
     facts: &Facts,
     eligible: &[Option<usize>],
+    abandoned: &HashSet<u32>,
     params: &mut HashMap<u32, Vec<Fact>>,
 ) {
     for block in &function.blocks {
@@ -326,6 +329,9 @@ fn collect_calls(
             let Some((target, _)) = direct_callee(facts, *callee) else {
                 continue;
             };
+            if abandoned.contains(&target) {
+                continue;
+            }
             let Some(&count) = eligible.get(target as usize).and_then(Option::as_ref) else {
                 continue;
             };

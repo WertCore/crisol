@@ -1013,10 +1013,25 @@ impl<'r, Input: InputIndexer> BacktrackExecutor<'r, Input> {
 
 impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
     fn successful_match(&mut self, start: Input::Position, end: Input::Position) -> Match {
-        // We want to simultaneously map our groups to offsets, and clear the groups.
-        // A for loop is the easiest way to do this while satisfying the borrow checker.
-        // TODO: avoid allocating so much.
         let mut captures = Vec::new();
+        let range = self.take_captures(start, end, &mut captures);
+        Match {
+            range,
+            captures,
+            group_names: self.matcher.re.group_names.clone(),
+        }
+    }
+
+    /// crisol: the offsets of a match from `start` to `end`, its groups' written to `captures`
+    /// (cleared first) — and the groups reset for the next attempt, as [`Self::successful_match`]
+    /// does, which is this plus the allocations of a [`Match`] (D-482).
+    fn take_captures(
+        &mut self,
+        start: Input::Position,
+        end: Input::Position,
+        captures: &mut Vec<Option<Range<usize>>>,
+    ) -> Range<usize> {
+        captures.clear();
         captures.reserve_exact(self.matcher.s.groups.len());
         for gd in self.matcher.s.groups.iter_mut() {
             captures.push(match gd.as_range() {
@@ -1029,11 +1044,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
             gd.start = None;
             gd.end = None;
         }
-        Match {
-            range: self.input.pos_to_offset(start)..self.input.pos_to_offset(end),
-            captures,
-            group_names: self.matcher.re.group_names.clone(),
-        }
+        self.input.pos_to_offset(start)..self.input.pos_to_offset(end)
     }
 
     /// \return the next match for an anchored regex that only matches at the start.
@@ -1043,7 +1054,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         &mut self,
         pos: Input::Position,
         next_start: &mut Option<Input::Position>,
-    ) -> Option<Match> {
+    ) -> Option<(Input::Position, Input::Position)> {
         let inp = self.input;
         // For anchored regexes, only try matching at the current position
         if let Some(end) = self.matcher.try_at_pos(inp, 0, pos, Forward::new()) {
@@ -1053,7 +1064,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
             } else {
                 *next_start = inp.next_right_pos(end);
             }
-            Some(self.successful_match(pos, end))
+            Some((pos, end))
         } else {
             // Anchored regex failed to match at this position, no more matches
             None
@@ -1067,7 +1078,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
         mut pos: Input::Position,
         next_start: &mut Option<Input::Position>,
         prefix_search: &PrefixSearch,
-    ) -> Option<Match> {
+    ) -> Option<(Input::Position, Input::Position)> {
         let inp = self.input;
         loop {
             // Find the next start location, or None if none.
@@ -1083,7 +1094,7 @@ impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
                 } else {
                     *next_start = inp.next_right_pos(end);
                 }
-                return Some(self.successful_match(pos, end));
+                return Some((pos, end));
             }
             // Didn't find it at this position, try the next one.
             pos = inp.next_right_pos(pos)?;
@@ -1103,6 +1114,19 @@ impl<Input: InputIndexer> exec::MatchProducer for BacktrackExecutor<'_, Input> {
         pos: Input::Position,
         next_start: &mut Option<Input::Position>,
     ) -> Option<Match> {
+        let (start, end) = self.next_span(pos, next_start)?;
+        Some(self.successful_match(start, end))
+    }
+}
+
+impl<Input: InputIndexer> BacktrackExecutor<'_, Input> {
+    /// The start and end of the next match from `pos`, with where to search after it in
+    /// `next_start` — [`exec::MatchProducer::next_match`] without building the [`Match`].
+    fn next_span(
+        &mut self,
+        pos: Input::Position,
+        next_start: &mut Option<Input::Position>,
+    ) -> Option<(Input::Position, Input::Position)> {
         // crisol: the start predicate is used with the `utf16` feature too. Its bytes are the
         // first UTF-8 bytes of the code points a match can start with, and the prefix search only
         // runs over an input whose code units are bytes (`CODE_UNITS_ARE_BYTES`); a UTF-16 or UCS-2
@@ -1162,4 +1186,173 @@ impl<'r, 't> exec::Executor<'r, 't> for BacktrackExecutor<'r, AsciiInput<'t>> {
             matcher: MatchAttempter::new(re, input.left_end()),
         }
     }
+}
+
+/// crisol: one buffer kept from one search to the next, whatever the element type it last held
+/// (D-482). A search's backtrack stack and loop and group records are typed by the input's
+/// position, which borrows the input, so they cannot outlive a search as `Vec`s; their allocation
+/// can. It is handed back to a `Vec` only of an element with the same size and alignment — the
+/// same layout the allocation was made with — and freed with that layout otherwise.
+struct RawBuf {
+    ptr: core::ptr::NonNull<u8>,
+    cap: usize,
+    size: usize,
+    align: usize,
+}
+
+impl RawBuf {
+    const EMPTY: Self = Self {
+        ptr: core::ptr::NonNull::dangling(),
+        cap: 0,
+        size: 0,
+        align: 1,
+    };
+
+    /// The buffer as an empty `Vec<T>`, or a new `Vec` when it holds none of `T`'s layout.
+    fn take<T>(&mut self) -> Vec<T> {
+        if self.cap == 0
+            || self.size != core::mem::size_of::<T>()
+            || self.align != core::mem::align_of::<T>()
+        {
+            return Vec::new();
+        }
+        let cap = core::mem::replace(&mut self.cap, 0);
+        // SAFETY: the pointer came from a `Vec` of an element with this size and alignment and
+        // this capacity (`give`), so it was allocated with `Layout::array::<T>(cap)`; it is
+        // handed out once, `cap` being zeroed.
+        unsafe { Vec::from_raw_parts(self.ptr.as_ptr().cast::<T>(), 0, cap) }
+    }
+
+    /// Keeps `vec`'s allocation, emptied, for the next `take`. One that grew past `limit`
+    /// elements is freed instead: a pathological search must not pin its stack for good.
+    fn give<T>(&mut self, mut vec: Vec<T>, limit: usize) {
+        if vec.capacity() == 0 || core::mem::size_of::<T>() == 0 || vec.capacity() > limit {
+            return;
+        }
+        self.release();
+        vec.clear();
+        let mut vec = core::mem::ManuallyDrop::new(vec);
+        self.cap = vec.capacity();
+        self.size = core::mem::size_of::<T>();
+        self.align = core::mem::align_of::<T>();
+        // SAFETY: a `Vec` with a non-zero capacity of a sized element points at its allocation.
+        self.ptr = unsafe { core::ptr::NonNull::new_unchecked(vec.as_mut_ptr().cast::<u8>()) };
+    }
+
+    fn release(&mut self) {
+        let cap = core::mem::replace(&mut self.cap, 0);
+        if cap != 0 {
+            // SAFETY: the allocation `give` kept, with the layout `Vec` made it with.
+            unsafe {
+                #[cfg(not(feature = "std"))]
+                use alloc::alloc::{Layout, dealloc};
+                #[cfg(feature = "std")]
+                use std::alloc::{Layout, dealloc};
+                dealloc(
+                    self.ptr.as_ptr(),
+                    Layout::from_size_align_unchecked(self.size * cap, self.align),
+                );
+            }
+        }
+    }
+}
+
+impl Drop for RawBuf {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// crisol: what a backtracking search allocates, kept for the next one (D-482): the backtrack
+/// stack, the loop and group records, and the capture offsets a search reports. A search made
+/// with one allocates nothing once the buffers have grown to what the pattern needs, where
+/// `find_from` builds an executor, its three vectors and a [`Match`] (a capture vector and a copy
+/// of the group names) for every call.
+pub struct Scratch {
+    bts: RawBuf,
+    loops: RawBuf,
+    groups: RawBuf,
+    captures: Vec<Option<Range<usize>>>,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self {
+            bts: RawBuf::EMPTY,
+            loops: RawBuf::EMPTY,
+            groups: RawBuf::EMPTY,
+            captures: Vec::new(),
+        }
+    }
+}
+
+impl core::fmt::Debug for Scratch {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Scratch")
+            .field("bts", &self.bts.cap)
+            .field("loops", &self.loops.cap)
+            .field("groups", &self.groups.cap)
+            .finish()
+    }
+}
+
+/// The most backtrack entries a [`Scratch`] keeps between searches (a few hundred KiB).
+const KEPT_BACKTRACK_ENTRIES: usize = 1 << 14;
+
+impl<'a, Input: InputIndexer> MatchAttempter<'a, Input> {
+    /// [`MatchAttempter::new`] over `scratch`'s buffers.
+    fn from_scratch(re: &'a CompiledRegex, entry: Input::Position, scratch: &mut Scratch) -> Self {
+        let mut bts = scratch.bts.take();
+        bts.push(BacktrackInsn::Exhausted);
+        let mut loops = scratch.loops.take();
+        loops.resize(re.loops as usize, LoopData::new(entry));
+        let mut groups = scratch.groups.take();
+        groups.resize(re.groups as usize, GroupData::new());
+        Self {
+            re,
+            bts,
+            s: State { loops, groups },
+        }
+    }
+
+    /// Gives the buffers back to `scratch`.
+    fn into_scratch(self, scratch: &mut Scratch) {
+        scratch.bts.give(self.bts, KEPT_BACKTRACK_ENTRIES);
+        scratch.loops.give(self.s.loops, usize::MAX);
+        scratch.groups.give(self.s.groups, usize::MAX);
+    }
+}
+
+/// crisol: every match of `re` in `input` from code-unit offset `start` on, in order, handed to
+/// `visit` — the whole match's offsets and each group's — until it answers `false` or none is
+/// left (D-482). The matches are exactly what [`exec::Matches`] yields over an executor made at
+/// `start`, stepping over an empty match as it does; only the buffers come from `scratch`, and
+/// the offsets are handed over in place rather than as a [`Match`] each.
+pub(crate) fn search<Input: InputIndexer>(
+    re: &CompiledRegex,
+    input: Input,
+    start: usize,
+    scratch: &mut Scratch,
+    visit: &mut dyn FnMut(Range<usize>, &[Option<Range<usize>>]) -> bool,
+) {
+    let Some(first) = input.try_move_right(input.left_end(), start) else {
+        return;
+    };
+    let mut captures = core::mem::take(&mut scratch.captures);
+    let mut executor = BacktrackExecutor {
+        input,
+        matcher: MatchAttempter::from_scratch(re, input.left_end(), scratch),
+    };
+    let mut position = Some(first);
+    while let Some(pos) = position {
+        let Some((from, to)) = executor.next_span(pos, &mut position) else {
+            break;
+        };
+        let range = executor.take_captures(from, to, &mut captures);
+        if !visit(range, &captures) {
+            break;
+        }
+    }
+    executor.matcher.into_scratch(scratch);
+    scratch.captures = captures;
 }
