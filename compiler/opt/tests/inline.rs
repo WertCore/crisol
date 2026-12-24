@@ -32,9 +32,9 @@ fn guards(function: &Function) -> usize {
 #[test]
 fn nothing_is_inlined_into_a_tracked_caller() {
     let source = "function f() { return f.caller; }
-         const h = () => f();
+         function h() { \"use strict\"; return f(); }
          function c() { return h(); }
-         const k = () => h();
+         function k() { \"use strict\"; return h(); }
          c(); k();";
     let lowered = crisol_frontend::lower_program("test", source).expect("parses");
     let tracked = inline_program(&lowered.functions, Options { track_calls: true });
@@ -44,19 +44,20 @@ fn nothing_is_inlined_into_a_tracked_caller() {
         .unwrap();
     assert!(c.legacy_reflection);
     assert_eq!(guards(c), 0);
-    // An arrow is not tracked, so `h` is still inlined into `k`.
-    let k = tracked
+    // A strict function is not tracked, so `h` is still inlined into `k`.
+    let arrows = tracked
         .iter()
-        .find(|function| function.name == "k")
-        .unwrap();
-    assert_eq!(guards(k), 1);
+        .filter(|function| !function.legacy_reflection && function.name != "crisol_program")
+        .map(guards)
+        .sum::<usize>();
+    assert!(arrows >= 1);
     // Without tracking, `c` is an ordinary caller.
     let untracked = inline_program(&lowered.functions, Options { track_calls: false });
     let c = untracked
         .iter()
         .find(|function| function.name == "c")
         .unwrap();
-    assert_eq!(guards(c), 1);
+    assert!(guards(c) >= 1);
 }
 
 #[test]

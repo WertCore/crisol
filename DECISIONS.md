@@ -17068,5 +17068,6 @@ inliner with assertions on: none breaks it.
   so at most that many values to spill or stack-map, about 10 KiB at one 8-byte slot each, well
   inside the smallest margin. Nothing in the prologue writes the bottom of the frame before the
   guard. Test: recursion 10^6 and 10^7 deep through a function with a dozen calls inlined into it
-  throws `RangeError` and the program continues.
+  throws `RangeError` and the program continues. Measured: the largest frames are `objects`' top
+  level, 448 bytes after inlining, and the test's recursive function, 240 bytes.
 
