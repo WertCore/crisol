@@ -17020,3 +17020,88 @@ the RegExp natives always link), peak RSS 3,162,112 → 3,194,880 bytes (3.02 �
   could anchor them.
 - A non-global `replace` takes the specification's single-`RegExpExec` path, now with the
   header guard; it was not in a measured profile.
+
+## D-483
+
+**Review follow-ups to D-479: a number in internal 0 is written by one method, watched slots have
+their own epoch, trapless proxy chains are bounded by a count, and the fixpoint skips abandoned
+callees.**
+
+Status: Accepted.
+
+*1. What proves a callee is a function.* D-479's inline `Math` guard compares the callee's internal
+0 with the built-in's native index (a negative number) and checked only the low nibble of the
+layout byte; the hinted direct call compares it with the function's table index under the
+`CLOSURE` bit (D-463), as `direct_call` already did when this was reviewed. The concern was a
+wrapper — `Math.floor = Object(<id>)` — taking the fast path. It cannot, and now by construction
+rather than by convention: a number in internal 0 is what makes an object callable (`is_callable`,
+`typeof`, every call through `crisol_closure_code`), wrappers and dates keep their primitive in a
+hidden property, and **`Heap::set_code` is the one writer of a number there** (the six places that
+make functions: natives, globals, callable namespaces, `Array`, both closure constructors).
+`Heap::set_internal` refuses a number at index 0 in every build (and asserts in debug); `set_code`
+asserts the word is an integer, non-negative only in a `CLOSURE` cell. The intrinsic guard now
+masks the layout byte with `0x8F` like the direct call, so a compiled closure (whose word is a
+table index, never a built-in's) is turned away at the header — the same instruction count. No
+header bit was free (the flags byte is full; the layout byte's top bit is `CLOSURE`), and none is
+needed: the word itself cannot be forged. Tested with `Number` (every index 0 to −1499 and
+0 to 1499), `String`, `Boolean`, `Date`, `BigInt`, `Symbol` wrappers, arrays, typed arrays, errors,
+maps, plain objects, `arguments`, regexps and promises over `Math.floor`, `sqrt`, `min`, `max`,
+`imul`, `ceil`, `trunc` and `abs` (all `TypeError`, as in Node), the built-in bound or behind a
+proxy (computes), and `Number`s holding every candidate table index assigned over a hinted global
+function (37 `TypeError`s of 37), plain and under GC stress; and `crisol-gc` tests of the two
+methods.
+
+*2. A watch epoch beside the prototype epoch.* `Heap::watched_slot` flagged the global object and
+every namespace receiver `PROTO`, so a global added in a loop or a `Math` member deleted moved
+`PROTO_EPOCH` and cost every chain record in the program a miss (and every prototype change cost
+the global reads theirs). Now `WATCH_EPOCH` (`crisol_watch_epoch`) is the watched-slot records'
+epoch; the heap keeps the watched cells' slots in a short list (at most 32, past which
+`watched_slot` refuses and the read stays on the runtime path) behind a 64-bit filter, and the four
+changes that can move or reinterpret a slot — a transition that changes the shape or slot count,
+an attribute change, a delete or revival, becoming exotic — move it when the cell is watched. A
+watched cell is no longer `PROTO` unless something makes it a prototype, which `set_prototype` (or
+`new F` with `F.prototype` = `Math`, whose inline path takes the slow path once for an unflagged
+prototype) still does, moving `PROTO_EPOCH` for it as before. Element changes and a new prototype
+move only the prototype epoch: they move no named slot. An add a store site's record repeats inline
+can now reach the global object; it writes the next body word, which moves no watched slot.
+Stale entries (a watched cell freed and its slot reused) only cost misses.
+
+Measured (macOS arm64, release, median user seconds of three interleaved runs; the machine was
+shared and loaded, so wall times were not comparable): a loop deleting and re-adding a global while
+making twenty prototype-chain method calls per iteration, 7.20 → 1.70 s; a loop changing a real
+prototype while reading globals and `Math` members, 1.43 → 0.75 s; a loop changing both the
+global object and `Math` each iteration, 9.7 → 8.3 s (its own misses remain, by design).
+
+*3. Trapless proxy chains.* `p.x` through 300,000 proxies with `{}` handlers threw `RangeError` in
+the debug build and answered `undefined` in release: every forwarding asks the stack guard
+(`proxy_trap`), but the optimiser turned the forwarding recursion into tail calls, so the release
+stack never grew. Each forwarding of an absent trap — `get`, `set`, `has`, `deleteProperty`,
+`getOwnPropertyDescriptor`, `defineProperty`, `ownKeys`, `getPrototypeOf`, `setPrototypeOf`,
+`isExtensible`, `preventExtensions` — now runs through `forwarded`, a per-thread count of
+forwardings under way; past 10,000 the next is the stack guard's `RangeError`, in every profile.
+Node throws somewhere between 1,000 and 20,000 depending on the trap. Calls and `typeof` through a
+chain stay unbounded, as in Node (`is_callable` and the call path are loops). The acceptance case
+`recursion-native-chains` passes against the debug and the release archive; the suite's `runtime()`
+takes `CRISOL_RUNTIME_ARCHIVE` to link a chosen archive, and `trapless_proxy_chains_are_bounded`
+checks every operation at 20,000 deep and 500 deep against Node's answers.
+
+*4.* `collect_calls` takes the abandoned set and skips calls of those functions instead of
+inserting their parameters for the round's end to remove (still removed there for a callee
+abandoned later in the same round).
+
+*Benchmarks* (median user seconds of five interleaved runs, base `9b1f69e` → D-483; the machine
+was loaded, so the spread is ±10%): alloc 0.85 → 0.85, arrays 1.00 → 1.00, calls 1.41 → 1.38,
+collections 2.91 → 2.80, json 0.98 → 0.94, numeric 0.53 → 0.51, objects 0.94 → 0.94, regexp
+1.16 → 1.15, strings 1.81 → 1.79: no change beyond noise. Hello world 2284 KiB, 3.1 MiB peak RSS,
+unchanged.
+
+*Checked.* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -- -D
+warnings`, `cargo doc --workspace --no-deps` with warnings denied, `cargo test --workspace
+--all-features` (the 727 acceptance cases included), and the differential harness with 300
+generated programs (363 programs, 0 divergences). test262, filtered to `built-ins/{Proxy, Math,
+Reflect, globalThis}`, `language/global-code` and `language/statements/class/subclass`: 1,098 of
+1,098 pass.
+
+*Not done.* The watch list is per heap and the epoch process-wide, like the prototype epoch; a
+per-object watch epoch would also keep `Math` reads hitting while globals are added, but needs a
+word per watched object that generated code reads, and the measured case did not need it.
