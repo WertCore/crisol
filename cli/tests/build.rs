@@ -21667,6 +21667,61 @@ return r.join('|');
     );
 }
 
+/// D-484 review: a `return` reachable from a fresh array iterator — on `%IteratorPrototype%`,
+/// `Object.prototype` or `%ArrayIteratorPrototype%` — is called when `[k, v]` of a map entry, `[k]`,
+/// `[a, b]` of a longer array or a `break` leaves the iteration undone, so the pair-free entry step
+/// and the array walk step aside; and a wrapper, date or typed array under a method's name never
+/// passes the direct-call guard. Expected output from Node 22.
+#[test]
+fn for_of_entry_closes_and_direct_calls_reject_wrappers_d484() {
+    check_inline_stress(
+        "d484-entry-close",
+        r#"const r = [];
+const arrayIterProto = Object.getPrototypeOf([][Symbol.iterator]());
+const iterProto = Object.getPrototypeOf(arrayIterProto);
+let closed = 0;
+for (const [k, v] of new Map([[1, 2], [3, 4]])) r.push(k + v);
+r.push(closed);
+iterProto.return = function () { closed++; return {}; };
+for (const [k, v] of new Map([[1, 2], [3, 4]])) r.push(k * v);
+r.push(closed);
+for (const [k] of new Map([[5, 6]])) r.push(k);
+r.push(closed);
+for (const x of [1, 2, 3]) { if (x === 2) break; }
+r.push(closed);
+const [a, b] = [7, 8, 9];
+r.push(a + b, closed);
+delete iterProto.return;
+for (const [k, v] of new Map([[1, 2]])) r.push(k - v);
+r.push(closed);
+Object.prototype.return = function () { closed += 10; return {}; };
+for (const [k] of new Map([[5, 6], [7, 8]])) r.push(k);
+r.push(closed);
+for (const x of [1, 2, 3]) { if (x === 1) break; }
+r.push(closed);
+delete Object.prototype.return;
+arrayIterProto.return = function () { closed += 100; return {}; };
+for (const [k, v] of new Map([[1, 2]])) r.push(v);
+r.push(closed);
+delete arrayIterProto.return;
+for (const [k, v] of new Map([[1, 2]])) r.push(v);
+r.push(closed);
+let typeErrors = 0, calls = 0;
+for (let i = 1; i <= 1500; i++) {
+  for (const w of [new Number(-i), new Date(-i), new Float64Array([-i]), { valueOf() { return -i; } }]) {
+    const o = { get: w, set: w, has: w, delete: w, add: w };
+    try { o.get(1); calls++; } catch (e) { if (e instanceof TypeError) typeErrors++; }
+    try { o.add(1); calls++; } catch (e) { if (e instanceof TypeError) typeErrors++; }
+    try { o.delete(1); calls++; } catch (e) { if (e instanceof TypeError) typeErrors++; }
+  }
+}
+r.push(typeErrors, calls);
+return r.join('|');
+"#,
+        "3|7|0|2|12|2|5|3|4|15|5|-1|5|5|7|25|35|2|135|2|135|18000|0",
+    );
+}
+
 /// **A closure in a parameter's default sees an earlier parameter** (D-457, found by the
 /// differential suite). A plain parameter that closures share is a cell, and it was only wrapped in
 /// one after every default had run — so `(a, b = () => a)` built `b` over the bare argument where

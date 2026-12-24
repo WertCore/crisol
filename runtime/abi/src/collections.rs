@@ -383,9 +383,18 @@ fn index_new_entry(
         };
     };
     let hash = hash.unwrap_or_else(|| {
-        elements
-            .get(ordinal * stride)
-            .map_or(0, |key| key_hash(heap, *key))
+        elements.get(ordinal * stride).map_or(0, |key| {
+            // `append_in` wrote a string key out before borrowing the array, so hashing it here
+            // reads text and never flattens a rope inside `Heap::append_elements`.
+            debug_assert!(
+                key.kind() != crisol_value::Kind::String
+                    || !key
+                        .as_address()
+                        .is_some_and(|address| heap.is_rope(GcRef::from_address(address))),
+                "a rope key reached the table inside an append"
+            );
+            key_hash(heap, *key)
+        })
     });
     #[expect(
         clippy::cast_possible_truncation,
@@ -526,6 +535,14 @@ pub(super) fn append_in(
 ) {
     let ordinal = length / stride;
     let pair = [Value::from_bits(key), Value::from_bits(value)];
+    // A rope key is written out first (D-477): the table may hash it below, while the array's
+    // cell is borrowed, and the stored key is then flat for every later rebuild.
+    if hash.is_none()
+        && pair[0].kind() == crisol_value::Kind::String
+        && let Some(address) = pair[0].as_address()
+    {
+        heap.flatten(GcRef::from_address(address));
+    }
     let indexed = heap.append_elements(array, &pair[..stride], |elements, table| {
         index_new_entry(heap, elements, table, stride, ordinal, hash)
     });

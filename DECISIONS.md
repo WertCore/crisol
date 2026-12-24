@@ -16962,6 +16962,26 @@ and `built-ins/Array/from`, 1643/1643. For the IC change, `built-ins/Object/{set
 getOwnPropertyDescriptor}`, `built-ins/Object/defineProperty/15.2.3.6-4-3*`,
 `language/expressions/{property-accessors,super}`, 593/593.
 
+*Review fixes.*
+- **`IteratorClose` on the pair's iterator.** `const [k, v] = pair` takes two steps of an array
+  iterator that is not done, so the specification closes it: `GetMethod(iterator, "return")` up
+  `%ArrayIteratorPrototype%` → `%IteratorPrototype%` → `Object.prototype`. The entry fast path
+  checked only `Symbol.iterator` and `next`, so a `return` put on any of the three was not called.
+  Node calls it once per entry. D-423's array walk had the same gap for `break` and for `[a, b]`
+  of a longer array. `array_iteration_untouched` now also requires that no `return` is reachable
+  from a fresh array iterator. The chain is walked once per `PROTO_EPOCH`. Every link is first
+  flagged `PROTO` (new `Heap::mark_prototype`), so adding `return` anywhere on it, or relinking it,
+  moves the epoch. A proxy on the chain fails the check. When it fails, the entry step and the walk
+  take the protocol path, which closes.
+- **Direct-call guard.** The layout byte is masked with `0x8F` like the intrinsic guard's (D-483),
+  so a compiled closure (`CLOSURE`) never matches. Since D-483, only `Heap::set_code` writes a
+  number to internal 0, so a `Number` wrapper, `Date` or typed array stored under a method's name
+  cannot carry a method's id. A new test sweeps 1500 candidate ids through each kind: all
+  TypeError, as in Node.
+- **No rope flattened while an append borrows the array.** `append_in` flattens a string key
+  before `Heap::append_elements` when it has no hash yet. `index_new_entry` debug-asserts the key
+  it hashes is flat.
+
 *Not done.*
 - `collections.js` is still about 0.57x Node. What is left: the lookup itself (about 25% self,
   cache misses on the heads/links/entries chain); the per-call path into the runtime

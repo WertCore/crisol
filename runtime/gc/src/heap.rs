@@ -1511,6 +1511,14 @@ impl Heap {
         .flatten()
     }
 
+    /// Flags `handle` [`PROTO`], as [`Heap::set_prototype`] flags a prototype, so that from now on a
+    /// property added to it, an attribute changed or its prototype replaced moves the epoch. For a
+    /// cache that remembers what a chain lacks before any object has inherited from its first link
+    /// (D-484).
+    pub fn mark_prototype(&self, handle: GcRef) {
+        with_cell_mut!(self, handle, |cell| cell.set_flag(PROTO, true));
+    }
+
     /// Sets what `handle` inherits from, returning whether it happened.
     ///
     /// No cycle check. `a.__proto__ = b; b.__proto__ = a` would make a property lookup loop

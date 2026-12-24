@@ -37344,10 +37344,67 @@ fn default_array_iteration(value: u64) -> bool {
     array_iteration_untouched()
 }
 
-/// Whether `%Array.prototype%[Symbol.iterator]` is still `%Array.prototype.values%` and
-/// `%ArrayIteratorPrototype%.next` the built-in: then iterating an ordinary array inheriting from
-/// `%Array.prototype%` with no own `Symbol.iterator` — a fresh one, say — is walking its elements
-/// (D-423, D-484).
+/// Whether a fresh array iterator finds no `return` (D-484): none on `%ArrayIteratorPrototype%`,
+/// `%IteratorPrototype%`, `Object.prototype` or whatever the chain now is. When one is there, an
+/// iteration left before it is done — `break`, a throw, `[a, b]` taking two elements of a longer
+/// array, `[k, v]` of a map entry — must call it (`IteratorClose`), which an element walk does not.
+///
+/// Remembered by [`PROTO_EPOCH`]: every object on the chain is flagged a prototype first, so a
+/// property added to any of them, or a link of the chain replaced, moves the epoch and the chain
+/// is looked at again. A proxy on the chain answers `false`.
+fn array_iterator_return_absent() -> bool {
+    use std::sync::atomic::Ordering;
+    thread_local! {
+        static CHECKED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let epoch = crisol_gc::cell::PROTO_EPOCH.load(Ordering::Relaxed);
+    if CHECKED_AT.with(std::cell::Cell::get) == epoch {
+        return true;
+    }
+    let Some(start) = ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get) else {
+        return false;
+    };
+    let key = named_key("return");
+    let absent = with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let mut link = Some(start);
+        // Bounded: prototype chains are acyclic, and a long one is not worth remembering.
+        for _ in 0..16 {
+            let Some(object) = link else {
+                return true;
+            };
+            heap.mark_prototype(object);
+            let Some(word) = heap.cache_word(object) else {
+                return false;
+            };
+            if word & crisol_gc::cell::EXOTIC != 0 {
+                return false;
+            }
+            let Some(shape) = heap.shape_of(object) else {
+                return false;
+            };
+            if let Some(slot) = runtime.shapes.borrow().lookup(shape, &key)
+                && !heap.is_deleted(object, slot.index())
+            {
+                return false;
+            }
+            link = heap.prototype_of(object);
+        }
+        false
+    });
+    // Marking flags but never moves the epoch, and nothing above writes a property: an epoch
+    // read after the walk equal to the one before means the chain was looked at as it is.
+    if absent && crisol_gc::cell::PROTO_EPOCH.load(Ordering::Relaxed) == epoch {
+        CHECKED_AT.with(|checked| checked.set(epoch));
+    }
+    absent
+}
+
+/// Whether `%Array.prototype%[Symbol.iterator]` is still `%Array.prototype.values%`,
+/// `%ArrayIteratorPrototype%.next` the built-in, and no `return` is reachable from an array
+/// iterator (`array_iterator_return_absent`): then iterating an ordinary array inheriting from
+/// `%Array.prototype%` with no own `Symbol.iterator` — a fresh one, say — is walking its elements,
+/// and leaving the walk early has nothing to close (D-423, D-484).
 fn array_iteration_untouched() -> bool {
     let (Some(array_prototype), Some(values)) = (
         ARRAY_PROTOTYPE.with(std::cell::Cell::get),
@@ -37355,6 +37412,9 @@ fn array_iteration_untouched() -> bool {
     ) else {
         return false;
     };
+    if !array_iterator_return_absent() {
+        return false;
+    }
     let own = |object: GcRef, key: &PropertyKey| {
         with_runtime(|runtime| {
             let shape = runtime.heap.shape_of(object)?;

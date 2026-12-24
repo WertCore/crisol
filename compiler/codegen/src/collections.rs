@@ -173,11 +173,14 @@ impl Lowering<'_> {
         self.builder.ins().brif(chunk, found, &[], slow, &[]);
 
         // Internals in the body (a count of one to five, not out of line), so internal 0 is the
-        // body's last word; and one realm, so an error the method raises is this realm's.
+        // body's last word; no `CLOSURE` bit, so a built-in rather than a compiled closure (the
+        // mask keeps that bit, as the intrinsic guard's does, D-483); and one realm, so an error
+        // the method raises is this realm's. Only `Heap::set_code` writes a number to internal 0
+        // (D-483), so a wrapper (`new Number(id)`, a `Date`) never carries a method's id.
         self.builder.switch_to_block(found);
         let header = self.builder.ins().load(types::I64, flags, cell, 0);
         let layout = self.builder.ins().ushr_imm_u(header, 40);
-        let layout = self.builder.ins().band_imm_u(layout, 0xF);
+        let layout = self.builder.ins().band_imm_u(layout, 0x8F);
         let less = self.builder.ins().iadd_imm_s(layout, -1);
         let in_body = self
             .builder
