@@ -190,6 +190,10 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
         Op::IterateOpen { object } => write!(f, "iterate_open {object}"),
         Op::FunctionKind { closure, kind } => write!(f, "function_kind {closure}, {kind}"),
         Op::IterateStep { record, index } => write!(f, "iterate_step {record}, {index}"),
+        Op::IterateStepEntry { record, index } => {
+            write!(f, "iterate_step_entry {record}, {index}")
+        }
+        Op::EntryPart { part } => write!(f, "entry_part {part}"),
         Op::IterateClose { record, suppress } => {
             write!(f, "iterate_close {record}, suppress={suppress}")
         }

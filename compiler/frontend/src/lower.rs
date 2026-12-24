@@ -5091,6 +5091,27 @@ impl Lowering {
         let record = self.emit(Type::Unknown, Op::IterateOpen { object: subject });
         let record = self.propagate(record);
         let saved = self.enter_loop_head(&statement.left);
+        if self.scope().generator.is_none()
+            && let Some(names) = entry_pattern(&statement.left)
+        {
+            self.iteration_loop(
+                record,
+                &mut Self::entry_step,
+                &mut Self::sync_close,
+                &mut |this, value, exit, step| {
+                    this.for_of_entry_turn(
+                        &statement.left,
+                        &names,
+                        &statement.body,
+                        value,
+                        exit,
+                        step,
+                    );
+                },
+            );
+            self.leave_lexical(saved);
+            return;
+        }
         self.iteration_loop(
             record,
             &mut Self::sync_step,
@@ -5175,6 +5196,138 @@ impl Lowering {
             },
         );
         self.propagate(next)
+    }
+
+    /// A `for (const [k, v] of …)` turn's step (D-484): `Op::IterateStepEntry`, which leaves a Map
+    /// or Set entry's two halves without making the pair.
+    fn entry_step(&mut self, record: u32, position: u32) -> ValueId {
+        let held = self.read(record);
+        let at = self.read(position);
+        let next = self.emit(
+            Type::Unknown,
+            Op::IterateStepEntry {
+                record: held,
+                index: at,
+            },
+        );
+        self.propagate(next)
+    }
+
+    /// One turn of `for (let|const [a, b] of …)` with one or two plain names (D-484): the names
+    /// get the entry's key and value straight from the step when it made no pair, and otherwise
+    /// what destructuring the step's value through the iterator protocol gives — `GetIterator`, a
+    /// step per name (`undefined` once done), `IteratorClose` unless done — which is what
+    /// [`Self::destructure_iterable`] does for such a pattern: binding a plain name runs nothing,
+    /// so each name is bound after the steps rather than between them. A throw from the
+    /// destructuring is the turn's, and closes the loop's iterator as the body's would.
+    fn for_of_entry_turn(
+        &mut self,
+        left: &oxc_ast::ast::ForStatementLeft<'_>,
+        names: &[&oxc_ast::ast::BindingPattern<'_>],
+        body: &Statement<'_>,
+        value: ValueId,
+        exit: BlockId,
+        step: BlockId,
+    ) {
+        // First, before anything can run: the two words are the step's.
+        let flag = self.emit(Type::Unknown, Op::EntryPart { part: 0 });
+        let yes = self.emit(Type::Bool, Op::Const(Constant::Bool(true)));
+        let paired = self.emit(
+            Type::Bool,
+            Op::Compare {
+                op: CompareOp::StrictEqual,
+                left: flag,
+                right: yes,
+            },
+        );
+        let parts: Vec<u32> = names.iter().map(|_| self.temporary()).collect();
+        let fast = self.new_block();
+        let general = self.new_block();
+        let join = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: paired,
+            then_block: fast,
+            then_args: Vec::new(),
+            else_block: general,
+            else_args: Vec::new(),
+        });
+
+        self.switch_to(fast);
+        let second = self.emit(Type::Unknown, Op::EntryPart { part: 1 });
+        self.write(parts[0], value);
+        if let Some(slot) = parts.get(1) {
+            self.write(*slot, second);
+        }
+        self.terminate(Terminator::Jump {
+            target: join,
+            args: Vec::new(),
+        });
+
+        self.switch_to(general);
+        let opened = self.emit(Type::Unknown, Op::IterateOpen { object: value });
+        let opened = self.propagate(opened);
+        let record = self.temporary();
+        self.write(record, opened);
+        let done = self.temporary();
+        let no = self.emit(Type::Bool, Op::Const(Constant::Bool(false)));
+        self.write(done, no);
+        for (index, slot) in parts.iter().enumerate() {
+            #[expect(clippy::cast_precision_loss, reason = "one or two names")]
+            let position = self.emit(Type::Number, Op::Const(Constant::Number(index as f64)));
+            let read = self.destructure_step(record, done, position);
+            self.write(*slot, read);
+        }
+        let close = self.new_block();
+        let finished = self.read(done);
+        self.terminate(Terminator::Branch {
+            condition: finished,
+            then_block: join,
+            then_args: Vec::new(),
+            else_block: close,
+            else_args: Vec::new(),
+        });
+        self.switch_to(close);
+        let held = self.read(record);
+        let closed = self.emit(
+            Type::Unknown,
+            Op::IterateClose {
+                record: held,
+                suppress: false,
+            },
+        );
+        self.propagate(closed);
+        if !self.scope().terminated {
+            self.terminate(Terminator::Jump {
+                target: join,
+                args: Vec::new(),
+            });
+        }
+
+        self.switch_to(join);
+        let span = match left {
+            oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) => {
+                declaration.span.start
+            }
+            _ => 0,
+        };
+        for (pattern, slot) in names.iter().zip(&parts) {
+            let read = self.read(*slot);
+            self.bind_pattern(pattern, read, false, span);
+        }
+        if let oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) = left
+            && declaration.kind == oxc_ast::ast::VariableDeclarationKind::Const
+        {
+            for pattern in names {
+                let mut found = Vec::new();
+                collect_binding_names(pattern, &mut found);
+                for name in found {
+                    self.mark_immutable(&name, Immutable::Const);
+                }
+            }
+        }
+        let labeled = self.enter_loop(exit, step);
+        self.statement(body);
+        self.leave_loop(labeled);
     }
 
     /// `for-of`'s `IteratorClose` (D-392).
@@ -17636,4 +17789,36 @@ fn collect_var_names_of(statement: &Statement<'_>, into: &mut Vec<String>) {
         // A function's own `var`s belong to it, so the walk stops here.
         _ => {}
     }
+}
+
+/// The names of a `for (let|const [a, b] of …)` head whose pattern is one or two plain names, no
+/// default, hole or rest — the head a `for-of` steps without making a Map or Set entry's pair
+/// (D-484). `None` for any other head.
+fn entry_pattern<'b, 'a>(
+    left: &'b oxc_ast::ast::ForStatementLeft<'a>,
+) -> Option<Vec<&'b oxc_ast::ast::BindingPattern<'a>>> {
+    let oxc_ast::ast::ForStatementLeft::VariableDeclaration(declaration) = left else {
+        return None;
+    };
+    if !matches!(
+        declaration.kind,
+        oxc_ast::ast::VariableDeclarationKind::Let | oxc_ast::ast::VariableDeclarationKind::Const
+    ) || declaration.declarations.len() != 1
+    {
+        return None;
+    }
+    let oxc_ast::ast::BindingPattern::ArrayPattern(array) = &declaration.declarations[0].id else {
+        return None;
+    };
+    if array.rest.is_some() || array.elements.is_empty() || array.elements.len() > 2 {
+        return None;
+    }
+    array
+        .elements
+        .iter()
+        .map(|element| match element {
+            Some(pattern @ oxc_ast::ast::BindingPattern::BindingIdentifier(_)) => Some(pattern),
+            _ => None,
+        })
+        .collect()
 }

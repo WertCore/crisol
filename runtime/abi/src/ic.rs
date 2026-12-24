@@ -595,11 +595,18 @@ fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
                             // A data property in the holder's body is generated code's to read
                             // (D-476): the holder's header and the slot's offset, its address, and
                             // the chain it was found through.
+                            //
+                            // An accessor elsewhere on the holder does not matter (D-484):
+                            // `Map.prototype` has `size`, and every `m.get` took the runtime
+                            // channel for it. This slot is a data property now, and it stops
+                            // being one only through `set_attributes`, which moves the epoch the
+                            // record checks — the holder is a prototype, so it carries `PROTO`.
                             if kind == CHAIN
                                 && site.chain[0].load(Ordering::Relaxed) == 0
                                 && let Some(offset) = heap.inline_slot_offset(object, slot)
                                 && let Some(holder_word) = heap.cache_word(object)
-                                && holder_word & (DELETED | ACCESSOR | EXOTIC) == 0
+                                && holder_word & (DELETED | EXOTIC) == 0
+                                && holder_word & crisol_gc::cell::PROTO != 0
                                 && let Some(address) = crisol_gc::cell::cell_address_of(object)
                             {
                                 site.set_chain(

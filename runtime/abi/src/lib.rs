@@ -92,6 +92,7 @@ mod agents;
 mod async_from_sync;
 mod atomics;
 mod base64;
+mod collections;
 mod disposable;
 mod dom;
 mod extensions;
@@ -114,6 +115,11 @@ use agents::*;
 pub use async_from_sync::crisol_async_from_sync_iterator;
 use atomics::*;
 use base64::*;
+pub use collections::{
+    COLLECTION_IDS, crisol_map_delete, crisol_map_get, crisol_map_has, crisol_map_set,
+    crisol_set_add, crisol_set_delete, crisol_set_has,
+};
+use collections::{append_in, find_entry, live_hashes, locate_entry, reindex_entries};
 use disposable::*;
 pub use dom::{
     DomDocument, DomRenderer, Headless, crisol_enable_dom, dispatch_dom_event, set_dom_renderer,
@@ -218,6 +224,15 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_global_load_ic",
     "crisol_namespace_load_ic",
     "crisol_intrinsic_ids",
+    // Direct calls of Map and Set methods (D-484).
+    "crisol_collection_ids",
+    "crisol_map_get",
+    "crisol_map_set",
+    "crisol_map_has",
+    "crisol_map_delete",
+    "crisol_set_add",
+    "crisol_set_has",
+    "crisol_set_delete",
     "crisol_property_store_ic",
     "crisol_property_store_ic_strict",
     "crisol_cell_chunks",
@@ -258,6 +273,8 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_async_start",
     "crisol_enumerate",
     "crisol_iterate",
+    // A `for (const [k, v] of …)` turn (D-484).
+    "crisol_iterate_step_entry",
     "crisol_create_regexp",
     "crisol_loose_equal",
     "crisol_loose_not_equal",
@@ -5263,23 +5280,26 @@ fn follow_forward(mut array: GcRef, mut index: usize, stride: usize) -> (GcRef, 
 
 /// The first live entry at or after `from`: its index, key and value (a set's value is its key).
 fn next_live_entry(array: GcRef, from: usize, stride: usize) -> Option<(usize, u64, u64)> {
-    scan_entries(array, |elements| {
-        let mut index = from;
-        while index < elements.len() {
-            let key = elements[index];
-            if !key.is_empty() {
-                let value = if stride == 2 {
-                    elements.get(index + 1).copied().unwrap_or(Value::UNDEFINED)
-                } else {
-                    key
-                };
-                return Some((index, key.to_bits(), value.to_bits()));
-            }
-            index += stride;
+    scan_entries(array, |elements| live_entry_from(elements, from, stride)).flatten()
+}
+
+/// The first live entry of `elements` at or after `from` (see [`next_live_entry`]).
+#[inline]
+fn live_entry_from(elements: &[Value], from: usize, stride: usize) -> Option<(usize, u64, u64)> {
+    let mut index = from;
+    while index < elements.len() {
+        let key = elements[index];
+        if !key.is_empty() {
+            let value = if stride == 2 {
+                elements.get(index + 1).copied().unwrap_or(Value::UNDEFINED)
+            } else {
+                key
+            };
+            return Some((index, key.to_bits(), value.to_bits()));
         }
-        None
-    })
-    .flatten()
+        index += stride;
+    }
+    None
 }
 
 /// Appends a `stride`-wide entry to a collection's current backing array, indexes it (D-455)
@@ -5294,17 +5314,7 @@ fn append_entry(
     stride: usize,
     hash: Option<u64>,
 ) {
-    with_runtime(|runtime| {
-        runtime
-            .heap
-            .set_element(array, length, Value::from_bits(key));
-        if stride == 2 {
-            runtime
-                .heap
-                .set_element(array, length + 1, Value::from_bits(value));
-        }
-    });
-    index_appended(array, stride, length / stride, hash);
+    with_runtime(|runtime| append_in(&runtime.heap, array, length, key, value, stride, hash));
     set_collection_size(collection, collection_count(collection) + 1);
 }
 
@@ -5361,17 +5371,25 @@ fn remove_entry(collection: u64, array: GcRef, at: usize, stride: usize) {
 /// needs to find its place in the new one — so the entries' storage goes at once, and what remains
 /// lives exactly as long as some iterator or walk holds it.
 fn compact_entries(collection: u64, old: GcRef, stride: usize) {
-    let Some((survivors, positions)) = scan_entries(old, |elements| {
-        let mut survivors = Vec::new();
-        let mut positions = Vec::new();
-        for (entry, slots) in elements.chunks(stride).enumerate() {
-            if !slots[0].is_empty() {
-                survivors.extend_from_slice(slots);
-                #[expect(clippy::cast_precision_loss, reason = "an index into a backing array")]
-                positions.push(Value::number((entry * stride) as f64));
-            }
-        }
-        (survivors, positions)
+    let Some((survivors, positions, hashes)) = with_runtime(|runtime| {
+        runtime
+            .heap
+            .with_elements_and_bytes(old, |elements, table| {
+                let mut survivors = Vec::new();
+                let mut positions = Vec::new();
+                for (entry, slots) in elements.chunks(stride).enumerate() {
+                    if !slots[0].is_empty() {
+                        survivors.extend_from_slice(slots);
+                        #[expect(
+                            clippy::cast_precision_loss,
+                            reason = "an index into a backing array"
+                        )]
+                        positions.push(Value::number((entry * stride) as f64));
+                    }
+                }
+                // The survivors' cached hashes, so the fresh table hashes no key again (D-484).
+                (survivors, positions, live_hashes(elements, table, stride))
+            })
     }) else {
         return;
     };
@@ -5379,9 +5397,9 @@ fn compact_entries(collection: u64, old: GcRef, stride: usize) {
     with_rooted(&[collection], || {
         let fresh = new_backing_array(survivors);
         install_backing_array(collection, old, fresh);
-        // Compaction renumbers the entries, so the fresh array gets an index of its own (D-455).
+        // Compaction renumbers the entries, so the fresh array gets a table of its own (D-455).
         if let Some(fresh) = Value::from_bits(fresh).as_address() {
-            reindex_entries(GcRef::from_address(fresh), stride);
+            reindex_entries(GcRef::from_address(fresh), stride, hashes.as_deref());
         }
     });
     with_runtime(|runtime| {
@@ -13755,6 +13773,40 @@ fn collection_iterator_parts(value: u64) -> Option<(GcRef, u8)> {
 /// iterator held can be collected.
 fn collection_iterator_advance(handle: GcRef, kind: u8) -> Option<(u64, u64)> {
     let stride = if kind & CI_SET == 0 { 2 } else { 1 };
+    // One visit in the usual case (D-484): the cursor read, the entry found on an array that was
+    // not forwarded, and the cursor written back.
+    let stepped = with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let Some(array) = heap
+            .internal(handle, CI_ARRAY_SLOT)
+            .and_then(Value::as_address)
+            .map(GcRef::from_address)
+        else {
+            // Exhausted already.
+            return Some(None);
+        };
+        let index = heap.internal(handle, CI_INDEX_SLOT)?.as_number()?;
+        if heap
+            .internal(array, BACKING_FORWARD)
+            .is_some_and(|forward| forward.as_address().is_some())
+        {
+            return None;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "an index this code wrote, always a non-negative whole number"
+        )]
+        let index = index as usize;
+        let found = heap
+            .with_elements(array, |elements| live_entry_from(elements, index, stride))
+            .flatten();
+        settle_collection_cursor(heap, handle, array, found, stride);
+        Some(found.map(|(_, key, value)| (key, value)))
+    });
+    if let Some(stepped) = stepped {
+        return stepped;
+    }
     let (array, index) = with_runtime(|runtime| {
         let array = runtime
             .heap
@@ -13772,24 +13824,31 @@ fn collection_iterator_advance(handle: GcRef, kind: u8) -> Option<(u64, u64)> {
     })?;
     let (array, index) = follow_forward(array, index, stride);
     let found = next_live_entry(array, index, stride);
-    with_runtime(|runtime| match found {
+    with_runtime(|runtime| settle_collection_cursor(&runtime.heap, handle, array, found, stride));
+    found.map(|(_, key, value)| (key, value))
+}
+
+/// Moves a collection iterator's cursor past the entry it found at `found`'s index on `array`, or,
+/// with none found, clears its array, as the specification sets `[[IteratedObject]]` to
+/// `undefined`.
+fn settle_collection_cursor(
+    heap: &Heap,
+    handle: GcRef,
+    array: GcRef,
+    found: Option<(usize, u64, u64)>,
+    stride: usize,
+) {
+    match found {
         Some((at, _, _)) => {
-            runtime
-                .heap
-                .set_internal(handle, CI_ARRAY_SLOT, array.to_value());
+            heap.set_internal(handle, CI_ARRAY_SLOT, array.to_value());
             #[expect(clippy::cast_precision_loss, reason = "an index into a backing array")]
             let next = (at + stride) as f64;
-            runtime
-                .heap
-                .set_internal(handle, CI_INDEX_SLOT, Value::number(next));
+            heap.set_internal(handle, CI_INDEX_SLOT, Value::number(next));
         }
         None => {
-            runtime
-                .heap
-                .set_internal(handle, CI_ARRAY_SLOT, Value::UNDEFINED);
+            heap.set_internal(handle, CI_ARRAY_SLOT, Value::UNDEFINED);
         }
-    });
-    found.map(|(_, key, value)| (key, value))
+    }
 }
 
 /// The next value a Map or Set iterator yields — the key, the value, or a fresh `[key, value]` —
@@ -14006,402 +14065,6 @@ extern "C" fn set_size_getter(
     collection_size(this_value)
 }
 
-/// How many entries (live or tombstoned) a backing array holds before it carries a hash index
-/// (D-455). Below this a lookup scans, which for a handful of entries is as fast as hashing the
-/// key and costs no memory.
-const INDEX_MIN_ENTRIES: usize = 8;
-
-/// Bytes per bucket of a backing array's hash index: a little-endian `u32`, `0` for an empty
-/// bucket, otherwise the entry's ordinal (its element index ÷ stride) plus one.
-const INDEX_BUCKET: usize = 4;
-
-/// The murmur3 finalizer: spreads every input bit over every output bit, so a bucket taken from
-/// the low bits of a handle, whose low bits are a slot number, still lands uniformly.
-const fn mix_hash(mut bits: u64) -> u64 {
-    bits ^= bits >> 33;
-    bits = bits.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
-    bits ^= bits >> 33;
-    bits = bits.wrapping_mul(0xC4CE_B9FE_1A85_EC53);
-    bits ^ (bits >> 33)
-}
-
-/// A content hash of a byte run — a string's WTF-8, a BigInt's digits — eight bytes a step.
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut hash = bytes.len() as u64;
-    let (words, rest) = bytes.as_chunks::<8>();
-    for word in words {
-        hash =
-            (hash.rotate_left(5) ^ u64::from_le_bytes(*word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    let tail = rest
-        .iter()
-        .rev()
-        .fold(0u64, |tail, byte| (tail << 8) | u64::from(*byte));
-    mix_hash(hash.rotate_left(5) ^ tail)
-}
-
-/// A BigInt's two's-complement little-endian digits with redundant sign-extension bytes dropped,
-/// and zero as the empty run — one spelling per value, so equal BigInts compare and hash alike
-/// however their cells were filled.
-fn bigint_digits(bytes: &[u8]) -> &[u8] {
-    let mut end = bytes.len();
-    while end > 1 {
-        let (last, before) = (bytes[end - 1], bytes[end - 2]);
-        if (last == 0 && before & 0x80 == 0) || (last == 0xFF && before & 0x80 != 0) {
-            end -= 1;
-        } else {
-            break;
-        }
-    }
-    if end == 1 && bytes[0] == 0 {
-        end = 0;
-    }
-    &bytes[..end]
-}
-
-/// The hash of a collection key, consistent with SameValueZero (D-455): a number by its value
-/// (both zeros alike, every NaN alike), a string by its stored WTF-8 (D-395), a BigInt by its
-/// digits, and anything else — an object, a symbol, a boolean, `undefined`, `null` — by its bits,
-/// which are its identity because the collector never moves a cell (D-433).
-fn key_hash(heap: &Heap, key: Value) -> u64 {
-    if let Some(number) = key.as_number() {
-        let bits = if number == 0.0 {
-            0
-        } else if number.is_nan() {
-            f64::NAN.to_bits()
-        } else {
-            number.to_bits()
-        };
-        return mix_hash(bits);
-    }
-    let handle = key.as_address().map(GcRef::from_address);
-    match (key.kind(), handle) {
-        (crisol_value::Kind::String, Some(handle)) => heap
-            .with_wtf8(handle, |bytes, _| hash_bytes(bytes))
-            .unwrap_or(0),
-        (crisol_value::Kind::BigInt, Some(handle)) => heap
-            .with_bytes(handle, |bytes| hash_bytes(bigint_digits(bytes)))
-            .unwrap_or(0),
-        _ => mix_hash(key.to_bits()),
-    }
-}
-
-/// A key being looked up, with what SameValueZero needs of it worked out once per lookup.
-struct KeyProbe {
-    wanted: Value,
-    number: Option<f64>,
-    /// The cell of a string or BigInt key, compared by content.
-    cell: Option<GcRef>,
-}
-
-impl KeyProbe {
-    fn new(wanted: Value) -> Self {
-        let cell = matches!(
-            wanted.kind(),
-            crisol_value::Kind::String | crisol_value::Kind::BigInt
-        )
-        .then(|| wanted.as_address().map(GcRef::from_address))
-        .flatten();
-        Self {
-            wanted,
-            number: wanted.as_number(),
-            cell,
-        }
-    }
-
-    /// Whether `held`, an element of a backing array, is this key by SameValueZero. A tombstone
-    /// (`EMPTY`) is never a number, a string, a BigInt, or any key a program can pass.
-    fn matches(&self, heap: &Heap, held: Value) -> bool {
-        if let Some(wanted) = self.number {
-            return held
-                .as_number()
-                .is_some_and(|held| held == wanted || (held.is_nan() && wanted.is_nan()));
-        }
-        if held == self.wanted {
-            return true;
-        }
-        let Some(cell) = self.cell else {
-            return false;
-        };
-        if held.kind() != self.wanted.kind() {
-            return false;
-        }
-        let Some(other) = held.as_address().map(GcRef::from_address) else {
-            return false;
-        };
-        if held.kind() == crisol_value::Kind::String {
-            // Compared as stored — WTF-8 and whether it is well-formed — so a lone surrogate is a
-            // key of its own rather than the U+FFFD a `String` copy would make of it (D-395).
-            return heap.same_string(other, cell) == Some(true);
-        }
-        heap.with_bytes(other, |held| {
-            heap.with_bytes(cell, |wanted| bigint_digits(held) == bigint_digits(wanted))
-        })
-        .flatten()
-            == Some(true)
-    }
-}
-
-/// The bucket count of a hash index's bytes, `0` for none.
-const fn index_buckets(index: Option<&[u8]>) -> usize {
-    match index {
-        Some(bytes) => bytes.len() / INDEX_BUCKET,
-        None => 0,
-    }
-}
-
-/// The contents of bucket `bucket` of a hash index: `0` empty, else an entry ordinal plus one.
-fn index_slot(index: &[u8], bucket: usize) -> usize {
-    let at = bucket * INDEX_BUCKET;
-    index
-        .get(at..at + INDEX_BUCKET)
-        .and_then(|bytes| <[u8; INDEX_BUCKET]>::try_from(bytes).ok())
-        .map_or(0, |bytes| u32::from_le_bytes(bytes) as usize)
-}
-
-/// The first bucket `hash` probes in an index of `buckets` buckets (a power of two).
-const fn first_bucket(hash: u64, buckets: usize) -> usize {
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "only the low bits are wanted, and the mask keeps fewer than a usize holds"
-    )]
-    let low = hash as usize;
-    low & (buckets - 1)
-}
-
-/// A fresh hash index over the first `entries` entries of a backing array's `elements`, sized
-/// for growth — at most half full — or `None` when there are too few entries to want one or too
-/// many for a `u32` ordinal. Tombstones are left out: no lookup can match them.
-fn build_index(
-    heap: &Heap,
-    elements: &[Value],
-    stride: usize,
-    entries: usize,
-) -> Option<Box<[u8]>> {
-    if entries < INDEX_MIN_ENTRIES || u32::try_from(entries).is_err() {
-        return None;
-    }
-    let buckets = (entries * 2).next_power_of_two().max(16);
-    let mut index = vec![0u8; buckets * INDEX_BUCKET].into_boxed_slice();
-    for (ordinal, entry) in elements.chunks(stride).take(entries).enumerate() {
-        if entry[0].is_empty() {
-            continue;
-        }
-        let mut bucket = first_bucket(key_hash(heap, entry[0]), buckets);
-        while index_slot(&index, bucket) != 0 {
-            bucket = (bucket + 1) & (buckets - 1);
-        }
-        let slot = u32::try_from(ordinal + 1).unwrap_or(0).to_le_bytes();
-        index[bucket * INDEX_BUCKET..(bucket + 1) * INDEX_BUCKET].copy_from_slice(&slot);
-    }
-    Some(index)
-}
-
-/// Gives a backing array a hash index over all its entries if it is large enough to want one —
-/// after compaction, which renumbers them. Allocates nothing on the collector's heap.
-fn reindex_entries(array: GcRef, stride: usize) {
-    with_runtime(|runtime| {
-        let heap = &runtime.heap;
-        let index = heap
-            .with_elements(array, |elements| {
-                build_index(heap, elements, stride, elements.len() / stride)
-            })
-            .flatten();
-        heap.set_bytes(array, index);
-    });
-}
-
-/// Records a just-appended entry, ordinal `ordinal`, in its backing array's hash index (D-455):
-/// in a free bucket, or — when the array has just reached [`INDEX_MIN_ENTRIES`], or the index
-/// would pass three-quarters full — by building the index afresh at twice the entries. `hash`
-/// is the key's hash when the lookup before the append already computed it.
-///
-/// The fullness counted is the array's whole entry count, tombstones included: every entry that
-/// was ever indexed may still occupy a bucket, so this bounds the occupied buckets from above and
-/// a probe always reaches an empty one.
-fn index_appended(array: GcRef, stride: usize, ordinal: usize, hash: Option<u64>) {
-    enum Step {
-        Keep,
-        Write(usize),
-        Replace(Option<Box<[u8]>>),
-    }
-    with_runtime(|runtime| {
-        let heap = &runtime.heap;
-        let entries = ordinal + 1;
-        let step = heap.with_elements_and_bytes(array, |elements, index| {
-            let buckets = index_buckets(index);
-            if buckets == 0 && entries < INDEX_MIN_ENTRIES {
-                return Step::Keep;
-            }
-            let Some(index) = index.filter(|_| buckets > 0 && entries * 4 <= buckets * 3) else {
-                return Step::Replace(build_index(heap, elements, stride, entries));
-            };
-            let hash = hash.unwrap_or_else(|| {
-                elements
-                    .get(ordinal * stride)
-                    .map_or(0, |key| key_hash(heap, *key))
-            });
-            let mut bucket = first_bucket(hash, buckets);
-            while index_slot(index, bucket) != 0 {
-                bucket = (bucket + 1) & (buckets - 1);
-            }
-            Step::Write(bucket)
-        });
-        match step {
-            Some(Step::Write(bucket)) => {
-                let slot = u32::try_from(entries).unwrap_or(0).to_le_bytes();
-                heap.write_bytes(array, bucket * INDEX_BUCKET, &slot);
-            }
-            Some(Step::Replace(index)) => {
-                heap.set_bytes(array, index);
-            }
-            Some(Step::Keep) | None => {}
-        }
-    });
-}
-
-/// Where `key` sits in the backing array, stepping by `stride` — never at a tombstone (D-386) —
-/// and, when the array has a hash index, the key's hash, for an append that follows.
-///
-/// **Through the hash index when the array has one** (D-455): the key's bucket, then linear
-/// probing past entries whose key differs — including tombstones, which keep their bucket until
-/// the next rebuild — to the match or an empty bucket. A small array has no index and is scanned.
-/// One heap borrow either way; a string or BigInt key is compared in place against each candidate.
-fn locate_entry(array: GcRef, stride: usize, key: u64) -> (Option<usize>, Option<u64>) {
-    let wanted = Value::from_bits(key);
-    if wanted.is_empty() {
-        return (None, None);
-    }
-    let probe = KeyProbe::new(wanted);
-    with_runtime(|runtime| {
-        let heap = &runtime.heap;
-        heap.with_elements_and_bytes(array, |elements, index| {
-            let buckets = index_buckets(index);
-            let Some(index) = index.filter(|_| buckets > 0) else {
-                let found = elements
-                    .iter()
-                    .step_by(stride)
-                    .position(|element| probe.matches(heap, *element))
-                    .map(|position| position * stride);
-                return (found, None);
-            };
-            let hash = key_hash(heap, wanted);
-            let mut bucket = first_bucket(hash, buckets);
-            for _ in 0..buckets {
-                let slot = index_slot(index, bucket);
-                if slot == 0 {
-                    break;
-                }
-                let at = (slot - 1) * stride;
-                if elements
-                    .get(at)
-                    .is_some_and(|held| probe.matches(heap, *held))
-                {
-                    return (Some(at), Some(hash));
-                }
-                bucket = (bucket + 1) & (buckets - 1);
-            }
-            (None, Some(hash))
-        })
-    })
-    .unwrap_or((None, None))
-}
-
-/// Where `key` sits in the backing array (see [`locate_entry`]).
-fn find_entry(array: GcRef, stride: usize, key: u64) -> Option<usize> {
-    locate_entry(array, stride, key).0
-}
-
-/// What a Map or Set method needs of its receiver, found in one visit (D-477): the collection, its
-/// current backing array and that array's length, and where its size is kept.
-#[derive(Clone, Copy)]
-struct CollectionView {
-    handle: GcRef,
-    array: GcRef,
-    length: usize,
-    size: u32,
-}
-
-/// The receiver of a Map (`map`) or Set method as a [`CollectionView`], or `None` — for anything
-/// that is not one, or one whose slots are not where the shape says — when the caller takes its
-/// general path, which checks the brand and raises.
-fn collection_view(this_value: u64, map: bool) -> Option<CollectionView> {
-    if Value::from_bits(this_value).kind() != crisol_value::Kind::Object {
-        return None;
-    }
-    let handle = handle_of(this_value)?;
-    with_runtime(|runtime| {
-        let heap = &runtime.heap;
-        let (entries, size) = runtime.collection_slots(heap.shape_of(handle)?, map)?;
-        let held = heap.get(handle, entries)?;
-        if held.kind() != crisol_value::Kind::Object {
-            return None;
-        }
-        let array = GcRef::from_address(held.as_address()?);
-        let length = heap.element_count(array)?;
-        Some(CollectionView {
-            handle,
-            array,
-            length,
-            size,
-        })
-    })
-}
-
-/// Adds `delta` to the size a [`CollectionView`] names.
-fn add_to_size(view: CollectionView, delta: f64) {
-    with_runtime(|runtime| {
-        let count = runtime
-            .heap
-            .get(view.handle, view.size)
-            .and_then(Value::as_number)
-            .unwrap_or(0.0);
-        runtime
-            .heap
-            .set(view.handle, view.size, Value::number(count + delta));
-    });
-}
-
-/// [`append_entry`] through a view: the entry written and indexed, the size counted in place.
-fn append_to_view(view: CollectionView, key: u64, value: u64, stride: usize, hash: Option<u64>) {
-    with_runtime(|runtime| {
-        runtime
-            .heap
-            .set_element(view.array, view.length, Value::from_bits(key));
-        if stride == 2 {
-            runtime
-                .heap
-                .set_element(view.array, view.length + 1, Value::from_bits(value));
-        }
-    });
-    index_appended(view.array, stride, view.length / stride, hash);
-    add_to_size(view, 1.0);
-}
-
-/// [`remove_entry`] through a view.
-fn remove_from_view(view: CollectionView, at: usize, stride: usize) {
-    with_runtime(|runtime| {
-        runtime.heap.set_element(view.array, at, Value::EMPTY);
-        if stride == 2 {
-            runtime.heap.set_element(view.array, at + 1, Value::EMPTY);
-        }
-    });
-    add_to_size(view, -1.0);
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "a count this code wrote, always a non-negative whole number"
-    )]
-    let live = with_runtime(|runtime| runtime.heap.get(view.handle, view.size))
-        .and_then(Value::as_number)
-        .map_or(0, |count| count as usize);
-    let entries = view.length / stride;
-    if entries >= COMPACT_MIN_ENTRIES && entries - live > live {
-        let collection = view.handle.to_value().to_bits();
-        compact_entries(collection, view.array, stride);
-    }
-}
-
 /// `Map.prototype.get`.
 extern "C" fn map_get(
     _closure: u64,
@@ -14410,13 +14073,9 @@ extern "C" fn map_get(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(view) = collection_view(this_value, true) {
-        // SAFETY: the convention guarantees `argc` readable values at `argv`.
-        let key = unsafe { argument(argc, argv, 0) };
-        return find_entry(view.array, 2, key).map_or_else(
-            || Value::UNDEFINED.to_bits(),
-            |at| element_at(view.array, at + 1),
-        );
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    if let Some(found) = collections::map_get_fast(this_value, unsafe { argument(argc, argv, 0) }) {
+        return found;
     }
     if let Some(thrown) = require_map(this_value) {
         return thrown;
@@ -14442,19 +14101,9 @@ extern "C" fn map_set(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(view) = collection_view(this_value, true) {
-        // SAFETY: the convention guarantees `argc` readable values at `argv`.
-        let key = canonical_key(unsafe { argument(argc, argv, 0) });
-        // SAFETY: as above.
-        let value = unsafe { argument(argc, argv, 1) };
-        match locate_entry(view.array, 2, key) {
-            (Some(at), _) => with_runtime(|runtime| {
-                runtime
-                    .heap
-                    .set_element(view.array, at + 1, Value::from_bits(value));
-            }),
-            (None, hash) => append_to_view(view, key, value, 2, hash),
-        }
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let (key, value) = unsafe { (argument(argc, argv, 0), argument(argc, argv, 1)) };
+    if collections::map_set_fast(this_value, key, value).is_some() {
         return this_value;
     }
     if let Some(thrown) = require_map(this_value) {
@@ -14490,10 +14139,10 @@ extern "C" fn map_has(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(view) = collection_view(this_value, true) {
-        // SAFETY: the convention guarantees `argc` readable values at `argv`.
-        let key = unsafe { argument(argc, argv, 0) };
-        return boolean(find_entry(view.array, 2, key).is_some()).to_bits();
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    if let Some(found) = collections::has_fast(this_value, unsafe { argument(argc, argv, 0) }, true)
+    {
+        return boolean(found).to_bits();
     }
     if let Some(thrown) = require_map(this_value) {
         return thrown;
@@ -14589,14 +14238,10 @@ extern "C" fn map_delete(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
-    if let Some(view) = collection_view(this_value, true) {
-        // SAFETY: the convention guarantees `argc` readable values at `argv`.
-        let key = unsafe { argument(argc, argv, 0) };
-        let Some(at) = find_entry(view.array, 2, key) else {
-            return Value::FALSE.to_bits();
-        };
-        remove_from_view(view, at, 2);
-        return Value::TRUE.to_bits();
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let key = unsafe { argument(argc, argv, 0) };
+    if let Some(found) = collections::delete_fast(this_value, key, true) {
+        return boolean(found).to_bits();
     }
     if let Some(thrown) = require_map(this_value) {
         return thrown;
@@ -14716,12 +14361,15 @@ extern "C" fn set_add(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let value = unsafe { argument(argc, argv, 0) };
+    if collections::set_add_fast(this_value, value).is_some() {
+        return this_value;
+    }
     if let Some(thrown) = require_set(this_value) {
         return thrown;
     }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let value = canonical_key(unsafe { argument(argc, argv, 0) });
-    set_store(this_value, value);
+    set_store(this_value, canonical_key(value));
     this_value
 }
 
@@ -14733,11 +14381,14 @@ extern "C" fn set_has(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let value = unsafe { argument(argc, argv, 0) };
+    if let Some(found) = collections::has_fast(this_value, value, false) {
+        return boolean(found).to_bits();
+    }
     if let Some(thrown) = require_set(this_value) {
         return thrown;
     }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let value = unsafe { argument(argc, argv, 0) };
     boolean(set_data_has(this_value, value)).to_bits()
 }
 
@@ -14749,11 +14400,14 @@ extern "C" fn set_delete(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // SAFETY: the convention guarantees `argc` readable values at `argv`.
+    let value = unsafe { argument(argc, argv, 0) };
+    if let Some(found) = collections::delete_fast(this_value, value, false) {
+        return boolean(found).to_bits();
+    }
     if let Some(thrown) = require_set(this_value) {
         return thrown;
     }
-    // SAFETY: the convention guarantees `argc` readable values at `argv`.
-    let value = unsafe { argument(argc, argv, 0) };
     boolean(set_remove(this_value, value)).to_bits()
 }
 
@@ -14887,8 +14541,8 @@ fn set_elements(set: u64) -> Vec<u64> {
 
 /// Whether a set currently holds `value` (`SetDataHas`).
 fn set_data_has(set: u64, value: u64) -> bool {
-    if let Some(view) = collection_view(set, false) {
-        return find_entry(view.array, 1, value).is_some();
+    if let Some(found) = collections::has_fast(set, value, false) {
+        return found;
     }
     entries_of(set).is_some_and(|(array, _)| find_entry(array, 1, value).is_some())
 }
@@ -14896,10 +14550,7 @@ fn set_data_has(set: u64, value: u64) -> bool {
 /// Adds `value` (already canonical) to a set unless it holds it (D-455). Allocates nothing on the
 /// collector's heap.
 fn set_store(set: u64, value: u64) {
-    if let Some(view) = collection_view(set, false) {
-        if let (None, hash) = locate_entry(view.array, 1, value) {
-            append_to_view(view, value, value, 1, hash);
-        }
+    if collections::set_add_fast(set, value).is_some() {
         return;
     }
     let Some((array, length)) = entries_of(set) else {
@@ -14912,12 +14563,8 @@ fn set_store(set: u64, value: u64) {
 
 /// Removes `value` from a set; whether it was there.
 fn set_remove(set: u64, value: u64) -> bool {
-    if let Some(view) = collection_view(set, false) {
-        let Some(at) = find_entry(view.array, 1, value) else {
-            return false;
-        };
-        remove_from_view(view, at, 1);
-        return true;
+    if let Some(found) = collections::delete_fast(set, value, false) {
+        return found;
     }
     let Some((array, _)) = entries_of(set) else {
         return false;
@@ -37654,6 +37301,14 @@ pub extern "C" fn crisol_iterate_open(value: u64) -> u64 {
             if Value::from_bits(next).is_exception() {
                 return next;
             }
+            // A Map or Set iterator whose `next` is the built-in is its own record (D-484): the
+            // record's cached `next` could only ever be that built-in, which every step then runs
+            // in place, so the record object, and the two lookups each step made in it, are not
+            // needed. `crisol_iterate_close` asks such a record for `return` as it asks an
+            // iterator.
+            if native_collection_next(iterator, next).is_some() {
+                return iterator;
+            }
             with_rooted(&[next], || {
                 let record = crisol_create_object();
                 if let Some(handle) = handle_of(record) {
@@ -37678,14 +37333,88 @@ pub extern "C" fn crisol_iterate_open(value: u64) -> u64 {
 /// else — `delete Array.prototype[Symbol.iterator]`, a replaced `next`, an array-like with another
 /// prototype — is iterated through the protocol, which observes the change.
 fn default_array_iteration(value: u64) -> bool {
-    let (Some(handle), Some(array_prototype), Some(values), Some(key)) = (
-        handle_of(value),
+    let (Some(handle), Some(array_prototype)) =
+        (handle_of(value), ARRAY_PROTOTYPE.with(std::cell::Cell::get))
+    else {
+        return false;
+    };
+    if with_runtime(|runtime| runtime.heap.prototype_of(handle)) != Some(array_prototype) {
+        return false;
+    }
+    array_iteration_untouched()
+}
+
+/// Whether a fresh array iterator finds no `return` (D-484): none on `%ArrayIteratorPrototype%`,
+/// `%IteratorPrototype%`, `Object.prototype` or whatever the chain now is. When one is there, an
+/// iteration left before it is done — `break`, a throw, `[a, b]` taking two elements of a longer
+/// array, `[k, v]` of a map entry — must call it (`IteratorClose`), which an element walk does not.
+///
+/// Remembered by [`PROTO_EPOCH`]: every object on the chain is flagged a prototype first, so a
+/// property added to any of them, or a link of the chain replaced, moves the epoch and the chain
+/// is looked at again. A proxy on the chain answers `false`.
+fn array_iterator_return_absent() -> bool {
+    use std::sync::atomic::Ordering;
+    thread_local! {
+        static CHECKED_AT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+    let epoch = crisol_gc::cell::PROTO_EPOCH.load(Ordering::Relaxed);
+    if CHECKED_AT.with(std::cell::Cell::get) == epoch {
+        return true;
+    }
+    let Some(start) = ARRAY_ITERATOR_PROTOTYPE.with(std::cell::Cell::get) else {
+        return false;
+    };
+    let key = named_key("return");
+    let absent = with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let mut link = Some(start);
+        // Bounded: prototype chains are acyclic, and a long one is not worth remembering.
+        for _ in 0..16 {
+            let Some(object) = link else {
+                return true;
+            };
+            heap.mark_prototype(object);
+            let Some(word) = heap.cache_word(object) else {
+                return false;
+            };
+            if word & crisol_gc::cell::EXOTIC != 0 {
+                return false;
+            }
+            let Some(shape) = heap.shape_of(object) else {
+                return false;
+            };
+            if let Some(slot) = runtime.shapes.borrow().lookup(shape, &key)
+                && !heap.is_deleted(object, slot.index())
+            {
+                return false;
+            }
+            link = heap.prototype_of(object);
+        }
+        false
+    });
+    // Marking flags but never moves the epoch, and nothing above writes a property: an epoch
+    // read after the walk equal to the one before means the chain was looked at as it is.
+    if absent && crisol_gc::cell::PROTO_EPOCH.load(Ordering::Relaxed) == epoch {
+        CHECKED_AT.with(|checked| checked.set(epoch));
+    }
+    absent
+}
+
+/// Whether `%Array.prototype%[Symbol.iterator]` is still `%Array.prototype.values%`,
+/// `%ArrayIteratorPrototype%.next` the built-in, and no `return` is reachable from an array
+/// iterator (`array_iterator_return_absent`): then iterating an ordinary array inheriting from
+/// `%Array.prototype%` with no own `Symbol.iterator` — a fresh one, say — is walking its elements,
+/// and leaving the walk early has nothing to close (D-423, D-484).
+fn array_iteration_untouched() -> bool {
+    let (Some(array_prototype), Some(values)) = (
         ARRAY_PROTOTYPE.with(std::cell::Cell::get),
         ARRAY_VALUES_INTRINSIC.with(std::cell::Cell::get),
-        iterator_key(),
     ) else {
         return false;
     };
+    if !array_iterator_return_absent() {
+        return false;
+    }
     let own = |object: GcRef, key: &PropertyKey| {
         with_runtime(|runtime| {
             let shape = runtime.heap.shape_of(object)?;
@@ -37696,9 +37425,6 @@ fn default_array_iteration(value: u64) -> bool {
             runtime.heap.get(object, slot.index())
         })
     };
-    if with_runtime(|runtime| runtime.heap.prototype_of(handle)) != Some(array_prototype) {
-        return false;
-    }
     // Where the two methods are, remembered by the two prototypes' masked headers (D-477): those
     // fix the slots — and that neither is deleted — so a hit reads the two values and compares.
     thread_local! {
@@ -37725,6 +37451,9 @@ fn default_array_iteration(value: u64) -> bool {
                     && runtime.heap.get(iterator_prototype, next_slot) == Some(next.to_value())
             });
         }
+        let Some(key) = iterator_key() else {
+            return false;
+        };
         let slots = with_runtime(|runtime| {
             let shapes = runtime.shapes.borrow();
             let values_slot = shapes.lookup(runtime.heap.shape_of(array_prototype)?, &key)?;
@@ -37749,6 +37478,9 @@ fn default_array_iteration(value: u64) -> bool {
             });
         }
     }
+    let Some(key) = iterator_key() else {
+        return false;
+    };
     if own(array_prototype, &key) != Some(values.to_value()) {
         return false;
     }
@@ -37787,6 +37519,14 @@ pub extern "C" fn crisol_iterate_step(record: u64, index: u64) -> u64 {
         });
     if let Some(Some(element)) = walked {
         return element.to_bits();
+    }
+    if walked.is_none()
+        && let Some((handle, kind)) = collection_iterator_parts(record)
+    {
+        // A Map or Set iterator that is its own record (D-484, see `crisol_iterate_open`).
+        return with_rooted(&[record], || {
+            collection_iterator_item(handle, kind).unwrap_or(Value::EMPTY.to_bits())
+        });
     }
     let record_parts = if walked.is_some() {
         None
@@ -37847,6 +37587,45 @@ pub extern "C" fn crisol_iterate_step(record: u64, index: u64) -> u64 {
             property_of(result, "value")
         })
     })
+}
+
+/// A `for (const [k, v] of …)` turn (D-484): [`crisol_iterate_step`], except that a Map or Set
+/// entries iterator that is its own record (see [`crisol_iterate_open`]) does not make the
+/// `[key, value]` pair while destructuring a fresh array is still the plain element walk
+/// (`array_iteration_untouched`). Then the answer is the key, `out[0]` is `true` and `out[1]`
+/// the value — exactly what the destructuring would have read from the pair, which nothing else
+/// could ever see. Otherwise `out[0]` is `false`, `out[1]` `undefined`, and the answer is the
+/// step's own (the next value, the hole marker when done, or the signal), for the general
+/// destructuring.
+///
+/// # Safety
+///
+/// `out` must point at two writable words, which generated code reads before anything can
+/// collect.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_iterate_step_entry(record: u64, index: u64, out: *mut u64) -> u64 {
+    let mut flag = Value::FALSE.to_bits();
+    let mut second = Value::UNDEFINED.to_bits();
+    let answer = match collection_iterator_parts(record) {
+        Some((handle, kind)) if kind & !CI_SET == 2 && array_iteration_untouched() => {
+            match collection_iterator_advance(handle, kind) {
+                Some((key, value)) => {
+                    flag = Value::TRUE.to_bits();
+                    second = value;
+                    key
+                }
+                None => Value::EMPTY.to_bits(),
+            }
+        }
+        _ => crisol_iterate_step(record, index),
+    };
+    // SAFETY: the caller's two words.
+    unsafe {
+        out.write(flag);
+        out.add(1).write(second);
+    }
+    answer
 }
 
 /// `IteratorClose` for a `for-of` left early (D-392): calls the iterator's `return`, if it has one,

@@ -1196,6 +1196,37 @@ impl Heap {
         })
     }
 
+    /// Appends `values` to `handle`'s element store, then runs `index` over the elements as they
+    /// now are and the cell's own byte store, writable — a `Map` or `Set` backing array's append
+    /// and its hash table's update in one visit (D-484). `None` if `handle` is not an array.
+    ///
+    /// Each value gets the write barrier. `index` must not allocate or write the heap; reading
+    /// other cells (a key's text) is fine.
+    pub fn append_elements<R>(
+        &self,
+        handle: GcRef,
+        values: &[Value],
+        index: impl FnOnce(&[Value], Option<&mut [u8]>) -> R,
+    ) -> Option<R> {
+        with_cell_mut!(self, handle, |cell| {
+            for value in values {
+                self.barrier(handle.slot(), cell, *value);
+            }
+            let proto = cell.has(PROTO);
+            let ext = cell.ext_mut()?;
+            ext.elements.get()?;
+            if proto {
+                // See `replace_elements` (D-476).
+                bump_epoch();
+            }
+            ext.elements
+                .with_vec(|elements| elements.extend_from_slice(values))?;
+            let elements = ext.elements.get()?;
+            Some(self.reading(|| index(elements, ext.bytes.as_deref_mut())))
+        })
+        .flatten()
+    }
+
     /// Replaces `handle`'s own byte store with `bytes`, or removes it with `None` — without the
     /// zeroed copy [`Heap::attach_bytes`] makes first. Returns whether the cell is live.
     ///
@@ -1478,6 +1509,14 @@ impl Heap {
             })
         })
         .flatten()
+    }
+
+    /// Flags `handle` [`PROTO`], as [`Heap::set_prototype`] flags a prototype, so that from now on a
+    /// property added to it, an attribute changed or its prototype replaced moves the epoch. For a
+    /// cache that remembers what a chain lacks before any object has inherited from its first link
+    /// (D-484).
+    pub fn mark_prototype(&self, handle: GcRef) {
+        with_cell_mut!(self, handle, |cell| cell.set_flag(PROTO, true));
     }
 
     /// Sets what `handle` inherits from, returning whether it happened.

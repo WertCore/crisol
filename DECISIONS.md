@@ -16877,199 +16877,123 @@ unchanged.
 - Watched slots cover globals and namespace members only; other overflow own slots still go
   through the runtime channel.
 
-## D-481
+## D-484
 
-**Inlining: small callees whose target is proven, hinted (D-479) or guessed from the property name
-of a method call are copied into their callers before the interprocedural typer runs, each behind
-a guard, the original call kept as the slow path; closures whose every use became inline are no
-longer made on the fast path. `calls` runs 49% fewer instructions (0.18x → 0.32x Node.js),
-`objects` 6% fewer; nothing else moves. Functions over 7500 Cranelift instructions are laid out
-without cold blocks, which inlining made necessary.**
+**Map and Set: a chained hash table that keeps cached hashes, one runtime visit per operation,
+direct calls of `get`/`set`/`has`/`delete`/`add` from generated code, and `for (const [k, v] of
+map)` without the pair.**
 
-Status: Accepted. Branch `m20-inline`.
+Status: Accepted.
 
-*Method.* As D-480: release builds under the lock, `bench/run.py --runs 3` against Node.js v22.15.0
-(QuickJS replaced by Node), on a machine shared with other agents (load average around 25), so
-wall times are compared only back to back and as ratios to Node.js in the same run. Decisions
-were made on `/usr/bin/time -l` instructions retired and cycles, which hold to 1% between runs.
-"Before" is the same compiler with `CRISOL_INLINE=0`, which turns the pass off; the layout change
-below applies to both and does not move any program without inlining (measured on `objects`,
-the one program whose base top level is over the threshold: 2.52G cycles either way).
+`collections.js` was the one bench program below QuickJS. Profiled at `504596d`: locating an entry
+25% inclusive, `crisol_iterate_step` 23%, `map_get`/`map_set` about 15% each, the arguments array
+and `crisol_closure_code` of every method call, and a `property_load_ic` miss on every `m.get`.
 
-*Design.*
-- **Where.** `crisol_opt::inline_program` runs on the lowered program before
-  `optimize_program`, so the typer, the cell analysis and specialised entries see the inlined
-  bodies as part of their callers. Up to three rounds: a body inlined in one round has its calls
-  considered in the next. Per round each caller is typed (`infer` with the round's cell facts) to
-  find its sites; a caller the typer gave up on is skipped.
-- **Which callees.** At most 48 IR instructions (block terminators count). Never: an `arguments`
-  object, rest or mapped parameters, a sloppy function whose activations are tracked (D-450,
-  `caller`/`arguments` reflection), a generator or async body (anything passed to
-  `make-generator`, or containing `await`/generator/async ops), `super`, direct `eval` or `with`
-  (precompiled dynamic code, `with-has`, parameter-scope ops, `bind-global`), a `throw`
-  terminator, block parameters, or a store to its own `this`/`new.target` slot. Nothing is
-  inlined into a generator or async function.
-- **Which sites.** A call whose callee D-479's `direct_callee` names (proven or hint), or whose
-  callee is a property read and the property name is one under which the program stores closures
-  of at most four eligible functions (object-literal methods, class methods, assignments). Sites
-  in loops (Tarjan SCC over the CFG) first; a caller grows by at most 1200 instructions; no
-  function is inlined into a copy of itself (each copied call carries the chain it came through,
-  and the call left on the slow path carries every target it was guarded against).
-- **The guard.** `inline-guard callee @F [this=receiver]`: the callee is an object in a chunk
-  whose header layout keeps internals in the body (0x81..0x85) and whose internal 0 is F's index,
-  and no second realm exists (D-463's flag). A sloppy callee that reads `this` also requires the
-  receiver to be an object, since a primitive or nullish receiver is boxed or replaced by the
-  global object at entry. When the callee is proven, codegen checks only the realm flag; the
-  closure-sinking step drops the callee check of guards on a closure literal of F itself.
-- **The copy.** The caller's block is split at the call; a continuation block takes one block
-  parameter, the call's value. Each target's body is copied with fresh values, slots and blocks:
-  parameters, `this` and captures are bound (a slot the callee never writes becomes the bound SSA
-  value; otherwise a fresh slot and a store), missing arguments are `undefined`, extra ones are
-  evaluated and dropped, `new.target` is `undefined` (a class constructor's `require-new` then
-  throws as the call would), slots the callee reads before writing start as the slot's unset
-  value. `return v` jumps to the continuation with `v`, so the exception signal a body returns
-  flows out exactly as a call's would, to the caller's own `is-exception` branch — the first
-  version returned through a slot, and the typer, which assumes a slot never holds the signal,
-  folded the caller's check away. Captures are read with `closure.capture` off the callee value;
-  the cell analysis treats that read as reading the capture slot of F (`cell_facts`), so stores
-  through such a cell are attributed and a cell proven before still is.
-- **Codegen.** IR block parameters become Cranelift block parameters (boxed, stack-mapped when
-  they may hold a reference) and branches pass their arguments; blocks are renumbered to reverse
-  postorder after inlining, since codegen lowers a value's definition before its uses.
-- **Closure sinking (item 2).** A closure literal whose uses are guards and captures of its own
-  function, its `name-closure`, calls of it and at most one other use outside its block and off
-  any cycle that avoids its block, is removed; guards on it lose their callee check, captures read
-  become the values it was made from, and the closure (with its name and length) is re-made just
-  before each remaining call or other use — the slow paths. A closure whose calls could observe
-  their callee's identity (`arguments`, tracked sloppy functions, generator bodies) is not sunk
-  past its calls. `apply3((a, b) => …, …)` in a loop no longer makes the arrow.
-- **What does not change.** `Function.prototype.toString`, `name`, `length` and identity come
-  from the closure object, which exists whenever anything can observe it. `Error.prototype.stack`
-  is the message line only (no frames), so it is unchanged. `caller` and `arguments.callee`
-  belong to functions that are never inlined. Getter, `valueOf` and exception order are those of
-  the copied instructions, which are the callee's own in order. `-0`/`NaN` are the typer's, as for
-  any code.
-- **Large functions.** Cold blocks are emitted after the whole function, so every branch to one
-  stays a pending fixup until the end. Cranelift's island check charges every pending fixup a
-  20-byte veneer against the nearest deadline; on AArch64 a `tbz`/`tbnz` reaches only ±32 KiB, so
-  once a function nears that size the estimate exceeds the deadline after every instruction and
-  Cranelift emits an island, with a jump around it, after each one of a region — and an island
-  also stops it folding branches. Inlining took `objects`' top level from 8232 to 9721 Cranelift
-  instructions and 26 to 32 KiB, and it ran 12% more cycles on 4% fewer instructions (144 jumps
-  to the next instruction, 3 before). `warm_large_layout` drops the cold marks of a function over
-  7500 instructions; `objects` then runs 6% fewer cycles than without inlining. `calls`' top level
-  (7281) and `arrays` (6202) measured the same either way.
-- **Off switch.** `CRISOL_INLINE=0` skips the pass (for measurement; not a supported mode).
+*1. Storage (`runtime/abi/src/collections.rs`).* Entries stay in the backing array (D-386); the
+array's byte store holds the table, little-endian `u32`s: `heads[capacity]` (ordinal + 1 of the
+newest entry per bucket), then per ordinal the low 32 bits of the key's hash beside the chain link,
+so one chain step reads one cache line. A lookup compares the key only where the cached hash
+matches. The table is built at 8 entries and rebuilt at twice the capacity **from the cached
+hashes**, so no key is hashed twice (a string's text is read once). Compaction carries the
+survivors' hashes into the fresh array's table. Hashing and SameValueZero are D-455's (numbers by
+value with both zeros and every NaN alike, strings by stored WTF-8, BigInts by digits, everything
+else by bits). An open-addressed table of `(hash, ordinal)` slots was built and measured: about 15%
+slower on the integer-key loop, because a miss walks a probe run where a chain stops at an empty
+bucket. It was dropped.
 
-*Measured* (instructions retired and cycles per run, two runs each, the same release compiler
-with and without `CRISOL_INLINE=0`):
+*2. One visit.* `get`, `set`, `has`, `add` and `delete` on a real Map/Set (the brand slots found by
+the per-shape cache) do the lookup, the in-place write or the append plus link, and the size update
+in one `with_runtime`. The append is `Heap::append_elements`: write barrier per value, the elements
+extended, and the table updated in the same cell visit. Anything else (a subclass instance's general
+path, a wrong receiver, an `EMPTY` key) takes the native as before.
 
-| program | instr before | instr after | cycles before | cycles after |
-|---|---:|---:|---:|---:|
-| alloc | 13.01G | 13.01G | 2.44–2.55G | 2.47G |
-| arrays | 12.11G | 12.11G | 2.68–2.94G | 2.64–2.66G |
-| calls | 19.63G | 10.08G | 3.57–3.62G | 2.09–2.34G |
-| collections | 40.10G | 40.10G | 7.05–7.10G | 7.07G |
-| json | 13.46G | 13.46G | 2.38–2.43G | 2.38G |
-| numeric | 5.63G | 5.63G | 1.43–1.45G | 1.45–1.46G |
-| objects | 16.85G | 15.80G | 2.49–2.66G | 2.38–2.48G |
-| regexp | 17.28G | 17.29G | 3.12–3.22G | 3.17–3.28G |
-| strings | 29.00G | 29.00G | 4.68–4.84G | 4.68–4.95G |
+*3. Direct calls (`compiler/codegen/src/collections.rs`).* `crisol_collection_ids` exports the
+internal-0 word (the native's id) of the seven methods. At a call whose property name is one of
+them, generated code checks the callee is a one-realm function cell and compares its id against the
+table. On a match it calls `crisol_map_get` (or the others) with the receiver and arguments in
+registers: no arguments array, no `crisol_closure_code`. Otherwise it takes the general call. The
+guard depends on the callee's identity, not on where it came from, so `const g = m.get; g.call(m, k)`,
+a method moved onto another object, and a patched `Map.prototype.get` (which no longer carries the
+id) all keep their meaning. The imports are declared only in functions that use one of these names.
 
-`bench/run.py --runs 3`, median wall seconds, back to back (load average 25):
+*4. Iteration.* `crisol_iterate_open` returns a collection iterator whose `next` is the built-in
+unchanged, and `crisol_iterate_step` steps it without the iteration record. `for (let|const [a, b]
+of x)` (two plain binding names, no holes, defaults or rest, outside generators) lowers to
+`IterateStepEntry`/`EntryPart`. For a map's entries iterator with `%ArrayIteratorPrototype%.next`
+and `Array.prototype[Symbol.iterator]` untouched, `crisol_iterate_step_entry` writes the key and
+value to a stack slot and no pair is allocated. Anything else yields the value and the loop body
+destructures it the general way (opening the value's iterator, closing it when not done). The
+collection-iterator advance is one runtime visit when the array has not been compacted under it.
 
-| program | before | vs node | after | vs node |
-|---|---:|---:|---:|---:|
-| alloc | 1.536 | 0.27x | 1.704 | 0.24x |
-| arrays | 1.797 | 0.45x | 1.891 | 0.45x |
-| calls | 2.536 | 0.18x | 1.453 | 0.32x |
-| collections | 5.379 | 0.27x | 5.133 | 0.28x |
-| json | 1.911 | 0.63x | 1.693 | 0.64x |
-| numeric | 0.976 | 0.36x | 0.927 | 0.37x |
-| objects | 1.955 | 0.17x | 1.602 | 0.20x |
-| regexp | 2.389 | 0.24x | 1.803 | 0.23x |
-| strings | 3.549 | 0.11x | 3.397 | 0.11x |
+*5. IC chain records over accessor-holding prototypes (`ic.rs`).* A chain record's holder was
+refused if it held any accessor. `Map.prototype` has `size`, so every `m.get` load went through the
+runtime. A holder that is a prototype (`PROTO`) may now hold accessors. The slot read is a data
+property, it stops being one only through `set_attributes`, and that moves the epoch the record
+checks.
 
-`alloc` executes the same instructions in both builds (nothing in it is inlined: its calls are to
-constructors and built-ins); its wall-time difference is the machine's. Hello world: 2284 KiB
-both, 3.0 MiB peak RSS both. In `calls` the `apply` section went from 0.85 s to 0.17 s (Node
-0.12 s).
+*Measured* (macOS arm64, release, min of 5 runs interleaved base/D-484/Node, on a machine shared
+with other builds; base `504596d`):
 
-*Tests.* `compiler/opt/tests/inline.rs` (what is and is not inlined; the sunk closure is made only
-where it is still called); three acceptance cases in `cli/tests/build.rs`, each run plain, under
-`CRISOL_GC_STRESS=1` and `=inline`, written from Node's output: missing/extra arguments,
-sloppy/strict `this`, throws caught by callers, recursion and mutual recursion, captures read and
-written, closure identity, `toString`, a reassigned global callee, `valueOf` order, `-0`/`NaN`;
-polymorphic methods with a prototype method replaced mid-loop, methods called on primitives
-(sloppy and strict), a proxy receiver, a non-function property, a getter answering a function,
-`new.target`, a class constructor called without `new`; generators, `eval`, `arguments`, rest,
-`caller`, `arguments.callee`, getter/`valueOf` order across nested inlined calls.
+| program | base | D-484 | change | node | base vs node | D-484 vs node |
+|---|---:|---:|---:|---:|---:|---:|
+| alloc | 1.125 | 1.064 | -5% | 0.221 | 0.20x | 0.21x |
+| arrays | 1.143 | 1.119 | -2% | 0.466 | 0.41x | 0.42x |
+| calls | 1.397 | 1.384 | flat (9 runs) | 0.285 | 0.20x | 0.21x |
+| collections | 3.971 | 1.839 | -54% | 1.052 | 0.26x | 0.57x |
+| json | 1.082 | 1.075 | flat | 0.646 | 0.60x | 0.60x |
+| numeric | 0.600 | 0.577 | -4% | 0.178 | 0.30x | 0.31x |
+| objects | 1.048 | 0.926 | flat to -12% (9 runs) | 0.219 | 0.21x | 0.24x |
+| regexp | 1.560 | 1.394 | noise | 0.338 | 0.22x | 0.24x |
+| strings | 2.024 | 1.950 | -4% | 0.212 | 0.10x | 0.11x |
 
-*Gates.* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -D warnings`,
-`cargo doc --workspace --no-deps` with `-D warnings`, `cargo test --workspace` and `cargo test -p
-crisol` (727 acceptance cases, plain and `CRISOL_GC_STRESS=1`; again with
-`CRISOL_ACCEPTANCE_GC_STRESS=inline`), and `CRISOL_DIFFERENTIAL=1 CRISOL_DIFF_GENERATED=300`
-(363 programs, 0 divergences) all pass. Filtered test262 (`CRISOL_TEST262_SCOPE=all`, every case
-under the path): `language/expressions/{call,arrow-function,function,object}` 92 / 343 / 264 /
-1170, `language/statements/{function,try}` 451 (+6 under `annexB`) / 201,
-`built-ins/Array/prototype/{map,forEach,reduce,filter,some,every,find,findIndex}` 216 / 190 / 260
-/ 242 / 219 / 218 / 23 / 23, `built-ins/Math` 327, `built-ins/Function/prototype/toString` 80 —
-4325 of 4325 pass. The first run stopped on a debug assertion: in
-`language/expressions/function/static-init-await-reference.js` a function expression inlined
-from a static block, itself inlined, read its captures through the block's closure, and sinking
-both renamed those reads in hash order, leaving some naming a removed value (release builds
-verify and keep the unsunk function, so they were not wrong, only nondeterministic). Renames now
-follow the chain to its end and closures are visited in program order. Every test262 file under
-the directories above and under `language/{arguments-object,eval-code}`,
-`language/statements/{class,with,for-of,generators}`, `language/expressions/{class,
-async-arrow-function}` and `built-ins/{Array,Function}/prototype` was also put through the
-inliner with assertions on: none breaks it.
+At a quieter moment `collections` measured 2.08 s → 1.05 s against Node's 0.60 s (`bench/run.py
+--runs 3`). Peak RSS for `collections` went from 9–10 MiB to 12–14 MiB: the table is 12 bytes per
+slot of capacity, against D-455's index. Hello world: 2284 KiB and 3.1 MiB peak RSS, unchanged.
+
+*Verified.* Acceptance with `CRISOL_REQUIRE_BUILD=1`: 727/727 plain (with the `CRISOL_GC_STRESS=1`
+halves) and 727/727 with `CRISOL_ACCEPTANCE_GC_STRESS=inline`. Three new tests: tables growing,
+deleting and compacting across the index threshold with every key kind; `for-of` entry
+destructuring, including patched iterator protocols, non-map iterables, sets, early exits and
+throws; and direct calls with patched, borrowed, shadowed and cross-receiver methods. Expected
+outputs are from Node 22. Differential (`CRISOL_DIFF_GENERATED=300`): 0 divergences on 363.
+test262 with `CRISOL_TEST262_SCOPE=all`: `built-ins/{Map,Set,WeakMap,WeakSet,MapIteratorPrototype,
+SetIteratorPrototype}`, `language/statements/for-of`, `language/expressions/assignment/destructuring`
+and `built-ins/Array/from`, 1643/1643. For the IC change, `built-ins/Object/{setPrototypeOf,
+getOwnPropertyDescriptor}`, `built-ins/Object/defineProperty/15.2.3.6-4-3*`,
+`language/expressions/{property-accessors,super}`, 593/593.
+
+*Review fixes.*
+- **`IteratorClose` on the pair's iterator.** `const [k, v] = pair` takes two steps of an array
+  iterator that is not done, so the specification closes it: `GetMethod(iterator, "return")` up
+  `%ArrayIteratorPrototype%` → `%IteratorPrototype%` → `Object.prototype`. The entry fast path
+  checked only `Symbol.iterator` and `next`, so a `return` put on any of the three was not called.
+  Node calls it once per entry. D-423's array walk had the same gap for `break` and for `[a, b]`
+  of a longer array. `array_iteration_untouched` now also requires that no `return` is reachable
+  from a fresh array iterator. The chain is walked once per `PROTO_EPOCH`. Every link is first
+  flagged `PROTO` (new `Heap::mark_prototype`), so adding `return` anywhere on it, or relinking it,
+  moves the epoch. A proxy on the chain fails the check. When it fails, the entry step and the walk
+  take the protocol path, which closes.
+- **Direct-call guard.** The layout byte is masked with `0x8F` like the intrinsic guard's (D-483),
+  so a compiled closure (`CLOSURE`) never matches. Since D-483, only `Heap::set_code` writes a
+  number to internal 0, so a `Number` wrapper, `Date` or typed array stored under a method's name
+  cannot carry a method's id. A new test sweeps 1500 candidate ids through each kind: all
+  TypeError, as in Node.
+- **No rope flattened while an append borrows the array.** `append_in` flattens a string key
+  before `Heap::append_elements` when it has no hash yet. `index_new_entry` debug-asserts the key
+  it hashes is flat.
 
 *Not done.*
-- **Array callbacks (item 3).** `map`/`forEach`/`reduce`/`filter`/`some`/`every`/`find`/
-  `findIndex` with a known callback are still runtime calls into a native that calls the closure
-  back. The guard (the method is the built-in by native id, as D-479's `Math` intrinsics, and the
-  receiver a dense array) and the loop are what is missing; the callee copy and closure sinking
-  here are what it would reuse.
-- **Scalar replacement (item 4)** of non-escaping object literals: inlining now exposes
-  `new Vec(...)` and its field reads in one function (`objects`), but the receiver still goes
-  through `construct-code` and the constructor call; inlining constructors (`new`) is the step
-  before.
-- **Typed intrinsic results (item 5).** Unchanged from D-479's leftover.
-- **Constructors and getters are not inlined.** `new F()` sites and accessor calls through
-  `property_load_ic` (`v.len2` in `objects`, 10% of its time) stay calls.
-- The guessed-method guard reads the callee's header and internal 0; a hidden-class check on the
-  receiver would let the property load itself be skipped.
-- The cold-layout threshold is a count of Cranelift instructions, standing in for code size; a
-  function with unusually dense code could still cross 32 KiB below it.
-
-*Review follow-ups.*
-- **`f.caller` across a removed frame.** A tracked activation is `f.caller` only when its frame is
-  `f`'s direct parent, so inlining `h` into `c` in `c → h → f` made `c` the caller where it had been
-  `null` (a non-tracked `h` between). With call tracking on, nothing is inlined into a tracked
-  (sloppy ordinary) function; into a non-tracked one the answer is `null` with or without the frame
-  between. Tests: arrow, strict function, method and sloppy function between, plain and under both
-  stress modes, and `nothing_is_inlined_into_a_tracked_caller`.
-- **Index spaces and other callables.** The guard accepts a value whose layout byte is 0x81–0x85
-  and whose internal 0 is `F`'s index. The layout byte includes the `CLOSURE` bit, which only
-  `crisol_create_closure` and `crisol_create_named_closure` set (`Heap::set_closure`; the heap
-  asserts that no other cell holds a non-negative number in internal 0), so bound functions,
-  proxies, built-ins and `Date`s never pass. Closures made at run time (`eval`, `Function`) hold
-  their index plus `JIT_FUNCTION_BASE` (2^24); ahead-of-time indices are below it, and the guard
-  now refuses outright (the call is made) for a function index at or past the base, so the two
-  spaces cannot meet. Test: a guessed `run` site handed `eval`- and `Function`-made functions,
-  bound functions and proxies (with and without an `apply` trap).
-- **Stack depth.** The stack guard (D-435) reads the stack pointer after Cranelift's prologue has
-  allocated the frame, so a caller's frame, inlined bodies' spill and stack-map slots included, is
-  inside what the guard compares with the limit: a frame that would end below the limit throws
-  `RangeError`. What the frame size still matters for is the cold path itself, which calls the
-  runtime from below the limit by at most the frame's size, into the margin the runtime keeps
-  under the limit (32–256 KiB, `stack.rs`). Inlining adds at most 1200 IR instructions to a caller,
-  so at most that many values to spill or stack-map, about 10 KiB at one 8-byte slot each, well
-  inside the smallest margin. Nothing in the prologue writes the bottom of the frame before the
-  guard. Test: recursion 10^6 and 10^7 deep through a function with a dozen calls inlined into it
-  throws `RangeError` and the program continues. Measured: the largest frames are `objects`' top
-  level, 448 bytes after inlining, and the test's recursive function, 240 bytes.
+- `collections.js` is still about 0.57x Node. What is left: the lookup itself (about 25% self,
+  cache misses on the heads/links/entries chain); the per-call path into the runtime
+  (`with_runtime`, the receiver's shape, the brand-slot cache, two cell visits, about 15%); string
+  keys hashed from their text on every `"key" + n` (strings carry no cached hash).
+- To pass Node the lookup has to move into generated code: an inline probe of the table for number
+  keys, guarded on the receiver's shape and the table's presence, with the runtime as the slow path.
+  That needs the backing array's element and byte-store addresses to be readable from generated
+  code the way D-476 reads inline slots.
+- WeakMap/WeakSet are untouched (D-455's index).
+- `forEach`, `keys`/`values` spread and `Array.from(map)` still go through the general iterator
+  path, apart from the cheaper collection-iterator advance.
 
 ## D-482
 
@@ -17299,3 +17223,197 @@ Reflect, globalThis}`, `language/global-code` and `language/statements/class/sub
 *Not done.* The watch list is per heap and the epoch process-wide, like the prototype epoch; a
 per-object watch epoch would also keep `Math` reads hitting while globals are added, but needs a
 word per watched object that generated code reads, and the measured case did not need it.
+
+## D-481
+
+**Inlining: small callees whose target is proven, hinted (D-479) or guessed from the property name
+of a method call are copied into their callers before the interprocedural typer runs, each behind
+a guard, the original call kept as the slow path; closures whose every use became inline are no
+longer made on the fast path. `calls` runs 49% fewer instructions (0.18x → 0.32x Node.js),
+`objects` 6% fewer; nothing else moves. Functions over 7500 Cranelift instructions are laid out
+without cold blocks, which inlining made necessary.**
+
+Status: Accepted. Branch `m20-inline`.
+
+*Method.* As D-480: release builds under the lock, `bench/run.py --runs 3` against Node.js v22.15.0
+(QuickJS replaced by Node), on a machine shared with other agents (load average around 25), so
+wall times are compared only back to back and as ratios to Node.js in the same run. Decisions
+were made on `/usr/bin/time -l` instructions retired and cycles, which hold to 1% between runs.
+"Before" is the same compiler with `CRISOL_INLINE=0`, which turns the pass off; the layout change
+below applies to both and does not move any program without inlining (measured on `objects`,
+the one program whose base top level is over the threshold: 2.52G cycles either way).
+
+*Design.*
+- **Where.** `crisol_opt::inline_program` runs on the lowered program before
+  `optimize_program`, so the typer, the cell analysis and specialised entries see the inlined
+  bodies as part of their callers. Up to three rounds: a body inlined in one round has its calls
+  considered in the next. Per round each caller is typed (`infer` with the round's cell facts) to
+  find its sites; a caller the typer gave up on is skipped.
+- **Which callees.** At most 48 IR instructions (block terminators count). Never: an `arguments`
+  object, rest or mapped parameters, a sloppy function whose activations are tracked (D-450,
+  `caller`/`arguments` reflection), a generator or async body (anything passed to
+  `make-generator`, or containing `await`/generator/async ops), `super`, direct `eval` or `with`
+  (precompiled dynamic code, `with-has`, parameter-scope ops, `bind-global`), a `throw`
+  terminator, block parameters, or a store to its own `this`/`new.target` slot. Nothing is
+  inlined into a generator or async function.
+- **Which sites.** A call whose callee D-479's `direct_callee` names (proven or hint), or whose
+  callee is a property read and the property name is one under which the program stores closures
+  of at most four eligible functions (object-literal methods, class methods, assignments). Sites
+  in loops (Tarjan SCC over the CFG) first; a caller grows by at most 1200 instructions; no
+  function is inlined into a copy of itself (each copied call carries the chain it came through,
+  and the call left on the slow path carries every target it was guarded against).
+- **The guard.** `inline-guard callee @F [this=receiver]`: the callee is an object in a chunk
+  whose header layout keeps internals in the body (0x81..0x85) and whose internal 0 is F's index,
+  and no second realm exists (D-463's flag). A sloppy callee that reads `this` also requires the
+  receiver to be an object, since a primitive or nullish receiver is boxed or replaced by the
+  global object at entry. When the callee is proven, codegen checks only the realm flag; the
+  closure-sinking step drops the callee check of guards on a closure literal of F itself.
+- **The copy.** The caller's block is split at the call; a continuation block takes one block
+  parameter, the call's value. Each target's body is copied with fresh values, slots and blocks:
+  parameters, `this` and captures are bound (a slot the callee never writes becomes the bound SSA
+  value; otherwise a fresh slot and a store), missing arguments are `undefined`, extra ones are
+  evaluated and dropped, `new.target` is `undefined` (a class constructor's `require-new` then
+  throws as the call would), slots the callee reads before writing start as the slot's unset
+  value. `return v` jumps to the continuation with `v`, so the exception signal a body returns
+  flows out exactly as a call's would, to the caller's own `is-exception` branch — the first
+  version returned through a slot, and the typer, which assumes a slot never holds the signal,
+  folded the caller's check away. Captures are read with `closure.capture` off the callee value;
+  the cell analysis treats that read as reading the capture slot of F (`cell_facts`), so stores
+  through such a cell are attributed and a cell proven before still is.
+- **Codegen.** IR block parameters become Cranelift block parameters (boxed, stack-mapped when
+  they may hold a reference) and branches pass their arguments; blocks are renumbered to reverse
+  postorder after inlining, since codegen lowers a value's definition before its uses.
+- **Closure sinking (item 2).** A closure literal whose uses are guards and captures of its own
+  function, its `name-closure`, calls of it and at most one other use outside its block and off
+  any cycle that avoids its block, is removed; guards on it lose their callee check, captures read
+  become the values it was made from, and the closure (with its name and length) is re-made just
+  before each remaining call or other use — the slow paths. A closure whose calls could observe
+  their callee's identity (`arguments`, tracked sloppy functions, generator bodies) is not sunk
+  past its calls. `apply3((a, b) => …, …)` in a loop no longer makes the arrow.
+- **What does not change.** `Function.prototype.toString`, `name`, `length` and identity come
+  from the closure object, which exists whenever anything can observe it. `Error.prototype.stack`
+  is the message line only (no frames), so it is unchanged. `caller` and `arguments.callee`
+  belong to functions that are never inlined. Getter, `valueOf` and exception order are those of
+  the copied instructions, which are the callee's own in order. `-0`/`NaN` are the typer's, as for
+  any code.
+- **Large functions.** Cold blocks are emitted after the whole function, so every branch to one
+  stays a pending fixup until the end. Cranelift's island check charges every pending fixup a
+  20-byte veneer against the nearest deadline; on AArch64 a `tbz`/`tbnz` reaches only ±32 KiB, so
+  once a function nears that size the estimate exceeds the deadline after every instruction and
+  Cranelift emits an island, with a jump around it, after each one of a region — and an island
+  also stops it folding branches. Inlining took `objects`' top level from 8232 to 9721 Cranelift
+  instructions and 26 to 32 KiB, and it ran 12% more cycles on 4% fewer instructions (144 jumps
+  to the next instruction, 3 before). `warm_large_layout` drops the cold marks of a function over
+  7500 instructions; `objects` then runs 6% fewer cycles than without inlining. `calls`' top level
+  (7281) and `arrays` (6202) measured the same either way.
+- **Off switch.** `CRISOL_INLINE=0` skips the pass (for measurement; not a supported mode).
+
+*Measured* (instructions retired and cycles per run, two runs each, the same release compiler
+with and without `CRISOL_INLINE=0`):
+
+| program | instr before | instr after | cycles before | cycles after |
+|---|---:|---:|---:|---:|
+| alloc | 13.01G | 13.01G | 2.44–2.55G | 2.47G |
+| arrays | 12.11G | 12.11G | 2.68–2.94G | 2.64–2.66G |
+| calls | 19.63G | 10.08G | 3.57–3.62G | 2.09–2.34G |
+| collections | 40.10G | 40.10G | 7.05–7.10G | 7.07G |
+| json | 13.46G | 13.46G | 2.38–2.43G | 2.38G |
+| numeric | 5.63G | 5.63G | 1.43–1.45G | 1.45–1.46G |
+| objects | 16.85G | 15.80G | 2.49–2.66G | 2.38–2.48G |
+| regexp | 17.28G | 17.29G | 3.12–3.22G | 3.17–3.28G |
+| strings | 29.00G | 29.00G | 4.68–4.84G | 4.68–4.95G |
+
+`bench/run.py --runs 3`, median wall seconds, back to back (load average 25):
+
+| program | before | vs node | after | vs node |
+|---|---:|---:|---:|---:|
+| alloc | 1.536 | 0.27x | 1.704 | 0.24x |
+| arrays | 1.797 | 0.45x | 1.891 | 0.45x |
+| calls | 2.536 | 0.18x | 1.453 | 0.32x |
+| collections | 5.379 | 0.27x | 5.133 | 0.28x |
+| json | 1.911 | 0.63x | 1.693 | 0.64x |
+| numeric | 0.976 | 0.36x | 0.927 | 0.37x |
+| objects | 1.955 | 0.17x | 1.602 | 0.20x |
+| regexp | 2.389 | 0.24x | 1.803 | 0.23x |
+| strings | 3.549 | 0.11x | 3.397 | 0.11x |
+
+`alloc` executes the same instructions in both builds (nothing in it is inlined: its calls are to
+constructors and built-ins); its wall-time difference is the machine's. Hello world: 2284 KiB
+both, 3.0 MiB peak RSS both. In `calls` the `apply` section went from 0.85 s to 0.17 s (Node
+0.12 s).
+
+*Tests.* `compiler/opt/tests/inline.rs` (what is and is not inlined; the sunk closure is made only
+where it is still called); three acceptance cases in `cli/tests/build.rs`, each run plain, under
+`CRISOL_GC_STRESS=1` and `=inline`, written from Node's output: missing/extra arguments,
+sloppy/strict `this`, throws caught by callers, recursion and mutual recursion, captures read and
+written, closure identity, `toString`, a reassigned global callee, `valueOf` order, `-0`/`NaN`;
+polymorphic methods with a prototype method replaced mid-loop, methods called on primitives
+(sloppy and strict), a proxy receiver, a non-function property, a getter answering a function,
+`new.target`, a class constructor called without `new`; generators, `eval`, `arguments`, rest,
+`caller`, `arguments.callee`, getter/`valueOf` order across nested inlined calls.
+
+*Gates.* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -D warnings`,
+`cargo doc --workspace --no-deps` with `-D warnings`, `cargo test --workspace` and `cargo test -p
+crisol` (727 acceptance cases, plain and `CRISOL_GC_STRESS=1`; again with
+`CRISOL_ACCEPTANCE_GC_STRESS=inline`), and `CRISOL_DIFFERENTIAL=1 CRISOL_DIFF_GENERATED=300`
+(363 programs, 0 divergences) all pass. Filtered test262 (`CRISOL_TEST262_SCOPE=all`, every case
+under the path): `language/expressions/{call,arrow-function,function,object}` 92 / 343 / 264 /
+1170, `language/statements/{function,try}` 451 (+6 under `annexB`) / 201,
+`built-ins/Array/prototype/{map,forEach,reduce,filter,some,every,find,findIndex}` 216 / 190 / 260
+/ 242 / 219 / 218 / 23 / 23, `built-ins/Math` 327, `built-ins/Function/prototype/toString` 80 —
+4325 of 4325 pass. The first run stopped on a debug assertion: in
+`language/expressions/function/static-init-await-reference.js` a function expression inlined
+from a static block, itself inlined, read its captures through the block's closure, and sinking
+both renamed those reads in hash order, leaving some naming a removed value (release builds
+verify and keep the unsunk function, so they were not wrong, only nondeterministic). Renames now
+follow the chain to its end and closures are visited in program order. Every test262 file under
+the directories above and under `language/{arguments-object,eval-code}`,
+`language/statements/{class,with,for-of,generators}`, `language/expressions/{class,
+async-arrow-function}` and `built-ins/{Array,Function}/prototype` was also put through the
+inliner with assertions on: none breaks it.
+
+*Not done.*
+- **Array callbacks (item 3).** `map`/`forEach`/`reduce`/`filter`/`some`/`every`/`find`/
+  `findIndex` with a known callback are still runtime calls into a native that calls the closure
+  back. The guard (the method is the built-in by native id, as D-479's `Math` intrinsics, and the
+  receiver a dense array) and the loop are what is missing; the callee copy and closure sinking
+  here are what it would reuse.
+- **Scalar replacement (item 4)** of non-escaping object literals: inlining now exposes
+  `new Vec(...)` and its field reads in one function (`objects`), but the receiver still goes
+  through `construct-code` and the constructor call; inlining constructors (`new`) is the step
+  before.
+- **Typed intrinsic results (item 5).** Unchanged from D-479's leftover.
+- **Constructors and getters are not inlined.** `new F()` sites and accessor calls through
+  `property_load_ic` (`v.len2` in `objects`, 10% of its time) stay calls.
+- The guessed-method guard reads the callee's header and internal 0; a hidden-class check on the
+  receiver would let the property load itself be skipped.
+- The cold-layout threshold is a count of Cranelift instructions, standing in for code size; a
+  function with unusually dense code could still cross 32 KiB below it.
+
+*Review follow-ups.*
+- **`f.caller` across a removed frame.** A tracked activation is `f.caller` only when its frame is
+  `f`'s direct parent, so inlining `h` into `c` in `c → h → f` made `c` the caller where it had been
+  `null` (a non-tracked `h` between). With call tracking on, nothing is inlined into a tracked
+  (sloppy ordinary) function; into a non-tracked one the answer is `null` with or without the frame
+  between. Tests: arrow, strict function, method and sloppy function between, plain and under both
+  stress modes, and `nothing_is_inlined_into_a_tracked_caller`.
+- **Index spaces and other callables.** The guard accepts a value whose layout byte is 0x81–0x85
+  and whose internal 0 is `F`'s index. The layout byte includes the `CLOSURE` bit, which only
+  `crisol_create_closure` and `crisol_create_named_closure` set (`Heap::set_closure`; the heap
+  asserts that no other cell holds a non-negative number in internal 0), so bound functions,
+  proxies, built-ins and `Date`s never pass. Closures made at run time (`eval`, `Function`) hold
+  their index plus `JIT_FUNCTION_BASE` (2^24); ahead-of-time indices are below it, and the guard
+  now refuses outright (the call is made) for a function index at or past the base, so the two
+  spaces cannot meet. Test: a guessed `run` site handed `eval`- and `Function`-made functions,
+  bound functions and proxies (with and without an `apply` trap).
+- **Stack depth.** The stack guard (D-435) reads the stack pointer after Cranelift's prologue has
+  allocated the frame, so a caller's frame, inlined bodies' spill and stack-map slots included, is
+  inside what the guard compares with the limit: a frame that would end below the limit throws
+  `RangeError`. What the frame size still matters for is the cold path itself, which calls the
+  runtime from below the limit by at most the frame's size, into the margin the runtime keeps
+  under the limit (32–256 KiB, `stack.rs`). Inlining adds at most 1200 IR instructions to a caller,
+  so at most that many values to spill or stack-map, about 10 KiB at one 8-byte slot each, well
+  inside the smallest margin. Nothing in the prologue writes the bottom of the frame before the
+  guard. Test: recursion 10^6 and 10^7 deep through a function with a dozen calls inlined into it
+  throws `RangeError` and the program continues. Measured: the largest frames are `objects`' top
+  level, 448 bytes after inlining, and the test's recursive function, 240 bytes.

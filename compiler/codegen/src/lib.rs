@@ -28,6 +28,7 @@
 use std::collections::HashMap;
 
 mod alloc;
+mod collections;
 mod fast;
 mod inline;
 
@@ -2231,6 +2232,8 @@ impl Cranelift {
             &mut self.sites,
             &mut context.func,
         )?;
+        let collections =
+            collections::collection_calls(&mut self.module, function, &mut context.func)?;
         let direct = Some((
             self.module
                 .declare_data_in_func(self.direct.0, &mut context.func),
@@ -2499,6 +2502,7 @@ impl Cranelift {
             keys,
             stack_limit,
             caches,
+            collections,
             direct,
             pointer,
             uniform,
@@ -2609,6 +2613,8 @@ struct Lowering<'a> {
     ),
     /// The inline caches' imports and site records (D-463).
     caches: CachesInFunc,
+    /// The direct-call imports of `Map`/`Set` methods, when this function may make one (D-484).
+    collections: Option<collections::CollectionCalls>,
     /// The function table and the multi-realm flag, when calls read a closure's code directly,
     /// and the function index the table's first entry has: zero for the program's table,
     /// [`JIT_FUNCTION_BASE`] for the thread's table of run-time code (D-478).
@@ -3635,6 +3641,9 @@ impl Lowering<'_> {
                 if let Some(result) = self.intrinsic_call(*callee, *this_value, args) {
                     return Ok(Some(result));
                 }
+                if let Some(result) = self.collection_call(*callee, *this_value, args) {
+                    return Ok(Some(result));
+                }
                 if let Some(result) = self.direct_call(*callee, *this_value, args) {
                     return Ok(Some(result));
                 }
@@ -3896,6 +3905,12 @@ impl Lowering<'_> {
                     .call(self.objects.iterate_step, &[record, index]);
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::IterateStepEntry { record, index } => {
+                let record = self.value(*record);
+                let index = self.value(*index);
+                Some(self.iterate_step_entry(record, index))
+            }
+            Op::EntryPart { part } => Some(self.entry_part(*part)),
             Op::IterateClose { record, suppress } => {
                 let record = self.value(*record);
                 let suppress = self.builder.ins().iconst(types::I64, i64::from(*suppress));
@@ -5604,6 +5619,8 @@ impl Jit {
             keys,
             stack_limit,
             caches,
+            // Run-time code resolves imports by name in this process; it makes the uniform call.
+            collections: None,
             direct,
             pointer,
             uniform,
