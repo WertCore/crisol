@@ -16875,19 +16875,28 @@ fn with_pattern<T>(
     // **`RegExp.prototype` is not a pattern**, even though its `source`/`flags` accessors answer
     // `"(?:)"`/`""`: it has no `[[RegExpMatcher]]`, so `RegExp.prototype.exec("")` is a `TypeError`
     // (`no-regexp-matcher`), not a match against the empty pattern the fallback would otherwise build.
-    if regexp_is_prototype(this_value) {
-        return None;
+    // A pristine RegExp (D-482) has `lastIndex` as an own writable data property holding a
+    // number: reading it is the `Get` below, and writing its slot the `Set` with `Throw`, since no
+    // program code can run in between.
+    let pristine = pristine_regexp(this_value);
+    if pristine.is_none() {
+        if regexp_is_prototype(this_value) {
+            return None;
+        }
+        // The matcher compiles from the immutable originals, not the observable `source`/`flags` —
+        // a program may shadow those, and the specification's `[[RegExpMatcher]]` is fixed at
+        // construction. `[[RegExpMatcher]]` is the receiver's own: an object merely inheriting from
+        // a RegExp, or one with `source`/`flags` properties, is not a pattern.
+        matcher_of(this_value)?;
     }
-    // The matcher compiles from the immutable originals, not the observable `source`/`flags` — a
-    // program may shadow those, and the specification's `[[RegExpMatcher]]` is fixed at construction.
-    // The fallback keeps a receiver built some other way working.
-    // `[[RegExpMatcher]]` is the receiver's own: an object merely inheriting from a RegExp, or one
-    // with `source`/`flags` properties, is not a pattern.
-    matcher_of(this_value)?;
     // `ToLength(? Get(rx, "lastIndex"))` comes first — a throwing `lastIndex` getter or a value
     // whose coercion throws aborts the call (the `coerce-lastindex-err` cases), and a `valueOf`
     // that recompiles the pattern is seen by the match that follows.
-    let last_index = property_of(this_value, "lastIndex");
+    let last_index = match pristine {
+        Some((handle, slot)) => with_runtime(|runtime| runtime.heap.get(handle, slot))
+            .map_or(Value::UNDEFINED.to_bits(), Value::to_bits),
+        None => property_of(this_value, "lastIndex"),
+    };
     if Value::from_bits(last_index).is_exception() {
         return Some(Err(last_index));
     }
@@ -16914,8 +16923,10 @@ fn with_pattern<T>(
     // non-sticky match does not write it at all.
     if global_or_sticky {
         #[expect(clippy::cast_precision_loss, reason = "an index into a string")]
-        let value = Value::number(moved as f64).to_bits();
-        if let Some(thrown) = set_honoring(this_value, "lastIndex", value) {
+        let value = Value::number(moved as f64);
+        if let Some((handle, slot)) = pristine {
+            with_runtime(|runtime| runtime.heap.set(handle, slot, value));
+        } else if let Some(thrown) = set_honoring(this_value, "lastIndex", value.to_bits()) {
             return Some(Err(thrown));
         }
     }
@@ -16988,6 +16999,9 @@ fn match_privately(rx: u64) -> bool {
 /// `lastIndex` is a writable data property holding a number — so `RegExpExec(rx, S)` is
 /// `RegExpBuiltinExec(rx, S)` and reading or writing `lastIndex` runs no program code.
 fn exec_is_pristine(rx: u64) -> bool {
+    if pristine_regexp(rx).is_some() {
+        return true;
+    }
     let (Some(handle), Some(prototype)) =
         (handle_of(rx), REGEXP_PROTOTYPE.with(std::cell::Cell::get))
     else {
@@ -16999,17 +17013,129 @@ fn exec_is_pristine(rx: u64) -> bool {
         return false;
     }
     let builtin: Native = regexp_exec;
-    own_property_keyed(rx, &named_key("exec")).is_none()
-        && own_property_keyed(prototype.to_value().to_bits(), &named_key("exec")).is_some_and(
-            |(_, exec)| {
-                // An accessor's slot holds its getter/setter pair, never the method itself.
-                is_callable(exec.to_bits())
-                    && std::ptr::eq(closure_code(exec.to_bits()), builtin as *const u8)
-            },
-        )
-        && own_property_keyed(rx, &named_key("lastIndex"))
-            .is_some_and(|(_, value)| value.as_number().is_some())
-        && !own_non_writable_data(rx, "lastIndex")
+    let exec = own_property_keyed(prototype.to_value().to_bits(), &named_key("exec"));
+    let last_index = own_property_keyed(rx, &named_key("lastIndex"));
+    let pristine = own_property_keyed(rx, &named_key("exec")).is_none()
+        && exec.is_some_and(|(_, exec)| {
+            // An accessor's slot holds its getter/setter pair, never the method itself.
+            is_callable(exec.to_bits())
+                && std::ptr::eq(closure_code(exec.to_bits()), builtin as *const u8)
+        })
+        && last_index.is_some_and(|(_, value)| value.as_number().is_some())
+        && !own_non_writable_data(rx, "lastIndex");
+    if let (true, Some((exec_slot, _)), Some((last_index_slot, _))) = (pristine, exec, last_index) {
+        remember_pristine(handle, prototype, exec_slot, last_index_slot);
+    }
+    pristine
+}
+
+/// A RegExp instance's layout that [`exec_is_pristine`] has accepted (D-482): its masked header —
+/// shape, attribute summary, where its slots live — and the slot its `lastIndex` is in.
+#[derive(Clone, Copy)]
+struct PristineLayout {
+    word: u64,
+    last_index: u32,
+}
+
+/// What lets [`pristine_regexp`] answer [`exec_is_pristine`] without a lookup (D-482, V8's
+/// "unmodified RegExp" check): a few accepted instance layouts, and `%RegExp.prototype%` as it was
+/// then — its masked header, the slot of `exec`, and the heap's layout epoch.
+#[derive(Clone, Copy, Default)]
+struct PristineRegExps {
+    layouts: [Option<PristineLayout>; 4],
+    next: usize,
+    prototype: Option<(GcRef, u64, u32, u64)>,
+}
+
+thread_local! {
+    /// See [`PristineRegExps`].
+    static PRISTINE_REGEXPS: std::cell::Cell<PristineRegExps> =
+        std::cell::Cell::new(PristineRegExps::default());
+}
+
+/// Records that a RegExp `handle` with `prototype` was found pristine, `exec` being the prototype's
+/// slot `exec_slot` and `lastIndex` the instance's slot `last_index_slot`. A layout carrying any
+/// accessor, read-only or deleted slot is not remembered: [`pristine_regexp`] relies on the masked
+/// header saying every slot of an instance it matches is a live writable data property.
+fn remember_pristine(handle: GcRef, prototype: GcRef, exec_slot: u32, last_index_slot: u32) {
+    use crisol_gc::cell::{ACCESSOR, DELETED, READONLY};
+    let Some((word, prototype_word, epoch)) = with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        Some((
+            heap.cache_word(handle)?,
+            heap.cache_word(prototype)?,
+            heap.layout_epoch(),
+        ))
+    }) else {
+        return;
+    };
+    if word & (ACCESSOR | DELETED | READONLY) != 0 {
+        return;
+    }
+    PRISTINE_REGEXPS.with(|cell| {
+        let mut known = cell.get();
+        if known.prototype != Some((prototype, prototype_word, exec_slot, epoch)) {
+            known = PristineRegExps {
+                prototype: Some((prototype, prototype_word, exec_slot, epoch)),
+                ..PristineRegExps::default()
+            };
+        }
+        if !known
+            .layouts
+            .iter()
+            .flatten()
+            .any(|layout| layout.word == word)
+        {
+            let at = known.next % known.layouts.len();
+            known.layouts[at] = Some(PristineLayout {
+                word,
+                last_index: last_index_slot,
+            });
+            known.next = at + 1;
+        }
+        cell.set(known);
+    });
+}
+
+/// [`exec_is_pristine`] from what [`remember_pristine`] kept (D-482): `rx`'s handle and the slot of
+/// its `lastIndex` when it has an accepted layout, the current realm's `%RegExp.prototype%`, whose
+/// header and the layout epoch are unchanged and whose `exec` slot holds the built-in, and a number
+/// in `lastIndex`. `None` is no answer, not a no: the caller asks the long way.
+///
+/// **Why each fact holds.** A masked header equal to an accepted one is the same shape — the same
+/// keys in the same slots, so no own `exec`, `lastIndex` where it was and `[[RegExpMatcher]]`
+/// present — with no accessor, read-only or deleted slot, so `lastIndex` is a writable data
+/// property. The prototype's equal header is the same shape, so `exec` is in the same slot, and an
+/// unchanged layout epoch means no slot anywhere became an accessor or was deleted since; a write
+/// to the slot leaves both alone, which is why its value is checked each time.
+fn pristine_regexp(rx: u64) -> Option<(GcRef, u32)> {
+    let handle = handle_of(rx)?;
+    let known = PRISTINE_REGEXPS.with(std::cell::Cell::get);
+    let (prototype, prototype_word, exec_slot, epoch) = known.prototype?;
+    if REGEXP_PROTOTYPE.with(std::cell::Cell::get) != Some(prototype) {
+        return None;
+    }
+    let (exec, last_index) = with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let word = heap.cache_word(handle)?;
+        let layout = known
+            .layouts
+            .iter()
+            .flatten()
+            .find(|layout| layout.word == word)?;
+        if heap.layout_epoch() != epoch
+            || heap.prototype_of(handle) != Some(prototype)
+            || heap.cache_word(prototype) != Some(prototype_word)
+        {
+            return None;
+        }
+        heap.get(handle, layout.last_index)?.as_number()?;
+        Some((heap.get(prototype, exec_slot)?, layout.last_index))
+    })?;
+    let builtin: Native = regexp_exec;
+    (is_callable(exec.to_bits())
+        && std::ptr::eq(closure_code(exec.to_bits()), builtin as *const u8))
+    .then_some((handle, last_index))
 }
 
 /// The `exec` loop of a global `@@match` or `@@replace` over a RegExp [`match_privately`] accepts,
@@ -17146,7 +17272,9 @@ extern "C" fn regexp_test(
     };
     // `RegExpExec(R, S)`: a callable `exec` other than the built-in one is asked instead, and its
     // answer must be an object or `null` (D-433).
-    if Value::from_bits(this_value).kind() == crisol_value::Kind::Object {
+    if Value::from_bits(this_value).kind() == crisol_value::Kind::Object
+        && pristine_regexp(this_value).is_none()
+    {
         let exec = with_rooted(&[this_value, string], || property_of(this_value, "exec"));
         if Value::from_bits(exec).is_exception() {
             return exec;
@@ -18223,6 +18351,13 @@ fn symbol_method(value: u64, name: &str) -> u64 {
 /// changes what every string method does. Calling the built-in directly skips both hooks and
 /// is indistinguishable from working until somebody overrides something.
 fn regexp_exec_value(rx: u64, subject: u64) -> u64 {
+    // `Get(R, "exec")` of a pristine RegExp (D-482) is the built-in: call it without the lookup.
+    if pristine_regexp(rx).is_some() {
+        let arguments = [subject];
+        return with_rooted(&[rx, subject], || {
+            regexp_exec(0, rx, 0, 1, arguments.as_ptr())
+        });
+    }
     let exec = property_of(rx, "exec");
     // **A throwing `exec` getter is the answer, not a reason to fall back** (`g-get-exec-err`):
     // `GetMethod(rx, "exec")` reads the property first, so an accessor that throws propagates rather
