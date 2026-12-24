@@ -717,7 +717,7 @@ const fn collection_native_index(map: bool, name: &str) -> usize {
     panic!("not a Map or Set method");
 }
 
-/// The internal-0 word of each method in [`DIRECT_METHODS`] (D-484): a call whose callee carries
+/// The internal-0 word of each method in `DIRECT_METHODS` (D-484): a call whose callee carries
 /// it runs that built-in — whichever object holds it, in whichever realm — so generated code
 /// compares the callee's word against this table and, on a match, calls the method's entry
 /// (`crisol_map_get` and the rest) with the receiver and arguments in registers, skipping the

@@ -37302,7 +37302,7 @@ pub extern "C" fn crisol_iterate_step(record: u64, index: u64) -> u64 {
 /// A `for (const [k, v] of …)` turn (D-484): [`crisol_iterate_step`], except that a Map or Set
 /// entries iterator that is its own record (see [`crisol_iterate_open`]) does not make the
 /// `[key, value]` pair while destructuring a fresh array is still the plain element walk
-/// ([`array_iteration_untouched`]). Then the answer is the key, `out[0]` is `true` and `out[1]`
+/// (`array_iteration_untouched`). Then the answer is the key, `out[0]` is `true` and `out[1]`
 /// the value — exactly what the destructuring would have read from the pair, which nothing else
 /// could ever see. Otherwise `out[0]` is `false`, `out[1]` `undefined`, and the answer is the
 /// step's own (the next value, the hole marker when done, or the signal), for the general
