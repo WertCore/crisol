@@ -969,6 +969,8 @@ struct Caches<F, D> {
     sole: D,
     /// `crisol_proto_epoch`, what a chain record was filled under (D-476).
     epoch: D,
+    /// `crisol_watch_epoch`, what a watched-slot record was filled under (D-483).
+    watch_epoch: D,
     /// `crisol_create_literal(table, length) -> object` — an object literal at its final shape
     /// (D-476).
     create_literal: F,
@@ -1061,6 +1063,9 @@ fn declare_caches<M: cranelift_module::Module>(
             .map_err(backend)?,
         epoch: module
             .declare_data(fast::PROTO_EPOCH_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+        watch_epoch: module
+            .declare_data(fast::WATCH_EPOCH_SYMBOL, Linkage::Import, true, false)
             .map_err(backend)?,
         create_literal: module
             .declare_function(fast::CREATE_LITERAL_SYMBOL, Linkage::Import, &{
@@ -1244,6 +1249,7 @@ fn caches_in_func<M: cranelift_module::Module>(
             create_cell: module.declare_func_in_func(caches.create_cell, func),
             sole: module.declare_data_in_func(caches.sole, func),
             epoch: module.declare_data_in_func(caches.epoch, func),
+            watch_epoch: module.declare_data_in_func(caches.watch_epoch, func),
             create_literal: module.declare_func_in_func(caches.create_literal, func),
             literal_fill: module.declare_func_in_func(caches.literal_fill, func),
             element_store: module.declare_func_in_func(caches.element_store, func),
@@ -1745,6 +1751,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         fast::ELEMENT_STORE_STRICT_SYMBOL,
         fast::SOLE_RUNTIME_SYMBOL,
         fast::PROTO_EPOCH_SYMBOL,
+        fast::WATCH_EPOCH_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols

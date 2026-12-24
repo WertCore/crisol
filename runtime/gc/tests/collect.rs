@@ -759,3 +759,36 @@ fn a_string_counts_its_length_once_and_again_when_its_text_changes() {
         "the count leaves the text alone"
     );
 }
+
+// ---- a function's code word (D-483) ------------------------------------------------------
+
+#[test]
+fn only_set_code_puts_a_number_in_internal_zero() {
+    let shapes = Shapes::new();
+    let heap = Heap::new();
+    let scope = heap.scope();
+    let function = scope.alloc_with_internals(shapes.root(), 0, 2);
+    assert!(heap.set_code(function.handle(), Value::number(-7.0)));
+    assert_eq!(
+        heap.internal(function.handle(), 0),
+        Some(Value::number(-7.0))
+    );
+    // Anything but a number still goes in through `set_internal`, and other internals take
+    // numbers as before.
+    let other = scope.alloc_with_internals(shapes.root(), 0, 2);
+    assert!(heap.set_internal(other.handle(), 0, Value::NULL));
+    assert!(heap.set_internal(other.handle(), 1, Value::number(-7.0)));
+    assert_eq!(heap.internal(other.handle(), 0), Some(Value::NULL));
+}
+
+#[test]
+#[cfg_attr(debug_assertions, should_panic(expected = "other than by set_code"))]
+fn set_internal_refuses_a_number_in_internal_zero() {
+    let shapes = Shapes::new();
+    let heap = Heap::new();
+    let scope = heap.scope();
+    let wrapper = scope.alloc_with_internals(shapes.root(), 0, 1);
+    // Refused in a release build too: the word stays what it was.
+    assert!(!heap.set_internal(wrapper.handle(), 0, Value::number(-7.0)));
+    assert_eq!(heap.internal(wrapper.handle(), 0), Some(Value::UNDEFINED));
+}

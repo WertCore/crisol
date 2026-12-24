@@ -17,7 +17,8 @@
 
 use crisol_gc::GcRef;
 use crisol_gc::cell::{
-    ACCESSOR, CLOSURE, DELETED, EXOTIC, IC_CHAIN_OFFSET, IC_SITE_BYTES, PROTO_EPOCH, READONLY, raw,
+    ACCESSOR, CLOSURE, DELETED, EXOTIC, IC_CHAIN_OFFSET, IC_SITE_BYTES, PROTO_EPOCH, READONLY,
+    WATCH_EPOCH, raw,
 };
 use crisol_value::{Address, ShapeId, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -815,7 +816,7 @@ fn store_and_fill(site: &Site, packed: u64, bytes: &[u8], value: Value) -> bool 
 }
 
 /// The words of a global read's site record generated code reads (D-479): the global object's
-/// cell address (zero: empty), the prototype epoch when it was filled, and the address of the
+/// cell address (zero: empty), the watch epoch when it was filled (D-483), and the address of the
 /// property's slot. A hit is the one-runtime gate, the one-realm flag, the epoch, then one load.
 pub const GLOBAL_SITE_WORDS: usize = 3;
 
@@ -823,8 +824,8 @@ pub const GLOBAL_SITE_WORDS: usize = 3;
 /// does, then — while this is the process's one runtime and its one realm, and the global is an
 /// own data property in a slot — records where the slot lives, so generated code reads it with
 /// no call while nothing about the global object's properties has changed. The global object is
-/// flagged as a prototype for that ([`crisol_gc::Heap::watched_slot`]): every change that could
-/// move or reinterpret the slot then moves the epoch the record holds.
+/// watched for that ([`crisol_gc::Heap::watched_slot`]): every change that could move or
+/// reinterpret the slot then moves the watch epoch the record holds (D-483).
 ///
 /// # Safety
 ///
@@ -865,7 +866,7 @@ pub unsafe extern "C" fn crisol_global_load_ic(
         // SAFETY: the caller's promise: three words, written only by this one thread (one runtime).
         let words = unsafe { std::slice::from_raw_parts(site, GLOBAL_SITE_WORDS) };
         words[0].store(0, Ordering::Relaxed);
-        words[1].store(PROTO_EPOCH.load(Ordering::Relaxed), Ordering::Relaxed);
+        words[1].store(WATCH_EPOCH.load(Ordering::Relaxed), Ordering::Relaxed);
         words[2].store(address as u64, Ordering::Relaxed);
         words[0].store(cell as u64, Ordering::Relaxed);
     }
@@ -874,8 +875,8 @@ pub unsafe extern "C" fn crisol_global_load_ic(
 
 /// A member of a namespace global — `Math.imul` — through a watched-slot record (D-479): the
 /// general load, then, on the same terms as [`crisol_global_load_ic`], the receiver's bits, the
-/// epoch and the address of the slot holding the property, with the receiver flagged so that any
-/// change that could move the slot or change what it means moves the epoch.
+/// watch epoch and the address of the slot holding the property, with the receiver watched so
+/// that any change that could move the slot or change what it means moves that epoch.
 ///
 /// # Safety
 ///
@@ -922,7 +923,7 @@ pub unsafe extern "C" fn crisol_namespace_load_ic(
         // SAFETY: the caller's promise: three words, written only by this one thread (one runtime).
         let words = unsafe { std::slice::from_raw_parts(site, GLOBAL_SITE_WORDS) };
         words[0].store(0, Ordering::Relaxed);
-        words[1].store(PROTO_EPOCH.load(Ordering::Relaxed), Ordering::Relaxed);
+        words[1].store(WATCH_EPOCH.load(Ordering::Relaxed), Ordering::Relaxed);
         words[2].store(address as u64, Ordering::Relaxed);
         words[0].store(object, Ordering::Relaxed);
     }

@@ -236,6 +236,11 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         "crisol_proto_epoch",
         std::ptr::from_ref(&crisol_gc::cell::PROTO_EPOCH).cast::<u8>(),
     ));
+    // The watched-slot records' epoch (D-483).
+    table.push((
+        "crisol_watch_epoch",
+        std::ptr::from_ref(&crisol_gc::cell::WATCH_EPOCH).cast::<u8>(),
+    ));
     // The built-ins a call computes inline (D-479).
     table.push((
         "crisol_intrinsic_ids",

@@ -19,6 +19,13 @@ use std::process::Command;
 
 /// The runtime archive, if it has been built.
 fn runtime() -> Option<PathBuf> {
+    // `CRISOL_RUNTIME_ARCHIVE` names the archive to link, so the suite can run against a release
+    // build's as well as the debug one it finds first (D-483).
+    if let Some(archive) = std::env::var_os("CRISOL_RUNTIME_ARCHIVE") {
+        let archive = PathBuf::from(archive);
+        assert!(archive.is_file(), "CRISOL_RUNTIME_ARCHIVE names no file");
+        return Some(archive);
+    }
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
     for profile in ["debug", "release"] {
         let candidate = target.join(profile).join("libcrisol_abi.a");
@@ -11145,6 +11152,124 @@ Math.floor = function (v) { return "patched"; }; r.push(Math.floor(1.5));
 r.push(-Math.sqrt(-1), Object.is(0 * -Math.sqrt(-1), NaN));
 return r.join("|");"#,
         "0 0 0 0 0 -1.5 0|-0 -0 -0 -0 0 -0 2.5|1.224744871391589 1 2 1 1.5 -2.5 1.5|NaN -2 -1 -1 1.5 -1.5 1e+300|1.5811388300841898 2 3 2 2.5 -1e-300 2.5|NaN -3 -2 -2 2.5 NaN NaN|1e+150 1e+300 1e+300 1e+300 1e+300 1e+300 Infinity|NaN -1 -0 -0 1e-300 -Infinity -1e-300|NaN NaN NaN NaN NaN NaN NaN|Infinity Infinity Infinity Infinity Infinity -2147483648 Infinity|NaN -Infinity -Infinity -Infinity Infinity -Infinity 0.49999999999999994|46340.950001051984 2147483647 2147483647 2147483647 2147483647 0 2147483647|NaN -2147483648 -2147483648 -2147483648 2147483648 -2147483648 -0|0.7071067811865475 0 1 0 0.49999999999999994 0.49999999999999994 1.5|-645061972|1|3|1|2147483648|12|mine4|1,2,3|4|patched|NaN|true",
+    );
+}
+
+/// **Only a function passes the inline `Math` guard or a hinted direct call's** (D-483): a
+/// wrapper of every kind — `Number`, `String`, `Boolean`, `Date`, `BigInt`, `Symbol` — holding
+/// each candidate built-in index the program could choose, an array, a typed array and other
+/// objects, put over `Math.floor`, `sqrt`, `min`, `max`, `imul`, `ceil`, `trunc` and `abs`, is a
+/// `TypeError` at every inlined call; so is a `Number` holding each function index over a global
+/// function whose calls are hinted. The built-in bound or behind a proxy still computes.
+#[test]
+fn only_functions_pass_the_intrinsic_and_hint_guards() {
+    check(
+        "intrinsic-and-hint-guards",
+        r#"var kinds = {
+  Number: k => Object(-k), NumberPos: k => new Number(k), String: k => new String(String(-k)),
+  Boolean: k => new Boolean(k & 1), Date: k => new Date(-k), BigInt: k => Object(BigInt(-k)),
+  Array: k => [-k], Float64Array: k => new Float64Array([-k]), Error: k => new Error(String(-k)),
+  Map: k => new Map([[0, -k]]), Symbol: k => Object(Symbol(String(k))), Plain: k => ({ 0: -k, valueOf() { return -k; } }),
+  Args: k => (function () { return arguments; })(-k), RegExp: k => /x/, Promise: k => Promise.resolve(-k),
+};
+var saved = {};
+var names = ["floor", "sqrt", "min", "max", "imul", "ceil", "trunc", "abs"];
+for (var n of names) saved[n] = Math[n];
+function callAll(x, y) {
+  var out = 0;
+  try { Math.floor(x); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.sqrt(x); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.min(x, y); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.max(x, y); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.imul(x | 0, y | 0); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.ceil(x); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.trunc(x); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  try { Math.abs(x); } catch (e) { out += e instanceof TypeError ? 1 : 1000; }
+  return out;
+}
+var r = [];
+for (var kind in kinds) {
+  var thrown = 0, total = 0, LIMIT = kind == "Number" || kind == "NumberPos" ? 1500 : 60;
+  for (var k = 0; k < LIMIT; k++) {
+    for (var n of names) Math[n] = kinds[kind](k);
+    thrown += callAll(1.5, 2.5); total += 8;
+  }
+  r.push(kind + ":" + (thrown == total));
+}
+for (var n of names) Math[n] = saved[n];
+r.push(callAll(1.5, 2.5), Math.floor(1.5), Math.sqrt(16), Math.min(1, 2), Math.max(1, 2), Math.imul(3, 4));
+// The built-in reached other ways still computes.
+var b = Math.floor.bind(null); Math.floor = b; r.push(Math.floor(2.5));
+Math.floor = new Proxy(saved.floor, {}); r.push(Math.floor(3.5));
+Math.floor = saved.floor;
+// A hinted direct call: a global function whose cell escapes through the global object.
+function f(x) { return x + 1; }
+var g = globalThis, hint = [];
+for (var i = 0; i < 40; i++) {
+  if (i >= 3) g.f = (i & 1 ? Object(i - 3) : new Number(i - 3));
+  try { hint.push(f(i)); } catch (e) { hint.push(e.constructor.name); }
+}
+r.push(hint.filter(v => v === "TypeError").length, hint.slice(0, 3).join());
+return r.join("|");"#,
+        "Number:true|NumberPos:true|String:true|Boolean:true|Date:true|BigInt:true|Array:true|Float64Array:true|Error:true|Map:true|Symbol:true|Plain:true|Args:true|RegExp:true|Promise:true|0|1|4|1|2|12|2|3|37|1,2,3",
+    );
+}
+
+/// **Watched slots have their own epoch** (D-483): a global or a `Math` member added, deleted or
+/// redefined is seen by global and namespace reads, and a prototype changed by prototype-chain
+/// reads, while each kind of change leaves the other's records alone — including through `Math`
+/// and the global object serving as prototypes (`Object.create`, a constructor's `prototype`).
+#[test]
+fn watched_slots_and_prototype_chains_see_their_own_changes() {
+    check(
+        "watch-epoch-separate",
+        r#"var r = [];
+class A { m() { return "a"; } }
+class B extends A {}
+var b = new B();
+var child = Object.create(Math), viaGlobal = Object.create(globalThis);
+function F() {} F.prototype = Math; var made = [];
+globalThis.gv = 1;
+for (var i = 0; i < 8; i++) {
+  globalThis["k" + i] = i;
+  var f = new F(); made.push(f);
+  r.push(b.m(), gv, typeof Math.abs, typeof child.abs, typeof f.abs, typeof made[0].abs, viaGlobal.gv, Math.max(i, 3));
+  if (i == 1) A.prototype.m = function () { return "A2"; };
+  if (i == 2) { delete globalThis.gv; globalThis.gv = "re"; }
+  if (i == 3) delete Math.abs;
+  if (i == 4) { Math.abs = function () { return 0; }; Object.defineProperty(globalThis, "gv", { get() { return "getter"; }, configurable: true }); }
+  if (i == 5) { delete A.prototype.m; B.prototype.m = () => "b"; }
+  if (i == 6) Object.defineProperty(Math, "max", { value: () => "fixed", writable: false });
+}
+var s = 0;
+for (var j = 0; j < 2000; j++) { globalThis["n" + j] = j; Math["n" + j] = j; s += b.m().length + Math.max(1, 2) .length + gv.length + k3; delete Math["n" + j]; }
+r.push(s, typeof globalThis.n1999, typeof Math.n5);
+return r.join();"#,
+        "a,1,function,function,function,function,1,3,a,1,function,function,function,function,1,3,A2,1,function,function,function,function,1,3,A2,re,function,function,function,function,re,3,A2,re,undefined,undefined,undefined,undefined,re,4,A2,getter,function,function,function,function,getter,5,b,getter,function,function,function,function,getter,6,b,getter,function,function,function,function,getter,fixed,30000,number,undefined",
+    );
+}
+
+/// **A chain of trapless proxies is bounded in every build** (D-483): `get`, `set`, `has`,
+/// `deleteProperty`, `getOwnPropertyDescriptor`, `ownKeys`, `getPrototypeOf`, `isExtensible` and
+/// `defineProperty` through 20,000 of them are a `RangeError`, as in Node, while 500 forward;
+/// a call and `typeof` through as many still reach the function, as in Node.
+#[test]
+fn trapless_proxy_chains_are_bounded() {
+    check(
+        "trapless-proxy-chains",
+        r#"var r = [];
+function chain(n, h) { var p = { x: 1 }; for (var i = 0; i < n; i++) p = new Proxy(p, h || {}); return p; }
+function t(f) { try { return String(f()); } catch (e) { return e.constructor.name; } }
+var deep = chain(20000), shallow = chain(500);
+r.push(t(() => deep.x), t(() => { deep.y = 2; return 1; }), t(() => "x" in deep), t(() => delete deep.x),
+  t(() => Object.getOwnPropertyDescriptor(deep, "x") ? 1 : 0), t(() => Object.keys(deep).length),
+  t(() => Object.getPrototypeOf(deep) === Object.prototype), t(() => Object.isExtensible(deep)),
+  t(() => Object.defineProperty(deep, "z", { value: 1 }) === deep));
+r.push(t(() => shallow.x), t(() => { shallow.y = 2; return shallow.y; }), t(() => "x" in shallow), t(() => Object.keys(shallow).join()));
+var fdeep = function () { return 7; }; for (var i = 0; i < 20000; i++) fdeep = new Proxy(fdeep, {});
+r.push(t(() => fdeep()), t(() => typeof fdeep));
+return r.join();"#,
+        "RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,1,2,true,x,y,7,function",
     );
 }
 
