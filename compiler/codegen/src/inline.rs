@@ -30,8 +30,14 @@ impl Lowering<'_> {
     ) -> ClifValue {
         let condition = match self.direct {
             // Ahead-of-time code only: run-time code names its closures in another index space,
-            // and has no facts to inline with anyway.
-            Some((_, realms, 0)) => {
+            // and has no facts to inline with anyway. The two spaces cannot meet: a closure made
+            // at run time (`eval`, `Function`) holds its index plus `JIT_FUNCTION_BASE` (2^24) in
+            // internal 0, so a program function's index is accepted only while below that base —
+            // past it the guard never passes and the call is made. Only `crisol_create_closure`
+            // and `crisol_create_named_closure` set the `CLOSURE` bit the layout check reads, so a
+            // bound function, a proxy, a built-in or a `Date` holding a number in internal 0 is
+            // never taken for one.
+            Some((_, realms, 0)) if function.index() < crate::JIT_FUNCTION_BASE => {
                 let flags = MemFlagsData::trusted();
                 let fail = self.builder.create_block();
                 let join = self.builder.create_block();

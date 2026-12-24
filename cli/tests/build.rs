@@ -22757,3 +22757,38 @@ return out.join(",");"#,
         r#"not c,true,not c3,true,0"#,
     );
 }
+
+/// D-481: a guessed-method site handed closures made by `eval` and `Function` (another index
+/// space), bound functions and proxies (no `CLOSURE` bit) calls each of them, not an inlined body.
+#[test]
+fn guessed_method_guards_reject_other_function_kinds() {
+    check_inline_stress(
+        "inline-index-space",
+        r#"const out = [];
+// A method name whose stored closures are small and inlinable, so `x.run(...)` is a guessed site.
+const a = { k: 1, run(v) { return "a" + (v + this.k); } };
+const b = { k: 2, run(v) { return "b" + (v * this.k); } };
+const evalRun = eval("(function (v) { return 'e' + (v - 1); })");
+const fnRun = new Function("v", "return 'f' + (v + 100);");
+const many = [];
+for (let i = 0; i < 40; i++) many.push(eval("(function (v) { return 'm" + i + "' + v; })"));
+const objs = [
+  a, b,
+  { k: 3, run: evalRun },
+  { k: 4, run: fnRun },
+  { k: 5, run: a.run.bind({ k: 50 }) },
+  { k: 6, run: b.run.bind(b, 7) },
+  { k: 7, run: new Proxy(a.run, {}) },
+  { k: 8, run: new Proxy(b.run, { apply(t, self, args) { return "p" + t.apply(self, args); } }) },
+  { k: 9, run: many[0] },
+  { k: 10, run: many[39] },
+];
+for (let r = 0; r < 3; r++) {
+  const row = [];
+  for (let i = 0; i < objs.length; i++) row.push(objs[i].run(i));
+  out.push(row.join(" "));
+}
+return out.join("|");"#,
+        r#"a1 b2 e1 f103 a54 b14 a13 pb56 m08 m399|a1 b2 e1 f103 a54 b14 a13 pb56 m08 m399|a1 b2 e1 f103 a54 b14 a13 pb56 m08 m399"#,
+    );
+}

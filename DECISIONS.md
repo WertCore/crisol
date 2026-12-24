@@ -17050,3 +17050,13 @@ inliner with assertions on: none breaks it.
   (sloppy ordinary) function; into a non-tracked one the answer is `null` with or without the frame
   between. Tests: arrow, strict function, method and sloppy function between, plain and under both
   stress modes, and `nothing_is_inlined_into_a_tracked_caller`.
+- **Index spaces and other callables.** The guard accepts a value whose layout byte is 0x81–0x85
+  and whose internal 0 is `F`'s index. The layout byte includes the `CLOSURE` bit, which only
+  `crisol_create_closure` and `crisol_create_named_closure` set (`Heap::set_closure`; the heap
+  asserts that no other cell holds a non-negative number in internal 0), so bound functions,
+  proxies, built-ins and `Date`s never pass. Closures made at run time (`eval`, `Function`) hold
+  their index plus `JIT_FUNCTION_BASE` (2^24); ahead-of-time indices are below it, and the guard
+  now refuses outright (the call is made) for a function index at or past the base, so the two
+  spaces cannot meet. Test: a guessed `run` site handed `eval`- and `Function`-made functions,
+  bound functions and proxies (with and without an `apply` trap).
+
