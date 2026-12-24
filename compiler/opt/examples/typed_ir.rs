@@ -26,7 +26,9 @@ fn main() {
     let path = std::env::args().nth(1).expect("a file");
     let text = std::fs::read_to_string(path).expect("readable");
     let lowered = crisol_frontend::lower_program("crisol_program", &text).expect("parses");
-    let program = crisol_opt::optimize_program(&lowered.functions, crisol_opt::Options::default());
+    let options = crisol_opt::Options::default();
+    let inlined = crisol_opt::inline_program(&lowered.functions, options);
+    let program = crisol_opt::optimize_program(&inlined, options);
     for (index, (function, facts)) in program.generic.iter().enumerate() {
         print(function, facts);
         if let Some(special) = u32::try_from(index)
