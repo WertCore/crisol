@@ -17059,4 +17059,14 @@ inliner with assertions on: none breaks it.
   now refuses outright (the call is made) for a function index at or past the base, so the two
   spaces cannot meet. Test: a guessed `run` site handed `eval`- and `Function`-made functions,
   bound functions and proxies (with and without an `apply` trap).
+- **Stack depth.** The stack guard (D-435) reads the stack pointer after Cranelift's prologue has
+  allocated the frame, so a caller's frame, inlined bodies' spill and stack-map slots included, is
+  inside what the guard compares with the limit: a frame that would end below the limit throws
+  `RangeError`. What the frame size still matters for is the cold path itself, which calls the
+  runtime from below the limit by at most the frame's size, into the margin the runtime keeps
+  under the limit (32–256 KiB, `stack.rs`). Inlining adds at most 1200 IR instructions to a caller,
+  so at most that many values to spill or stack-map, about 10 KiB at one 8-byte slot each, well
+  inside the smallest margin. Nothing in the prologue writes the bottom of the frame before the
+  guard. Test: recursion 10^6 and 10^7 deep through a function with a dozen calls inlined into it
+  throws `RangeError` and the program continues.
 

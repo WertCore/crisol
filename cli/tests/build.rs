@@ -22792,3 +22792,29 @@ return out.join("|");"#,
         r#"a1 b2 e1 f103 a54 b14 a13 pb56 m08 m399|a1 b2 e1 f103 a54 b14 a13 pb56 m08 m399|a1 b2 e1 f103 a54 b14 a13 pb56 m08 m399"#,
     );
 }
+
+/// D-481: deep recursion through a function with many calls inlined into it still throws
+/// `RangeError`, and the program goes on.
+#[test]
+fn deep_recursion_through_inlined_calls_throws() {
+    check_inline_stress(
+        "inline-deep",
+        r#"// Deep recursion through a function with many calls inlined into it still throws RangeError.
+function sq(x) { return x * x; }
+function add(x, y) { return x + y; }
+function mix(x) { return add(sq(x), add(x, 1)) | 0; }
+function heavy(n) {
+  let s = mix(n) + mix(n + 1) + mix(n + 2) + mix(n + 3) + mix(n + 4) + mix(n + 5);
+  s = s + add(mix(s), sq(n)) + add(mix(n * 2), mix(n * 3)) + mix(s ^ n) + mix(s & 7);
+  return n <= 0 ? s : (heavy(n - 1) + s) | 0;
+}
+const out = [];
+out.push(heavy(10));
+for (const depth of [1e6, 1e7]) {
+  try { out.push(heavy(depth)); } catch (e) { out.push(e instanceof RangeError ? "RangeError" : String(e)); }
+}
+out.push(heavy(20));
+return out.join(" ");"#,
+        r#"6867160 RangeError RangeError 105379331"#,
+    );
+}
