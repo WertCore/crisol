@@ -16876,3 +16876,101 @@ unchanged.
   it.
 - Watched slots cover globals and namespace members only; other overflow own slots still go
   through the runtime channel.
+
+## D-484
+
+**Map and Set: a chained hash table that keeps cached hashes, one runtime visit per operation,
+direct calls of `get`/`set`/`has`/`delete`/`add` from generated code, and `for (const [k, v] of
+map)` without the pair.**
+
+Status: Accepted.
+
+`collections.js` was the one bench program below QuickJS. Profiled at `504596d`: locating an entry
+25% inclusive, `crisol_iterate_step` 23%, `map_get`/`map_set` about 15% each, the arguments array
+and `crisol_closure_code` of every method call, and a `property_load_ic` miss on every `m.get`.
+
+*1. Storage (`runtime/abi/src/collections.rs`).* Entries stay in the backing array (D-386); the
+array's byte store holds the table, little-endian `u32`s: `heads[capacity]` (ordinal + 1 of the
+newest entry per bucket), then per ordinal the low 32 bits of the key's hash beside the chain link,
+so one chain step reads one cache line. A lookup compares the key only where the cached hash
+matches. The table is built at 8 entries and rebuilt at twice the capacity **from the cached
+hashes**, so no key is hashed twice (a string's text is read once). Compaction carries the
+survivors' hashes into the fresh array's table. Hashing and SameValueZero are D-455's (numbers by
+value with both zeros and every NaN alike, strings by stored WTF-8, BigInts by digits, everything
+else by bits). An open-addressed table of `(hash, ordinal)` slots was built and measured: about 15%
+slower on the integer-key loop, because a miss walks a probe run where a chain stops at an empty
+bucket. It was dropped.
+
+*2. One visit.* `get`, `set`, `has`, `add` and `delete` on a real Map/Set (the brand slots found by
+the per-shape cache) do the lookup, the in-place write or the append plus link, and the size update
+in one `with_runtime`. The append is `Heap::append_elements`: write barrier per value, the elements
+extended, and the table updated in the same cell visit. Anything else (a subclass instance's general
+path, a wrong receiver, an `EMPTY` key) takes the native as before.
+
+*3. Direct calls (`compiler/codegen/src/collections.rs`).* `crisol_collection_ids` exports the
+internal-0 word (the native's id) of the seven methods. At a call whose property name is one of
+them, generated code checks the callee is a one-realm function cell and compares its id against the
+table. On a match it calls `crisol_map_get` (or the others) with the receiver and arguments in
+registers: no arguments array, no `crisol_closure_code`. Otherwise it takes the general call. The
+guard depends on the callee's identity, not on where it came from, so `const g = m.get; g.call(m, k)`,
+a method moved onto another object, and a patched `Map.prototype.get` (which no longer carries the
+id) all keep their meaning. The imports are declared only in functions that use one of these names.
+
+*4. Iteration.* `crisol_iterate_open` returns a collection iterator whose `next` is the built-in
+unchanged, and `crisol_iterate_step` steps it without the iteration record. `for (let|const [a, b]
+of x)` (two plain binding names, no holes, defaults or rest, outside generators) lowers to
+`IterateStepEntry`/`EntryPart`. For a map's entries iterator with `%ArrayIteratorPrototype%.next`
+and `Array.prototype[Symbol.iterator]` untouched, `crisol_iterate_step_entry` writes the key and
+value to a stack slot and no pair is allocated. Anything else yields the value and the loop body
+destructures it the general way (opening the value's iterator, closing it when not done). The
+collection-iterator advance is one runtime visit when the array has not been compacted under it.
+
+*5. IC chain records over accessor-holding prototypes (`ic.rs`).* A chain record's holder was
+refused if it held any accessor. `Map.prototype` has `size`, so every `m.get` load went through the
+runtime. A holder that is a prototype (`PROTO`) may now hold accessors. The slot read is a data
+property, it stops being one only through `set_attributes`, and that moves the epoch the record
+checks.
+
+*Measured* (macOS arm64, release, min of 5 runs interleaved base/D-484/Node, on a machine shared
+with other builds; base `504596d`):
+
+| program | base | D-484 | change | node | base vs node | D-484 vs node |
+|---|---:|---:|---:|---:|---:|---:|
+| alloc | 1.125 | 1.064 | -5% | 0.221 | 0.20x | 0.21x |
+| arrays | 1.143 | 1.119 | -2% | 0.466 | 0.41x | 0.42x |
+| calls | 1.397 | 1.384 | flat (9 runs) | 0.285 | 0.20x | 0.21x |
+| collections | 3.971 | 1.839 | -54% | 1.052 | 0.26x | 0.57x |
+| json | 1.082 | 1.075 | flat | 0.646 | 0.60x | 0.60x |
+| numeric | 0.600 | 0.577 | -4% | 0.178 | 0.30x | 0.31x |
+| objects | 1.048 | 0.926 | flat to -12% (9 runs) | 0.219 | 0.21x | 0.24x |
+| regexp | 1.560 | 1.394 | noise | 0.338 | 0.22x | 0.24x |
+| strings | 2.024 | 1.950 | -4% | 0.212 | 0.10x | 0.11x |
+
+At a quieter moment `collections` measured 2.08 s → 1.05 s against Node's 0.60 s (`bench/run.py
+--runs 3`). Peak RSS for `collections` went from 9–10 MiB to 12–14 MiB: the table is 12 bytes per
+slot of capacity, against D-455's index. Hello world: 2284 KiB and 3.1 MiB peak RSS, unchanged.
+
+*Verified.* Acceptance with `CRISOL_REQUIRE_BUILD=1`: 727/727 plain (with the `CRISOL_GC_STRESS=1`
+halves) and 727/727 with `CRISOL_ACCEPTANCE_GC_STRESS=inline`. Three new tests: tables growing,
+deleting and compacting across the index threshold with every key kind; `for-of` entry
+destructuring, including patched iterator protocols, non-map iterables, sets, early exits and
+throws; and direct calls with patched, borrowed, shadowed and cross-receiver methods. Expected
+outputs are from Node 22. Differential (`CRISOL_DIFF_GENERATED=300`): 0 divergences on 363.
+test262 with `CRISOL_TEST262_SCOPE=all`: `built-ins/{Map,Set,WeakMap,WeakSet,MapIteratorPrototype,
+SetIteratorPrototype}`, `language/statements/for-of`, `language/expressions/assignment/destructuring`
+and `built-ins/Array/from`, 1643/1643. For the IC change, `built-ins/Object/{setPrototypeOf,
+getOwnPropertyDescriptor}`, `built-ins/Object/defineProperty/15.2.3.6-4-3*`,
+`language/expressions/{property-accessors,super}`, 593/593.
+
+*Not done.*
+- `collections.js` is still about 0.57x Node. What is left: the lookup itself (about 25% self,
+  cache misses on the heads/links/entries chain); the per-call path into the runtime
+  (`with_runtime`, the receiver's shape, the brand-slot cache, two cell visits, about 15%); string
+  keys hashed from their text on every `"key" + n` (strings carry no cached hash).
+- To pass Node the lookup has to move into generated code: an inline probe of the table for number
+  keys, guarded on the receiver's shape and the table's presence, with the runtime as the slow path.
+  That needs the backing array's element and byte-store addresses to be readable from generated
+  code the way D-476 reads inline slots.
+- WeakMap/WeakSet are untouched (D-455's index).
+- `forEach`, `keys`/`values` spread and `Array.from(map)` still go through the general iterator
+  path, apart from the cheaper collection-iterator advance.

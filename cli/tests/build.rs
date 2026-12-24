@@ -21382,6 +21382,166 @@ fn collections_with_many_entries_stay_fast_d455() {
     );
 }
 
+/// D-484: the chained hash table beside a backing array keys on SameValueZero through every size
+/// it grows to — numbers and strings mixed, both zeros, NaN, fractions, ropes, a lone surrogate,
+/// objects, BigInts and symbols — across deletions, the compaction they cause, a set emptied and
+/// reused, and a deleted key added back at the end.
+#[test]
+fn collection_tables_grow_delete_and_compact_d484() {
+    check(
+        "d484-tables",
+        r#"var r = [];
+// Growth through every table size, deletions, re-adds, compaction; keys of every kind.
+var m = new Map();
+for (var i = 0; i < 5000; i++) m.set(i % 3 === 0 ? 'k' + i : i, i);
+var hits = 0; for (var i = 0; i < 6000; i++) if (m.has(i % 3 === 0 ? 'k' + i : i)) hits++;
+for (var i = 0; i < 5000; i += 2) m.delete(i % 3 === 0 ? 'k' + i : i);
+var after = 0; for (var i = 0; i < 5000; i++) if (m.get(i % 3 === 0 ? 'k' + i : i) === i) after++;
+for (var i = 0; i < 5000; i += 4) m.set(i % 3 === 0 ? 'k' + i : i, -i);
+r.push(hits, after, m.size, m.get('k12'), m.get(8), m.get(9), [...m.keys()].slice(-3).join(' '));
+var z = new Map(); z.set(-0, 'a'); z.set(NaN, 'n'); for (var i = 1; i < 40; i++) z.set(i / 3, i);
+r.push(z.get(0), z.get(-0), z.get(0 / 0), z.get(1 / 3), z.get(13 / 3), Object.is([...z.keys()][0], 0), z.size);
+var rope = 'abcdefghijklmnopqrstuvwxyz0123456789'; var built = ''; for (var c of rope) built += c;
+var sm = new Map(); for (var i = 0; i < 30; i++) sm.set('s' + i, i); sm.set(rope, 'rope'); sm.set('\uD800', 'lone');
+r.push(sm.get(built), sm.get(String.fromCharCode(0xD800)), sm.get('\uFFFD'), sm.get('s' + 29));
+var objs = []; var om = new Map(); for (var i = 0; i < 100; i++) { var o = { i: i }; objs.push(o); om.set(o, i); }
+var ok = 0; for (var i = 0; i < 100; i++) if (om.get(objs[i]) === i) ok++; r.push(ok, om.get({ i: 0 }));
+var big = new Map(); for (var i = 0; i < 30; i++) big.set(BigInt(i) ** 30n, i); r.push(big.get(7n ** 30n), big.get(7n));
+var syms = new Set(); var sy = []; for (var i = 0; i < 20; i++) { sy.push(Symbol(i)); syms.add(sy[i]); } r.push(syms.has(sy[13]), syms.has(Symbol(13)));
+// Delete everything, compaction to empty, then reuse.
+var d = new Set(); for (var i = 0; i < 1000; i++) d.add(i); for (var i = 0; i < 1000; i++) d.delete(i);
+r.push(d.size, d.has(5)); for (var i = 0; i < 10; i++) d.add(i * 2); r.push([...d].join(' '), d.has(18), d.has(1));
+// Re-adding a deleted key appends at the end.
+var o2 = new Map([[1, 'a'], [2, 'b'], [3, 'c']]); for (var i = 4; i < 20; i++) o2.set(i, i); o2.delete(2); o2.set(2, 'B');
+r.push([...o2.keys()].slice(-2).join(' '), o2.get(2));
+return r.join('|');
+"#,
+        "5000|2500|3750|-12|-8||4988 k4992 4996|a|a|n|1|13|true|41|rope|lone||29|100||7||true|false|0|false|0 2 4 6 8 10 12 14 16 18|true|false|19 2|B",
+    );
+}
+
+/// D-484: `for (const [k, v] of …)` over a Map or Set entries iterator binds the key and value
+/// without making the pair, and is the general destructuring whenever that differs — live
+/// deletions and additions, compaction under the loop, `Array.prototype[Symbol.iterator]` or
+/// `%ArrayIteratorPrototype%.next` replaced mid-loop, a replaced `Map.prototype[Symbol.iterator]`
+/// or `%MapIteratorPrototype%.next` (before the loop, and during it, when the loop keeps the
+/// `next` it read), `return` on leaving, non-pair entries, a throw from the destructuring closing
+/// the loop's generator, `const` bindings, closures over each turn's bindings, subclasses.
+#[test]
+fn for_of_entry_destructuring_d484() {
+    check_inline_stress(
+        "d484-for-of-entries",
+        r#"var r = [];
+var m = new Map(); for (var i = 0; i < 12; i++) m.set('k' + i, i);
+// Live: deleted ahead skipped, added seen, value replaced seen.
+var out = [];
+for (const [k, v] of m) { out.push(k + '=' + v); if (v === 1) { m.delete('k2'); m.set('k3', 'three'); m.set('new', 99); } if (v === 99) m.delete('k11'); }
+r.push(out.join(' '));
+// One name, and a set's entries.
+var ks = []; for (const [k] of m) ks.push(k); r.push(ks.length, ks[0]);
+var s = new Set(['a', 'b', 'c']); var se = []; for (let [x, y] of s.entries()) se.push(x + y); r.push(se.join());
+// Closures capture each turn's bindings.
+var fs = []; for (const [k, v] of new Map([[1, 'a'], [2, 'b']])) fs.push(() => k + v); r.push(fs.map(f => f()).join());
+// Compaction under the loop.
+var big = new Map(); for (var i = 0; i < 100; i++) big.set(i, i * 2); var seen = 0, last;
+for (const [k, v] of big) { seen++; last = k + ':' + v; if (k === 5) for (var j = 6; j < 95; j++) big.delete(j); }
+r.push(seen, last);
+// A patched array iteration protocol is honoured mid-loop, and restored.
+var saved = Array.prototype[Symbol.iterator]; var pm = new Map([[1, 'x'], [2, 'y'], [3, 'z']]); var got = [];
+for (const [k, v] of pm) {
+  got.push(k + v);
+  if (k === 1) Array.prototype[Symbol.iterator] = function* () { yield 'P'; yield 'Q'; };
+  if (got.length === 2) Array.prototype[Symbol.iterator] = saved;
+}
+r.push(got.join());
+var nextSaved = Object.getPrototypeOf([][Symbol.iterator]()).next; var api = Object.getPrototypeOf([][Symbol.iterator]());
+var got2 = []; var calls = 0;
+for (const [k, v] of new Map([[1, 'a'], [2, 'b']])) {
+  got2.push(String(k) + String(v));
+  if (got2.length === 1) api.next = function () { calls++; return calls > 2 ? { done: true } : { done: false, value: 'n' + calls }; };
+}
+api.next = nextSaved; r.push(got2.join(), calls);
+// Leaving the loop closes the Map iterator (return looked up on it).
+var mip = Object.getPrototypeOf(new Map().entries()); var closed = 0;
+mip.return = function () { closed++; return {}; };
+for (const [k, v] of new Map([[1, 1], [2, 2]])) break;
+try { for (const [k, v] of new Map([[1, 1]])) throw new Error('x'); } catch (e) { r.push(e.message); }
+delete mip.return; r.push(closed);
+// Not pairs: generic destructuring; a non-iterable entry throws and closes the loop's iterator.
+var log = [];
+function* gen() { try { yield [1, 2]; yield 'ab'; yield 5; yield [9, 9]; } finally { log.push('fin'); } }
+try { for (const [a, b] of gen()) log.push(a + '' + b); } catch (e) { log.push(e.constructor.name); }
+r.push(log.join());
+// An entry with more elements, a short one, and undefined values.
+var arrs = [[1, 2, 3], [4], []]; var shapes = []; for (const [a, b] of arrs) shapes.push(a + '/' + b); r.push(shapes.join());
+var um = new Map([[undefined, undefined], [null, 0]]); var us = []; for (const [k, v] of um) us.push(k + '-' + v); r.push(us.join());
+// const is const.
+try { for (const [k, v] of new Map([[1, 2]])) { k = 3; } } catch (e) { r.push(e.constructor.name); }
+// Iterating a map iterator directly, keys(), values(), and a subclass.
+class MM extends Map {} var mm = new MM([[7, 8]]); var sub = []; for (const [k, v] of mm) sub.push(k + v);
+for (const [k, v] of mm.entries()) sub.push(k * v); for (const k of mm.keys()) sub.push(k); for (const v of mm.values()) sub.push(v); r.push(sub.join());
+// A replaced Map.prototype[Symbol.iterator] and %MapIteratorPrototype%.next.
+var origIter = Map.prototype[Symbol.iterator]; Map.prototype[Symbol.iterator] = function* () { yield ['A', 'B']; };
+var rep = []; for (const [k, v] of new Map([[1, 2]])) rep.push(k + v); Map.prototype[Symbol.iterator] = origIter;
+var origNext = mip.next; mip.next = function () { return this.__done ? { done: true } : (this.__done = true, { done: false, value: ['N', 'X'] }); };
+for (const [k, v] of new Map([[1, 2]])) rep.push(k + v); mip.next = origNext;
+for (const [k, v] of new Map([[1, 2]])) rep.push(k + v); r.push(rep.join());
+// next replaced after the loop opened: the loop keeps the next it read.
+var mid = []; var mp = new Map([[1, 1], [2, 2], [3, 3]]);
+for (const [k, v] of mp) { mid.push(k); if (k === 1) mip.next = function () { return { done: true }; }; } mip.next = origNext; r.push(mid.join());
+return r.join('|');
+"#,
+        "k0=0 k1=1 k3=three k4=4 k5=5 k6=6 k7=7 k8=8 k9=9 k10=10 k11=11 new=99|11|k0|aa,bb,cc|1a,2b|11|99:198|1x,PQ,3z|1a,n1n2|2|x|2|12,ab,fin,TypeError|1/2,4/undefined,undefined/undefined|undefined-undefined,null-0|TypeError|15,56,7,8|AB,NX,3|1,2,3",
+    );
+}
+
+/// D-484: `get`/`set`/`has`/`delete`/`add` called directly from generated code behave as the
+/// uniform call: chaining, missing and extra arguments, a method borrowed onto the wrong kind or a
+/// non-collection (`TypeError`), own methods named like them, one site seeing a Map, a Set and an
+/// object, replaced and shadowed methods, subclass overrides calling `super`, bound and proxied
+/// methods, a proxied map.
+#[test]
+fn collection_methods_called_directly_d484() {
+    check_inline_stress(
+        "d484-direct-calls",
+        r#"var r = [];
+var m = new Map(), s = new Set();
+for (var i = 0; i < 20; i++) { m.set(i, i * i); s.add(i); }
+// Chaining, missing and extra arguments.
+r.push(m.set(100, 1).set(101, 2) === m, m.get(), m.set(undefined).get(undefined), m.has(), m.get(3, 'extra'), s.add(1, 2) === s, s.has(), m.delete(), s.delete());
+// A method borrowed across kinds and receivers.
+function tryIt(f) { try { return f(); } catch (e) { return e.constructor.name; } }
+r.push(tryIt(() => m.get.call(s, 1)), tryIt(() => s.has.call(m, 1)), tryIt(() => s.add.call({}, 1)), tryIt(() => m.set.call(null, 1, 1)), tryIt(() => m.delete.call(s, 1)));
+var o = { get: function (k) { return 'own ' + k; }, has: (k) => 'has ' + k, add: 5 };
+r.push(o.get(1), o.has(2), tryIt(() => o.add(1)));
+// Both kinds through one site.
+function has(x, k) { return x.has(k); } function del(x, k) { return x.delete(k); }
+r.push(has(m, 3), has(s, 3), has(m, 99), has(s, 99), has(o, 7), del(m, 3), del(s, 3), del(m, 3), has(m, 3), has(s, 3));
+// A replaced prototype method is called, then the built-in again.
+var origGet = Map.prototype.get; Map.prototype.get = function (k) { return 'patched ' + k; };
+r.push(m.get(4)); Map.prototype.get = origGet; r.push(m.get(4));
+var origAdd = Set.prototype.add; Set.prototype.add = function (v) { return origAdd.call(this, v * 10); };
+s.add(7); r.push(s.has(70)); Set.prototype.add = origAdd;
+// Own properties shadowing the prototype's.
+var shadow = new Map([[1, 'one']]); shadow.get = function () { return 'shadow'; }; r.push(shadow.get(1));
+// Subclass instances and overriding subclasses.
+class Counting extends Map { set(k, v) { this.n = (this.n || 0) + 1; return super.set(k, v); } }
+var c = new Counting(); c.set('a', 1).set('b', 2); r.push(c.n, c.get('b'), c.has('a'), c.size);
+class Plain extends Set {} var p = new Plain([1, 2]); p.add(3); r.push(p.has(3), p.delete(1), p.size);
+// Bound and proxied methods.
+var bound = m.get.bind(m); r.push(bound(5));
+var proxied = new Proxy(Map.prototype.get, {}); r.push(tryIt(() => proxied.call(m, 6)));
+var pm = new Proxy(new Map(), {}); r.push(tryIt(() => pm.get(1)));
+// getOrInsert, and size after all of it.
+r.push(typeof m.forEach, m.size, s.size);
+// A key that is the map itself, and the value written back by set on a present key keeps its place.
+m.set(m, 'self'); r.push(m.get(m)); m.set(0, 'zero'); r.push([...m.keys()][0], m.get(0));
+return r.join('|');
+"#,
+        "true|||true|9|true|false|true|false|TypeError|TypeError|TypeError|TypeError|TypeError|own 1|has 2|TypeError|true|true|false|false|has 7|true|true|false|false|false|patched 4|16|true|shadow|2|2|true|2|true|true|2|25|36|TypeError|function|21|20|self|0|zero",
+    );
+}
+
 /// **A closure in a parameter's default sees an earlier parameter** (D-457, found by the
 /// differential suite). A plain parameter that closures share is a cell, and it was only wrapped in
 /// one after every default had run — so `(a, b = () => a)` built `b` over the bare argument where
