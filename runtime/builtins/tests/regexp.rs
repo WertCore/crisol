@@ -456,3 +456,179 @@ fn one_matcher_reuses_its_buffers_across_subjects_and_encodings_d482() {
         }
     }
 }
+
+#[test]
+fn the_matcher_that_never_backtracks_agrees_with_the_engine_d482() {
+    // Patterns the single-pass matcher takes (D-482) must find, over ASCII, exactly what the
+    // engine finds — every match of a global walk, sticky misses, captures, `lastIndex` — and the
+    // ones it must refuse are refused. The engine's answer is taken over code units, a path the
+    // single-pass matcher never runs on.
+    let simple = [
+        r"\d+",
+        r"\s+",
+        r"(\d+)ms",
+        r"(user)(\d+)",
+        r"([a-z0-9]+)@([a-z0-9]+)\.example\.com",
+        r"^[a-z_][a-z0-9_]*$",
+        r"a*",
+        r"",
+        r"(?:)",
+        r"x?y",
+        r"[^a-d]{2,3}d",
+        r"\w+\W",
+        r"(a)(b(c))d*$",
+        r"[\d.]+e",
+        r"a{0}b",
+        r"[-a]+:",
+        r"[a-]+:",
+        r"[]",
+        r"[^]+",
+        r"(\S+)\s*$",
+        r".+",
+        r"[\]\\]+!",
+        r"a{2,}b",
+        r"\.\*\+",
+        r"$",
+        r"^",
+        r"((x)?)z",
+        r"[\w-z]+;",
+    ];
+    let refused = [
+        r"a|b", r"(a)+", r"a+?", r"(a)\1", r"(?=a)a", r"\d+\d", r"a*a", r"\bx", r"(?<n>a)", r"x{",
+        r"a\u0041", r"é+", r"\d+x?5",
+    ];
+    for pattern in refused {
+        assert!(!re(pattern, "g").is_simple(), "/{pattern}/ is refused");
+    }
+    assert!(!re(r"\d+", "gi").is_simple(), "case folding is refused");
+    assert!(!re(r"^\d+$", "gm").is_simple(), "multiline is refused");
+    let texts = [
+        "",
+        "123: user12@host3.example.com beta42 2091ms\n4: x",
+        "aaa aab abab a a  \t\nxyz",
+        "ab12 cd345 x9 ..e 1.2e zz",
+        "user7user88ms 9ms",
+        "x-a-:a]:]\\! 77",
+        "abcd abcdd cd",
+        "xz z yz",
+    ];
+    for pattern in simple {
+        for flags in ["g", "gy", "", "gs", "gu", "gd"] {
+            // `[\w-z]` is a SyntaxError in Unicode mode.
+            let Ok(probe) = JsRegExp::new(pattern, Flags::parse(flags).expect("valid flags"))
+            else {
+                continue;
+            };
+            if pattern == r"((x)?)z" {
+                // A group a match can skip is not "always participates": refused.
+                assert!(!probe.is_simple(), "/{pattern}/{flags}");
+                continue;
+            }
+            assert!(probe.is_simple(), "/{pattern}/{flags} is taken");
+            for text in texts {
+                let units: Vec<u16> = text.encode_utf16().collect();
+                let mut fast = re(pattern, flags);
+                let mut slow = re(pattern, flags);
+                for step in 0..64 {
+                    let before = slow.last_index();
+                    let expected = slow.exec_units(&units);
+                    fast.set_last_index(before);
+                    let got = fast.exec_ascii(text);
+                    assert_eq!(got, expected, "/{pattern}/{flags} on {text:?}, step {step}");
+                    assert_eq!(fast.last_index(), slow.last_index(), "/{pattern}/{flags}");
+                    let Some(found) = expected else { break };
+                    if !flags.contains('g') && !flags.contains('y') {
+                        break;
+                    }
+                    if found.start == found.end {
+                        slow.set_last_index(found.end + 1);
+                    }
+                }
+                let mut walked = Vec::new();
+                fast.for_each_match(text, None, 0, &mut |found| {
+                    walked.push(found);
+                    true
+                });
+                let mut expected = Vec::new();
+                slow.for_each_match(text, Some(&units), 0, &mut |found| {
+                    expected.push(found);
+                    true
+                });
+                assert_eq!(walked, expected, "/{pattern}/{flags} walk over {text:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn random_patterns_agree_on_both_matchers_d482() {
+    // Random patterns over a small alphabet (D-482): wherever the single-pass matcher takes one,
+    // its walk over random ASCII subjects must be the engine's.
+    let mut seed: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut next = move |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        usize::try_from(seed % bound as u64).expect("small")
+    };
+    let atoms = [
+        "a", "b", "x", "-", "1", "[ab]", "[^a]", r"\d", r"\s", r"\w", r"\W", ".", "[a-x]", r"\.",
+    ];
+    let quantifiers = ["", "", "*", "+", "?", "{1,2}", "{2}", "{0,}", "+?"];
+    let mut taken = 0;
+    for _ in 0..4000 {
+        let mut pattern = String::new();
+        if next(6) == 0 {
+            pattern.push('^');
+        }
+        let mut depth = 0;
+        for _ in 0..1 + next(5) {
+            match next(8) {
+                0 => {
+                    pattern.push_str(if next(2) == 0 { "(" } else { "(?:" });
+                    depth += 1;
+                }
+                1 if depth > 0 => {
+                    pattern.push(')');
+                    depth -= 1;
+                }
+                _ => {
+                    pattern.push_str(atoms[next(atoms.len())]);
+                    pattern.push_str(quantifiers[next(quantifiers.len())]);
+                }
+            }
+        }
+        for _ in 0..depth {
+            pattern.push(')');
+        }
+        if next(6) == 0 {
+            pattern.push('$');
+        }
+        let Ok(probe) = JsRegExp::new(&pattern, Flags::parse("g").expect("valid flags")) else {
+            continue;
+        };
+        if !probe.is_simple() {
+            continue;
+        }
+        taken += 1;
+        for _ in 0..6 {
+            let text: String = (0..next(14))
+                .map(|_| ['a', 'b', 'x', '-', '1', ' ', '.', '\n'][next(8)])
+                .collect();
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let mut fast = re(&pattern, "g");
+            let mut slow = re(&pattern, "g");
+            let (mut walked, mut expected) = (Vec::new(), Vec::new());
+            fast.for_each_match(&text, None, 0, &mut |found| {
+                walked.push(found);
+                true
+            });
+            slow.for_each_match(&text, Some(&units), 0, &mut |found| {
+                expected.push(found);
+                true
+            });
+            assert_eq!(walked, expected, "/{pattern}/g over {text:?}");
+        }
+    }
+    assert!(taken > 500, "only {taken} patterns were taken");
+}

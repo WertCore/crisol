@@ -159,6 +159,11 @@ pub struct JsRegExp {
     /// The engine's buffers, kept from one search to the next (D-482): a search allocates
     /// nothing of its own once they have grown to what the pattern needs.
     scratch: regress::Scratch,
+    /// A matcher that never backtracks, when the pattern is one it can run (D-482): used for
+    /// ASCII subjects in place of the engine, with the same answers.
+    simple: Option<crate::regexp_simple::Simple>,
+    /// The capture offsets [`JsRegExp::simple`] writes, kept from one search to the next.
+    spans: Vec<Option<(usize, usize)>>,
 }
 
 impl JsRegExp {
@@ -188,12 +193,18 @@ impl JsRegExp {
         }
         .map_err(|error| error.to_string())?;
         Ok(Self {
-            regex,
             source: pattern.to_owned(),
             flags,
             duplicate_names,
             last_index: 0,
             scratch: regress::Scratch::default(),
+            simple: crate::regexp_simple::Simple::compile(
+                pattern,
+                &flags.to_text(),
+                regex.capture_count(),
+            ),
+            spans: Vec::new(),
+            regex,
         })
     }
 
@@ -376,6 +387,12 @@ impl JsRegExp {
             }
             return None;
         }
+        if let Some(simple) = &self.simple {
+            let found = simple
+                .find(text.as_bytes(), start, &mut self.spans)
+                .map(|(from, to)| self.simple_captured(from, to));
+            return self.settle(found, start);
+        }
         let mut found = None;
         let names = self.duplicate_names.as_ref();
         self.regex
@@ -404,6 +421,8 @@ impl JsRegExp {
             duplicate_names,
             scratch,
             flags,
+            simple,
+            spans,
             ..
         } = self;
         let names = duplicate_names.as_ref();
@@ -413,6 +432,21 @@ impl JsRegExp {
         match units {
             None => {
                 if start > text.len() {
+                    return;
+                }
+                if let Some(simple) = simple {
+                    // Each search goes on where the last match ended, past an empty one by a
+                    // character, as the engine's iteration does.
+                    let mut at = start;
+                    while let Some((from, to)) = simple.find(text.as_bytes(), at, spans) {
+                        if !visit(Self::spans_captured(from, to, spans)) {
+                            return;
+                        }
+                        at = if to == from { to + 1 } else { to };
+                        if at > text.len() {
+                            return;
+                        }
+                    }
                     return;
                 }
                 regex.search_from(text, start, scratch, &mut each);
@@ -428,6 +462,28 @@ impl JsRegExp {
                 }
             }
         }
+    }
+
+    /// The [`Captured`] of a match [`JsRegExp::simple`] found from `from` to `to`.
+    fn simple_captured(&self, from: usize, to: usize) -> Captured {
+        Self::spans_captured(from, to, &self.spans)
+    }
+
+    /// The [`Captured`] of a match from `from` to `to` with the groups `spans`, no group named.
+    fn spans_captured(from: usize, to: usize, spans: &[Option<(usize, usize)>]) -> Captured {
+        Captured {
+            start: from,
+            end: to,
+            groups: spans.to_vec(),
+            named: Vec::new(),
+        }
+    }
+
+    /// Whether the pattern runs on the matcher that never backtracks for ASCII subjects (D-482).
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn is_simple(&self) -> bool {
+        self.simple.is_some()
     }
 
     /// The [`Captured`] of a match the engine reported as offsets (D-482): the groups' ranges,

@@ -19,6 +19,7 @@ mod promise;
 mod proxy;
 mod reflect;
 mod regexp;
+mod regexp_simple;
 mod statics;
 mod string;
 mod symbol;

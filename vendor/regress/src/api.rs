@@ -593,6 +593,11 @@ impl Regex {
         classicalbacktrack::search(&self.cr, input, start, scratch, visit);
     }
 
+    /// crisol: how many capture groups the pattern has.
+    pub fn capture_count(&self) -> usize {
+        self.cr.groups as usize
+    }
+
     /// crisol: whether any capture group has a name.
     pub fn has_named_groups(&self) -> bool {
         !self.cr.group_names.is_empty()
