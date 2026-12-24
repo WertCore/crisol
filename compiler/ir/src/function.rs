@@ -674,6 +674,24 @@ pub enum Op {
         /// Steps taken so far.
         index: ValueId,
     },
+    /// A `for (const [k, v] of …)` turn (D-484): [`Op::IterateStep`], except that when the record
+    /// is a Map or Set entries iterator and destructuring a fresh array is still the plain element
+    /// walk, the `[key, value]` pair is never made — the answer is the key, and [`Op::EntryPart`]
+    /// reads that it was and the value. Otherwise the step's own answer, for the general
+    /// destructuring.
+    IterateStepEntry {
+        /// The array or iteration record.
+        record: ValueId,
+        /// Steps taken so far.
+        index: ValueId,
+    },
+    /// What the last [`Op::IterateStepEntry`] of this function left (D-484): part 0 `true` when it
+    /// answered a key without making the pair, part 1 that entry's value. Read before anything
+    /// that could run code or collect: the words are in the frame, which nothing scans.
+    EntryPart {
+        /// 0 or 1.
+        part: u8,
+    },
     /// `IteratorClose` for a `for-of` left before its iterator was done. `suppress` for a throw
     /// completion, whose own exception wins over anything `return()` does.
     IterateClose {
@@ -1239,6 +1257,7 @@ impl Op {
                 | Self::Iterate { .. }
                 | Self::IterateOpen { .. }
                 | Self::IterateStep { .. }
+                | Self::IterateStepEntry { .. }
                 | Self::IterateClose { .. }
                 | Self::CreateRegExp { .. }
                 | Self::ArrayExtend { .. }
@@ -1268,6 +1287,7 @@ impl Op {
             | Self::CreateConstantArray { .. }
             | Self::CreateRegExp { .. }
             | Self::CaughtValue
+            | Self::EntryPart { .. }
             | Self::GlobalLoad { .. }
             | Self::GlobalLoadOptional { .. } => Vec::new(),
             Self::CellLoad { cell } => vec![*cell],
@@ -1323,7 +1343,9 @@ impl Op {
             | Self::Enumerate { object }
             | Self::Iterate { object }
             | Self::IterateOpen { object } => vec![*object],
-            Self::IterateStep { record, index } => vec![*record, *index],
+            Self::IterateStep { record, index } | Self::IterateStepEntry { record, index } => {
+                vec![*record, *index]
+            }
             Self::FunctionKind { closure, .. } => vec![*closure],
             Self::IterateClose { record, .. } => vec![*record],
             Self::PropertyStore { object, value, .. } => vec![*object, *value],
@@ -1417,6 +1439,7 @@ impl Op {
             | Self::CreateConstantArray { .. }
             | Self::CreateRegExp { .. }
             | Self::CaughtValue
+            | Self::EntryPart { .. }
             | Self::GlobalLoad { .. }
             | Self::GlobalLoadOptional { .. } => Vec::new(),
             Self::CellLoad { cell } => vec![cell],
@@ -1472,7 +1495,9 @@ impl Op {
             | Self::Enumerate { object }
             | Self::Iterate { object }
             | Self::IterateOpen { object } => vec![object],
-            Self::IterateStep { record, index } => vec![record, index],
+            Self::IterateStep { record, index } | Self::IterateStepEntry { record, index } => {
+                vec![record, index]
+            }
             Self::FunctionKind { closure, .. } => vec![closure],
             Self::IterateClose { record, .. } => vec![record],
             Self::PropertyStore { object, value, .. } => vec![object, value],
