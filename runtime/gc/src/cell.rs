@@ -150,6 +150,20 @@ pub(crate) fn bump_epoch() {
     PROTO_EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Moves every time a cell whose slot a watched-slot record reads (D-479, `Heap::watched_slot`)
+/// changes in a way that could move or reinterpret one of its slots: a property added or
+/// deleted, an attribute changed, the object made exotic. Separate from [`PROTO_EPOCH`] (D-483):
+/// a global added or a `Math` member written no longer costs every prototype-chain record in the
+/// program a miss, and a prototype changing no longer costs the global reads theirs.
+#[unsafe(export_name = "crisol_watch_epoch")]
+pub static WATCH_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Advances [`WATCH_EPOCH`].
+#[inline]
+pub(crate) fn bump_watch_epoch() {
+    WATCH_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
 /// The chunk directory: chunk number → the address of its first cell, null for a chunk no heap
 /// owns. Zero-filled storage, so only the pages naming chunks in use are ever touched.
 #[unsafe(export_name = "crisol_cell_chunks")]
