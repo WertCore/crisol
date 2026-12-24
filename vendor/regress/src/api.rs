@@ -13,6 +13,8 @@ use crate::{
     indexing::{InputIndexer, Ucs2Input, Utf16Input},
 };
 
+pub use crate::classicalbacktrack::Scratch;
+
 #[cfg(feature = "backend-pikevm")]
 use crate::pikevm;
 use crate::util::to_char_sat;
@@ -299,7 +301,10 @@ impl<'m> FusedIterator for Groups<'m> {}
 /// [`named_groups`]: ../struct.Match.html#method.named_groups
 #[derive(Clone)]
 pub struct NamedGroups<'m> {
-    mat: &'m Match,
+    // crisol: the names and captures rather than a `Match`, so a search with a `Scratch` can name
+    // its groups too (D-482).
+    names: &'m [Box<str>],
+    captures: &'m [Option<Range>],
 
     // The next group name index to return.
     // Note unlike `Groups` this does NOT include the implicit total match.
@@ -311,7 +316,8 @@ impl<'m> NamedGroups<'m> {
     #[inline]
     fn new(mat: &'m Match) -> Self {
         Self {
-            mat,
+            names: &mat.group_names,
+            captures: &mat.captures,
             next_group_idx: 0,
         }
     }
@@ -323,25 +329,23 @@ impl<'m> Iterator for NamedGroups<'m> {
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         // Increment next_group_idx until we find a non-empty name that we haven't seen yet.
-        debug_assert!(self.next_group_idx <= self.mat.group_names.len());
-        let end = self.mat.group_names.len();
+        debug_assert!(self.next_group_idx <= self.names.len());
+        let end = self.names.len();
 
         loop {
             let mut idx = self.next_group_idx;
             // Skip empty names
-            while idx < end && self.mat.group_names[idx].is_empty() {
+            while idx < end && self.names[idx].is_empty() {
                 idx += 1;
             }
             if idx == end {
                 return None;
             }
 
-            let name = self.mat.group_names[idx].as_ref();
+            let name = self.names[idx].as_ref();
 
             // Check if we've already returned this name (by looking backwards)
-            let already_seen = self.mat.group_names[..idx]
-                .iter()
-                .any(|n| n.as_ref() == name);
+            let already_seen = self.names[..idx].iter().any(|n| n.as_ref() == name);
 
             if already_seen {
                 // Skip this duplicate and continue to next
@@ -351,12 +355,12 @@ impl<'m> Iterator for NamedGroups<'m> {
 
             // This is the first occurrence of this name. Find the best range value.
             // Prefer a Some value over None when there are duplicate names.
-            let mut best_range = self.mat.captures[idx].clone();
+            let mut best_range = self.captures[idx].clone();
             for check_idx in (idx + 1)..end {
-                if self.mat.group_names[check_idx].as_ref() == name {
+                if self.names[check_idx].as_ref() == name {
                     // Found a duplicate name. Prefer a Some value over None.
-                    if best_range.is_none() && self.mat.captures[check_idx].is_some() {
-                        best_range = self.mat.captures[check_idx].clone();
+                    if best_range.is_none() && self.captures[check_idx].is_some() {
+                        best_range = self.captures[check_idx].clone();
                         break; // Stop once we find a Some value
                     }
                 }
@@ -368,7 +372,7 @@ impl<'m> Iterator for NamedGroups<'m> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let size = self.mat.group_names[self.next_group_idx..]
+        let size = self.names[self.next_group_idx..]
             .iter()
             .filter(|s| !s.is_empty())
             .count();
@@ -540,6 +544,73 @@ impl Regex {
             ),
             start,
         )
+    }
+
+    /// crisol: every match in `text` from byte offset `start` on — what [`Regex::find_from`]
+    /// yields — handed to `visit` as the match's range and its groups' until it answers `false`,
+    /// with the search's buffers taken from and returned to `scratch`, so a repeated search
+    /// allocates nothing (D-482). `start` must be on a character boundary.
+    pub fn search_from(
+        &self,
+        text: &str,
+        start: usize,
+        scratch: &mut Scratch,
+        visit: &mut dyn FnMut(Range, &[Option<Range>]) -> bool,
+    ) {
+        assert!(
+            start >= text.len() || text.is_char_boundary(start),
+            "start index is not on a char boundary"
+        );
+        let input = indexing::Utf8Input::new(text, self.cr.flags.unicode);
+        classicalbacktrack::search(&self.cr, input, start, scratch, visit);
+    }
+
+    /// crisol: [`Regex::search_from`] over UTF-16 code units, read as code points, as
+    /// [`Regex::find_from_utf16`] does.
+    #[cfg(feature = "utf16")]
+    pub fn search_from_utf16(
+        &self,
+        text: &[u16],
+        start: usize,
+        scratch: &mut Scratch,
+        visit: &mut dyn FnMut(Range, &[Option<Range>]) -> bool,
+    ) {
+        let input = Utf16Input::new(text, self.cr.flags.unicode);
+        classicalbacktrack::search(&self.cr, input, start, scratch, visit);
+    }
+
+    /// crisol: [`Regex::search_from`] over UTF-16 code units one at a time, as
+    /// [`Regex::find_from_ucs2`] does.
+    #[cfg(feature = "utf16")]
+    pub fn search_from_ucs2(
+        &self,
+        text: &[u16],
+        start: usize,
+        scratch: &mut Scratch,
+        visit: &mut dyn FnMut(Range, &[Option<Range>]) -> bool,
+    ) {
+        let input = Ucs2Input::new(text, self.cr.flags.unicode);
+        classicalbacktrack::search(&self.cr, input, start, scratch, visit);
+    }
+
+    /// crisol: how many capture groups the pattern has.
+    pub fn capture_count(&self) -> usize {
+        self.cr.groups as usize
+    }
+
+    /// crisol: whether any capture group has a name.
+    pub fn has_named_groups(&self) -> bool {
+        !self.cr.group_names.is_empty()
+    }
+
+    /// crisol: the named groups of a match whose captures [`Regex::search_from`] reported, as
+    /// [`Match::named_groups`] names them.
+    pub fn named_groups_of<'m>(&'m self, captures: &'m [Option<Range>]) -> NamedGroups<'m> {
+        NamedGroups {
+            names: &self.cr.group_names,
+            captures,
+            next_group_idx: 0,
+        }
     }
 
     /// Replaces the first match of the regex in `text` with the replacement string.

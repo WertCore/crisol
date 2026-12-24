@@ -155,3 +155,16 @@ fn an_appending_loop_stays_near_its_text_size_d477() {
     );
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+/// D-482: the unmodified-RegExp guard (replacing, shadowing, deleting and redefining `exec`, a
+/// read-only or object `lastIndex`, a changed prototype), `for-of` over `matchAll` with the
+/// built-in and a replaced `next`, `exec` over a run of different subjects with and without the
+/// legacy statics, and the single-pass matcher's classes against Node.js's answers.
+#[test]
+fn regexp_fast_paths_d482() {
+    check(
+        "regexp",
+        include_str!("strings/regexp.js"),
+        include_str!("strings/regexp.out"),
+    );
+}
