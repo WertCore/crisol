@@ -2509,6 +2509,7 @@ impl Cranelift {
         // `finalize` needs the target's frontend config in this version — it is what decides
         // pointer width for the safepoint spill slots it inserts.
         lowering.builder.finalize(frontend_config);
+        warm_large_layout(&mut context.func);
 
         // Counted before `define_function` consumes the context. Read from the DFG, which is
         // where `declare_value_needs_stack_map` actually records them.
@@ -5609,6 +5610,7 @@ impl Jit {
         };
         lowering.lower(function)?;
         lowering.builder.finalize(frontend_config);
+        warm_large_layout(&mut context.func);
 
         let stack_map_entries: usize = context
             .func
@@ -5638,5 +5640,32 @@ impl Jit {
     #[must_use]
     pub fn address(&self, name: &str) -> Option<*const u8> {
         self.compiled.get(name).copied()
+    }
+}
+
+/// A function with more Cranelift instructions than this is laid out with no block cold (D-481).
+///
+/// Cold blocks are emitted after the whole function, so every branch to one stays an unresolved
+/// fixup until the end. Cranelift's island check assumes each pending fixup may need a 20-byte
+/// veneer; once a function nears the ±32 KiB reach of AArch64's `tbz`/`tbnz`, that estimate
+/// passes the nearest deadline after every instruction, and it emits an island — with a jump
+/// around it — after each one, which also stops it folding branches. On `bench/js/objects.js`
+/// the top level crossed that size once calls were inlined into it and ran 12% more cycles on
+/// fewer instructions; laid out in order it ran 6% fewer cycles than before inlining. Below this
+/// size moving slow paths out of line is what pays, so it stays.
+const COLD_LAYOUT_MAX_INSTRUCTIONS: usize = 7_500;
+
+/// Clears every cold mark when `func` is larger than [`COLD_LAYOUT_MAX_INSTRUCTIONS`]: the layout
+/// is rebuilt in the same order, since Cranelift can set the mark but not clear it.
+fn warm_large_layout(func: &mut cranelift_codegen::ir::Function) {
+    if func.dfg.num_insts() <= COLD_LAYOUT_MAX_INSTRUCTIONS {
+        return;
+    }
+    let old = std::mem::replace(&mut func.layout, cranelift_codegen::ir::Layout::new());
+    for block in old.blocks() {
+        func.layout.append_block(block);
+        for inst in old.block_insts(block) {
+            func.layout.append_inst(inst, block);
+        }
     }
 }
