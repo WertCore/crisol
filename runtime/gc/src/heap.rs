@@ -8,7 +8,7 @@ use crisol_value::{Attributes, FixedAttributes, FixedTable, ShapeId, Value};
 use crate::cell::{
     ACCESSOR, BODY_OFFSET, BODY_WORDS, CHUNK_BITS, CHUNK_CELLS, CLOSURE, Cell as CellData, DELETED,
     EXOTIC, GENERATION_SHIFT, INTERNALS_OUT, INTERNALS_SHIFT, LIVE, MARKED, NO_PROTOTYPE, PROTO,
-    READONLY, TEXT, bump_epoch, cell_address, free_chunk, new_chunk,
+    READONLY, TEXT, bump_epoch, bump_watch_epoch, cell_address, free_chunk, new_chunk,
 };
 use crate::handle::GcRef;
 use crate::shared::SharedBytes;
@@ -149,7 +149,18 @@ pub struct Heap {
     inline: Cell<bool>,
     /// Out-of-line records of freed cells, emptied, for the next cell that needs one (D-480).
     ext_pool: crate::cell::ExtPool,
+    /// The cells whose slots watched-slot records read (D-479), by slot: a change to one moves
+    /// [`crate::cell::WATCH_EPOCH`] (D-483). A handful — the global object and the namespaces —
+    /// and at most [`WATCHED_LIMIT`].
+    watched: RefCell<Vec<u32>>,
+    /// Bit `slot % 64` of every slot in `watched`: what a change asks first, so a cell that is
+    /// not watched pays a load and a test.
+    watched_filter: Cell<u64>,
 }
+
+/// The most cells a heap watches (D-483); `watched_slot` refuses past it, and the read goes
+/// through the runtime as before.
+const WATCHED_LIMIT: usize = 32;
 
 /// The summary flags one property's attributes call for.
 const fn unusual(attributes: Attributes) -> u64 {
@@ -195,6 +206,8 @@ impl Default for Heap {
             layout_epoch: Cell::new(0),
             inline: Cell::new(false),
             ext_pool: crate::cell::ExtPool::default(),
+            watched: RefCell::default(),
+            watched_filter: Cell::new(0),
         }
     }
 }
@@ -356,6 +369,7 @@ impl Heap {
             if cell.has(PROTO) {
                 bump_epoch();
             }
+            self.watched_changed(handle.slot());
             cell.set_flag(EXOTIC, true);
         })
         .is_some()
@@ -531,8 +545,11 @@ impl Heap {
                 // body so the slots can have it.
                 cell.ext_or_make_from(&self.ext_pool).text = Some(text);
             }
-            if cell.has(PROTO) && (slots != count || cell.shape_bits() != shape.index()) {
-                bump_epoch();
+            if slots != count || cell.shape_bits() != shape.index() {
+                if cell.has(PROTO) {
+                    bump_epoch();
+                }
+                self.watched_changed(handle.slot());
             }
             let room = cell.slot_room();
             let inline = cell.inline_slots();
@@ -634,6 +651,7 @@ impl Heap {
             if cell.has(PROTO) {
                 bump_epoch();
             }
+            self.watched_changed(handle.slot());
             let previous = if attributes == Attributes::DATA {
                 // The default is the absence of an entry, so an object returned to it stops
                 // carrying one.
@@ -689,18 +707,25 @@ impl Heap {
     }
 
     /// Where property `slot` of `handle` lives, and `handle`'s cell, for a cache generated code
-    /// reads the slot through (D-479) — flagging the cell [`PROTO`] first, so that from now on
-    /// every change that could move the slot or change what it means (a property added or
-    /// deleted, an attribute changed, the object made exotic) moves the prototype epoch, which
-    /// the cache records. A value written into the slot moves nothing; the cache reads it fresh.
+    /// reads the slot through (D-479) — watching the cell first, so that from now on every change
+    /// that could move the slot or change what it means (a property added or deleted, an
+    /// attribute changed, the object made exotic) moves [`crate::cell::WATCH_EPOCH`], which the
+    /// cache records. A value written into the slot moves nothing; the cache reads it fresh.
+    /// `None` when the heap watches as many cells as it will (32) already.
     ///
     /// The address stays valid while the epoch has not moved: a body slot is in the cell, which
     /// never moves, and an overflow slot's storage is reallocated only by a transition, which
-    /// moves the epoch for a flagged cell.
+    /// moves the epoch for a watched cell. (An add generated code repeats inline writes the next
+    /// body word and moves neither, as it moves no slot.)
+    ///
+    /// **Its own epoch, not the prototype epoch** (D-483): the cell is not flagged [`PROTO`], so
+    /// adding globals or writing `Math` members leaves prototype-chain records alone.
     #[must_use]
     pub fn watched_slot(&self, handle: GcRef, slot: u32) -> Option<(usize, usize)> {
-        with_cell_mut!(self, handle, |cell| {
-            cell.set_flag(PROTO, true);
+        if !self.watch(handle.slot()) {
+            return None;
+        }
+        with_cell!(self, handle, |cell| {
             let slot = slot as usize;
             let address = if slot < cell.inline_slots() {
                 std::ptr::from_ref(&cell.body[slot]).expose_provenance()
@@ -712,6 +737,33 @@ impl Heap {
             Some((std::ptr::from_ref(cell).expose_provenance(), address))
         })
         .flatten()
+    }
+
+    /// Adds the cell in `slot` to the watched ones, answering whether it is watched.
+    fn watch(&self, slot: u32) -> bool {
+        let mut watched = self.watched.borrow_mut();
+        if watched.contains(&slot) {
+            return true;
+        }
+        if watched.len() >= WATCHED_LIMIT {
+            return false;
+        }
+        watched.push(slot);
+        self.watched_filter
+            .set(self.watched_filter.get() | 1 << (slot % 64));
+        true
+    }
+
+    /// A change to the cell in `slot` that could move or reinterpret its slots: moves
+    /// [`crate::cell::WATCH_EPOCH`] when the cell is watched (D-483). A freed watched cell's slot
+    /// stays listed, so whatever reuses it moves the epoch too — a miss, never a wrong hit.
+    #[inline]
+    fn watched_changed(&self, slot: u32) {
+        if self.watched_filter.get() & 1 << (slot % 64) != 0
+            && self.watched.borrow().contains(&slot)
+        {
+            bump_watch_epoch();
+        }
     }
 
     /// Whether the property in `slot` has been deleted.
@@ -738,6 +790,7 @@ impl Heap {
             if cell.has(PROTO) {
                 bump_epoch();
             }
+            self.watched_changed(handle.slot());
             if deleted {
                 cell.ext_or_make_from(&self.ext_pool)
                     .deleted

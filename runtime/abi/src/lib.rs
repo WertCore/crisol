@@ -224,6 +224,8 @@ pub const SYMBOLS: &[&str] = &[
     // The chain records' gate and epoch (D-476).
     "crisol_sole_runtime",
     "crisol_proto_epoch",
+    // The watched-slot records' epoch (D-483).
+    "crisol_watch_epoch",
     // The stack guard's span (D-472).
     "crisol_stack_span",
     "crisol_multi_realm",

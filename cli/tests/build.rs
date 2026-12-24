@@ -11208,6 +11208,40 @@ return r.join("|");"#,
     );
 }
 
+/// **Watched slots have their own epoch** (D-483): a global or a `Math` member added, deleted or
+/// redefined is seen by global and namespace reads, and a prototype changed by prototype-chain
+/// reads, while each kind of change leaves the other's records alone — including through `Math`
+/// and the global object serving as prototypes (`Object.create`, a constructor's `prototype`).
+#[test]
+fn watched_slots_and_prototype_chains_see_their_own_changes() {
+    check(
+        "watch-epoch-separate",
+        r#"var r = [];
+class A { m() { return "a"; } }
+class B extends A {}
+var b = new B();
+var child = Object.create(Math), viaGlobal = Object.create(globalThis);
+function F() {} F.prototype = Math; var made = [];
+globalThis.gv = 1;
+for (var i = 0; i < 8; i++) {
+  globalThis["k" + i] = i;
+  var f = new F(); made.push(f);
+  r.push(b.m(), gv, typeof Math.abs, typeof child.abs, typeof f.abs, typeof made[0].abs, viaGlobal.gv, Math.max(i, 3));
+  if (i == 1) A.prototype.m = function () { return "A2"; };
+  if (i == 2) { delete globalThis.gv; globalThis.gv = "re"; }
+  if (i == 3) delete Math.abs;
+  if (i == 4) { Math.abs = function () { return 0; }; Object.defineProperty(globalThis, "gv", { get() { return "getter"; }, configurable: true }); }
+  if (i == 5) { delete A.prototype.m; B.prototype.m = () => "b"; }
+  if (i == 6) Object.defineProperty(Math, "max", { value: () => "fixed", writable: false });
+}
+var s = 0;
+for (var j = 0; j < 2000; j++) { globalThis["n" + j] = j; Math["n" + j] = j; s += b.m().length + Math.max(1, 2) .length + gv.length + k3; delete Math["n" + j]; }
+r.push(s, typeof globalThis.n1999, typeof Math.n5);
+return r.join();"#,
+        "a,1,function,function,function,function,1,3,a,1,function,function,function,function,1,3,A2,1,function,function,function,function,1,3,A2,re,function,function,function,function,re,3,A2,re,undefined,undefined,undefined,undefined,re,4,A2,getter,function,function,function,function,getter,5,b,getter,function,function,function,function,getter,6,b,getter,function,function,function,function,getter,fixed,30000,number,undefined",
+    );
+}
+
 /// **A rest parameter is gathered from the call, not from `arguments`** — a real `Array` that
 /// replacing `Array.prototype.slice` cannot reach — and an arrow's rest works the same way.
 #[test]
