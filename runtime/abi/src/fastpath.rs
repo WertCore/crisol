@@ -435,7 +435,7 @@ pub(super) fn push_plain(this_value: u64, argc: u64, argv: *const u64) -> Option
 
 /// The slot of `prototype` in the shape of `handle`, whose masked header is `word`: remembered by
 /// the word, since a shape's keys never change (adding one makes a new shape).
-fn prototype_slot(runtime: &Runtime, handle: GcRef, word: u64) -> Option<u32> {
+pub(super) fn prototype_slot(runtime: &Runtime, handle: GcRef, word: u64) -> Option<u32> {
     let at = (word.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize & (PROTOTYPE_SLOTS - 1);
     if let Ok(memo) = runtime.fast.prototype_slots.try_borrow()
         && let Some((seen, slot)) = memo.get(at)
@@ -570,7 +570,13 @@ pub(super) fn keyed_store(object: u64, key: u64, value: u64) -> bool {
         return false;
     };
     // SAFETY: as in `keyed_load`; no `Heap::with_*` body is running here.
-    entry.writable && unsafe { raw::store_slot(packed, entry.slot, Value::from_bits(value)) }
+    let stored =
+        entry.writable && unsafe { raw::store_slot(packed, entry.slot, Value::from_bits(value)) };
+    if stored {
+        // SAFETY: as above (D-480).
+        unsafe { super::inline_alloc::store_barrier(packed, Value::from_bits(value)) };
+    }
+    stored
 }
 
 #[cfg(test)]

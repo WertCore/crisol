@@ -118,16 +118,32 @@ pub struct Heap {
     /// in a program that starts no agent.
     shared: RefCell<std::collections::HashMap<u32, Arc<SharedBytes>>>,
     stress: Cell<bool>,
+    /// Under stress, the cells of the run handed to generated code at each refill (D-480): zero
+    /// for none, so every allocation goes through the runtime and collects.
+    stress_run: Cell<usize>,
     stats: Cell<Stats>,
-    /// The cell count past which the heap grows only after a collection; zero until the first
-    /// collection, which is then due at [`MIN_GROW_AT`] cells.
+    /// The old generation's size, in cells, at which the next collection is a whole-heap one
+    /// (D-480): twice what the last one left, at least [`MIN_GROW_AT`].
     grow_at: Cell<usize>,
+    /// Cells in the old generation now: every cell a collection found live, since then.
+    old: Cell<usize>,
+    /// Every slot handed out since the last collection — the young generation, which a young
+    /// collection sweeps (D-480). Possibly with repeats, and with cells of a run generated code
+    /// never took (they are free again by then).
+    young: RefCell<Vec<u32>>,
+    /// Old cells a store may have made point at a young one since the last collection: the
+    /// remembered set, whose cells' references are roots of a young collection (D-480).
+    remembered: RefCell<Vec<u32>>,
     /// Bodies of `with_*` running now. A debug build refuses a write while one is (D-463).
     #[cfg(debug_assertions)]
     readers: Cell<u32>,
     /// The attributes shapes fix for their objects (D-478), shared with the runtime's shape table:
     /// what an object without a map of its own has. `None` until the runtime installs it.
     fixed: std::cell::OnceCell<FixedAttributes>,
+    /// Whether this heap owns the run of free cells generated code allocates from (D-480).
+    inline: Cell<bool>,
+    /// Out-of-line records of freed cells, emptied, for the next cell that needs one (D-480).
+    ext_pool: crate::cell::ExtPool,
 }
 
 /// The summary flags one property's attributes call for.
@@ -140,8 +156,17 @@ const fn unusual(attributes: Attributes) -> u64 {
         })
 }
 
-/// The least cell count the heap grows to before a program's heap collects (D-439).
+/// The least old generation a whole-heap collection waits for (D-439, D-480).
 const MIN_GROW_AT: usize = 1 << 16;
+
+/// The young generation's size, in cells, at which the next allocation collects it (D-480): 512 KiB
+/// of cells, about a core's L2. Small enough to stay in the caches and keep peak RSS at what lives
+/// plus little; large enough that most young objects are dead by then. 4 MiB (65 536 cells) was no
+/// faster on any bench program and peaked 2–11 MiB higher on all but `arrays`.
+pub const NURSERY_CELLS: usize = 1 << 13;
+
+/// How long the remembered set may grow before it is rid of repeats (D-480).
+const REMEMBERED_DEDUP: usize = 1 << 16;
 
 impl Default for Heap {
     fn default() -> Self {
@@ -153,17 +178,27 @@ impl Default for Heap {
             roots: RefCell::default(),
             shared: RefCell::default(),
             stress: Cell::default(),
+            stress_run: Cell::default(),
             stats: Cell::default(),
             grow_at: Cell::default(),
+            old: Cell::default(),
+            young: RefCell::default(),
+            remembered: RefCell::default(),
             #[cfg(debug_assertions)]
             readers: Cell::new(0),
             fixed: std::cell::OnceCell::new(),
+            inline: Cell::new(false),
+            ext_pool: crate::cell::ExtPool::default(),
         }
     }
 }
 
 impl Drop for Heap {
     fn drop(&mut self) {
+        if self.inline.get() {
+            // The run's cells are about to be freed with their chunks (D-480).
+            crate::inline::INLINE_FREE.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         let chunks = std::mem::take(self.chunks.get_mut());
         let last = chunks.len().saturating_sub(1);
         for (position, number) in chunks.iter().enumerate() {
@@ -369,6 +404,16 @@ impl Heap {
         self.stress.set(stress);
     }
 
+    /// Stress mode that still hands generated code a run of `run` free cells at each refill
+    /// (D-480): every allocation through the runtime collects, and inline allocations run in
+    /// between, at most `run` of them. Plain stress hands out no run, so it never executes the
+    /// inline allocation paths at all; this one puts a collection, a run flush and a refill within
+    /// a few allocations of every inline one.
+    pub fn set_stress_inline(&self, run: usize) {
+        self.stress.set(true);
+        self.stress_run.set(run);
+    }
+
     /// Whether stress mode is on.
     #[must_use]
     pub fn stress(&self) -> bool {
@@ -407,15 +452,6 @@ impl Heap {
             })
     }
 
-    /// How many cells this heap has handed out, live or free.
-    fn used_count(&self) -> usize {
-        let chunks = self.chunks.borrow().len();
-        if chunks == 0 {
-            return 0;
-        }
-        (chunks - 1) * CHUNK_CELLS + self.high.get()
-    }
-
     /// How many objects are live.
     #[must_use]
     pub fn live(&self) -> usize {
@@ -452,7 +488,12 @@ impl Heap {
 
     /// Writes a slot, returning whether it existed.
     pub fn set(&self, handle: GcRef, slot: u32, value: Value) -> bool {
-        with_cell_mut!(self, handle, |cell| cell.set_slot(slot as usize, value)).unwrap_or(false)
+        with_cell_mut!(self, handle, |cell| {
+            let stored = cell.set_slot(slot as usize, value);
+            self.barrier(handle.slot(), cell, value);
+            stored
+        })
+        .unwrap_or(false)
     }
 
     /// Moves `handle` to `shape`, growing it to `slots` values.
@@ -477,7 +518,7 @@ impl Heap {
             if let Some(text) = cell.take_inline_text() {
                 // A string grows no properties, but nothing forbids it: its text moves out of the
                 // body so the slots can have it.
-                cell.ext_or_make().text = Some(text);
+                cell.ext_or_make_from(&self.ext_pool).text = Some(text);
             }
             if cell.has(PROTO) && (slots != count || cell.shape_bits() != shape.index()) {
                 bump_epoch();
@@ -493,7 +534,7 @@ impl Heap {
             }
             cell.set_inline_slots(wanted.max(inline));
             if slots > room {
-                cell.ext_or_make()
+                cell.ext_or_make_from(&self.ext_pool)
                     .overflow
                     .resize(slots - room, Value::UNDEFINED);
             }
@@ -569,7 +610,7 @@ impl Heap {
                     .and_then(|ext| ext.attributes.as_mut())
                     .and_then(|map| map.remove(&slot))
             } else {
-                cell.ext_or_make()
+                cell.ext_or_make_from(&self.ext_pool)
                     .attributes
                     .get_or_insert_with(Default::default)
                     .insert(slot, attributes)
@@ -606,7 +647,7 @@ impl Heap {
             return;
         };
         let map = cell
-            .ext_or_make()
+            .ext_or_make_from(&self.ext_pool)
             .attributes
             .get_or_insert_with(Default::default);
         for (slot, attributes) in entry.iter().enumerate() {
@@ -665,7 +706,7 @@ impl Heap {
                 bump_epoch();
             }
             if deleted {
-                cell.ext_or_make()
+                cell.ext_or_make_from(&self.ext_pool)
                     .deleted
                     .get_or_insert_with(Default::default)
                     .insert(slot);
@@ -703,7 +744,7 @@ impl Heap {
             {
                 cell.put_inline_text(text);
             } else {
-                cell.ext_or_make().text = Some(text);
+                cell.ext_or_make_from(&self.ext_pool).text = Some(text);
             }
             true
         })
@@ -733,7 +774,7 @@ impl Heap {
     pub fn make_wtf8_string(&self, handle: GcRef, bytes: &[u8]) -> bool {
         with_cell_mut!(self, handle, |cell| {
             drop(cell.take_inline_text());
-            let ext = cell.ext_or_make();
+            let ext = cell.ext_or_make_from(&self.ext_pool);
             ext.text = None;
             ext.bytes = Some(bytes.into());
             true
@@ -813,7 +854,7 @@ impl Heap {
                 // See `replace_elements` (D-476).
                 bump_epoch();
             }
-            cell.ext_or_make()
+            cell.ext_or_make_from(&self.ext_pool)
                 .elements
                 .set(Some(vec![Value::EMPTY; length]));
             true
@@ -909,7 +950,7 @@ impl Heap {
     pub fn set_bytes(&self, handle: GcRef, bytes: Option<Box<[u8]>>) -> bool {
         with_cell_mut!(self, handle, |cell| {
             if bytes.is_some() || !cell.ext.is_null() {
-                cell.ext_or_make().bytes = bytes;
+                cell.ext_or_make_from(&self.ext_pool).bytes = bytes;
             }
             true
         })
@@ -924,7 +965,31 @@ impl Heap {
                 // (D-476): caches of "no index up this chain" go stale with the epoch.
                 bump_epoch();
             }
-            cell.ext_or_make().elements.set(Some(elements));
+            cell.ext_or_make_from(&self.ext_pool)
+                .elements
+                .set(Some(elements));
+            if cell.has(MARKED) {
+                // An old array given new elements (D-480): any of them may be young.
+                self.remember(handle.slot());
+            }
+            true
+        })
+        .unwrap_or(false)
+    }
+
+    /// Makes `handle` an array holding exactly `values`, replacing any it had — an array literal's
+    /// elements (D-480), written into a recycled buffer when its record has one.
+    pub fn make_array_of(&self, handle: GcRef, values: &[u64]) -> bool {
+        with_cell_mut!(self, handle, |cell| {
+            if cell.has(PROTO) {
+                bump_epoch();
+            }
+            cell.ext_or_make_from(&self.ext_pool)
+                .elements
+                .set_from(values.iter().map(|bits| Value::from_bits(*bits)));
+            if cell.has(MARKED) {
+                self.remember(handle.slot());
+            }
             true
         })
         .unwrap_or(false)
@@ -938,6 +1003,7 @@ impl Heap {
     pub fn set_element(&self, handle: GcRef, index: usize, value: Value) -> bool {
         with_cell_mut!(self, handle, |cell| {
             let proto = cell.has(PROTO);
+            self.barrier(handle.slot(), cell, value);
             let Some(elements) = Self::elements_mut(cell) else {
                 return false;
             };
@@ -966,7 +1032,8 @@ impl Heap {
     /// An `ArrayBuffer`'s backing store. Separate from `elements`, which are `Value`s.
     pub fn attach_bytes(&self, handle: GcRef, length: usize) -> bool {
         let attached = with_cell_mut!(self, handle, |cell| {
-            cell.ext_or_make().bytes = Some(vec![0u8; length].into_boxed_slice());
+            cell.ext_or_make_from(&self.ext_pool).bytes =
+                Some(vec![0u8; length].into_boxed_slice());
         })
         .is_some();
         if attached && !self.shared.borrow().is_empty() {
@@ -1111,7 +1178,9 @@ impl Heap {
                 index != 0 || cell.has(CLOSURE) || value.as_number().is_none_or(|n| n < 0.0),
                 "a non-negative number in internal 0 of a cell not marked as a compiled closure"
             );
-            cell.set_internal(index as usize, value)
+            let stored = cell.set_internal(index as usize, value);
+            self.barrier(handle.slot(), cell, value);
+            stored
         })
         .unwrap_or(false)
     }
@@ -1152,23 +1221,38 @@ impl Heap {
             }
             cell.prototype =
                 prototype.map_or(NO_PROTOTYPE, |prototype| prototype.to_address().get());
+            if let Some(prototype) = prototype {
+                self.barrier(handle.slot(), cell, prototype.to_value());
+            }
             true
         })
         .unwrap_or(false)
     }
 
-    /// Runs a collection.
+    /// Runs a whole-heap collection.
     ///
     /// Mark from the roots, sweep what was not reached. Precise rather than conservative: the
     /// roots are exactly the shadow stack, and an object's outgoing references are exactly the
     /// slot values that carry an address, so nothing is retained because an integer happened
     /// to look like a pointer.
+    ///
+    /// **Survivors keep their mark bit** (D-480): a marked cell is an old one, which a young
+    /// collection ([`Heap::collect_young`]) neither traces nor sweeps. So a whole-heap collection
+    /// clears every mark first.
     pub fn collect(&self) -> Collected {
         self.writing();
-        let marked = self.mark();
+        // The cells generated code had not taken yet go back to the free list (D-480).
+        self.flush_inline();
+        self.clear_marks();
+        let roots = self.root_worklist();
+        let marked = self.mark(roots);
         let (swept, retired) = self.sweep();
+        self.young.borrow_mut().clear();
+        self.remembered.borrow_mut().clear();
         crate::memory::collected();
-        // The heap may grow to twice what survived before the next collection (D-439).
+        // The old generation may grow to twice what survived before the next whole-heap
+        // collection (D-439, D-480).
+        self.old.set(marked);
         self.grow_at.set(marked.saturating_mul(2).max(MIN_GROW_AT));
 
         let mut stats = self.stats.get();
@@ -1183,8 +1267,49 @@ impl Heap {
         }
     }
 
-    /// Marks everything reachable from the shadow stack, returning how many survived.
-    fn mark(&self) -> usize {
+    /// Runs a young collection (D-480): marks what the roots and the remembered set reach among
+    /// the cells allocated since the last collection, frees the rest of those, and leaves every
+    /// survivor marked — old. Old cells are neither traced nor swept, so the cost is what the
+    /// roots and the young survivors hold, not the size of the heap.
+    ///
+    /// Sound because every reference from an old cell to a young one was made by a store that
+    /// recorded the old cell ([`Heap::write_barrier`] and the stores through `Heap`'s methods),
+    /// and a young cell reached from nothing else is unreachable.
+    pub fn collect_young(&self) -> Collected {
+        self.writing();
+        self.flush_inline();
+        let mut worklist = self.root_worklist();
+        {
+            let remembered = self.remembered.borrow();
+            for slot in remembered.iter() {
+                if let Some(cell) = cell_address(*slot) {
+                    // SAFETY: a cell of this heap's; the collector holds the only reference.
+                    let cell = unsafe { &*cell };
+                    if cell.has(LIVE) && cell.has(MARKED) {
+                        cell.trace(&mut worklist);
+                    }
+                }
+            }
+        }
+        let marked = self.mark(worklist);
+        let (swept, retired) = self.sweep_young();
+        self.remembered.borrow_mut().clear();
+        self.old.set(self.old.get().saturating_add(marked));
+
+        let mut stats = self.stats.get();
+        stats.collections += 1;
+        stats.swept += swept as u64;
+        self.stats.set(stats);
+
+        Collected {
+            marked,
+            swept,
+            retired,
+        }
+    }
+
+    /// The roots: the shadow stack and what the installed provider reports.
+    fn root_worklist(&self) -> Vec<u64> {
         let mut worklist: Vec<u64> = self
             .roots
             .borrow()
@@ -1200,6 +1325,38 @@ impl Heap {
         if let Some(extra) = self.extra_roots.borrow().0.as_ref() {
             worklist.extend(extra().into_iter().map(|handle| handle.to_address().get()));
         }
+        worklist
+    }
+
+    /// Runs `body` over every cell this heap has handed out, live or free, a chunk at a time.
+    fn each_used_cell(&self, mut body: impl FnMut(u32, &mut CellData)) {
+        let chunks = self.chunks.borrow();
+        let last = chunks.len().saturating_sub(1);
+        let high = self.high.get();
+        for (position, number) in chunks.iter().enumerate() {
+            let used = if position == last { high } else { CHUNK_CELLS };
+            let Some(base) = cell_address(*number << CHUNK_BITS) else {
+                continue;
+            };
+            for index in 0..used {
+                // SAFETY: a cell of a chunk this heap owns, below its high-water mark; the
+                // collector holds the only reference.
+                let cell = unsafe { &mut *base.add(index) };
+                body((*number << CHUNK_BITS) | index as u32, cell);
+            }
+        }
+    }
+
+    /// Clears every mark bit, before a whole-heap collection marks afresh.
+    #[inline(never)]
+    fn clear_marks(&self) {
+        self.each_used_cell(|_, cell| cell.header &= !MARKED);
+    }
+
+    /// Marks everything reachable from `worklist` that is not marked already, returning how many
+    /// it marked.
+    #[inline(never)]
+    fn mark(&self, mut worklist: Vec<u64>) -> usize {
         let mut marked = 0;
 
         while let Some(packed) = worklist.pop() {
@@ -1212,8 +1369,8 @@ impl Heap {
             // SAFETY: a live cell; the collector holds the only reference while it marks.
             let cell = unsafe { &mut *cell };
             if cell.has(MARKED) {
-                // Already seen. This is what stops a cycle from looping forever, and it is
-                // the whole reason a cyclic graph is collectable at all.
+                // Already seen — or old, in a young collection. This is what stops a cycle from
+                // looping forever, and it is the whole reason a cyclic graph is collectable.
                 continue;
             }
             cell.set_flag(MARKED, true);
@@ -1225,65 +1382,117 @@ impl Heap {
         marked
     }
 
-    /// Frees everything unmarked, clearing the mark bits as it goes.
+    /// Frees one unmarked live cell found by a sweep: what it owns, its slot onto the free list
+    /// (or retired), and its shared store, if it had one.
+    #[inline]
+    fn free_cell(
+        slot: u32,
+        cell: &mut CellData,
+        free: &mut Vec<u32>,
+        shared: &mut std::collections::HashMap<u32, Arc<SharedBytes>>,
+        pool: &crate::cell::ExtPool,
+    ) -> bool {
+        let generation = cell.generation();
+        cell.empty_into(pool);
+        if !shared.is_empty() {
+            shared.remove(&slot);
+        }
+        match generation.checked_add(1) {
+            Some(next) => {
+                cell.header = u64::from(next) << GENERATION_SHIFT;
+                free.push(slot);
+                false
+            }
+            // The generation cannot advance, so a new handle for this slot would be
+            // indistinguishable from an old one. Retiring the slot leaks it — bounded by the
+            // number of slots reused 65,536 times — and the alternative is an ABA bug that reads
+            // one object through another's handle.
+            None => true,
+        }
+    }
+
+    /// Frees every live cell left unmarked. Survivors keep their mark: they are old now.
+    #[inline(never)]
     fn sweep(&self) -> (usize, usize) {
         let mut free = self.free.borrow_mut();
         let mut shared = self.shared.borrow_mut();
         let mut swept = 0;
         let mut retired = 0;
+        self.each_used_cell(|slot, cell| {
+            if cell.header & (LIVE | MARKED) != LIVE {
+                return;
+            }
+            swept += 1;
+            if Self::free_cell(slot, cell, &mut free, &mut shared, &self.ext_pool) {
+                retired += 1;
+            }
+        });
+        (swept, retired)
+    }
 
-        for slot in self.used_slots() {
+    /// Frees the young cells a young collection left unmarked (D-480): only cells handed out since
+    /// the last collection can be live and unmarked, and they are all in the young log.
+    #[inline(never)]
+    fn sweep_young(&self) -> (usize, usize) {
+        let mut free = self.free.borrow_mut();
+        let mut shared = self.shared.borrow_mut();
+        let mut young = self.young.borrow_mut();
+        let mut swept = 0;
+        let mut retired = 0;
+        for slot in young.drain(..) {
             let Some(cell) = cell_address(slot) else {
                 continue;
             };
             // SAFETY: a cell of a chunk this heap owns; the collector holds the only reference.
             let cell = unsafe { &mut *cell };
-            if !cell.has(LIVE) {
+            if cell.header & (LIVE | MARKED) != LIVE {
                 continue;
-            }
-            if cell.has(MARKED) {
-                cell.set_flag(MARKED, false);
-                continue;
-            }
-            let generation = cell.generation();
-            cell.empty();
-            if !shared.is_empty() {
-                shared.remove(&slot);
             }
             swept += 1;
-            match generation.checked_add(1) {
-                Some(next) => {
-                    cell.header = u64::from(next) << GENERATION_SHIFT;
-                    free.push(slot);
-                }
-                // The generation cannot advance, so a new handle for this slot would be
-                // indistinguishable from an old one. Retiring the slot leaks it — bounded
-                // by the number of slots reused 65,536 times — and the alternative is an
-                // ABA bug that reads one object through another's handle.
-                None => retired += 1,
+            if Self::free_cell(slot, cell, &mut free, &mut shared, &self.ext_pool) {
+                retired += 1;
             }
         }
         (swept, retired)
     }
 
-    /// Whether a program's allocation should collect first (D-439): its bytes in use passed the
-    /// trigger ([`crate::memory::collection_due`]), or the heap is about to grow past
-    /// [`Heap::grow_at`]. The second is what bounds a loop of small garbage.
-    fn collection_due(&self) -> bool {
+    /// Whether a program's allocation should collect first, and whether the whole heap (D-439,
+    /// D-480): the whole heap when the bytes in use passed the trigger
+    /// ([`crate::memory::collection_due`]) or the old generation grew past [`Heap::grow_at`]; the
+    /// young generation alone when it holds [`NURSERY_CELLS`].
+    fn collection_due(&self) -> Option<bool> {
         if crate::memory::limit() == usize::MAX {
-            return false;
+            return None;
         }
-        crate::memory::collection_due()
-            || (self.free.borrow().is_empty()
-                && self.used_count() >= self.grow_at.get().max(MIN_GROW_AT))
+        if crate::memory::collection_due() {
+            return Some(true);
+        }
+        let young = self.young.borrow().len();
+        // The whole heap — old and young — is held to the bound a whole-heap collector alone had
+        // (twice what survived the last one), not the old generation alone: that let a heap grow
+        // a nursery past it, and promoted garbage with it (`json` peaked 16 → 27 MiB).
+        (young >= NURSERY_CELLS)
+            .then(|| self.old.get().saturating_add(young) >= self.grow_at.get().max(MIN_GROW_AT))
+    }
+
+    /// Runs the collection [`Heap::collection_due`] asked for.
+    fn collect_due(&self, whole: bool) {
+        if whole {
+            self.collect();
+        } else {
+            self.collect_young();
+        }
     }
 
     fn allocate(&self, shape: ShapeId, slots: usize, internals: usize) -> GcRef {
         // On every allocation under stress; otherwise once the bytes in use pass the trigger
         // (D-439) — before, nothing collected unless a program asked, and a loop of garbage grew
-        // until the machine ran out.
-        if self.stress.get() || self.collection_due() {
-            self.collect();
+        // until the machine ran out. Under stress three collections in four are young ones, so
+        // a missing write barrier is found as surely as a missing root (D-480).
+        if self.stress.get() {
+            self.collect_due(self.stats.get().collections % 4 == 3);
+        } else if let Some(whole) = self.collection_due() {
+            self.collect_due(whole);
         }
 
         let slot = match self.free.borrow_mut().pop() {
@@ -1318,12 +1527,12 @@ impl Heap {
             cell.header |= (internals as u64) << INTERNALS_SHIFT;
         } else {
             cell.header |= INTERNALS_OUT;
-            cell.ext_or_make().internals = vec![Value::UNDEFINED; internals];
+            cell.ext_or_make_from(&self.ext_pool).internals = vec![Value::UNDEFINED; internals];
         }
         let room = cell.slot_room();
         cell.set_inline_slots(slots.min(room));
         if slots > room {
-            cell.ext_or_make()
+            cell.ext_or_make_from(&self.ext_pool)
                 .overflow
                 .resize(slots - room, Value::UNDEFINED);
         }
@@ -1333,7 +1542,165 @@ impl Heap {
         let mut stats = self.stats.get();
         stats.allocated += 1;
         self.stats.set(stats);
+        self.young.borrow_mut().push(slot);
+        if self.inline.get()
+            && crate::inline::INLINE_FREE.load(std::sync::atomic::Ordering::Relaxed) == 0
+        {
+            self.refill_inline();
+        }
         GcRef::new(slot, generation)
+    }
+}
+
+/// The write barrier (D-480).
+///
+/// A young collection traces from the roots and from the **remembered set**: the old cells a
+/// store may have made point at a young one. Every store of a reference into a cell goes through
+/// one of `Heap`'s methods, through [`crate::cell::raw::store_slot`] followed by
+/// [`Heap::write_barrier`], or through generated code, which calls the runtime's barrier when it
+/// stores into a marked (old) cell. A store into a young cell needs nothing: a young cell is traced
+/// whenever it is reached.
+impl Heap {
+    /// Records `cell` (at `slot`) if it is old and `value` names a young cell.
+    #[inline]
+    fn barrier(&self, slot: u32, cell: &CellData, value: Value) {
+        if cell.has(MARKED)
+            && let Some(address) = value.as_address()
+        {
+            self.remember_if_young(slot, address);
+        }
+    }
+
+    /// Records the old cell at `slot` if `address` names a young cell.
+    #[inline(never)]
+    fn remember_if_young(&self, slot: u32, address: crisol_value::Address) {
+        let target = GcRef::from_address(address);
+        if let Some(cell) = cell_address(target.slot())
+            // SAFETY: a registered chunk's cell; only its header is read.
+            && unsafe { (*cell).header } & (LIVE | MARKED) == LIVE
+        {
+            self.remember(slot);
+        }
+    }
+
+    /// Adds `slot` to the remembered set.
+    fn remember(&self, slot: u32) {
+        let mut remembered = self.remembered.borrow_mut();
+        if remembered.last() == Some(&slot) {
+            return;
+        }
+        remembered.push(slot);
+        // A store loop over a few old cells would otherwise grow it without bound.
+        if remembered.len() >= REMEMBERED_DEDUP && remembered.len().is_power_of_two() {
+            remembered.sort_unstable();
+            remembered.dedup();
+        }
+    }
+
+    /// The barrier for a store of `value` into `handle`'s cell made without `Heap` — by generated
+    /// code or [`crate::cell::raw::store_slot`] (D-480): records the cell if it is old and `value`
+    /// names a young cell.
+    pub fn write_barrier(&self, handle: GcRef, value: Value) {
+        with_cell!(self, handle, |cell| self.barrier(
+            handle.slot(),
+            cell,
+            value
+        ));
+    }
+}
+
+/// The run of free cells generated code allocates from (D-480, `inline.rs`).
+impl Heap {
+    /// Makes this heap the owner of the run generated code allocates from. The runtime calls it
+    /// for the process's first runtime only, which is the one generated code's gate admits.
+    pub fn own_inline_allocation(&self) {
+        self.inline.set(true);
+    }
+
+    /// Gives the run back and stops handing out new ones: the runtime's answer to anything that
+    /// makes the cached allocation templates wrong (a second realm).
+    pub fn release_inline_allocation(&self) {
+        self.flush_inline();
+        self.inline.set(false);
+    }
+
+    /// Whether this heap owns the run generated code allocates from.
+    #[must_use]
+    pub fn allocates_inline(&self) -> bool {
+        self.inline.get()
+    }
+
+    /// Returns the cells of the run that generated code has not taken to the free list, in the
+    /// order they would have been handed out.
+    fn flush_inline(&self) {
+        if !self.inline.get() {
+            return;
+        }
+        let mut address = crate::inline::INLINE_FREE.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let mut slots = Vec::new();
+        while address != 0 {
+            let cell = std::ptr::with_exposed_provenance::<CellData>(address as usize);
+            // SAFETY: a free cell of a chunk this heap owns, linked into the run by
+            // `refill_inline`; nothing else refers to it.
+            let (next, value) = unsafe { ((*cell).body[0], (*cell).body[1]) };
+            slots.push(u32::try_from(value & 0x7FFF_FFFF).expect("a 31-bit slot"));
+            address = next;
+        }
+        // The free list is a stack: the run's first cell goes back on top.
+        self.free.borrow_mut().extend(slots.iter().rev());
+    }
+
+    /// Links up to [`crate::inline::INLINE_RUN`] free cells into a fresh run, stopping where the
+    /// general allocator would collect next (so the trigger is checked at the next refill).
+    fn refill_inline(&self) {
+        let run = if self.stress.get() {
+            self.stress_run.get()
+        } else if self.collection_due().is_some() {
+            0
+        } else {
+            crate::inline::INLINE_RUN
+        };
+        if run == 0 {
+            return;
+        }
+        let mut young = self.young.borrow_mut();
+        let mut free = self.free.borrow_mut();
+        // A run ends where the young generation is full, so the refill after it collects.
+        let room = run.min(NURSERY_CELLS.saturating_sub(young.len()));
+        young.reserve(room);
+        let mut head = 0u64;
+        let mut tail: *mut CellData = std::ptr::null_mut();
+        for _ in 0..room {
+            let slot = match free.pop() {
+                Some(slot) => slot,
+                None => {
+                    if self.high.get() == CHUNK_CELLS {
+                        let number = new_chunk();
+                        self.chunks.borrow_mut().push(number);
+                        self.high.set(0);
+                    }
+                    let number = *self.chunks.borrow().last().expect("a chunk was just made");
+                    let index = self.high.get();
+                    self.high.set(index + 1);
+                    (number << CHUNK_BITS) | index as u32
+                }
+            };
+            young.push(slot);
+            let cell = cell_address(slot).expect("a slot of a chunk this heap owns");
+            // SAFETY: a free cell of this heap's: nothing refers to it.
+            let data = unsafe { &mut *cell };
+            data.body[0] = 0;
+            data.body[1] = GcRef::new(slot, data.generation()).to_value().to_bits();
+            let address = cell.expose_provenance() as u64;
+            if tail.is_null() {
+                head = address;
+            } else {
+                // SAFETY: the previous cell of the run, still free.
+                unsafe { (*tail).body[0] = address };
+            }
+            tail = cell;
+        }
+        crate::inline::INLINE_FREE.store(head, std::sync::atomic::Ordering::Relaxed);
     }
 }
 

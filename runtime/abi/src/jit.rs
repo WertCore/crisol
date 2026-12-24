@@ -96,6 +96,11 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_create_object,
         crisol_create_literal,
         crisol_literal_fill,
+        crisol_create_literal_at,
+        crisol_create_cell_at,
+        crisol_create_array_of,
+        crisol_write_barrier,
+        crisol_construct_this_at,
         crisol_computed_store_ic,
         crisol_computed_store_strict_ic,
         crisol_property_store,
@@ -221,6 +226,11 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
     table.push((
         "crisol_sole_runtime",
         std::ptr::from_ref(&super::SOLE_RUNTIME).cast::<u8>(),
+    ));
+    // The run of free cells inline allocation takes from (D-480).
+    table.push((
+        "crisol_alloc_free",
+        std::ptr::from_ref(&crisol_gc::inline::INLINE_FREE).cast::<u8>(),
     ));
     table.push((
         "crisol_proto_epoch",

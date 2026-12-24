@@ -315,6 +315,37 @@ impl Site {
 const _: () = assert!(size_of::<Site>() == IC_SITE_BYTES);
 const _: () = assert!(std::mem::offset_of!(Site, chain) == IC_CHAIN_OFFSET);
 
+/// Fills a store site's add record, which generated code reads to add the property inline
+/// (D-480, `crisol-codegen`'s `add_store`), after the runtime added property `slot` to the receiver
+/// `handle` whose masked header was `word` — when the transition was one generated code can
+/// repeat: only the shape and the body's slot count changed, the new slot is the next body word,
+/// the receiver is no prototype (whose change would have moved the epoch), and nothing unusual is
+/// flagged before or after. The record has the chain record's layout and the same gate.
+fn record_add(
+    site: &Site,
+    heap: &crisol_gc::Heap,
+    handle: GcRef,
+    word: u64,
+    slot: u32,
+    prototype: u64,
+    epoch: u64,
+) {
+    const UNUSUAL: u64 =
+        crisol_gc::cell::PROTO | crisol_gc::cell::TEXT | DELETED | ACCESSOR | READONLY | EXOTIC;
+    /// What a plain transition changes: the shape and the body's slot count.
+    const MOVES: u64 = crisol_gc::cell::SHAPE_MASK | 0b111 << 44;
+    let (Some(after), Some(offset)) = (
+        heap.cache_word(handle),
+        heap.inline_slot_offset(handle, slot),
+    ) else {
+        return;
+    };
+    if word & UNUSUAL != 0 || after & UNUSUAL != 0 || (word ^ after) & !MOVES != 0 {
+        return;
+    }
+    site.set_chain(word, prototype, epoch, after, u64::from(offset));
+}
+
 /// The packed handle of an object-tagged value.
 #[inline]
 fn object_handle(object: u64) -> Option<u64> {
@@ -662,7 +693,13 @@ unsafe fn store_hit(site: &Channel, packed: u64, value: Value) -> bool {
     // SAFETY: the caller's promise, for each raw access.
     unsafe {
         match site.kind {
-            OWN => raw::store_slot(packed, site.slot, value),
+            OWN => {
+                let stored = raw::store_slot(packed, site.slot, value);
+                if stored {
+                    super::inline_alloc::store_barrier(packed, value);
+                }
+                stored
+            }
             ADD => {
                 if raw::prototype_word(packed) != Some(site.prototype)
                     || PROTO_EPOCH.load(Ordering::Relaxed) != site.epoch
@@ -750,6 +787,7 @@ fn store_and_fill(site: &Site, packed: u64, bytes: &[u8], value: Value) -> bool 
                         epoch,
                         shape: u64::from(shape.index()),
                     });
+                    record_add(site, heap, handle, word, slot, prototype, epoch);
                 }
                 true
             }

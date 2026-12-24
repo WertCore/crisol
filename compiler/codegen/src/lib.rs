@@ -27,6 +27,7 @@
 
 use std::collections::HashMap;
 
+mod alloc;
 mod fast;
 
 use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Value as ClifValue, types};
@@ -975,6 +976,18 @@ struct Caches<F, D> {
     element_store: F,
     /// The same, in strict code.
     element_store_strict: F,
+    /// `crisol_alloc_free`, the run of free cells generated code allocates from (D-480).
+    alloc_free: D,
+    /// `crisol_create_literal_at(table, length, site) -> object` (D-480).
+    create_literal_at: F,
+    /// `crisol_create_cell_at(site) -> cell` (D-480).
+    create_cell_at: F,
+    /// `crisol_create_array_of(values, count) -> array` (D-480).
+    create_array_of: F,
+    /// `crisol_write_barrier(object, value)` (D-480).
+    write_barrier: F,
+    /// `crisol_construct_this_at(callee, site) -> receiver` (D-480).
+    construct_this_at: F,
     /// `crisol_global_load_ic(name, length, site) -> value` — a global read's miss (D-479).
     global_load: F,
     /// `crisol_multi_realm`, set once a second realm exists: a global read's record then never
@@ -1083,6 +1096,53 @@ fn declare_caches<M: cranelift_module::Module>(
                 signature
             })
             .map_err(backend)?,
+        alloc_free: module
+            .declare_data(alloc::ALLOC_FREE_SYMBOL, Linkage::Import, true, false)
+            .map_err(backend)?,
+        create_literal_at: module
+            .declare_function(alloc::CREATE_LITERAL_AT_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(pointer));
+                signature.params.push(AbiParam::new(types::I64));
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        create_cell_at: module
+            .declare_function(alloc::CREATE_CELL_AT_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        construct_this_at: module
+            .declare_function(alloc::CONSTRUCT_THIS_AT_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(types::I64));
+                signature.params.push(AbiParam::new(pointer));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        write_barrier: module
+            .declare_function(alloc::WRITE_BARRIER_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(types::I64));
+                signature.params.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
+        create_array_of: module
+            .declare_function(alloc::CREATE_ARRAY_OF_SYMBOL, Linkage::Import, &{
+                let mut signature = module.make_signature();
+                signature.params.push(AbiParam::new(pointer));
+                signature.params.push(AbiParam::new(types::I64));
+                signature.returns.push(AbiParam::new(types::I64));
+                signature
+            })
+            .map_err(backend)?,
         global_load: module
             .declare_function(GLOBAL_LOAD_IC_SYMBOL, Linkage::Import, &{
                 let mut signature = module.make_signature();
@@ -1148,6 +1208,8 @@ fn caches_in_func<M: cranelift_module::Module>(
                 Op::ComputedStore { .. } => fast::ELEMENT_SITE_BYTES,
                 // A global read's site (D-479).
                 Op::GlobalLoad { .. } => 8 * GLOBAL_SITE_WORDS,
+                // An allocation site's record (D-480).
+                op if alloc::has_alloc_site(op) => alloc::ALLOC_SITE_BYTES,
                 _ => continue,
             };
             let mut description = cranelift_module::DataDescription::new();
@@ -1184,6 +1246,12 @@ fn caches_in_func<M: cranelift_module::Module>(
             literal_fill: module.declare_func_in_func(caches.literal_fill, func),
             element_store: module.declare_func_in_func(caches.element_store, func),
             element_store_strict: module.declare_func_in_func(caches.element_store_strict, func),
+            alloc_free: module.declare_data_in_func(caches.alloc_free, func),
+            create_literal_at: module.declare_func_in_func(caches.create_literal_at, func),
+            create_cell_at: module.declare_func_in_func(caches.create_cell_at, func),
+            create_array_of: module.declare_func_in_func(caches.create_array_of, func),
+            write_barrier: module.declare_func_in_func(caches.write_barrier, func),
+            construct_this_at: module.declare_func_in_func(caches.construct_this_at, func),
             global_load: module.declare_func_in_func(caches.global_load, func),
             realms: module.declare_data_in_func(caches.realms, func),
             namespace_load: module.declare_func_in_func(caches.namespace_load, func),
@@ -3499,10 +3567,18 @@ impl Lowering<'_> {
                     <= crisol_gc::cell::BODY_WORDS
                 {
                     // The internals of a fresh closure with this many captures are in its body
-                    // (D-463), so each capture is one store at a fixed offset (D-478). No write
-                    // barrier: the collector is a stop-the-world mark-sweep that runs only inside an
-                    // allocation, and nothing here allocates.
+                    // (D-463), so each capture is one store at a fixed offset (D-478), with the
+                    // write barrier (D-480). The closure need not be young: making it allocates
+                    // twice (the function, then its `prototype` object), and a young collection
+                    // in the second promotes the first. The captures were roots of that same
+                    // collection, so they are old too and the barrier records nothing — but that
+                    // holds only while every capture is live across the call, and the check is
+                    // one header bit per capture, so it is not left to that argument.
                     let cell = self.cell_address(closure);
+                    let header =
+                        self.builder
+                            .ins()
+                            .load(types::I64, MemFlagsData::trusted(), cell, 0);
                     for (position, capture) in captures.iter().enumerate() {
                         let value = self.value(*capture);
                         let offset = crisol_gc::cell::INTERNAL_ZERO_OFFSET
@@ -3513,6 +3589,7 @@ impl Lowering<'_> {
                             cell,
                             i32::try_from(offset).unwrap_or(i32::MAX),
                         );
+                        self.write_barrier(header, closure, value);
                     }
                 } else {
                     for (position, capture) in captures.iter().enumerate() {
@@ -3574,11 +3651,8 @@ impl Lowering<'_> {
                 // link here rather than in a separate step that could be omitted. It is also
                 // where **not everything callable can be constructed** is decided, because
                 // this is the last moment before the body could have side effects.
-                let created = self
-                    .builder
-                    .ins()
-                    .call(self.objects.construct_this, &[callee]);
-                let this_value = self.builder.inst_results(created)[0];
+                // Inline when the site knows the constructor (D-480).
+                let this_value = self.construct_receiver_at(instruction, callee);
 
                 // **Resolved before the arguments are laid out, and the order matters.**
                 // `argv` points into this frame, and the collector reaches those words only
@@ -3614,6 +3688,10 @@ impl Lowering<'_> {
                     .ins()
                     .call(self.objects.construct_result, &[this_value, returned]);
                 Some(self.builder.inst_results(result)[0])
+            }
+            // Made with its elements in one call (D-480).
+            Op::CreateArray { elements } if !elements.is_empty() => {
+                Some(self.create_array_of(elements))
             }
             Op::CreateArray { elements } => {
                 // Allocated at its final length and then filled, so the array never exists in
@@ -4049,13 +4127,7 @@ impl Lowering<'_> {
                 let call = self.builder.ins().call(self.objects.pending, &[]);
                 Some(self.builder.inst_results(call)[0])
             }
-            Op::CellCreate => {
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.caches.helpers.create_cell, &[]);
-                Some(self.builder.inst_results(call)[0])
-            }
+            Op::CellCreate => Some(self.create_cell_at(instruction)),
             Op::CellLoad { cell } => {
                 let cell = self.value(*cell);
                 Some(self.cell_access(cell, None)?)
@@ -4065,7 +4137,9 @@ impl Lowering<'_> {
                 let value = self.value(*value);
                 Some(self.cell_access(cell, Some(value))?)
             }
-            Op::CreateLiteral { keys, values } => Some(self.create_literal(keys, values)?),
+            Op::CreateLiteral { keys, values } => {
+                Some(self.create_literal_at(instruction, keys, values)?)
+            }
             Op::CreateObject { .. } => {
                 // No shape argument: an object literal is empty until its first property is
                 // stored, and the lowering says so by allocating at the root shape and then
@@ -4469,8 +4543,8 @@ impl Lowering<'_> {
     /// whose header is [`crisol_gc::cell::CELL_VARIABLE_HEADER`] — its `value` is a plain writable
     /// data property in body word 0 — and through the general property load or sloppy store of
     /// `value` otherwise (D-478). V8 reads a context slot with one load; this is a tag test, the
-    /// chunk load, a header compare and the load. The hit makes no call, so it is no safepoint, and
-    /// writing needs no barrier from a stop-the-world mark-sweep collector.
+    /// chunk load, a header compare and the load. The hit makes no call, so it is no safepoint; a
+    /// write is followed by the write barrier (D-480), as the cell may be old.
     fn cell_access(
         &mut self,
         cell: ClifValue,
@@ -4517,6 +4591,7 @@ impl Lowering<'_> {
             None => self.builder.ins().load(types::I64, flags, address, offset),
             Some(value) => {
                 self.builder.ins().store(flags, value, address, offset);
+                self.write_barrier(header, cell, value);
                 self.undefined()
             }
         };
@@ -4775,6 +4850,13 @@ impl Lowering<'_> {
             self.builder.ins().brif(same, hit, &[], chain, &[]);
             self.builder.switch_to_block(chain);
             self.chain_load(cell, masked, site, join, miss);
+        } else if let Some((value, _)) = store {
+            // A store that adds the property may move the receiver to its next shape inline
+            // (D-480).
+            let add = self.builder.create_block();
+            self.builder.ins().brif(same, hit, &[], add, &[]);
+            self.builder.switch_to_block(add);
+            self.add_store(cell, header, masked, object, value, site, join, miss);
         } else {
             self.builder.ins().brif(same, hit, &[], miss, &[]);
         }
@@ -4808,6 +4890,7 @@ impl Lowering<'_> {
                 let offset = self.builder.ins().ushr_imm_u(word, 48);
                 let address = self.builder.ins().iadd(cell, offset);
                 self.builder.ins().store(flags, value, address, 0);
+                self.write_barrier(header, object, value);
                 self.undefined()
             }
         };
