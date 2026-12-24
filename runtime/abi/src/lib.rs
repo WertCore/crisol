@@ -17417,7 +17417,7 @@ fn match_subject(bits: u64) -> Result<(std::rc::Rc<MatchSubject>, u64), u64> {
             .filter(|(cached, _)| *cached == key)
             .map(|(_, subject)| std::rc::Rc::clone(subject))
     });
-    let subject = match cached {
+    let subject = match cached.or_else(|| refill_last_subject(key, bits)) {
         Some(subject) => subject,
         None => {
             let subject =
@@ -17429,6 +17429,44 @@ fn match_subject(bits: u64) -> Result<(std::rc::Rc<MatchSubject>, u64), u64> {
         }
     };
     Ok((subject, bits))
+}
+
+/// [`RegExpCache::last_subject`] refilled in place with the well-formed string `bits`, keyed `key`,
+/// when nothing else holds it (D-482): `exec` over a different string each call — every line of a
+/// file in turn — then copies each into the buffers the last one left, rather than allocating a
+/// subject and its text afresh. `None` when the last subject is shared (the legacy statics keep
+/// the last match's) or `bits` holds a lone surrogate; the caller makes a new one.
+fn refill_last_subject(key: SubjectKey, bits: u64) -> Option<std::rc::Rc<MatchSubject>> {
+    PATTERNS.with(|cache| {
+        let mut cache = cache.try_borrow_mut().ok()?;
+        let (known, subject) = cache.last_subject.as_mut()?;
+        let inner = std::rc::Rc::get_mut(subject)?;
+        let Contents::Text(text) = &mut inner.contents else {
+            return None;
+        };
+        let refilled = with_string_bytes(bits, |bytes, well_formed| {
+            // A buffer far larger than this string is let go rather than kept for good.
+            if !well_formed || text.capacity() > (bytes.len() * 4).max(1 << 16) {
+                return false;
+            }
+            text.clear();
+            // SAFETY: a well-formed string cell holds a `str`, so these are its UTF-8 bytes.
+            text.push_str(unsafe { std::str::from_utf8_unchecked(bytes) });
+            true
+        })?;
+        if !refilled {
+            return None;
+        }
+        if text.is_ascii() {
+            inner.units = None;
+        } else {
+            let units = inner.units.get_or_insert_with(Vec::new);
+            units.clear();
+            units.extend(text.encode_utf16());
+        }
+        *known = key;
+        Some(std::rc::Rc::clone(subject))
+    })
 }
 
 /// One `RegExpBuiltinExec` match against `subject`: an ASCII string by bytes, which are its code
