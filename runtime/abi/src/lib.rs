@@ -23645,7 +23645,7 @@ fn proxy_get_own_property(
     hold(holder, Value::from_bits(target));
     hold(holder, Value::from_bits(handler));
     let Some(trap) = proxy_trap(handler, TRAP)? else {
-        return get_own_property(target, key, holder);
+        return forwarded(|| get_own_property(target, key, holder))?;
     };
     hold(holder, Value::from_bits(trap));
     let name = key_value(key);
@@ -23724,7 +23724,7 @@ fn is_extensible_checked(object: u64) -> Result<bool, u64> {
         return Err(revoked_proxy());
     }
     let Some(trap) = proxy_trap(handler, TRAP)? else {
-        return with_rooted(&[target], || is_extensible_checked(target));
+        return forwarded(|| with_rooted(&[target], || is_extensible_checked(target)))?;
     };
     with_rooted(&[target, handler, trap], || {
         let reported = call_value(trap, handler, &[target]);
@@ -23757,7 +23757,7 @@ fn prevent_extensions_checked(object: u64) -> Result<bool, u64> {
         return Err(revoked_proxy());
     }
     let Some(trap) = proxy_trap(handler, TRAP)? else {
-        return with_rooted(&[target], || prevent_extensions_checked(target));
+        return forwarded(|| with_rooted(&[target], || prevent_extensions_checked(target)))?;
     };
     with_rooted(&[target, handler, trap], || {
         let reported = call_value(trap, handler, &[target]);
@@ -23927,7 +23927,7 @@ fn proxy_define_own_property(
     hold(holder, Value::from_bits(target));
     hold(holder, Value::from_bits(handler));
     let Some(trap) = proxy_trap(handler, TRAP)? else {
-        return define_own_property(target, key, descriptor, holder);
+        return forwarded(|| define_own_property(target, key, descriptor, holder))?;
     };
     hold(holder, Value::from_bits(trap));
     let described = from_partial(descriptor);
@@ -24041,7 +24041,7 @@ fn proxy_own_property_keys(
     hold(holder, Value::from_bits(target));
     hold(holder, Value::from_bits(handler));
     let Some(trap) = proxy_trap(handler, TRAP)? else {
-        return own_property_keys(target, holder);
+        return forwarded(|| own_property_keys(target, holder))?;
     };
     hold(holder, Value::from_bits(trap));
     let reported = call_value(trap, handler, &[target]);
@@ -37853,6 +37853,34 @@ fn proxy_trap(handler: u64, trap: crisol_builtins::Trap) -> Result<Option<u64>, 
     Ok(Some(method))
 }
 
+thread_local! {
+    /// The forwardings by proxies without the trap under way on this thread (D-483).
+    static PROXY_FORWARDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many forwardings to a target may be under way at once before the next is a `RangeError`
+/// (D-483). V8 recurses once per proxy and runs out of stack a few thousand deep; past this many,
+/// so does this runtime, in every build profile.
+const PROXY_FORWARD_LIMIT: u32 = 10_000;
+
+/// Runs `forward`, an operation a proxy without the trap hands to its target (§10.5), counting it
+/// as one level deeper: `Err` with the `RangeError` when [`PROXY_FORWARD_LIMIT`] are under way.
+///
+/// **A count, not only the stack guard.** A chain of trapless proxies forwards once per proxy, but
+/// an optimised build turns that recursion into tail calls, so the stack never grows and the guard
+/// in [`proxy_trap`] never trips: 300,000 proxies deep, a debug build threw and a release build
+/// answered. The count makes the answer the same in both.
+fn forwarded<R>(forward: impl FnOnce() -> R) -> Result<R, u64> {
+    let depth = PROXY_FORWARDS.with(std::cell::Cell::get);
+    if depth >= PROXY_FORWARD_LIMIT {
+        return Err(stack::overflow());
+    }
+    PROXY_FORWARDS.with(|cell| cell.set(depth + 1));
+    let result = forward();
+    PROXY_FORWARDS.with(|cell| cell.set(depth));
+    Ok(result)
+}
+
 /// Builds the checker for `target`, honouring revocation.
 fn proxy_of(target: u64, handler: u64) -> crisol_builtins::Proxy<HeapTarget> {
     let mut proxy = crisol_builtins::Proxy::new(HeapTarget(target));
@@ -38184,7 +38212,8 @@ fn proxy_load(receiver: u64, target: u64, handler: u64, key: &PropertyKey) -> u6
         Err(exception) => return exception,
     };
     let Some(trap) = trap else {
-        return get_with_receiver(target, key, receiver);
+        return forwarded(|| get_with_receiver(target, key, receiver))
+            .unwrap_or_else(|thrown| thrown);
     };
     with_rooted(&[receiver, target, handler, trap], || {
         let name = key_value(key);
@@ -38238,16 +38267,18 @@ fn proxy_set_status(
     let Some(trap) = proxy_trap(handler, TRAP)? else {
         // `target.[[Set]](P, V, Receiver)`. A typed array keeps its elements in a buffer the
         // generic definition does not reach, so a write to one goes the ordinary way.
-        if is_typed_array(target) {
-            let outcome = with_rooted(&[receiver, target, value], || {
-                store_with_key(target, key, value)
-            });
-            if Value::from_bits(outcome).is_exception() {
-                return Err(outcome);
+        return forwarded(|| {
+            if is_typed_array(target) {
+                let outcome = with_rooted(&[receiver, target, value], || {
+                    store_with_key(target, key, value)
+                });
+                if Value::from_bits(outcome).is_exception() {
+                    return Err(outcome);
+                }
+                return Ok(true);
             }
-            return Ok(true);
-        }
-        return set_with_receiver(target, key, value, receiver);
+            set_with_receiver(target, key, value, receiver)
+        })?;
     };
     with_rooted(&[receiver, target, handler, trap, value], || {
         let name = key_value(key);
@@ -38313,7 +38344,8 @@ fn proxy_has(target: u64, handler: u64, key: &PropertyKey) -> u64 {
     };
     let Some(trap) = trap else {
         let name = key_value(key);
-        return with_rooted(&[target, name], || crisol_in(name, target));
+        return forwarded(|| with_rooted(&[target, name], || crisol_in(name, target)))
+            .unwrap_or_else(|thrown| thrown);
     };
     with_rooted(&[target, handler, trap], || {
         let name = key_value(key);
@@ -38360,7 +38392,8 @@ fn proxy_delete(target: u64, handler: u64, key: &PropertyKey) -> u64 {
     };
     let Some(trap) = trap else {
         let name = key_value(key);
-        return with_rooted(&[target, name], || crisol_delete(target, name));
+        return forwarded(|| with_rooted(&[target, name], || crisol_delete(target, name)))
+            .unwrap_or_else(|thrown| thrown);
     };
     with_rooted(&[target, handler, trap], || {
         let name = key_value(key);
@@ -38433,9 +38466,12 @@ fn proxy_prototype(target: u64, handler: u64) -> u64 {
     };
     let Some(trap) = trap else {
         let arguments = [target];
-        return with_rooted(&arguments, || {
-            object_get_prototype(0, 0, 0, 1, arguments.as_ptr())
-        });
+        return forwarded(|| {
+            with_rooted(&arguments, || {
+                object_get_prototype(0, 0, 0, 1, arguments.as_ptr())
+            })
+        })
+        .unwrap_or_else(|thrown| thrown);
     };
     with_rooted(&[target, handler, trap], || {
         let reported = call_value(trap, handler, &[target]);
@@ -38500,11 +38536,12 @@ fn proxy_set_prototype(target: u64, handler: u64, proto: u64) -> u64 {
         let Some(behind) = handle_of(target) else {
             return Value::TRUE.to_bits();
         };
-        return match set_prototype_of(behind, proto) {
+        return forwarded(|| match set_prototype_of(behind, proto) {
             Ok(status) => boolean(status).to_bits(),
             Err(SetPrototypeError::Refused(_)) => Value::FALSE.to_bits(),
             Err(SetPrototypeError::Thrown(bits)) => bits,
-        };
+        })
+        .unwrap_or_else(|thrown| thrown);
     };
     with_rooted(&[target, handler, trap, proto], || {
         let reported = call_value(trap, handler, &[target, proto]);

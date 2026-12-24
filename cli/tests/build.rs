@@ -19,6 +19,13 @@ use std::process::Command;
 
 /// The runtime archive, if it has been built.
 fn runtime() -> Option<PathBuf> {
+    // `CRISOL_RUNTIME_ARCHIVE` names the archive to link, so the suite can run against a release
+    // build's as well as the debug one it finds first (D-483).
+    if let Some(archive) = std::env::var_os("CRISOL_RUNTIME_ARCHIVE") {
+        let archive = PathBuf::from(archive);
+        assert!(archive.is_file(), "CRISOL_RUNTIME_ARCHIVE names no file");
+        return Some(archive);
+    }
     let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
     for profile in ["debug", "release"] {
         let candidate = target.join(profile).join("libcrisol_abi.a");
@@ -11239,6 +11246,30 @@ for (var j = 0; j < 2000; j++) { globalThis["n" + j] = j; Math["n" + j] = j; s +
 r.push(s, typeof globalThis.n1999, typeof Math.n5);
 return r.join();"#,
         "a,1,function,function,function,function,1,3,a,1,function,function,function,function,1,3,A2,1,function,function,function,function,1,3,A2,re,function,function,function,function,re,3,A2,re,undefined,undefined,undefined,undefined,re,4,A2,getter,function,function,function,function,getter,5,b,getter,function,function,function,function,getter,6,b,getter,function,function,function,function,getter,fixed,30000,number,undefined",
+    );
+}
+
+/// **A chain of trapless proxies is bounded in every build** (D-483): `get`, `set`, `has`,
+/// `deleteProperty`, `getOwnPropertyDescriptor`, `ownKeys`, `getPrototypeOf`, `isExtensible` and
+/// `defineProperty` through 20,000 of them are a `RangeError`, as in Node, while 500 forward;
+/// a call and `typeof` through as many still reach the function, as in Node.
+#[test]
+fn trapless_proxy_chains_are_bounded() {
+    check(
+        "trapless-proxy-chains",
+        r#"var r = [];
+function chain(n, h) { var p = { x: 1 }; for (var i = 0; i < n; i++) p = new Proxy(p, h || {}); return p; }
+function t(f) { try { return String(f()); } catch (e) { return e.constructor.name; } }
+var deep = chain(20000), shallow = chain(500);
+r.push(t(() => deep.x), t(() => { deep.y = 2; return 1; }), t(() => "x" in deep), t(() => delete deep.x),
+  t(() => Object.getOwnPropertyDescriptor(deep, "x") ? 1 : 0), t(() => Object.keys(deep).length),
+  t(() => Object.getPrototypeOf(deep) === Object.prototype), t(() => Object.isExtensible(deep)),
+  t(() => Object.defineProperty(deep, "z", { value: 1 }) === deep));
+r.push(t(() => shallow.x), t(() => { shallow.y = 2; return shallow.y; }), t(() => "x" in shallow), t(() => Object.keys(shallow).join()));
+var fdeep = function () { return 7; }; for (var i = 0; i < 20000; i++) fdeep = new Proxy(fdeep, {});
+r.push(t(() => fdeep()), t(() => typeof fdeep));
+return r.join();"#,
+        "RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,1,2,true,x,y,7,function",
     );
 }
 
