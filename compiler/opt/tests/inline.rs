@@ -70,6 +70,18 @@ fn a_large_callee_is_left_a_call() {
     assert_eq!(guards(&functions[0]), 0);
 }
 
+/// A body inlined from a body inlined before it reads its captures through the outer closure's;
+/// sinking both closures must leave every capture naming the values they were made from.
+#[test]
+fn nested_inlined_closures_keep_their_captures() {
+    for _ in 0..8 {
+        inlined(
+            "var a = 0, b, c;
+             class C { static { (function (x = b = a) { c = a; })(); } }",
+        );
+    }
+}
+
 #[test]
 fn a_closure_only_called_inline_is_not_made() {
     let functions = inlined(

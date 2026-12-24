@@ -22711,3 +22711,19 @@ return out.join("|");"#,
         r#"600|39800|600|400|100|truem0|truem1|truem2|get,val,rhs,6,get,val,rhs,6|5050|2|50|function||1|45|function tiny(x) { return x; }|true|true|true"#,
     );
 }
+
+/// D-481: a body inlined from a body inlined before it (a function expression in a static block,
+/// an arrow returned and called at once) reads its captures through both closures.
+#[test]
+fn nested_inlined_bodies_read_their_captures() {
+    check_inline_stress(
+        "inline-nested",
+        r#"var a = 5, b, c;
+class C { static { (function (x = b = a) { c = a + x; })(); } }
+function outer(k) { const inner = (y) => (z) => y + z + k; return inner(1)(2); }
+let s = 0;
+for (let i = 0; i < 100; i++) s += outer(i);
+return [b, c, s].join(" ");"#,
+        r#"5 10 5250"#,
+    );
+}

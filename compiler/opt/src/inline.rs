@@ -149,7 +149,13 @@ pub fn inline_program(functions: &[Function], options: Options) -> Vec<Function>
             sink_closures(function, functions, options, &bodies);
             renumber(function);
             if crisol_ir::verify(function).is_err() {
-                debug_assert!(false, "closure sinking broke {}", function.name);
+                debug_assert!(
+                    false,
+                    "closure sinking broke {}: {:?}\n{}",
+                    function.name,
+                    crisol_ir::verify(function),
+                    function
+                );
                 *function = before;
             }
         }
@@ -1149,7 +1155,10 @@ fn sink_closures(
     let mut remove: HashSet<(usize, usize)> = HashSet::new();
     // (block, index of the use, the closure instruction, the naming constants and op).
     let mut remake: Vec<(usize, usize, ValueId)> = Vec::new();
-    for (closure, (b, i)) in &closures {
+    // In program order, so the result does not depend on hashing.
+    let mut ordered: Vec<(&ValueId, &(usize, usize))> = closures.iter().collect();
+    ordered.sort_by_key(|(_, at)| **at);
+    for (closure, (b, i)) in ordered {
         let Some(found) = uses.get(closure) else {
             continue;
         };
@@ -1304,7 +1313,25 @@ fn sink_closures(
             }
         }
     }
-    for (from, to) in captures {
+    // A capture read off a closure that was itself made from capture reads (a body inlined from
+    // one inlined before it) names the value at the end of that chain.
+    let mut renames: Vec<(ValueId, ValueId)> = captures
+        .keys()
+        .map(|&from| {
+            let mut to = captures[&from];
+            let mut steps = 0;
+            while let Some(&next) = captures.get(&to) {
+                to = next;
+                steps += 1;
+                if steps > captures.len() {
+                    break;
+                }
+            }
+            (from, to)
+        })
+        .collect();
+    renames.sort_by_key(|(from, _)| from.index());
+    for (from, to) in renames {
         rename(function, from, to);
     }
 }
