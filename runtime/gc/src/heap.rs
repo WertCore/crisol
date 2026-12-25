@@ -881,6 +881,9 @@ impl Heap {
                 cell.header = CellData::live_bits(handle.generation())
                     | u64::from(shape.index())
                     | self.fixed_summary(shape.index());
+                let mut stats = self.stats.get();
+                stats.allocated += 1;
+                self.stats.set(stats);
                 return (handle, pointer);
             }
         }
@@ -1152,7 +1155,6 @@ impl Heap {
         Some(Self::wtf8_of(a)? == Self::wtf8_of(b)?)
     }
 
-    /// A rope's lengths word (D-477), or a flat text's when it is in the body; `None` otherwise.
     /// The byte length of a string whose text is in its cell's body, or of a rope — read from
     /// its lengths word, without flattening or copying (D-485). `None` for any other cell.
     #[must_use]
@@ -1161,6 +1163,7 @@ impl Heap {
             .and_then(|bytes| usize::try_from(bytes).ok())
     }
 
+    /// A rope's lengths word (D-477), or a flat text's when it is in the body; `None` otherwise.
     fn rope_lengths(&self, handle: GcRef) -> Option<u64> {
         with_cell!(self, handle, |cell| cell.lengths_word())
             .flatten()

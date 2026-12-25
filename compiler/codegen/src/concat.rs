@@ -99,9 +99,26 @@ pub(crate) fn plan(function: &Function) -> ConcatPlan {
                 | UnaryOp::BitNot,
             operand,
         } => number(*operand),
-        Op::Binary { left, right, .. } | Op::Compare { left, right, .. } => {
-            number(*left) && number(*right)
+        // Only arithmetic, bitwise and shift operators are pure on two numbers; `in`,
+        // `instanceof` and the private/disposal forms throw, so they never count.
+        Op::Binary {
+            op:
+                BinaryOp::Add
+                | BinaryOp::Subtract
+                | BinaryOp::Multiply
+                | BinaryOp::Divide
+                | BinaryOp::Remainder
+                | BinaryOp::Exponent
+                | BinaryOp::BitAnd
+                | BinaryOp::BitOr
+                | BinaryOp::BitXor
+                | BinaryOp::ShiftLeft
+                | BinaryOp::ShiftRight
+                | BinaryOp::UnsignedShiftRight,
+            left,
+            right,
         }
+        | Op::Compare { left, right, .. } => number(*left) && number(*right),
         _ => false,
     };
 

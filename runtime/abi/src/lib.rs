@@ -26978,6 +26978,9 @@ const OWN_SLOTS: usize = 1024;
 
 impl Runtime {
     fn new() -> Self {
+        // A thread's string caches name cells of the heap it had before; a chunk number can come
+        // back zeroed in another heap, so a stale entry must never outlive its runtime (D-485).
+        forget_string_caches();
         // The first runtime may use the chain records; a second turns them off for good, before
         // its thread runs any code (D-476).
         let made = RUNTIMES_MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -36127,6 +36130,13 @@ fn ascii_char_string(byte: u8) -> u64 {
     let made = new_string(unsafe { std::str::from_utf8_unchecked(&text) });
     ASCII_CHARS.with(|cache| cache[entry].set(made));
     made
+}
+
+/// Empties this thread's [`LITERALS`] and [`ASCII_CHARS`] caches, which are not roots and must
+/// not carry a cell of one runtime's heap into the next runtime made on the same thread.
+fn forget_string_caches() {
+    LITERALS.with(|cache| cache.iter().for_each(|entry| entry.set((0, 0))));
+    ASCII_CHARS.with(|cache| cache.iter().for_each(|entry| entry.set(0)));
 }
 
 /// The entry of [`LITERALS`] for a literal at `address` of `length` bytes.
