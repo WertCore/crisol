@@ -17537,7 +17537,20 @@ test run (so compare ratios to Node.js within a run):
 (`calls`' Node.js time moved 0.66 → 0.46 s between the two runs; its instruction count is flat.)
 Hello world: 2,354,808 → 2,354,984 bytes, peak RSS 3.09 MiB both.
 
-*Verified.* See the gate results below.
+*Verified* (on 71d59ce, after the review fixes): `cargo fmt --check`, clippy `-D warnings`, `cargo doc`
+with warnings denied and the todo check all clean. Acceptance: 738/738, plain and under
+`CRISOL_GC_STRESS=1`; under `CRISOL_ACCEPTANCE_GC_STRESS=inline`: 738/738. Workspace: 1048/1048;
+CLI: 14/14. Differential, 363 programs: 0 divergences. Filtered test262 (`built-ins/String/`,
+`language/expressions/addition`, `language/expressions/template-literal`,
+`built-ins/StringIteratorPrototype`): all pass.
+
+*Review fixes.* An independent review found no semantics bug. It led to four changes:
+- `Runtime::new` empties the per-thread literal and one-character caches. A chunk number can come
+  back zeroed in another heap, so an entry must not outlive its runtime.
+- A run cell taken by `fresh_cell` counts in `stats.allocated`.
+- The concat fold counts only arithmetic, bitwise and shift `Binary` ops as pure. `in`,
+  `instanceof` and the private and disposal forms can throw.
+- A misplaced doc comment was moved back to `rope_lengths`.
 
 *Not done.*
 - The `charCodeAt` loop is now all generated code (about 320 instructions per iteration of
