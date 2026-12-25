@@ -29,6 +29,7 @@ use std::collections::HashMap;
 
 mod alloc;
 mod collections;
+mod concat;
 mod fast;
 mod inline;
 
@@ -249,6 +250,8 @@ const GLOBAL_LOAD_IC_SYMBOL: &str = "crisol_global_load_ic";
 const GLOBAL_SITE_WORDS: usize = 3;
 /// `crisol_namespace_load_ic`, in `crisol-abi`'s `SYMBOLS` (D-479).
 const NAMESPACE_LOAD_IC_SYMBOL: &str = "crisol_namespace_load_ic";
+/// `crisol_getter_of_ic`, in `crisol-abi`'s `SYMBOLS` (D-486).
+const GETTER_OF_IC_SYMBOL: &str = "crisol_getter_of_ic";
 /// The globals whose members are read through a watched slot (D-479): built-in namespaces whose
 /// properties a program reads in loops and practically never adds to.
 /// `crisol_intrinsic_ids`, in `crisol-abi`'s `SYMBOLS` (D-479).
@@ -258,6 +261,68 @@ const INTRINSIC_IDS_SYMBOL: &str = "crisol_intrinsic_ids";
 const INTRINSICS: [&str; 8] = [
     "imul", "sqrt", "floor", "ceil", "trunc", "abs", "min", "max",
 ];
+
+/// The words of `function`'s short string literals (D-485), made once per text for the module,
+/// and `crisol_create_string_at`; `None` when it has none.
+#[expect(clippy::type_complexity, reason = "a map and a function reference")]
+fn literal_words<M: cranelift_module::Module>(
+    module: &mut M,
+    words: &mut HashMap<String, cranelift_module::DataId>,
+    function: &Function,
+    func: &mut cranelift_codegen::ir::Function,
+) -> Result<
+    Option<(
+        HashMap<String, cranelift_codegen::ir::GlobalValue>,
+        cranelift_codegen::ir::FuncRef,
+    )>,
+    CodegenError,
+> {
+    let backend = |error: cranelift_module::ModuleError| CodegenError::Backend {
+        message: error.to_string(),
+    };
+    let mut local = HashMap::new();
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        let Op::Const(Constant::String(text)) = &instruction.op else {
+            continue;
+        };
+        if text.len() > crisol_gc::cell::SHORT_TEXT_BYTES || local.contains_key(text.as_str()) {
+            continue;
+        }
+        let id = match words.get(text.as_str()) {
+            Some(id) => *id,
+            None => {
+                let mut description = cranelift_module::DataDescription::new();
+                description.set_align(8);
+                description.define_zeroinit(8);
+                let id = module
+                    .declare_data(
+                        &format!("crisol_lit_{}", words.len()),
+                        Linkage::Local,
+                        true,
+                        false,
+                    )
+                    .map_err(backend)?;
+                module.define_data(id, &description).map_err(backend)?;
+                words.insert(text.clone(), id);
+                id
+            }
+        };
+        local.insert(text.clone(), module.declare_data_in_func(id, func));
+    }
+    if local.is_empty() {
+        return Ok(None);
+    }
+    let pointer = module.target_config().pointer_type();
+    let mut signature = module.make_signature();
+    signature.params.push(AbiParam::new(pointer));
+    signature.params.push(AbiParam::new(types::I64));
+    signature.params.push(AbiParam::new(pointer));
+    signature.returns.push(AbiParam::new(types::I64));
+    let id = module
+        .declare_function(CREATE_STRING_AT_SYMBOL, Linkage::Import, &signature)
+        .map_err(backend)?;
+    Ok(Some((local, module.declare_func_in_func(id, func))))
+}
 
 /// Values `function` reads as a property named like an intrinsic, with the intrinsic's position.
 fn intrinsic_callees(function: &Function) -> HashMap<u32, usize> {
@@ -274,6 +339,26 @@ fn intrinsic_callees(function: &Function) -> HashMap<u32, usize> {
         })
         .collect()
 }
+
+/// `crisol_concat_parts(parts, count) -> string`, in `crisol-abi`'s `SYMBOLS` (D-485).
+const CONCAT_PARTS_SYMBOL: &str = "crisol_concat_parts";
+/// `crisol_create_string_at(text, length, word) -> string`, in `crisol-abi`'s `SYMBOLS` (D-485).
+const CREATE_STRING_AT_SYMBOL: &str = "crisol_create_string_at";
+/// `crisol_string_ids`, in `crisol-abi`'s `SYMBOLS` (D-485).
+const STRING_IDS_SYMBOL: &str = "crisol_string_ids";
+/// The `String.prototype` methods a call makes directly (D-485), in the order of
+/// `crisol_abi::string_calls::DIRECT_METHODS`, which `crisol_string_ids` follows: the property
+/// name, how many arguments the entry takes, and the entry's symbol.
+const STRING_METHODS: [(&str, usize, &str); 8] = [
+    ("charCodeAt", 1, "crisol_string_char_code_at"),
+    ("charAt", 1, "crisol_string_char_at"),
+    ("indexOf", 2, "crisol_string_index_of"),
+    ("slice", 2, "crisol_string_slice"),
+    ("substring", 2, "crisol_string_substring"),
+    ("startsWith", 2, "crisol_string_starts_with"),
+    ("includes", 2, "crisol_string_includes"),
+    ("codePointAt", 1, "crisol_string_code_point_at"),
+];
 
 const NAMESPACE_GLOBALS: &[&str] = &["Math", "JSON", "Reflect", "Atomics", "Number", "Object"];
 const DELETE_SYMBOL: &str = "crisol_delete";
@@ -1001,6 +1086,9 @@ struct Caches<F, D> {
     /// `crisol_namespace_load_ic(object, key, length, site) -> value` — a namespace member
     /// read's miss (D-479).
     namespace_load: F,
+    /// `crisol_getter_of_ic(object, key, length, site) -> getter or undefined` — a getter read's
+    /// miss (D-486).
+    getter_of: F,
     /// `crisol_intrinsic_ids`: the internal-0 word of each built-in a call computes inline
     /// (D-479), in [`INTRINSICS`] order.
     intrinsics: D,
@@ -1167,6 +1255,9 @@ fn declare_caches<M: cranelift_module::Module>(
         namespace_load: module
             .declare_function(NAMESPACE_LOAD_IC_SYMBOL, Linkage::Import, &load)
             .map_err(backend)?,
+        getter_of: module
+            .declare_function(GETTER_OF_IC_SYMBOL, Linkage::Import, &load)
+            .map_err(backend)?,
         intrinsics: module
             .declare_data(INTRINSIC_IDS_SYMBOL, Linkage::Import, false, false)
             .map_err(backend)?,
@@ -1243,7 +1334,7 @@ fn caches_in_func<M: cranelift_module::Module>(
                     namespace.insert(std::ptr::from_ref(instruction) as usize);
                     8 * GLOBAL_SITE_WORDS
                 }
-                Op::PropertyLoad { .. } | Op::PropertyStore { .. } => {
+                Op::PropertyLoad { .. } | Op::PropertyStore { .. } | Op::GetterOf { .. } => {
                     crisol_gc::cell::IC_SITE_BYTES
                 }
                 // An element store's site (D-476): its first word is the header of a receiver
@@ -1299,6 +1390,7 @@ fn caches_in_func<M: cranelift_module::Module>(
             global_load: module.declare_func_in_func(caches.global_load, func),
             realms: module.declare_data_in_func(caches.realms, func),
             namespace_load: module.declare_func_in_func(caches.namespace_load, func),
+            getter_of: module.declare_func_in_func(caches.getter_of, func),
             intrinsics: module.declare_data_in_func(caches.intrinsics, func),
         },
         sites,
@@ -1722,6 +1814,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         GLOBAL_LOAD_SYMBOL,
         GLOBAL_LOAD_IC_SYMBOL,
         NAMESPACE_LOAD_IC_SYMBOL,
+        GETTER_OF_IC_SYMBOL,
         INTRINSIC_IDS_SYMBOL,
         DELETE_SYMBOL,
         SET_PROTOTYPE_SYMBOL,
@@ -1790,6 +1883,10 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         fast::WATCH_EPOCH_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
+    symbols.push(CONCAT_PARTS_SYMBOL);
+    symbols.push(CREATE_STRING_AT_SYMBOL);
+    symbols.push(STRING_IDS_SYMBOL);
+    symbols.extend(STRING_METHODS.iter().map(|(_, _, symbol)| *symbol));
     symbols
 }
 
@@ -1821,6 +1918,9 @@ pub struct Cranelift {
     caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
     /// Inline-cache site records made so far, which names the next.
     sites: u64,
+    /// The word each short string literal's text keeps its last string in (D-485), shared by
+    /// every site of the same text.
+    literal_words: HashMap<String, cranelift_module::DataId>,
     /// The program's function table and the multi-realm flag, which calls read directly (D-463).
     direct: (cranelift_module::DataId, cranelift_module::DataId),
     /// Each compiled function against the `FunctionId` it answers to.
@@ -1940,6 +2040,7 @@ impl Cranelift {
         Ok(Self {
             caches,
             sites: 0,
+            literal_words: HashMap::new(),
             direct,
             triple: triple.to_owned(),
             rows: Vec::new(),
@@ -2269,6 +2370,36 @@ impl Cranelift {
         )?;
         let collections =
             collections::collection_calls(&mut self.module, function, &mut context.func)?;
+        let strings = strings::string_calls(&mut self.module, function, &mut context.func)?;
+        // Chains of string `+` joined in one call (D-485), where the typer ran.
+        let concat = if facts.is_some() {
+            concat::plan(function)
+        } else {
+            concat::ConcatPlan::default()
+        };
+        let concat_parts = if concat.ends.is_empty() {
+            None
+        } else {
+            let mut signature = self.module.make_signature();
+            signature
+                .params
+                .push(AbiParam::new(frontend_config.pointer_type()));
+            signature.params.push(AbiParam::new(types::I64));
+            signature.returns.push(AbiParam::new(types::I64));
+            let id = self
+                .module
+                .declare_function(CONCAT_PARTS_SYMBOL, Linkage::Import, &signature)
+                .map_err(|error| CodegenError::Backend {
+                    message: error.to_string(),
+                })?;
+            Some(self.module.declare_func_in_func(id, &mut context.func))
+        };
+        let literals = literal_words(
+            &mut self.module,
+            &mut self.literal_words,
+            function,
+            &mut context.func,
+        )?;
         let direct = Some((
             self.module
                 .declare_data_in_func(self.direct.0, &mut context.func),
@@ -2538,6 +2669,10 @@ impl Cranelift {
             stack_limit,
             caches,
             collections,
+            strings,
+            concat,
+            concat_parts,
+            literals,
             direct,
             pointer,
             uniform,
@@ -2650,6 +2785,19 @@ struct Lowering<'a> {
     caches: CachesInFunc,
     /// The direct-call imports of `Map`/`Set` methods, when this function may make one (D-484).
     collections: Option<collections::CollectionCalls>,
+    /// The direct-call imports of `String.prototype` methods, when this function may make one
+    /// (D-485).
+    strings: Option<strings::StringCalls>,
+    /// The chains of string `+` joined in one call (D-485).
+    concat: concat::ConcatPlan,
+    /// `crisol_concat_parts`, when [`Lowering::concat`] has a chain.
+    concat_parts: Option<cranelift_codegen::ir::FuncRef>,
+    /// Each short string literal's word (D-485) and `crisol_create_string_at`, when the function
+    /// has one.
+    literals: Option<(
+        HashMap<String, cranelift_codegen::ir::GlobalValue>,
+        cranelift_codegen::ir::FuncRef,
+    )>,
     /// The function table and the multi-realm flag, when calls read a closure's code directly,
     /// and the function index the table's first entry has: zero for the program's table,
     /// [`JIT_FUNCTION_BASE`] for the thread's table of run-time code (D-478).
@@ -3258,7 +3406,9 @@ impl Lowering<'_> {
             }
         }
 
-        let produced = if let Some(produced) = self.numeric(instruction) {
+        let produced = if let Some(produced) = self.concat_part(instruction) {
+            produced
+        } else if let Some(produced) = self.numeric(instruction) {
             produced
         } else {
             self.general(instruction)?
@@ -3280,6 +3430,14 @@ impl Lowering<'_> {
                     reason = "iconst takes an i64 and the bit pattern is what matters"
                 )]
                 Some(self.builder.ins().iconst(types::I64, bits as i64))
+            }
+            Op::Const(Constant::String(text))
+                if self
+                    .literals
+                    .as_ref()
+                    .is_some_and(|(words, _)| words.contains_key(text.as_str())) =>
+            {
+                Some(self.literal_site(text)?)
             }
             Op::Const(Constant::String(text)) => {
                 // A call rather than a constant: a string is a heap cell, so it has to be
@@ -3586,8 +3744,10 @@ impl Lowering<'_> {
                             // side equals it only by being that very value. `NaN` and the two zeroes
                             // — what make bits wrong for numbers — cannot be on the side that decides.
                             CompareOp::StrictEqual | CompareOp::StrictNotEqual
-                                if self.has_identity_bits(*left_id)
-                                    || self.has_identity_bits(*right_id) =>
+                                if (self.has_identity_bits(*left_id)
+                                    || self.has_identity_bits(*right_id))
+                                    && self.builder.func.dfg.value_type(left) == types::I64
+                                    && self.builder.func.dfg.value_type(right) == types::I64 =>
                             {
                                 let cc = if matches!(op, CompareOp::StrictEqual) {
                                     cranelift_codegen::ir::condcodes::IntCC::Equal
@@ -3725,6 +3885,9 @@ impl Lowering<'_> {
                     return Ok(Some(result));
                 }
                 if let Some(result) = self.collection_call(*callee, *this_value, args) {
+                    return Ok(Some(result));
+                }
+                if let Some(result) = self.string_call(*callee, *this_value, args) {
                     return Ok(Some(result));
                 }
                 if let Some(result) = self.direct_call(*callee, *this_value, args) {
@@ -4435,6 +4598,23 @@ impl Lowering<'_> {
                 );
                 Some(self.builder.inst_results(call)[0])
             }
+            Op::GetterOf { object, key } => {
+                let object = self.value(*object);
+                let site = self.caches.sites[&(std::ptr::from_ref(instruction) as usize)];
+                Some(self.getter_of(object, key, site)?)
+            }
+            Op::ConstructThis { callee } => {
+                let callee = self.value(*callee);
+                Some(self.construct_receiver_at(instruction, callee))
+            }
+            Op::ConstructResult {
+                this_value,
+                returned,
+            } => {
+                let this_value = self.value(*this_value);
+                let returned = self.value(*returned);
+                Some(self.construct_result(this_value, returned))
+            }
             Op::PropertyLoad { object, key }
                 if self
                     .caches
@@ -5020,7 +5200,12 @@ impl Lowering<'_> {
             let chain = self.builder.create_block();
             self.builder.ins().brif(same, hit, &[], chain, &[]);
             self.builder.switch_to_block(chain);
-            self.chain_load(cell, masked, site, join, miss);
+            // A receiver neither record describes may be one of the runtime channel's (D-486).
+            let poly = self.builder.create_block();
+            self.builder.set_cold_block(poly);
+            self.chain_load(cell, masked, site, join, poly);
+            self.builder.switch_to_block(poly);
+            self.poly_load(cell, masked, site, join, miss);
         } else if let Some((value, _)) = store {
             // A store that adds the property may move the receiver to its next shape inline
             // (D-480).
@@ -5724,6 +5909,10 @@ impl Jit {
             caches,
             // Run-time code resolves imports by name in this process; it makes the uniform call.
             collections: None,
+            strings: None,
+            concat: concat::ConcatPlan::default(),
+            concat_parts: None,
+            literals: None,
             direct,
             pointer,
             uniform,

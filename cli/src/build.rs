@@ -875,6 +875,11 @@ fn compile_and_link(
         crisol_opt::inline_program(&lowered.functions, options)
     };
     let program = crisol_opt::optimize_program(&inlined, options);
+    if std::env::var_os("CRISOL_DUMP_IR").is_some() {
+        for (function, _) in &program.generic {
+            eprintln!("{function}");
+        }
+    }
     let codegen = |name: &str, error: crisol_codegen::CodegenError| BuildError::Codegen {
         message: format!("{name}: {error}"),
     };

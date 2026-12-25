@@ -107,6 +107,7 @@ mod legacy_regexp;
 mod reflection;
 mod shadow_realm;
 mod stack;
+mod string_calls;
 #[cfg(feature = "temporal")]
 mod temporal;
 mod timers;
@@ -139,7 +140,7 @@ pub use frames::{
     run_animation_frame, set_frame_source,
 };
 pub use ic::{
-    crisol_global_load_ic, crisol_namespace_load_ic, crisol_property_load_ic,
+    crisol_getter_of_ic, crisol_global_load_ic, crisol_namespace_load_ic, crisol_property_load_ic,
     crisol_property_store_ic, crisol_property_store_ic_strict,
 };
 pub use inline_alloc::{
@@ -148,6 +149,11 @@ pub use inline_alloc::{
 };
 pub use reflection::{crisol_call_enter, crisol_call_leave, crisol_enable_call_reflection};
 pub use stack::{STACK_LIMIT, STACK_SPAN, crisol_stack_overflow};
+pub use string_calls::{
+    STRING_IDS, crisol_string_char_at, crisol_string_char_code_at, crisol_string_code_point_at,
+    crisol_string_includes, crisol_string_index_of, crisol_string_slice, crisol_string_starts_with,
+    crisol_string_substring,
+};
 pub use timers::{Turn, crisol_enable_timers, crisol_run_event_loop, event_loop_turn};
 
 /// Every byte the program allocates is counted against its memory limit (D-439): see
@@ -223,6 +229,8 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_load_ic",
     "crisol_global_load_ic",
     "crisol_namespace_load_ic",
+    // An inlined getter's read of the getter (D-486).
+    "crisol_getter_of_ic",
     "crisol_intrinsic_ids",
     // Direct calls of Map and Set methods (D-484).
     "crisol_collection_ids",
@@ -233,6 +241,18 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_set_add",
     "crisol_set_has",
     "crisol_set_delete",
+    // Direct calls of String.prototype methods, fused string `+` chains, literal sites (D-485).
+    "crisol_concat_parts",
+    "crisol_create_string_at",
+    "crisol_string_ids",
+    "crisol_string_char_code_at",
+    "crisol_string_char_at",
+    "crisol_string_index_of",
+    "crisol_string_slice",
+    "crisol_string_substring",
+    "crisol_string_starts_with",
+    "crisol_string_includes",
+    "crisol_string_code_point_at",
     "crisol_property_store_ic",
     "crisol_property_store_ic_strict",
     "crisol_cell_chunks",
@@ -956,6 +976,17 @@ pub extern "C" fn crisol_add(left: u64, right: u64) -> u64 {
     // one buffer, which becomes the result's text — nothing to root, since nothing allocates on
     // the heap until the result does, and by then the operands are read. A number is spelled
     // straight into the buffer (`"k" + i`), not through a string of its own.
+    // A short result of short parts (D-485): spelled into a buffer on the stack, made once.
+    if left_kind == crisol_value::Kind::String || right_kind == crisol_value::Kind::String {
+        let mut buffer = [0u8; crisol_gc::cell::SHORT_TEXT_BYTES];
+        let mut length = 0;
+        if spell_short_part(left, &mut buffer, &mut length)
+            && spell_short_part(right, &mut buffer, &mut length)
+        {
+            // SAFETY: both parts spelled well-formed UTF-8.
+            return new_string(unsafe { std::str::from_utf8_unchecked(&buffer[..length]) });
+        }
+    }
     if left_kind == crisol_value::Kind::String
         && right_kind == crisol_value::Kind::String
         && let Some(rope) = rope_concat(left, right)
@@ -1026,6 +1057,135 @@ fn join_plain(left: u64, right: u64) -> Option<u64> {
         }
         result
     })
+}
+
+/// A chain of string `+` (or template substitutions) whose every part is a primitive, joined at
+/// once (D-485): `"k" + i + "_" + j` is one call and one string instead of three of each.
+///
+/// Generated code fuses a chain only when the first `+` already gives a string, every part is
+/// typed a string, number, boolean, `undefined` or `null`, and nothing between the `+`s can be
+/// observed — so the parts' `ToString`s run no code and their order is not visible. A result of
+/// up to [`crisol_gc::cell::SHORT_TEXT_BYTES`] bytes of well-formed parts is spelled into one
+/// buffer and made once; anything else (a longer result, which may want a rope; a lone
+/// surrogate) is the `+`s one after another, exactly as they were written.
+///
+/// # Safety
+///
+/// `parts` points to `count` readable values, `count` at least two.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn crisol_concat_parts(parts: *const u64, count: u64) -> u64 {
+    let Ok(count) = usize::try_from(count) else {
+        return Value::UNDEFINED.to_bits();
+    };
+    // SAFETY: the caller's promise.
+    let parts = unsafe { std::slice::from_raw_parts(parts, count) };
+    let mut buffer = [0u8; crisol_gc::cell::SHORT_TEXT_BYTES];
+    let mut length = 0;
+    if parts
+        .iter()
+        .all(|part| spell_short_part(*part, &mut buffer, &mut length))
+    {
+        // SAFETY: every part spelled well-formed UTF-8 (a short string's text, ASCII otherwise).
+        return new_string(unsafe { std::str::from_utf8_unchecked(&buffer[..length]) });
+    }
+    let Some((&first, rest)) = parts.split_first() else {
+        return Value::UNDEFINED.to_bits();
+    };
+    with_rooted(parts, || {
+        let mut joined = first;
+        for part in rest {
+            joined = with_rooted(&[joined], || crisol_add(joined, *part));
+            if joined == Value::EXCEPTION.to_bits() {
+                break;
+            }
+        }
+        joined
+    })
+}
+
+/// Appends `ToString(value)` for a primitive part of [`crisol_concat_parts`] to `buffer` at
+/// `length`, when it fits: a short string's text (D-477), a number's spelling, `true`, `false`,
+/// `undefined` or `null`. `false` for anything else or when it does not fit, before copying
+/// anything long.
+fn spell_short_part(
+    value: u64,
+    buffer: &mut [u8; crisol_gc::cell::SHORT_TEXT_BYTES],
+    length: &mut usize,
+) -> bool {
+    let held = Value::from_bits(value);
+    let mut put = |bytes: &[u8]| {
+        let end = *length + bytes.len();
+        match buffer.get_mut(*length..end) {
+            Some(room) => {
+                room.copy_from_slice(bytes);
+                *length = end;
+                true
+            }
+            None => false,
+        }
+    };
+    if let Some(number) = held.as_number() {
+        let mut digits = [0u8; 24];
+        return match spell_integer(number, &mut digits) {
+            Some(spelled) => put(spelled),
+            None => {
+                let mut text = String::new();
+                push_number_text(&mut text, number);
+                put(text.as_bytes())
+            }
+        };
+    }
+    if held.kind() == crisol_value::Kind::String {
+        let Some(address) = held.as_address() else {
+            return false;
+        };
+        // SAFETY: a string value of this thread's heap.
+        return match unsafe { crisol_gc::cell::raw::short_text(address.get()) } {
+            Some((bytes, count)) => put(&bytes[..count]),
+            None => false,
+        };
+    }
+    if held == Value::TRUE {
+        put(b"true")
+    } else if held == Value::FALSE {
+        put(b"false")
+    } else if held.is_undefined() {
+        put(b"undefined")
+    } else if held == Value::NULL {
+        put(b"null")
+    } else {
+        false
+    }
+}
+
+/// The decimal spelling of a whole number of magnitude below 2^53, other than zero's sign (D-485):
+/// what `Number::toString` gives it. `None` for anything else.
+fn spell_integer(number: f64, digits: &mut [u8; 24]) -> Option<&[u8]> {
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    if !(number.abs() < EXACT && number.fract() == 0.0) {
+        return None;
+    }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "a whole number below 2^53 in magnitude fits an i64 exactly"
+    )]
+    let mut whole = (number as i64).unsigned_abs();
+    let mut at = digits.len();
+    loop {
+        at -= 1;
+        let digit = u8::try_from(whole % 10).unwrap_or(0);
+        digits[at] = b'0' + digit;
+        whole /= 10;
+        if whole == 0 {
+            break;
+        }
+    }
+    // `-0` spells `0`, as `ToString(-0)` does.
+    if number < 0.0 {
+        at -= 1;
+        digits[at] = b'-';
+    }
+    Some(&digits[at..])
 }
 
 /// Appends what `ToString(value)` is when that needs no heap allocation and runs no code: a
@@ -16061,6 +16221,22 @@ extern "C" fn string_from_char_code(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // One ASCII code unit (D-485): the thread's string for it, no buffer.
+    if argc == 1
+        // SAFETY: the convention guarantees `argc` readable values at `argv`.
+        && let Some(number) = Value::from_bits(unsafe { argument(argc, argv, 0) }).as_number()
+        && number.is_finite()
+    {
+        let unit = number.trunc().rem_euclid(65_536.0);
+        if unit < 128.0 {
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "checked to be in 0..128"
+            )]
+            return ascii_char_string(unit as u8);
+        }
+    }
     let mut units: Vec<u16> = Vec::with_capacity(argc as usize);
     for position in 0..argc as usize {
         // `ToUint16(ToNumber(arg))` left to right — a symbol or a throwing `valueOf` stops the walk,
@@ -20567,14 +20743,8 @@ fn with_ascii<R>(value: u64, body: impl FnOnce(&[u8]) -> R) -> Option<R> {
         return None;
     }
     let address = held.as_address()?;
-    with_runtime(|runtime| {
-        runtime
-            .heap
-            .with_wtf8(GcRef::from_address(address), |bytes, well_formed| {
-                (well_formed && bytes.is_ascii()).then(|| body(bytes))
-            })
-            .flatten()
-    })
+    // Known from the text's counted length, not by scanning it (D-485).
+    with_runtime(|runtime| runtime.heap.with_ascii(GcRef::from_address(address), body))
 }
 
 /// Whether arguments `range` are each a number or `undefined`: converted to positions without
@@ -20589,6 +20759,18 @@ fn plain_positions(argc: u64, argv: *const u64, range: std::ops::Range<usize>) -
 
 /// The code units `start..end` of an ASCII string as a new string (D-474).
 fn ascii_between(value: u64, start: usize, end: usize) -> u64 {
+    // A short piece is copied to the stack and made in its cell, with no buffer of its own (D-485).
+    if end.saturating_sub(start) <= crisol_gc::cell::SHORT_TEXT_BYTES {
+        let mut piece = [0u8; crisol_gc::cell::SHORT_TEXT_BYTES];
+        let length = with_ascii(value, |bytes| {
+            let run = bytes.get(start..end.max(start)).unwrap_or(&[]);
+            piece[..run.len()].copy_from_slice(run);
+            run.len()
+        })
+        .unwrap_or(0);
+        // SAFETY: a run of ASCII bytes is UTF-8.
+        return new_string(unsafe { std::str::from_utf8_unchecked(&piece[..length]) });
+    }
     let bytes = with_ascii(value, |bytes| {
         bytes.get(start..end.max(start)).unwrap_or(&[]).to_vec()
     })
@@ -20656,6 +20838,24 @@ extern "C" fn string_char_at(
     argc: u64,
     argv: *const u64,
 ) -> u64 {
+    // An ASCII receiver and a number (or absent) position: the byte there, as the thread's string
+    // for it (D-485). Neither conversion runs code, so reading the receiver first is unobservable.
+    if plain_positions(argc, argv, 0..1)
+        && let Ok(index) = integer_argument(argc, argv, 0)
+        && let Some(found) = with_ascii(this_value, |bytes| {
+            if index < 0.0 || !index.is_finite() {
+                return None;
+            }
+            #[expect(
+                clippy::cast_possible_truncation,
+                clippy::cast_sign_loss,
+                reason = "checked non-negative and finite"
+            )]
+            bytes.get(index as usize).copied()
+        })
+    {
+        return found.map_or_else(|| new_string(""), ascii_char_string);
+    }
     let units = match coercible_units(this_value) {
         Ok(units) => units,
         Err(thrown) => return thrown,
@@ -20714,6 +20914,13 @@ extern "C" fn string_char_code_at(
             reason = "checked non-negative and finite"
         )]
         let at = index as usize;
+        // ASCII text is known so from its counted length, without a scan (D-485).
+        if let Some(unit) = with_ascii(this_value, |bytes| bytes.get(at).copied()) {
+            return unit.map_or_else(
+                || from_number(f64::NAN),
+                |unit| from_number(f64::from(unit)),
+            );
+        }
         return with_string_bytes(this_value, |bytes, _| unit_at(bytes, at))
             .flatten()
             .map_or_else(
@@ -26695,6 +26902,9 @@ pub struct Runtime {
     collection_slots: std::cell::Cell<[Option<CollectionSlots>; 4]>,
 }
 
+/// How many entries [`literal_string`]'s cache holds (a power of two).
+const LITERAL_CACHE: usize = 512;
+
 /// Where a Map's or Set's internal slots are in one shape (D-477).
 #[derive(Clone, Copy, Debug)]
 struct CollectionSlots {
@@ -26770,6 +26980,9 @@ const OWN_SLOTS: usize = 1024;
 
 impl Runtime {
     fn new() -> Self {
+        // A thread's string caches name cells of the heap it had before; a chunk number can come
+        // back zeroed in another heap, so a stale entry must never outlive its runtime (D-485).
+        forget_string_caches();
         // The first runtime may use the chain records; a second turns them off for good, before
         // its thread runs any code (D-476).
         let made = RUNTIMES_MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -35641,6 +35854,15 @@ fn bigint_cmp_number(a: &BigInt, n: f64) -> Option<std::cmp::Ordering> {
 /// Allocates a string cell holding `text`: a short one in the cell's body, with no allocation of
 /// its own (D-477).
 fn new_string(text: &str) -> u64 {
+    if text.len() <= crisol_gc::cell::SHORT_TEXT_BYTES {
+        // One visit, no scope (D-485): the value is returned before anything else allocates.
+        return with_runtime(|runtime| {
+            let shape = runtime.shapes.borrow().root();
+            let prototype = STRING_PROTOTYPE.with(std::cell::Cell::get);
+            let handle = runtime.heap.new_short_string(shape, prototype, text);
+            Value::string(handle.to_address()).to_bits()
+        });
+    }
     new_string_with(|heap, handle| heap.make_string(handle, text))
 }
 
@@ -35819,10 +36041,10 @@ fn new_rope(left: u64, right: u64, bytes: usize, units: usize, weight: u32) -> O
 
 /// A string literal, from bytes the object file carries.
 ///
-/// A fresh cell per evaluation, which is correct because strings are primitives and `===`
-/// compares characters — and wasteful, because `"a"` in a loop allocates every time. Interning
-/// constants is the obvious fix and is deliberately not done yet: it wants a table that is a
-/// permanent GC root, and correctness first.
+/// A fresh cell per evaluation is correct because strings are primitives and `===` compares
+/// characters — and wasteful, because `"a"` in a loop allocates every time. A short literal is
+/// remembered by its address instead, in a cache that is not a root (D-485): while the string it
+/// made is alive, the next evaluation answers it.
 ///
 /// # Safety
 ///
@@ -35842,13 +36064,116 @@ pub unsafe extern "C" fn crisol_create_string(text: *const u8, length: u64) -> u
     };
     // SAFETY: the caller promises `count` readable UTF-8 bytes at `text`.
     let bytes = unsafe { std::slice::from_raw_parts(text, count) };
+    let short = length & ESCAPED == 0 && count <= crisol_gc::cell::SHORT_TEXT_BYTES;
+    if short && let Some(made) = literal_hit(bytes) {
+        return made;
+    }
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Value::UNDEFINED.to_bits();
     };
     if length & ESCAPED != 0 {
         return new_string_wtf8(wtf8::from_escaped(text));
     }
+    if short {
+        return literal_string(text);
+    }
     new_string(text)
+}
+
+/// [`crisol_create_string`] for a short literal whose site keeps a word for it (D-485): the string,
+/// also written to `word` while the process has one runtime, so that generated code finds it there
+/// the next time — checking only that the cell is still the one the word names (its slot's
+/// generation, which a reused cell never repeats). The word is not a root: once the string is
+/// collected the check fails and this is called again.
+///
+/// # Safety
+///
+/// As for [`crisol_create_string`], and `word` points to the site's writable, aligned word.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_create_string_at(
+    text: *const u8,
+    length: u64,
+    word: *mut u64,
+) -> u64 {
+    // SAFETY: the caller's promise.
+    let made = unsafe { crisol_create_string(text, length) };
+    if sole_runtime() && !word.is_null() {
+        // SAFETY: the caller's promise; only the sole runtime's thread writes or reads it.
+        unsafe { word.write(made) };
+    }
+    made
+}
+
+thread_local! {
+    /// [`literal_string`]'s cache (D-485): by the literal's address, the string last made for it.
+    /// Not a root: an entry is used only while its cell is still a live short string holding the
+    /// same bytes. Per thread, as the heap whose cells it names is.
+    static LITERALS: [std::cell::Cell<(usize, u64)>; LITERAL_CACHE] =
+        const { [const { std::cell::Cell::new((0, 0)) }; LITERAL_CACHE] };
+}
+
+thread_local! {
+    /// [`ascii_char_string`]'s cache (D-485): the string last made for each ASCII character. Not a
+    /// root, as [`LITERALS`] is not.
+    static ASCII_CHARS: [std::cell::Cell<u64>; 128] =
+        const { [const { std::cell::Cell::new(0) }; 128] };
+}
+
+/// The one-character string of ASCII `byte` (D-485): the one made before while it is alive, else a
+/// new one, remembered. `String.fromCharCode(c)` and `s.charAt(i)` in a loop make one string per
+/// character rather than one per call — V8's single-character string table, without the root.
+fn ascii_char_string(byte: u8) -> u64 {
+    debug_assert!(byte.is_ascii());
+    let entry = usize::from(byte & 0x7F);
+    let known = ASCII_CHARS.with(|cache| cache[entry].get());
+    if let Some(address) = Value::from_bits(known).as_address()
+        // SAFETY: a string this thread made, or a dead one, which the check refuses.
+        && let Some((held, 1)) = unsafe { crisol_gc::cell::raw::short_text(address.get()) }
+        && held[0] == byte
+    {
+        return known;
+    }
+    let text = [byte];
+    // SAFETY: one ASCII byte is UTF-8.
+    let made = new_string(unsafe { std::str::from_utf8_unchecked(&text) });
+    ASCII_CHARS.with(|cache| cache[entry].set(made));
+    made
+}
+
+/// Empties this thread's [`LITERALS`] and [`ASCII_CHARS`] caches, which are not roots and must
+/// not carry a cell of one runtime's heap into the next runtime made on the same thread.
+fn forget_string_caches() {
+    LITERALS.with(|cache| cache.iter().for_each(|entry| entry.set((0, 0))));
+    ASCII_CHARS.with(|cache| cache.iter().for_each(|entry| entry.set(0)));
+}
+
+/// The entry of [`LITERALS`] for a literal at `address` of `length` bytes.
+fn literal_slot(address: usize, length: usize) -> usize {
+    ((address >> 2) ^ length).wrapping_mul(0x9E37_79B9) >> 7 & (LITERAL_CACHE - 1)
+}
+
+/// The string [`literal_string`] made for these bytes at this address, if it is still alive.
+fn literal_hit(bytes: &[u8]) -> Option<u64> {
+    let address = bytes.as_ptr() as usize;
+    let (known, value) = LITERALS.with(|cache| cache[literal_slot(address, bytes.len())].get());
+    if known != address {
+        return None;
+    }
+    let packed = Value::from_bits(value).as_address()?.get();
+    // SAFETY: a string value this thread made, or a dead one, which the check refuses.
+    let (held, length) = unsafe { crisol_gc::cell::raw::short_text(packed) }?;
+    (held.get(..length) == Some(bytes)).then_some(value)
+}
+
+/// A short literal's string (D-485): a new one, remembered by the literal's address so that the
+/// next evaluation of `"k"` finds it ([`literal_hit`]) while it is alive. A string is immutable and
+/// compared by its text, so which cell holds it is not observable.
+fn literal_string(text: &str) -> u64 {
+    let made = new_string(text);
+    let address = text.as_ptr() as usize;
+    LITERALS.with(|cache| cache[literal_slot(address, text.len())].set((address, made)));
+    made
 }
 
 /// Allocates a string from WTF-8 `bytes` (D-395): a well-formed string as UTF-8, exactly as

@@ -23388,3 +23388,270 @@ return out.join(",");"#,
         "15,15,15,106,15,15,15,19,106",
     );
 }
+
+/// D-486: getters inlined behind `getter-of` answer what the load answers: a getter replaced, shadowed by an own property, deleted, or made a data property; polymorphic receivers, subclasses through `super`, a proxy, a primitive, a throwing getter, recursion, `arguments`, `valueOf` order, `-0` and `NaN`.
+#[test]
+fn inlined_getters_match_the_load() {
+    check_inline_stress(
+        "inline-getters",
+        r#"const out = [];
+class V { constructor(x, y) { this.x = x; this.y = y; } dot(o) { return this.x * o.x + this.y * o.y; } get len2() { return this.dot(this); } get self() { return this; } }
+class W { constructor(n) { this.n = n; } get len2() { return -this.n; } }
+class U extends V { get len2() { return 1000 + super.len2; } }
+let s = 0;
+const vs = [new V(1, 2), new W(3), new V(3, 4), { len2: 7 }, new U(1, 1)];
+for (let r = 0; r < 4; r++) {
+  for (let i = 0; i < vs.length; i++) s += vs[i].len2;
+  if (r === 1) Object.defineProperty(V.prototype, "len2", { get() { return 100; }, configurable: true });
+  if (r === 2) vs[0].len2 = 5;
+}
+out.push(s);
+const a = new V(2, 2);
+out.push(a.self === a);
+// Own data shadowing a prototype getter, then deleted again.
+const b = new W(4);
+let t = "";
+for (let i = 0; i < 6; i++) {
+  t += b.len2 + ",";
+  if (i === 1) Object.defineProperty(b, "len2", { value: 9, configurable: true });
+  if (i === 3) delete b.len2;
+}
+out.push(t);
+// A getter that throws, and one on a proxy and on a primitive.
+class T { get boom() { if (this.k > 1) throw new RangeError("k" + this.k); return this.k; } constructor(k) { this.k = k; } }
+for (let i = 0; i < 4; i++) { try { out.push(new T(i).boom); } catch (e) { out.push(e.name + e.message); } }
+const px = new Proxy(new W(6), {});
+out.push(px.len2);
+const px2 = new Proxy(new W(6), { get(target, key, recv) { return key === "len2" ? "trap" : target[key]; } });
+out.push(px2.len2);
+class S { get twice() { return typeof this; } }
+Object.defineProperty(String.prototype, "twice", Object.getOwnPropertyDescriptor(S.prototype, "twice"));
+out.push("ab".twice, new S().twice);
+// The prototype swapped under a getter site.
+class P1 { get who() { return "p1"; } }
+class P2 { get who() { return "p2"; } }
+const o = new P1();
+let w = "";
+for (let i = 0; i < 4; i++) { w += o.who; if (i === 1) Object.setPrototypeOf(o, P2.prototype); }
+out.push(w);
+// A setter added on the prototype; the getter replaced by a data property.
+class Q { get q() { return 1; } }
+const qq = new Q();
+let qs = 0;
+for (let i = 0; i < 5; i++) {
+  qs += qq.q;
+  if (i === 2) Object.defineProperty(Q.prototype, "q", { value: 10, writable: true, configurable: true });
+}
+out.push(qs);
+// A getter removed: the load answers undefined.
+class R { get r() { return 3; } }
+const rr = new R();
+let rs = "";
+for (let i = 0; i < 3; i++) { rs += rr.r + ";"; if (i === 0) delete R.prototype.r; }
+out.push(rs);
+// Recursive getter through a chain, and a getter using arguments.
+class N { constructor(next) { this.next = next; } get depth() { return this.next ? 1 + this.next.depth : 0; } get count() { return arguments.length; } }
+let chain = null;
+for (let i = 0; i < 30; i++) chain = new N(chain);
+out.push(chain.depth, chain.count);
+// Getter on a null-prototype-chain object and on undefined / null receivers.
+const bare = Object.create(null);
+out.push(bare.len2);
+try { const u = undefined; u.len2; } catch (e) { out.push(e instanceof TypeError); }
+// Getter order with valueOf.
+const log = [];
+class G { get v() { log.push("get"); return { valueOf() { log.push("valueOf"); return 2; } }; } }
+const g = new G();
+let gs = 0;
+for (let i = 0; i < 2; i++) gs += g.v * 3;
+out.push(gs, log.join(","));
+// A sloppy getter reading this, on an object literal's prototype.
+const proto = { get name() { return this.first + " " + this.last; } };
+const pers = Object.create(proto); pers.first = "a"; pers.last = "b";
+out.push(pers.name);
+// -0 and NaN through a getter.
+class Z { get m() { return -0; } get nan() { return 0 / 0; } }
+const z = new Z();
+out.push(Object.is(z.m, -0), Number.isNaN(z.nan));
+return out.join("|");
+"#,
+        r#"4680|true|-4,-4,9,9,-4,-4,|0|1|RangeErrork2|RangeErrork3|-6|trap|string|object|p1p1p2p2|23|3;undefined;undefined;|29|0||true|12|get,valueOf,get,valueOf|a b|true|true"#,
+    );
+}
+
+/// D-486: constructors inlined at `new` keep `new`'s rules: an object returned replaces the receiver and a primitive does not, `prototype` replaced (by a primitive, by a fresh object later given a setter), `new.target`, throws, fields and private fields, a rebound class binding, non-constructors, the TDZ, proxies, bound functions, default and rest parameters, subclasses, `arguments`.
+#[test]
+fn inlined_constructors_match_new() {
+    check_inline_stress(
+        "inline-constructors",
+        r#"const out = [];
+class A { constructor(x) { this.x = x; } }
+class B { constructor(x) { if (x > 2) return { replaced: x }; if (x === 1) return 5; this.x = x; } }
+function F(x) { this.x = x; }
+function G(x) { if (x) return function () { return "fn"; }; this.g = 1; }
+let s = "";
+for (let i = 0; i < 5; i++) { const b = new B(i); s += (b.replaced !== undefined ? "r" + b.replaced : "x" + b.x) + (b instanceof B) + ","; }
+out.push(s);
+let fs = 0;
+for (let i = 0; i < 5; i++) { fs += new F(i).x; if (i === 2) F.prototype = 7; }
+out.push(fs, Object.getPrototypeOf(new F(1)) === Object.prototype);
+F.prototype = { hello() { return "hi"; } };
+out.push(new F(2).hello());
+let gs = "";
+for (let i = 0; i < 3; i++) { const g = new G(i === 2); gs += typeof g + (typeof g === "function" ? g() : g.g) + ","; }
+out.push(gs);
+// new.target is the constructor.
+class NT { constructor() { this.same = new.target === NT; } }
+out.push(new NT().same);
+function PN() { this.t = new.target === PN; }
+out.push(new PN().t);
+// A throwing constructor.
+class Th { constructor(x) { this.a = 1; if (x) throw new Error("bad" + x); this.b = 2; } }
+for (let i = 0; i < 3; i++) { try { const t = new Th(i > 0 ? i : 0); out.push(t.a + t.b); } catch (e) { out.push(e.message); } }
+// Fields and private fields.
+class Fd { a = 1; #p = 2; static n = 0; constructor(z) { this.z = z + this.#p; Fd.n++; } get p() { return this.#p; } }
+let fd = 0;
+for (let i = 0; i < 4; i++) { const f = new Fd(i); fd += f.a + f.z + f.p; }
+out.push(fd, Fd.n);
+// A binding reassigned to another class.
+let C = class C1 { constructor() { this.k = 1; } };
+let cs = 0;
+for (let i = 0; i < 4; i++) { cs += new C().k; if (i === 1) C = class C2 { constructor() { this.k = 10; } }; }
+out.push(cs);
+// A method (no [[Construct]]) given to new.
+const m = { meth() { return 1; } };
+let Mc = m.meth;
+try { new Mc(); } catch (e) { out.push(e instanceof TypeError); }
+const arrow = () => 1;
+try { new arrow(); } catch (e) { out.push(e instanceof TypeError); }
+// TDZ: a class used before its definition runs.
+function mk() { return new Late(1); }
+try { mk(); } catch (e) { out.push(e instanceof ReferenceError); }
+class Late { constructor(v) { this.v = v; } }
+out.push(mk().v);
+// Prototype replaced with a fresh object, then given a setter.
+function H(v) { this.v = v; }
+let hs = "";
+for (let i = 0; i < 4; i++) {
+  if (i === 1) H.prototype = {};
+  if (i === 2) Object.defineProperty(H.prototype, "v", { set(x) { this._v = x * 2; }, get() { return this._v; }, configurable: true });
+  hs += new H(i).v + ",";
+}
+out.push(hs);
+// Proxy and bound constructors.
+const PA = new Proxy(A, {});
+out.push(new PA(3).x);
+const BA = A.bind(null, 4);
+out.push(new BA().x);
+// Constructor with argument count mismatch and default.
+class D { constructor(a, b = 5, ...r) { this.s = a + b + r.length; } }
+out.push(new D(1).s, new D(1, 2, 3, 4).s);
+class E2 { constructor(a, b) { this.s = String(a) + String(b); } }
+out.push(new E2(1).s, new E2(1, 2, 3).s);
+// Many allocations in a loop, kept in an array (GC stress).
+const keep = [];
+for (let i = 0; i < 2000; i++) { const a = new A({ i }); if (i % 100 === 0) keep.push(a); }
+let ks = 0; for (const k of keep) ks += k.x.i;
+out.push(ks);
+// Subclass of an inlinable base.
+class Sub extends A { constructor(x) { super(x * 2); this.y = 1; } }
+out.push(new Sub(3).x + new Sub(3).y);
+// Constructor reading arguments.
+function Ar() { this.n = arguments.length; }
+out.push(new Ar(1, 2).n);
+return out.join("|");
+"#,
+        r#"x0true,xundefinedtrue,x2true,r3false,r4false,|10|true|hi|object1,object1,functionfn,|true|true|3|bad1|bad2|26|4|22|true|true|true|1|0,1,4,6,|3|4|6|5|1undefined|12|19000|7|2"#,
+    );
+}
+
+/// D-486: loads read through the runtime channel's entries in generated code stay right when a property is rewritten, deleted, made an accessor or frozen, when a prototype method is replaced or deleted, a prototype swapped, prototype data replaced by an accessor, and for primitive strings.
+#[test]
+fn polymorphic_loads_match_the_general_path() {
+    check_inline_stress(
+        "polymorphic-loads",
+        r#"const out = [];
+// Own properties at a site seeing five shapes, values rewritten between reads.
+const objs = [{ a: 1 }, { b: 0, a: 2 }, { c: 0, b: 0, a: 3 }, { d: 0, c: 0, b: 0, a: 4 }, { e: 0, d: 0, c: 0, b: 0, a: 5 }];
+let s = 0;
+for (let r = 0; r < 50; r++) {
+  for (let i = 0; i < objs.length; i++) s += objs[i].a;
+  if (r === 10) objs[1].a = 20;
+  if (r === 20) delete objs[2].a;
+  if (r === 30) Object.defineProperty(objs[3], "a", { get() { return 40; } });
+  if (r === 40) Object.freeze(objs[4]);
+}
+out.push(s);
+// Methods found up different chains at one site, a prototype method replaced, a prototype swapped.
+class A { m() { return 1; } }
+class B { m() { return 2; } }
+class C extends A {}
+class D extends B {}
+class E { m() { return 5; } }
+const xs = [new A(), new B(), new C(), new D(), new E()];
+let t = 0;
+for (let r = 0; r < 40; r++) {
+  for (let i = 0; i < xs.length; i++) { const f = xs[i].m; t += f ? f.call(xs[i]) : 100; }
+  if (r === 10) A.prototype.m = function () { return 10; };
+  if (r === 20) Object.setPrototypeOf(C.prototype, B.prototype);
+  if (r === 25) delete B.prototype.m;
+  if (r === 30) B.prototype.m = function () { return 7; };
+}
+out.push(t);
+// Data on the prototype replaced by an accessor while a site holds it.
+const P = { v: 1 };
+const kids = [Object.create(P), Object.create(Object.create(P)), { v: 3 }, Object.create({ v: 4 })];
+let u = "";
+for (let r = 0; r < 6; r++) {
+  for (const k of kids) u += k.v;
+  u += ";";
+  if (r === 2) Object.defineProperty(P, "v", { get() { return "g"; } });
+  if (r === 4) kids[0].v = "own";
+}
+out.push(u);
+// Primitive strings and objects at one site.
+String.prototype.tag = "S";
+const mixed = ["x", { tag: "O" }, new String("y"), Object.create({ tag: "P" })];
+let w = "";
+for (let r = 0; r < 4; r++) for (const m of mixed) w += m.tag;
+out.push(w);
+return out.join("|");
+"#,
+        r#"NaN|2415|1134;1134;1134;gg34;gg34;gg34;|SOSPSOSPSOSPSOSP"#,
+    );
+}
+
+/// D-486: a derived constructor that never calls `super` is inlined at `new` like any other and
+/// keeps its rules — an object it returns is the result, `this` before `super` and a missing
+/// `super` are `ReferenceError`s, a primitive returned is a `TypeError` — and a getter site that
+/// sees primitives, own data properties and a getter keeps answering each correctly after it
+/// stops asking the runtime on every miss.
+#[test]
+fn inlined_derived_constructors_without_super() {
+    check_inline_stress(
+        "inline-derived-constructors",
+        r#"const out = [];
+class B { constructor() { this.b = 1; } }
+class R extends B { constructor(k) { return { k }; } }
+class T extends B { constructor() { this.x = 1; } }
+class N extends B { constructor() { } }
+class P extends B { constructor(v) { if (v) return { v }; } }
+class Q extends B { constructor() { return 5; } }
+let s = 0;
+for (let i = 0; i < 20; i++) s += new R(i).k;
+out.push(s, new R(3) instanceof R, new R(3) instanceof B);
+for (const C of [T, N, Q]) {
+  for (let i = 0; i < 3; i++) { try { new C(); out.push("made"); } catch (e) { out.push(e.constructor.name); } }
+}
+for (let i = 0; i < 3; i++) { try { out.push(new P(i).v); } catch (e) { out.push(e.constructor.name); } }
+// Getters on a primitive and on objects at one site, many times.
+class G { get name() { return "g"; } }
+const xs = ["str", new G(), 7, { name: "own" }];
+let names = "";
+for (let i = 0; i < 3000; i++) { const x = xs[i % 4]; const n = x.name; if (i < 8 || i > 2990) names += String(n) + ","; }
+out.push(names);
+return out.join("|");
+"#,
+        r#"190|false|false|ReferenceError|ReferenceError|ReferenceError|ReferenceError|ReferenceError|ReferenceError|TypeError|TypeError|TypeError|ReferenceError|1|2|undefined,g,undefined,own,undefined,g,undefined,own,own,undefined,g,undefined,own,undefined,g,undefined,own,"#,
+    );
+}

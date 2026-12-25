@@ -24,7 +24,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crisol_ir::{Function, Op, Terminator, Type, UnaryOp, ValueId};
+use crisol_ir::{Constant, Function, Op, Terminator, Type, UnaryOp, ValueId};
 
 use crate::{Context, Fact, Facts};
 
@@ -672,6 +672,25 @@ pub(crate) fn cell_facts(functions: &[Function]) -> Vec<CellFacts> {
         })
         .collect();
 
+    // The values each function holds the TDZ marker or `undefined` in: what a class binding's cell
+    // holds before the class is made (D-486).
+    let placeholders: Vec<HashSet<ValueId>> = functions
+        .iter()
+        .map(|function| {
+            function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .filter_map(|instruction| match (&instruction.op, instruction.result) {
+                    (Op::Const(Constant::Empty | Constant::Undefined), Some(result)) => {
+                        Some(result)
+                    }
+                    _ => None,
+                })
+                .collect()
+        })
+        .collect();
+
     // What each site holds: proven, or only seen.
     let mut proven: HashMap<Origin, u32> = HashMap::new();
     let mut seen: HashMap<Origin, u32> = HashMap::new();
@@ -686,12 +705,16 @@ pub(crate) fn cell_facts(functions: &[Function]) -> Vec<CellFacts> {
                     continue;
                 };
                 // Every store the program makes is of a closure of one function.
+                // A store of the TDZ marker or `undefined` besides (a class binding before its
+                // class exists) still leaves a hint, which a guard checks, but nothing proven.
                 let mut stored: Option<u32> = None;
                 let mut uniform = true;
+                let mut placeholder = false;
                 for (at, value) in all {
                     match (closures[*at].get(value).copied(), stored) {
                         (Some(id), None) => stored = Some(id),
                         (Some(id), Some(known)) if id == known => {}
+                        (None, _) if placeholders[*at].contains(value) => placeholder = true,
                         _ => uniform = false,
                     }
                 }
@@ -699,7 +722,7 @@ pub(crate) fn cell_facts(functions: &[Function]) -> Vec<CellFacts> {
                     continue;
                 };
                 seen.insert(site, target);
-                if escaped.contains(&site) {
+                if placeholder || escaped.contains(&site) {
                     continue;
                 }
                 // The first store follows the `cell` in its block with nothing that can run code
