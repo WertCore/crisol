@@ -168,3 +168,17 @@ fn regexp_fast_paths_d482() {
         include_str!("strings/regexp.out"),
     );
 }
+
+/// D-485: `String.prototype` methods called directly (`charCodeAt` read inline) with every layout
+/// of receiver (short, boxed, rope, non-ASCII, lone surrogate) and every kind of position, borrowed,
+/// moved, replaced mid-loop, made a getter, deleted, proxied and bound; joined `+` chains with every
+/// primitive part, long results, accumulation, surrogate pairs across parts and `valueOf` order;
+/// literal and one-character strings reused across collections.
+#[test]
+fn direct_string_calls_and_joined_chains_d485() {
+    check(
+        "direct",
+        include_str!("strings/direct.js"),
+        include_str!("strings/direct.out"),
+    );
+}
