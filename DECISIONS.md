@@ -17417,3 +17417,151 @@ inliner with assertions on: none breaks it.
   guard. Test: recursion 10^6 and 10^7 deep through a function with a dozen calls inlined into it
   throws `RangeError` and the program continues. Measured: the largest frames are `objects`' top
   level, 448 bytes after inlining, and the test's recursive function, 240 bytes.
+
+## D-487
+
+**M21, `numeric` and `arrays`: the CI regression was not one (bisected, nothing moved); then
+`Math` calls in loops get a typed copy of what follows them, `&&`/`||` loop tests stop hiding the
+counter's bound, `%` on integers is a division instead of `fmod`, and a handful of guards and
+runtime paths got shorter. `numeric` runs 34% fewer cycles (0.33x → 0.47x Node.js), `arrays` 25%
+fewer (0.39x → 0.58x); every other program runs the same or fewer instructions and cycles.**
+
+Status: Accepted. Branch `m21-numeric`.
+
+*The regression.* CI's `numeric` went from 0.519 s at `504596d` to 0.576 s at `c357811`. Each of
+the four merges between them (#97 `36bb35b`, #98 `5df4be5`, #99 `06b360f`, #100 `c357811`) was
+built in release under the lock in a scratch worktree and `numeric` run with `/usr/bin/time -l`:
+5.636–5.646 G instructions retired at every one of them (+0.2% from first to last), and cycles
+alternating ten times between `504596d` and `c357811` overlap completely (1.46–1.60 G against
+1.46–1.57 G). The top level's machine code is the same length at both (2477 instructions; the
+differences are register choices), it is far below D-481's warm-layout threshold, and the program
+inlines nothing. Node.js runs it in 0.21–0.23 s here as on the runner, so the CI figure is the
+macOS arm64 job: an 11% swing between two runs of a shared runner, not a change in the code. Not
+reproducible on Linux x86_64 here (no such machine); the only x86-visible codegen differences in
+the range are the `0x8F` layout mask (D-483) and one more symbol load in watched reads, which
+this entry removes anyway.
+
+*Where the time went* (`bench/profile.py` and each program split into its sections, run
+against Node.js). `numeric`: the integer hash loop (`Math.imul`) 47% of cycles at 47 cycles an
+iteration, the sieve 38%, then the matrix and Mandelbrot. `arrays`: `sort` with a comparator 30%,
+`fmod` 14% (`rand() % 100000`, `x % 3 !== 0`), the `grid` loop, `map`/`filter` building their
+results, `memset_pattern16` 5.6% — a padded copy of every callback's arguments.
+
+*Design.*
+1. **Typed `Math` results** (`compiler/opt/src/intrinsic.rs`, new IR ops `IntrinsicGuard` and
+   `Intrinsic`). D-479 computed `Math.imul`/`sqrt`/`floor`/`ceil`/`trunc`/`abs`/`min`/`max`
+   inline, but its answer met the call's at a join, so what followed saw an unknown value: a tag
+   test, int→double→box→unbox→double→int around every `+` and `|`, and the exception checks.
+   Now a call of an intrinsic's name in a loop becomes `g = intrinsic-guard f Math.imul(a, b);
+   branch g -> fast, slow`: the guard is D-479's check on the callee's code plus a number test of
+   each argument it reads (so no `valueOf` can be skipped), `fast` computes it (an int32 for
+   `imul`; for the rest a number whose range the typer derives — `floor` of an integer range is
+   that range, `abs` folds it, `min`/`max` take the bounds) and runs a **copy** of what follows,
+   `slow` is the original call and the original code. What is copied is the call's block from the
+   call on and every block reached from it with no other predecessor — the frontend's chain of
+   `op; is-exception; branch` blocks up to the back edge or the next join — at most 160
+   instructions a call and 1600 a function; if anything outside the copy reads a value it
+   defines (that would need a join) the call is left alone. The typer then types the copy: in
+   `numeric` the hash loop's `+`, `|`, `^` and `<<` are all int32, their checks fold, and the
+   loop went from 122 instructions and 47 cycles an iteration to 66 and 25.
+2. **Short-circuit threading** (`compiler/opt/src/thread.rs`). `while (k < 100 && zr*zr < 4)`
+   lowers to a temporary slot that a join block reloads and branches on; the edge on which
+   `k < 100` failed reached the body's typer state through that join, so `k` lost its bound, `k++`
+   widened past int32 and `k` was a double. An edge into such a test whose own branch, or a
+   constant it stored, already decides it now goes straight to the chosen successor — after the
+   copies the test makes into a chain's next temporary, which a block of its own still performs.
+   A branch is `ToBoolean` of a value with no effects, and every store stays, so nothing
+   observable changes. Mandelbrot's `k` is an int32.
+3. **`%` on numbers** (`numeric.rs`, typed and speculative paths). When both convert exactly to
+   integers, the dividend is in `[1, 2^53]` and the divisor non-zero in `[-2^53, 2^53]`, the
+   remainder is `srem` (its sign is the dividend's and a positive dividend's zero is `+0`, as the
+   language's); `±0`, negatives, fractions, `NaN`, infinities and larger magnitudes call the
+   runtime (`fmod`). Untyped operands now take the speculative number path too.
+4. **Cheaper guards.** An intrinsic call site keeps a word (first the exception signal, which no
+   callee is) with the bits of the last callee found to be the built-in: a handle carries its
+   cell's generation, so equal bits are the same function, and a function's code never changes;
+   it is read only while the process has one runtime (bits name one heap's cell). Watched global
+   and namespace reads (D-479) checked the one-runtime and one-realm flags before the epoch; a
+   second runtime or realm now moves the watch epoch after setting its flag, and a fill reads the
+   epoch before reading the flags, so the epoch alone says both. Number tag tests are
+   `!value & TAG_BASE != 0` — `mvn` and `tst` with a logical immediate — instead of comparing with
+   the mask in a register that every check of a function shared, kept live, and in a loop under
+   pressure spilled and reloaded each time.
+5. **Element keys held unboxed.** `a[i]` with `i` an `i32` (sign-extended: a negative one is past
+   any count) or an `f64` the typer proved a number skips the tag test, and the `i32` the
+   conversion as well.
+6. **`===` by bits** when one side is typed `undefined`, `null`, a boolean or an object: each has
+   one boxed form per value, no number shares those bits, and `NaN`/`-0` (what make bits wrong)
+   cannot be on the deciding side. Every TDZ check (`x === empty`) was a call; `rand` in
+   `arrays` made four per call.
+7. **Runtime.** A callback gets the caller's own argument slice (a callee reads only below `argc`,
+   or slot zero, and never writes) instead of a padded copy — the `memset_pattern16` per callback,
+   12% of a comparator `sort`. `Array.prototype.fill` on an ordinary array writes its run in one
+   heap visit (`Heap::fill_elements`), not a `set_element` per index (7% of `numeric`).
+
+*Measured* (instructions retired and cycles per run, two runs each, `c357811` against this
+branch's release build, back to back):
+
+| program | instr before | instr after | cycles before | cycles after |
+|---|---:|---:|---:|---:|
+| alloc | 13.00G | 12.24G | 2.05–2.08G | 1.94–1.95G |
+| arrays | 12.10G | 10.37G | 2.61–2.62G | 1.95G |
+| calls | 10.06G | 9.80G | 2.10–2.12G | 2.00–2.04G |
+| collections | 20.49G | 19.76G | 3.64–3.67G | 3.56–3.64G |
+| json | 13.55G | 13.55G | 2.39–2.46G | 2.42–2.43G |
+| numeric | 5.65G | 3.65G | 1.46–1.51G | 0.98G |
+| objects | 14.44G | 13.71G | 2.19–2.23G | 2.05–2.08G |
+| regexp | 11.41G | 11.34G | 2.06–2.12G | 2.04–2.11G |
+| strings | 29.03G | 28.17G | 4.66–5.00G | 4.60–4.95G |
+
+`bench/run.py --runs 3`, median wall seconds and ratio to Node.js v22.15.0 in the same run (the
+machine's load fell from 22 to 9 between the two runs, so compare ratios, not seconds):
+
+| program | before | vs node | after | vs node |
+|---|---:|---:|---:|---:|
+| alloc | 2.187 | 0.20x | 1.122 | 0.25x |
+| arrays | 2.607 | 0.39x | 1.046 | 0.58x |
+| calls | 1.693 | 0.30x | 1.080 | 0.27x |
+| collections | 2.836 | 0.52x | 1.887 | 0.55x |
+| json | 2.146 | 0.57x | 1.343 | 0.62x |
+| numeric | 0.901 | 0.33x | 0.518 | 0.47x |
+| objects | 1.383 | 0.23x | 1.113 | 0.25x |
+| regexp | 1.382 | 0.34x | 1.075 | 0.38x |
+| strings | 2.639 | 0.12x | 2.319 | 0.12x |
+
+`calls`' ratio is the load's: it runs 2.6% fewer instructions and 4% fewer cycles. Per section
+(cycles, before → after): `numeric`'s hash loop 710M → 379M, sieve 556M → 496M, matrix 164M →
+126M, Mandelbrot 42M → 38M; `arrays`' push loop 573M → 315M, `map`/`filter`/`reduce` 492M → 330M,
+`sort` 771M → 688M, `some`/`every`/`findIndex` 100M → 73M, `grid` 336M → 269M. Hello world: 2354616
+→ 2354712 bytes, peak RSS 3.03 → 3.06 MiB (`/usr/bin/time -l`, one run each). Peak RSS of `arrays`
+11.4 MiB and `numeric` 7.5 MiB, the same before and after.
+
+*Tests.* `compiler/opt/tests/infer.rs`: a counter under `&&`, `||` and a chain of three is an
+int32; a short-circuit's value read as a value stays well formed; a `Math` call in a loop gets
+one guard, an int32 `Intrinsic` and keeps its call, and none outside a loop or for `min` of three.
+Acceptance (`cli/tests/build.rs`, each plain, under `CRISOL_GC_STRESS=1` and `=inline`, expected
+output from Node.js except the realm case): `%` over every edge (±0, negative dividends and
+divisors, fractions, `NaN`, infinities, 2^53 and past, `1e300`, `-(2^31) % -1`, strings,
+`valueOf`, `null`, BigInts); typed `Math` copies (`-0`/`NaN`, `valueOf` arguments in order, a
+built-in replaced mid-loop and restored, a non-function, the built-in held by another object, a
+lookalike, missing and extra arguments, a throwing `valueOf`); threaded loop tests and operand
+side effects; `===` against every kind of value; element keys (negative, `-0`, fractions, past the
+end, holes reading the chain, a setter on the chain) and `fill` (ranges, negative bounds, holes, a
+frozen array); and watched reads before and after a `ShadowRealm` that rebinds `g`,
+`Math.floor` and `Math.imul` in its own realm.
+
+*Not done.*
+- **Array callbacks inline** (D-481's item 3). `map`/`filter` and the others still call the
+  closure from the runtime; what costs now is building their results (`create_index_or_throw`
+  per element) and `sort`'s merge, whose comparisons are inherently unpredictable branches.
+  Inlining the loop needs `ArraySpeciesCreate` proven default as well as the method unmodified.
+- **Loop counters bounded by `a.length`.** `for (i = 0; i < a.length; i++)` keeps `i` a double:
+  `length` is unknown to the typer, and even an array's (up to 2^32 − 1) does not bound `i` to
+  int32. V8 speculates a Smi with an overflow deopt; ahead of time that is loop versioning or an
+  int52 representation. The `grid` loop is still 7x Node.js's time.
+- **Loop-invariant guards.** The `Math` global, the `imul` member and the intrinsic guard are
+  re-checked every iteration (now about 15 instructions); the element run's address and length
+  in `grid`/the sieve likewise. Hoisting needs to know that nothing in the loop's fast path can
+  move them.
+- The copy is per call, so `n` intrinsic calls in one iteration copy up to `2^n` times within the
+  budget; and it starts only at calls inside loops.

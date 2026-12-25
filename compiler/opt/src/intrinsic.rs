@@ -2,10 +2,11 @@
 //! [`Intrinsic::ALL`] inside a loop becomes a guard and two copies of what follows it.
 //!
 //! Codegen already computed these inline behind a guard on the callee (D-479), but the answer
-//! met the call's at a join, so every operator after it saw an unknown value: `(Math.imul(x, k)
-//! + i) | 0` tested a tag, converted to a double and back, and kept the exception checks. V8 types
-//! the result because its feedback says the call reached the built-in. Ahead of time the same
-//! fact holds on one side of a guard, so the code after the call is copied there:
+//! met the call's at a join, so every operator after it saw an unknown value:
+//! `(Math.imul(x, k) + i) | 0` tested a tag, converted to a double and back, and kept the
+//! exception checks. V8 types the result because its feedback says the call reached the
+//! built-in. Ahead of time the same fact holds on one side of a guard, so the code after the call
+//! is copied there:
 //!
 //! ```text
 //!     g = intrinsic-guard f Math.imul(a, b)      ; f is the built-in, a and b are numbers
