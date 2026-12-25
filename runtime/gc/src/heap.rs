@@ -833,6 +833,65 @@ impl Heap {
         .unwrap_or(false)
     }
 
+    /// A string of at most [`crate::cell::SHORT_TEXT_BYTES`] bytes, at `shape` (the root shape)
+    /// with `prototype`, made in one visit (D-485): the cell is taken from the run generated code
+    /// allocates from when this heap owns one (D-480), else the general way; its text goes in its
+    /// body and its prototype word is written directly. Nothing else can hold a fresh cell, so
+    /// there is no epoch to move and no barrier to run (a fresh cell is young). Not rooted: the
+    /// caller hands the value back before anything else allocates.
+    pub fn new_short_string(&self, shape: ShapeId, prototype: Option<GcRef>, text: &str) -> GcRef {
+        debug_assert!(text.len() <= crate::cell::SHORT_TEXT_BYTES);
+        self.writing();
+        if let Some(prototype) = prototype
+            && let Some(pointer) = self.cell(prototype)
+        {
+            // SAFETY: a live cell of this heap; no other reference to it is held.
+            let cell = unsafe { &mut *pointer };
+            if !cell.has(PROTO) {
+                cell.set_flag(PROTO, true);
+            }
+        }
+        let (handle, pointer) = self.fresh_cell(shape);
+        // SAFETY: a cell just handed out: nothing else refers to it.
+        let cell = unsafe { &mut *pointer };
+        cell.put_short_text(text);
+        cell.prototype = prototype.map_or(NO_PROTOTYPE, |prototype| prototype.to_address().get());
+        handle
+    }
+
+    /// A live cell at `shape` with no slots, internals or prototype, whose body the caller fills
+    /// (D-485): the first cell of the generated-code run when this heap owns a non-empty one —
+    /// already in the young log, as `refill_inline` put it there — else [`Heap::allocate`]'s.
+    fn fresh_cell(&self, shape: ShapeId) -> (GcRef, *mut CellData) {
+        if self.inline.get() {
+            let head = crate::inline::INLINE_FREE.load(std::sync::atomic::Ordering::Relaxed);
+            if head != 0 {
+                let pointer = std::ptr::with_exposed_provenance_mut::<CellData>(head as usize);
+                // SAFETY: the run's first cell, a free cell of a chunk this heap owns that
+                // `refill_inline` linked; nothing else refers to it.
+                let cell = unsafe { &mut *pointer };
+                let (next, value) = (cell.body[0], cell.body[1]);
+                crate::inline::INLINE_FREE.store(next, std::sync::atomic::Ordering::Relaxed);
+                let handle = GcRef::from_address(
+                    Value::from_bits(value)
+                        .as_address()
+                        .expect("a run cell names itself"),
+                );
+                cell.prototype = NO_PROTOTYPE;
+                cell.header = CellData::live_bits(handle.generation())
+                    | u64::from(shape.index())
+                    | self.fixed_summary(shape.index());
+                let mut stats = self.stats.get();
+                stats.allocated += 1;
+                self.stats.set(stats);
+                return (handle, pointer);
+            }
+        }
+        let handle = self.allocate(shape, 0, 0);
+        let pointer = cell_address(handle.slot()).expect("a cell just allocated");
+        (handle, pointer)
+    }
+
     /// [`Heap::make_string`] taking the text's own allocation, so a builder's buffer becomes the
     /// cell's text without a copy (D-474).
     pub fn make_string_owned(&self, handle: GcRef, text: Box<str>) -> bool {
@@ -1044,6 +1103,34 @@ impl Heap {
         })
     }
 
+    /// `body` over a string's bytes when it is ASCII — one byte per code unit, so a code-unit
+    /// position is a byte offset — and `None` otherwise (D-485). Text in the cell's body knows its
+    /// UTF-16 length once counted ([`crate::cell::SHORT_TEXT`]): equal to its byte length exactly
+    /// when it is ASCII, since every other code point takes more bytes than units. So after the
+    /// first count, no call scans the text to learn it; the old test (`is_ascii` over every byte)
+    /// made `s.indexOf(x, i)` and `s.slice(i, j)` linear in `s` on every call.
+    pub fn with_ascii<R>(&self, handle: GcRef, body: impl FnOnce(&[u8]) -> R) -> Option<R> {
+        self.flatten(handle);
+        let counted = with_cell_mut!(self, handle, |cell| {
+            let bytes = cell.lengths_word()? & 0xFFFF_FFFF;
+            let units = cell.inline_text_units()?;
+            Some(units as u64 == bytes)
+        })
+        .flatten();
+        if counted == Some(false) {
+            return None;
+        }
+        self.reading(|| {
+            with_cell!(self, handle, |cell| match Self::wtf8_of(cell) {
+                Some((bytes, true)) if counted == Some(true) || bytes.is_ascii() => {
+                    Some(body(bytes))
+                }
+                _ => None,
+            })
+            .flatten()
+        })
+    }
+
     /// Whether two string cells hold the same code units, compared where they lie.
     ///
     /// Canonical storage (D-395) makes this a byte comparison: a well-formed string never equals
@@ -1066,6 +1153,14 @@ impl Heap {
         // SAFETY: two live cells, only read.
         let (a, b) = unsafe { (&*a, &*b) };
         Some(Self::wtf8_of(a)? == Self::wtf8_of(b)?)
+    }
+
+    /// The byte length of a string whose text is in its cell's body, or of a rope — read from
+    /// its lengths word, without flattening or copying (D-485). `None` for any other cell.
+    #[must_use]
+    pub fn string_byte_length(&self, handle: GcRef) -> Option<usize> {
+        self.rope_lengths(handle)
+            .and_then(|bytes| usize::try_from(bytes).ok())
     }
 
     /// A rope's lengths word (D-477), or a flat text's when it is in the body; `None` otherwise.

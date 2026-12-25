@@ -108,12 +108,12 @@ impl Lowering<'_> {
     }
 
     /// Whether every value `id` can be is an int32 (and it is typed a number).
-    fn is_int32(&self, id: ValueId) -> bool {
+    pub(crate) fn is_int32(&self, id: ValueId) -> bool {
         self.is_number(id) && self.fact(id).is_some_and(Fact::is_int32)
     }
 
     /// `id` as an `i32`. Only for a value [`Self::is_int32`] admits.
-    fn int32_of(&mut self, id: ValueId) -> ClifValue {
+    pub(crate) fn int32_of(&mut self, id: ValueId) -> ClifValue {
         match self.unboxed.get(&id.index()).copied() {
             Some((Repr::Int32, value)) => value,
             Some((Repr::Float, value)) => self.builder.ins().fcvt_to_sint_sat(types::I32, value),
@@ -126,7 +126,7 @@ impl Lowering<'_> {
     }
 
     /// `id` as an `f64`. Only for a value typed a number.
-    fn f64_of(&mut self, id: ValueId) -> ClifValue {
+    pub(crate) fn f64_of(&mut self, id: ValueId) -> ClifValue {
         match self.unboxed.get(&id.index()).copied() {
             Some((Repr::Float, value)) => value,
             Some((Repr::Int32, value)) => self.builder.ins().fcvt_from_sint(types::F64, value),

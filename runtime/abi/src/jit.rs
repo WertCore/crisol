@@ -213,6 +213,18 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_super_store,
         crisol_super_store_strict,
         crisol_stack_overflow,
+        // Direct calls of String.prototype methods and fused `+` chains (D-485); only program
+        // code makes them.
+        crisol_concat_parts,
+        crisol_create_string_at,
+        crisol_string_char_code_at,
+        crisol_string_char_at,
+        crisol_string_index_of,
+        crisol_string_slice,
+        crisol_string_substring,
+        crisol_string_starts_with,
+        crisol_string_includes,
+        crisol_string_code_point_at,
     ];
     // Data, not a function: this thread's stack limit, which the code it compiles runs on (D-435).
     table.push(("crisol_stack_limit", super::stack::thread_limit_address()));
@@ -246,6 +258,8 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         "crisol_intrinsic_ids",
         super::INTRINSIC_IDS.as_ptr().cast::<u8>(),
     ));
+    // The String.prototype methods a call makes directly (D-485).
+    table.push(("crisol_string_ids", super::STRING_IDS.as_ptr().cast::<u8>()));
     // And the realm gate a direct call checks (D-463), which run-time code's calls check too (D-478).
     table.push((
         "crisol_multi_realm",

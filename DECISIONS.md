@@ -17417,3 +17417,154 @@ inliner with assertions on: none breaks it.
   guard. Test: recursion 10^6 and 10^7 deep through a function with a dozen calls inlined into it
   throws `RangeError` and the program continues. Measured: the largest frames are `objects`' top
   level, 448 bytes after inlining, and the test's recursive function, 240 bytes.
+
+## D-485
+
+**Strings, M21: `String.prototype` methods called directly from generated code with `charCodeAt`
+of an ASCII string read inline; chains of string `+` joined in one call; short strings made in one
+heap visit; literal and one-character strings reused while alive; ASCII-ness read from the counted
+length instead of a scan. `strings.js` retires 12.3G instructions instead of 29.0G and runs at
+0.23x Node.js instead of 0.11x. No other program moved beyond its noise.**
+
+Status: Accepted. Branch `m21-strings`.
+
+*Where the time went* (`bench/profile.py`, base `c357811`; `strings.js` split into its three
+parts, each measured on its own with `/usr/bin/time -l`). The last part — 2M iterations of
+`t = "k" + i + "_" + (i & 255)` and a `charCodeAt` loop over `t` — was 21G of the 29G
+instructions:
+- `charCodeAt`: the uniform call (arguments array, `crisol_closure_code`, the native's
+  `with_runtime`, and `unit_at`'s `is_ascii` over the whole receiver on every call): about 540
+  instructions per call.
+- `+`: about 1500 instructions per `+` of a short string and a number. `Heap::allocate` 37%
+  inclusive, of which the young collection's sweep (`Cell::empty` clearing body words through
+  `memset_pattern16`) 20%; `set_prototype` 8% self (two checked cell visits for every string); the
+  `Scope` and three more checked visits; `crisol_create_string` allocating `"k"` anew on every
+  evaluation.
+- In the first two parts: `with_ascii` scanning the 2000-byte receiver of every `indexOf`/`slice`
+  (`is_ascii`), `charAt` converting the whole receiver to UTF-16 per call, and
+  `String.fromCharCode` building a `Vec<u16>` and a `String` per character.
+
+*What changed* (two commits):
+1. **Direct calls** (`compiler/codegen/src/strings.rs`, `runtime/abi/src/string_calls.rs`).
+   `charCodeAt`, `charAt`, `indexOf`, `slice`, `substring`, `startsWith`, `includes` and
+   `codePointAt` read as a property and called get D-484's guard: the callee is a one-realm
+   built-in function cell (internals in the body, no `CLOSURE` bit, masked `0x8F`) whose internal
+   0 is the method's id from `crisol_string_ids`. Only `Heap::set_code` writes a number there
+   (D-483), so the guard is on the code wherever it is stored; a replaced, deleted, getter-made,
+   proxied or bound method fails it and makes the uniform call. On a match the entry
+   (`crisol_string_char_code_at` and the rest) runs the native with the same receiver and
+   arguments (missing ones `undefined`, which each of these reads as absent) — the receiver checks,
+   `valueOf`s and errors are the built-in's. For `charCodeAt`, generated code first reads the code
+   unit itself when the receiver is a primitive string whose text is in its cell (short or boxed)
+   and ASCII — its counted UTF-16 length equals its byte length, which only ASCII text has — and
+   the position is a number with an integral value below the length (int32 facts used directly;
+   a float or boxed number checked by a round trip through `i64`). Anything else (a rope, which the
+   entry flattens; non-ASCII; `-1`, `1.5`, `NaN`, a string or object position) calls the entry.
+   No `PROTO_EPOCH`/`WATCH_EPOCH` guard is needed: the identity of the code is what is checked, and
+   the method's own load still goes through its site (chain record, D-476).
+2. **Joined `+` chains** (`compiler/codegen/src/concat.rs`, `crisol_concat_parts`). A `+` (or
+   template substitution) whose result is typed a string is folded into the next `+` that reads it
+   as its left operand when every part is typed a string, number, boolean, `undefined` or `null`;
+   its value has no other use than its own exception test and the `return` that test branches to;
+   and the path between the two is straight (the test's fall-through, then single-predecessor
+   blocks joined by jumps) and runs only constants, slot loads and stores, exception tests and
+   arithmetic or comparisons on numbers. Then nothing the parts' `ToString`s or the code between
+   do is observable, and only the chain's last `+` makes a call, with every part. The folded `+`s
+   produce a placeholder (`undefined`, so their exception tests are false), and their parts are
+   declared to need stack maps, since they are now read later than the IR's safepoint lists say.
+   The runtime spells a result of up to 32 bytes into a stack buffer and makes one short string;
+   anything longer (or a lone-surrogate or boxed part) is the `+`s one after another, so ropes and
+   their weight cap (D-477) are unchanged — `acc = acc + "x" + i` stays linear. A string `+`
+   raises only the `RangeError` of a too-long string, which the joined call then raises after
+   code nobody can observe. `crisol_add` takes the same stack-buffer path for two short parts.
+3. **Short strings in one visit** (`Heap::new_short_string`). The cell is taken from the run
+   generated code allocates from (D-480) when the heap owns one — it is already in the young log —
+   or from `allocate`; text, header and prototype word are written directly (a fresh cell is not
+   a prototype, so no epoch; young, so no barrier). `Cell::empty` no longer clears a freed cell's
+   body: every allocation path writes it before it is read, as a rope's stale internals always
+   relied on.
+4. **Reused strings.** A short literal keeps the string last made for its text in a module word
+   (`crisol_lit_N`); generated code answers it when the process has one runtime and the cell is
+   live at the generation the value names — the same allocation, so the same immutable text — and
+   calls `crisol_create_string_at` otherwise, which refills the word only while the runtime is
+   sole. Neither the word nor the runtime's per-thread caches (`LITERALS`, by the literal's
+   address, checked against the cell's bytes; `ASCII_CHARS`, the 128 one-character strings, used
+   by `fromCharCode` of one argument and `charAt`) are roots: a dead entry fails its check and is
+   remade. Which cell holds a string is not observable.
+5. **ASCII from the counted length** (`Heap::with_ascii`). Text in a cell's body knows its
+   UTF-16 length once counted; equal to its byte length exactly when it is ASCII. `indexOf`,
+   `slice`, `charCodeAt`, `charAt` and the other `with_ascii` users no longer scan the receiver
+   per call. A short `slice` result is copied through the stack.
+
+New runtime symbols, each in `runtime_symbols()`, `SYMBOLS` and the JIT table:
+`crisol_string_ids`, the eight `crisol_string_*` entries, `crisol_concat_parts`,
+`crisol_create_string_at`. Run-time code (the JIT) makes none of these calls.
+
+*Measured* (macOS arm64, release). Instructions retired per run (`/usr/bin/time -l`, stable to
+0.1% between runs), base `c357811` → D-485; every output identical:
+
+| program | base | D-485 |
+|---|---:|---:|
+| strings | 29.02G | 12.34G |
+| alloc | 13.00G | 12.79G |
+| arrays | 12.11G | 12.15G |
+| calls | 10.06G | 10.10G |
+| collections | 20.63G | 19.51G |
+| json | 13.57G | 12.97G |
+| numeric | 5.66G | 5.65G |
+| objects | 14.45G | 14.41G |
+| regexp | 11.40G | 10.01G |
+
+`strings.js` parts: the `charCodeAt` loop 13.1G → 7.7G (now all generated code), the `+` loop
+9.2G → 2.0G, the `indexOf`/`fromCharCode` part 4.4G → 1.9G, the `slice`/`join`/`split` part
+3.8G → 1.6G.
+
+`bench/run.py --runs 3`, median wall seconds, base and D-485 back to back on a machine loaded by a
+test run (so compare ratios to Node.js within a run):
+
+| program | base | vs node | D-485 | vs node |
+|---|---:|---:|---:|---:|
+| strings | 4.091 | 0.11x | 1.848 | 0.23x |
+| alloc | 2.561 | 0.19x | 1.863 | 0.24x |
+| arrays | 2.308 | 0.42x | 2.234 | 0.41x |
+| calls | 1.601 | 0.41x | 1.503 | 0.31x |
+| collections | 3.341 | 0.49x | 3.127 | 0.56x |
+| json | 2.253 | 0.65x | 2.223 | 0.64x |
+| numeric | 1.102 | 0.32x | 1.253 | 0.34x |
+| objects | 1.861 | 0.18x | 2.006 | 0.20x |
+| regexp | 1.772 | 0.38x | 1.599 | 0.50x |
+
+(`calls`' Node.js time moved 0.66 → 0.46 s between the two runs; its instruction count is flat.)
+Hello world: 2,354,808 → 2,354,984 bytes, peak RSS 3.09 MiB both.
+
+*Verified* (on 71d59ce, after the review fixes): `cargo fmt --check`, clippy `-D warnings`, `cargo doc`
+with warnings denied and the todo check all clean. Acceptance: 738/738, plain and under
+`CRISOL_GC_STRESS=1`; under `CRISOL_ACCEPTANCE_GC_STRESS=inline`: 738/738. Workspace: 1048/1048;
+CLI: 14/14. Differential, 363 programs: 0 divergences. Filtered test262 (`built-ins/String/`,
+`language/expressions/addition`, `language/expressions/template-literal`,
+`built-ins/StringIteratorPrototype`): all pass.
+
+*Review fixes.* An independent review found no semantics bug. It led to four changes:
+- `Runtime::new` empties the per-thread literal and one-character caches. A chunk number can come
+  back zeroed in another heap, so an entry must not outlive its runtime.
+- A run cell taken by `fresh_cell` counts in `stats.allocated`.
+- The concat fold counts only arithmetic, bitwise and shift `Binary` ops as pure. `in`,
+  `instanceof` and the private and disposal forms can throw.
+- A misplaced doc comment was moved back to `rope_lengths`.
+
+*Not done.*
+- The `charCodeAt` loop is now all generated code (about 320 instructions per iteration of
+  `h = Math.imul(h, 31) + t.charCodeAt(j) | 0`): the `Math` global and `imul` watched-slot reads,
+  the intrinsic and direct-call guards, the method's chain-record load, the speculative `+`, all
+  re-done every iteration. Hoisting loop-invariant guarded loads (LICM over watched slots and
+  chain records) is the general fix, not a string one.
+- `t.length` of a string-typed receiver is `unknown` to the typer, so `j < t.length` keeps `j` a
+  float. An int32 fact is sound only if no string exceeds 2^31 − 1 units; the runtime bounds ropes
+  at 2^29 (V8's limit) but `join_plain` does not check it. Enforcing the bound everywhere would
+  let the typer type `length`.
+- `s[i]` on a string is still the runtime's computed load; the one-character table would serve it.
+- Non-ASCII receivers: `unit_at` walks the text per call (O(n)); a per-string UTF-16 index (or
+  V8's two-byte representation) is the fix.
+- Concatenation results over 32 bytes still go through `+` one at a time (ropes); a builder for a
+  long all-flat chain could make one boxed text.
+- String hashes are still not cached in the cell (Map keys and property keys hash the text).
