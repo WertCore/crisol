@@ -17448,15 +17448,21 @@ of 512 (a nursery frees ~4,000 arrays at once); the tree section paid 9% for `t.
   without running anything (no proxy trap, no getter, no allocation), answers the getter or
   `undefined`, and fills the record (only for a `PROTO`-flagged holder without tombstones, one
   runtime). `undefined` passes no guard, so a receiver that is not an object, an own property, a
-  data property, a proxy or a changed chain takes the load as written. A site whose runtime call
-  found no getter 16 times (`GETTER_GIVE_UP`, counted in the record's unused first word) stops
-  asking. A getter is V8's accessor inlining behind a map check, with the epoch as the dependency.
+  data property, a proxy or a changed chain takes the load as written. The record's unused first
+  word counts calls that found no getter (primitive receivers included) and is reset by one that
+  found one; past 16 (`GETTER_GIVE_UP`) a miss answers `undefined` without the call, but asks again
+  once in every 1,024 (`GETTER_RETRY`), so a site is never given up for good. A getter is V8's accessor inlining behind a map check, with the epoch as the dependency.
 - **Constructor inlining** (`Kind::Construct`, `inline_construct`). `new C(args)` whose callee
   D-479 proves or hints is `F` becomes the guard, then `this = construct-this C` (the existing
   `construct_receiver_at` inline allocation; its slow path asks the runtime, which also refuses a
   non-constructor), `is-exception` → the continuation, the body with `this` and `new.target = C`,
   and each `return v` → `is-exception v` ? `v` : `construct-result this, v` (object test, select).
-  Derived constructors (`super`) are never inlined (`callee_info`), nor anything D-481 refuses.
+  A constructor calling `super(…)` is never inlined (`callee_info` refuses `super-call` and
+  `super-constructor`), nor anything D-481 refuses. A derived constructor that never calls `super`
+  (`class A extends B { constructor() { return {}; } }`) is eligible and stays right: it reads its
+  `this` through its own derived-`this` slot (D-243), so `this` before `super` is still a
+  `ReferenceError`, a missing `super` too, a primitive returned a `TypeError`, and an object
+  returned is the result (acceptance case `inlined_derived_constructors_without_super`).
 - **Class bindings give a hint.** A class's inner binding cell holds the TDZ marker before the
   class; `cell_facts` now lets stores of `empty`/`undefined` beside one function's closures leave
   a *hint* (guarded), never a proof. That is what lets `new Vec` inside `Vec.add` be inlined.
@@ -17464,9 +17470,19 @@ of 512 (a nursery frees ~4,000 arrays at once); the tree section paid 9% for `t.
   chain record miss, a cold loop walks the site's four runtime entries: an `OWN` entry now carries
   the slot's body offset, a `CHAIN` entry the address of the holder's slot (when in a body of a
   flagged holder), in the word `ADD` entries use for the shape; a match on the masked header (plus
-  prototype word and epoch for `CHAIN`) loads it — the runtime's own `load_hit` tests, made only
-  while the process has one runtime, so no other thread writes the entries. The record layout is
-  pinned by asserts on both sides (`IC_ENTRIES_OFFSET` and friends in `crisol-gc`).
+  prototype word and epoch for `CHAIN`) loads it — the runtime's own `load_hit` tests. The record
+  layout is pinned by asserts on both sides (`IC_ENTRIES_OFFSET` and friends in `crisol-gc`).
+  **The entries are read under the site's sequence lock** (review): `Site::publish` fills them from
+  whichever thread missed, and the one-runtime flag generated code reads first can flip the moment
+  after (a worker's `Runtime::new`), so that flag alone let a reader mix two fills' header, kind and
+  place. Generated code now reads `seq` with an acquire load (`ldar`), takes the slow path if it is
+  odd, and on a match — before using the place — issues a full fence and reads `seq` again, which
+  must be unchanged; that is `Site::channel`'s read, and with `publish` holding `seq` odd across all
+  six words it guarantees the words used are one fill's. A consistent fill made by another runtime
+  never matches: no two live runtimes share a shape number (D-469), so its header is never this
+  receiver's. The writer is left ungated because the runtime channel itself is shared by threads;
+  gating only the place word would still leave expect and kind changing under a reader. No test
+  races two threads on one site deterministically; the argument is the seqlock's.
 - **`===` against an oddball** (codegen). With either side typed `undefined`, `null` or `bool`,
   `crisol_strict_equal` answers by bits, so the compare is one `icmp`.
 - **`EXT_POOL_LIMIT` = `NURSERY_CELLS`** (512 before): at most 1 MiB of records and 0.5 MiB of kept
@@ -17519,3 +17535,8 @@ differential, 363 programs, 0 divergences. Filtered test262 (`CRISOL_TEST262_SCO
 - The `Vec` loop is ~1,050 instructions per iteration; redundant loads of one property of one
   object (`this.x` twice in `dot(this)`) and repeated shape checks on one receiver remain, which
   need a load-elimination pass that knows a load hit a data property.
+- **Getter leftovers.** A getter kept outside its holder's body (an overflow slot) is found and
+  inlined but never recorded, so its site calls the runtime on every load. A polymorphic getter site
+  (several receiver shapes or holders) has one chain record, which each runtime call overwrites:
+  every shape but the last recorded calls the runtime. A polymorphic getter record, as the load
+  channel has, is the fix.

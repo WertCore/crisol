@@ -23390,3 +23390,38 @@ return out.join("|");
         r#"NaN|2415|1134;1134;1134;gg34;gg34;gg34;|SOSPSOSPSOSPSOSP"#,
     );
 }
+
+/// D-486: a derived constructor that never calls `super` is inlined at `new` like any other and
+/// keeps its rules — an object it returns is the result, `this` before `super` and a missing
+/// `super` are `ReferenceError`s, a primitive returned is a `TypeError` — and a getter site that
+/// sees primitives, own data properties and a getter keeps answering each correctly after it
+/// stops asking the runtime on every miss.
+#[test]
+fn inlined_derived_constructors_without_super() {
+    check_inline_stress(
+        "inline-derived-constructors",
+        r#"const out = [];
+class B { constructor() { this.b = 1; } }
+class R extends B { constructor(k) { return { k }; } }
+class T extends B { constructor() { this.x = 1; } }
+class N extends B { constructor() { } }
+class P extends B { constructor(v) { if (v) return { v }; } }
+class Q extends B { constructor() { return 5; } }
+let s = 0;
+for (let i = 0; i < 20; i++) s += new R(i).k;
+out.push(s, new R(3) instanceof R, new R(3) instanceof B);
+for (const C of [T, N, Q]) {
+  for (let i = 0; i < 3; i++) { try { new C(); out.push("made"); } catch (e) { out.push(e.constructor.name); } }
+}
+for (let i = 0; i < 3; i++) { try { out.push(new P(i).v); } catch (e) { out.push(e.constructor.name); } }
+// Getters on a primitive and on objects at one site, many times.
+class G { get name() { return "g"; } }
+const xs = ["str", new G(), 7, { name: "own" }];
+let names = "";
+for (let i = 0; i < 3000; i++) { const x = xs[i % 4]; const n = x.name; if (i < 8 || i > 2990) names += String(n) + ","; }
+out.push(names);
+return out.join("|");
+"#,
+        r#"190|false|false|ReferenceError|ReferenceError|ReferenceError|ReferenceError|ReferenceError|ReferenceError|TypeError|TypeError|TypeError|ReferenceError|1|2|undefined,g,undefined,own,undefined,g,undefined,own,own,undefined,g,undefined,own,undefined,g,undefined,own,"#,
+    );
+}

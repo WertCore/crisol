@@ -922,9 +922,14 @@ impl Cell {
 /// reads (D-476, [`IC_CHAIN_OFFSET`]).
 pub const IC_SITE_BYTES: usize = 256;
 /// How many times a `getter-of` site (D-486) may find no getter before generated code stops asking
-/// the runtime: the count lives in the first word of the site's record, which a getter site does
-/// not otherwise use, and at this count its miss path answers `undefined` without the call.
+/// the runtime on every miss: the count lives in the first word of the site's record, which a
+/// getter site does not otherwise use; past it a miss answers `undefined` without the call, but for
+/// one in every [`GETTER_RETRY`].
 pub const GETTER_GIVE_UP: u64 = 16;
+/// Once a `getter-of` site has given up (D-486), how often it asks the runtime again: once in this
+/// many misses (a power of two). A call that finds a getter starts the count again.
+pub const GETTER_RETRY: u64 = 1024;
+const _: () = assert!(GETTER_RETRY.is_power_of_two() && GETTER_RETRY > GETTER_GIVE_UP);
 
 /// Where, in a site record, the runtime channel's entries start (D-470), which generated code also
 /// reads for a load whose receiver matches none of its own records (D-486): [`IC_WAYS`] entries of
@@ -932,6 +937,9 @@ pub const GETTER_GIVE_UP: u64 = 16;
 /// the holder, the epoch, and a word generated code reads: for an `OWN` entry the slot's byte offset
 /// in the body, for a `CHAIN` entry the address of the holder's slot (zero: not in a body).
 pub const IC_ENTRIES_OFFSET: usize = 24;
+/// Where, in a site record, the runtime channel's sequence word is (D-470): odd while one writer
+/// fills an entry. Generated code reads the entries under it (D-486).
+pub const IC_SEQUENCE_OFFSET: usize = 8;
 /// The bytes of one runtime-channel entry (D-470).
 pub const IC_ENTRY_BYTES: usize = 48;
 /// How many runtime-channel entries a site has (D-470).

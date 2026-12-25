@@ -12,7 +12,7 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value as ClifValue, types};
 use crisol_gc::cell::{
     CACHE_MASK, CLOSURE_CAPTURES_AT, ELEMENTS_ARRAY_OFFSET, ELEMENTS_DATA_OFFSET,
-    ELEMENTS_LENGTH_OFFSET, GETTER_GIVE_UP, INTERNAL_ZERO_OFFSET,
+    ELEMENTS_LENGTH_OFFSET, GETTER_GIVE_UP, GETTER_RETRY, INTERNAL_ZERO_OFFSET,
 };
 use crisol_ir::{FunctionId, ValueId};
 
@@ -258,11 +258,15 @@ impl Lowering<'_> {
         let getter = self.builder.ins().load(types::I64, flags, data, 0);
         self.builder.ins().jump(join, &[BlockArg::Value(getter)]);
 
-        // A site whose runtime call keeps finding no getter stops making it: the count in the
-        // record's first word (`crisol_getter_of_ic`) reaching the limit answers `undefined`.
+        // A site whose runtime call keeps finding no getter stops making it: once the count in
+        // the record's first word (`crisol_getter_of_ic`) reaches the limit, a miss answers
+        // `undefined` and counts on, and asks the runtime again once in every `GETTER_RETRY` —
+        // which, finding a getter, starts the count again. Never a permanent give-up.
         self.builder.switch_to_block(miss);
         let ask = self.builder.create_block();
+        let skipping = self.builder.create_block();
         self.builder.set_cold_block(ask);
+        self.builder.set_cold_block(skipping);
         let record = self.builder.ins().symbol_value(self.pointer, site);
         let misses = self.builder.ins().load(types::I64, flags, record, 0);
         let given_up = self.builder.ins().icmp_imm_u(
@@ -270,10 +274,19 @@ impl Lowering<'_> {
             misses,
             GETTER_GIVE_UP.cast_signed(),
         );
+        self.builder.ins().brif(given_up, skipping, &[], ask, &[]);
+
+        self.builder.switch_to_block(skipping);
+        let counted = self.builder.ins().iadd_imm_s(misses, 1);
+        self.builder.ins().store(flags, counted, record, 0);
+        let turn = self
+            .builder
+            .ins()
+            .band_imm_u(counted, (GETTER_RETRY - 1).cast_signed());
         let undefined = self.undefined();
         self.builder
             .ins()
-            .brif(given_up, join, &[BlockArg::Value(undefined)], ask, &[]);
+            .brif(turn, join, &[BlockArg::Value(undefined)], ask, &[]);
 
         self.builder.switch_to_block(ask);
         let (pointer, length) = self.key_operands(key)?;

@@ -432,9 +432,17 @@ impl Lowering<'_> {
     /// receiver headers, each with where its property is. An `OWN` entry for the receiver's masked
     /// header carries the property's byte offset in the body; a `CHAIN` entry, when the receiver's
     /// prototype word and the prototype epoch are still the ones it was filled with, the address of
-    /// the holder's slot. These are the runtime's own tests for those entries (`load_hit`), made
-    /// here only while the process has one runtime, so no other thread writes the entries. An
+    /// the holder's slot. These are the runtime's own tests for those entries (`load_hit`). An
     /// entry with no place, or none matching, goes to `miss`.
+    ///
+    /// **The entries are read under the site's sequence lock, as `Site::channel` reads them.**
+    /// `Site::publish` fills an entry from whichever thread missed, with `seq` odd while it writes;
+    /// the one-runtime flag read first is no protection, since a worker's runtime can be made the
+    /// moment after it is read. So the sequence word is read first with an acquire load (`ldar`),
+    /// an odd one goes to `miss`, and on a match — before the place is used — a full fence orders
+    /// every entry read before a second read of `seq`, which must be unchanged: the words used are
+    /// one fill's. A fill by another runtime can then be consistent but never matches: no two live
+    /// runtimes share a shape number (D-469), so its header is never this receiver's.
     pub(super) fn poly_load(
         &mut self,
         cell: ClifValue,
@@ -445,7 +453,7 @@ impl Lowering<'_> {
     ) {
         use crisol_gc::cell::{
             IC_ENTRIES_OFFSET, IC_ENTRY_BYTES, IC_ENTRY_PLACE_OFFSET, IC_KIND_CHAIN, IC_KIND_OWN,
-            IC_WAYS,
+            IC_SEQUENCE_OFFSET, IC_WAYS,
         };
         let flags = MemFlagsData::trusted();
         let word = |offset: usize| i32::try_from(offset).unwrap_or(i32::MAX);
@@ -476,9 +484,24 @@ impl Lowering<'_> {
             .builder
             .ins()
             .iadd_imm_s(record, i64::try_from(IC_ENTRIES_OFFSET).unwrap_or(0));
+        let unlocked = self.builder.create_block();
+        self.builder.set_cold_block(unlocked);
+        self.builder.ins().brif(sole, unlocked, &[], miss, &[]);
+
+        // The sequence word, acquired: no entry read below can be satisfied before it.
+        self.builder.switch_to_block(unlocked);
+        let sequence_address = self
+            .builder
+            .ins()
+            .iadd_imm_s(record, i64::try_from(IC_SEQUENCE_OFFSET).unwrap_or(0));
+        let before =
+            self.builder
+                .ins()
+                .atomic_load(types::I64, MemFlagsData::trusted(), sequence_address);
+        let writing = self.builder.ins().band_imm_u(before, 1);
         self.builder
             .ins()
-            .brif(sole, head, &[BlockArg::Value(first)], miss, &[]);
+            .brif(writing, miss, &[], head, &[BlockArg::Value(first)]);
 
         // `entry` walks the four entries; past the last, the runtime.
         self.builder.switch_to_block(head);
@@ -516,6 +539,7 @@ impl Lowering<'_> {
         self.builder.ins().brif(is_own, own, &[], not_own, &[]);
 
         self.builder.switch_to_block(own);
+        self.sequence_unchanged(sequence_address, before, miss);
         let address = self.builder.ins().iadd(cell, place);
         let value = self.builder.ins().load(types::I64, flags, address, 0);
         self.builder.ins().jump(join, &[BlockArg::Value(value)]);
@@ -551,6 +575,7 @@ impl Lowering<'_> {
             .brif(both, same_chain, &[], next, &[BlockArg::Value(entry)]);
 
         self.builder.switch_to_block(same_chain);
+        self.sequence_unchanged(sequence_address, before, miss);
         let value = self.builder.ins().load(types::I64, flags, place, 0);
         self.builder.ins().jump(join, &[BlockArg::Value(value)]);
 
@@ -561,6 +586,26 @@ impl Lowering<'_> {
             .ins()
             .iadd_imm_s(entry, i64::try_from(IC_ENTRY_BYTES).unwrap_or(0));
         self.builder.ins().jump(head, &[BlockArg::Value(following)]);
+    }
+
+    /// The second half of a sequence-lock read (D-486): a full fence, so every entry word read
+    /// before it is complete, then `seq` again — unchanged since `before`, or `miss`.
+    fn sequence_unchanged(
+        &mut self,
+        sequence_address: ClifValue,
+        before: ClifValue,
+        miss: cranelift_codegen::ir::Block,
+    ) {
+        let consistent = self.builder.create_block();
+        self.builder.set_cold_block(consistent);
+        self.builder.ins().fence();
+        let after =
+            self.builder
+                .ins()
+                .load(types::I64, MemFlagsData::trusted(), sequence_address, 0);
+        let same = self.builder.ins().icmp(IntCC::Equal, before, after);
+        self.builder.ins().brif(same, consistent, &[], miss, &[]);
+        self.builder.switch_to_block(consistent);
     }
 
     /// A read through a watched-slot record (D-479): a global (`receiver` is `None`) or a member

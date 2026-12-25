@@ -319,6 +319,7 @@ impl Site {
 const _: () = assert!(size_of::<Site>() == IC_SITE_BYTES);
 const _: () = assert!(std::mem::offset_of!(Site, entries) == crisol_gc::cell::IC_ENTRIES_OFFSET);
 const _: () = assert!(size_of::<Entry>() == crisol_gc::cell::IC_ENTRY_BYTES);
+const _: () = assert!(std::mem::offset_of!(Site, seq) == crisol_gc::cell::IC_SEQUENCE_OFFSET);
 const _: () = assert!(WAYS == crisol_gc::cell::IC_WAYS);
 const _: () = assert!(std::mem::offset_of!(Entry, shape) == crisol_gc::cell::IC_ENTRY_PLACE_OFFSET);
 const _: () = assert!(OWN as u64 == crisol_gc::cell::IC_KIND_OWN);
@@ -674,19 +675,43 @@ pub unsafe extern "C" fn crisol_getter_of_ic(
     site: *mut Site,
 ) -> u64 {
     let undefined = Value::UNDEFINED.to_bits();
-    let (Some(packed), Ok(width)) = (object_handle(object), usize::try_from(length)) else {
+    // SAFETY: the caller's promise: the site's record, or null.
+    let Some(site) = (unsafe { site.as_ref() }) else {
         return undefined;
     };
-    // The reflection hook answers some getters itself (see `getter_hit`).
-    if key.is_null() || site.is_null() || reflection::hook(reflection::ANSWER).is_some() {
-        return undefined;
+    // SAFETY: forwarded unchanged.
+    let found = unsafe { find_getter(object, key, length, site) };
+    // A site keeps a count of calls that found no getter (a primitive receiver, an own property, a
+    // data property, a proxy …) in its first word, which a getter site does not otherwise use;
+    // one that found a getter starts it again. Generated code stops calling at
+    // [`GETTER_GIVE_UP`], and then asks once in every `GETTER_RETRY` loads (D-486).
+    if let Some(getter) = found {
+        site.own.store(0, Ordering::Relaxed);
+        return getter;
     }
-    // SAFETY: the caller promises `length` readable bytes at `key`, and the site's record.
-    let (bytes, site) = unsafe { (std::slice::from_raw_parts(key, width), &*site) };
-    let Some(handle) = Address::new(packed).map(GcRef::from_address) else {
-        return undefined;
-    };
-    let found = with_runtime(|runtime| {
+    let misses = site.own.load(Ordering::Relaxed);
+    if misses < GETTER_GIVE_UP {
+        site.own.store(misses + 1, Ordering::Relaxed);
+    }
+    undefined
+}
+
+/// [`crisol_getter_of_ic`]'s search: the getter, recording it in `site`'s chain record when the
+/// holder keeps it in its body.
+///
+/// # Safety
+///
+/// `key` must point to `length` readable bytes when it is not null.
+unsafe fn find_getter(object: u64, key: *const u8, length: u64, site: &Site) -> Option<u64> {
+    let (packed, width) = (object_handle(object)?, usize::try_from(length).ok()?);
+    // The reflection hook answers some getters itself (see `getter_hit`).
+    if key.is_null() || reflection::hook(reflection::ANSWER).is_some() {
+        return None;
+    }
+    // SAFETY: the caller promises `length` readable bytes at `key`.
+    let bytes = unsafe { std::slice::from_raw_parts(key, width) };
+    let handle = Address::new(packed).map(GcRef::from_address)?;
+    with_runtime(|runtime| {
         let heap = &runtime.heap;
         let word = heap.cache_word(handle)?;
         if word & EXOTIC != 0 || !matches!(own_data(runtime, handle, bytes)?, Own::Absent { .. }) {
@@ -724,15 +749,6 @@ pub unsafe extern "C" fn crisol_getter_of_ic(
             }
         }
         None
-    });
-    found.unwrap_or_else(|| {
-        // A site that keeps finding no getter stops asking (generated code reads the count in the
-        // first word, which a getter site does not otherwise use): the load is made as written.
-        let misses = site.own.load(Ordering::Relaxed);
-        if misses < GETTER_GIVE_UP {
-            site.own.store(misses + 1, Ordering::Relaxed);
-        }
-        undefined
     })
 }
 
