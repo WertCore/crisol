@@ -23425,3 +23425,23 @@ return out.join("|");
         r#"190|false|false|ReferenceError|ReferenceError|ReferenceError|ReferenceError|ReferenceError|ReferenceError|TypeError|TypeError|TypeError|ReferenceError|1|2|undefined,g,undefined,own,undefined,g,undefined,own,own,undefined,g,undefined,own,undefined,g,undefined,own,"#,
     );
 }
+
+/// D-486 review: an inlined `new` of a constructor the program never uses again leaves its
+/// `prototype` reachable only from the runtime's receiver allocation, which must root it — before
+/// the fix a collection there freed it and `new Legacy(21).twice()` was "not a function" under
+/// `CRISOL_GC_STRESS` (differential seeds 12, 54, 64, … on CI).
+#[test]
+fn inlined_new_keeps_a_dead_constructors_prototype() {
+    check_inline_stress(
+        "inline-new-dead-constructor",
+        r#"const out = [];
+{ function Legacy(v) { this.v = v; } Legacy.prototype.twice = function () { return this.v * 2; }; out.push(new Legacy(21).twice()); }
+{ class K { constructor(v) { this.v = v; } get g() { return this.v + 1; } m() { return this.v * 3; } } const k = new K(5); out.push(k.g, k.m()); }
+for (let i = 0; i < 3; i++) { function P(x) { this.x = x; } P.prototype.get = function () { return this.x; }; out.push(new P(i).get()); }
+function make(n) { function Q(n) { this.n = n; } Q.prototype.twice = function () { return this.n * 2; }; return new Q(n); }
+let s = 0; for (let i = 0; i < 50; i++) s += make(i).twice(); out.push(s);
+return out.join("|");
+"#,
+        r#"42|6|15|0|1|2|2450"#,
+    );
+}
