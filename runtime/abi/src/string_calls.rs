@@ -41,7 +41,7 @@ const fn string_native_index(name: &str) -> usize {
     panic!("not a String.prototype method");
 }
 
-/// The internal-0 word of each method in [`DIRECT_METHODS`] (D-485): a call whose callee carries
+/// The internal-0 word of each method in `DIRECT_METHODS` (D-485): a call whose callee carries
 /// it runs that built-in — whichever object holds it — so generated code compares the callee's
 /// word against this table and, on a match, calls the method's entry (or, for `charCodeAt`,
 /// reads the code unit itself).
