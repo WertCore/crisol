@@ -17,8 +17,8 @@
 
 use crisol_gc::GcRef;
 use crisol_gc::cell::{
-    ACCESSOR, CLOSURE, DELETED, EXOTIC, IC_CHAIN_OFFSET, IC_SITE_BYTES, PROTO_EPOCH, READONLY,
-    WATCH_EPOCH, raw,
+    ACCESSOR, CLOSURE, DELETED, EXOTIC, GETTER_GIVE_UP, IC_CHAIN_OFFSET, IC_SITE_BYTES,
+    PROTO_EPOCH, READONLY, WATCH_EPOCH, raw,
 };
 use crisol_value::{Address, ShapeId, Value};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -303,10 +303,13 @@ impl Site {
         let current = self.own_word();
         match offset {
             Some(offset) if current == 0 || current == word => self.set_own(word, offset),
+            // The body offset rides in the entry's last word, which generated code reads for a
+            // receiver its own word does not describe (D-486).
             _ => self.publish(Channel {
                 expect: word,
                 kind: OWN,
                 slot,
+                shape: offset.map_or(0, u64::from),
                 ..Channel::default()
             }),
         }
@@ -314,6 +317,12 @@ impl Site {
 }
 
 const _: () = assert!(size_of::<Site>() == IC_SITE_BYTES);
+const _: () = assert!(std::mem::offset_of!(Site, entries) == crisol_gc::cell::IC_ENTRIES_OFFSET);
+const _: () = assert!(size_of::<Entry>() == crisol_gc::cell::IC_ENTRY_BYTES);
+const _: () = assert!(WAYS == crisol_gc::cell::IC_WAYS);
+const _: () = assert!(std::mem::offset_of!(Entry, shape) == crisol_gc::cell::IC_ENTRY_PLACE_OFFSET);
+const _: () = assert!(OWN as u64 == crisol_gc::cell::IC_KIND_OWN);
+const _: () = assert!(CHAIN as u64 == crisol_gc::cell::IC_KIND_CHAIN);
 const _: () = assert!(std::mem::offset_of!(Site, chain) == IC_CHAIN_OFFSET);
 
 /// Fills a store site's add record, which generated code reads to add the property inline
@@ -583,6 +592,22 @@ fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
                                 CHAIN
                             };
                             let epoch = PROTO_EPOCH.load(Ordering::Relaxed);
+                            // Where the holder keeps the property, for generated code (D-486): a
+                            // data property in the body of a prototype with no tombstone, whose
+                            // slot stays put while the epoch does — the terms of the chain record
+                            // below.
+                            let holder_word = heap.cache_word(object);
+                            let place = if kind == CHAIN
+                                && let Some(holder_word) = holder_word
+                                && holder_word & (DELETED | EXOTIC) == 0
+                                && holder_word & crisol_gc::cell::PROTO != 0
+                                && let Some(offset) = heap.inline_slot_offset(object, slot)
+                                && let Some(address) = crisol_gc::cell::cell_address_of(object)
+                            {
+                                address as u64 + u64::from(offset)
+                            } else {
+                                0
+                            };
                             site.publish(Channel {
                                 expect: word,
                                 kind,
@@ -590,7 +615,7 @@ fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
                                 prototype: first.to_address().get(),
                                 holder: object.to_address().get(),
                                 epoch,
-                                shape: 0,
+                                shape: place,
                             });
                             // A data property in the holder's body is generated code's to read
                             // (D-476): the holder's header and the slot's offset, its address, and
@@ -661,7 +686,7 @@ pub unsafe extern "C" fn crisol_getter_of_ic(
     let Some(handle) = Address::new(packed).map(GcRef::from_address) else {
         return undefined;
     };
-    with_runtime(|runtime| {
+    let found = with_runtime(|runtime| {
         let heap = &runtime.heap;
         let word = heap.cache_word(handle)?;
         if word & EXOTIC != 0 || !matches!(own_data(runtime, handle, bytes)?, Own::Absent { .. }) {
@@ -699,8 +724,16 @@ pub unsafe extern "C" fn crisol_getter_of_ic(
             }
         }
         None
+    });
+    found.unwrap_or_else(|| {
+        // A site that keeps finding no getter stops asking (generated code reads the count in the
+        // first word, which a getter site does not otherwise use): the load is made as written.
+        let misses = site.own.load(Ordering::Relaxed);
+        if misses < GETTER_GIVE_UP {
+            site.own.store(misses + 1, Ordering::Relaxed);
+        }
+        undefined
     })
-    .unwrap_or(undefined)
 }
 
 /// `object.key = value` in sloppy code, through `site` (D-463).

@@ -370,52 +370,52 @@ fn sites(
             if facts.fact(result).is_none() {
                 continue;
             }
-            let (kind, candidates, this_object): (Kind, Vec<(u32, bool)>, bool) =
-                match &instruction.op {
-                    Op::Call {
-                        callee, this_value, ..
-                    } => {
-                        let candidates = match direct_callee(facts, *callee) {
-                            Some(known) => vec![known],
-                            None => match loaded.get(callee).and_then(|key| methods.get(*key)) {
-                                Some(functions) if functions.len() <= MAX_TARGETS => {
-                                    functions.iter().map(|function| (*function, true)).collect()
-                                }
-                                _ => continue,
-                            },
-                        };
-                        let this_object = facts
-                            .fact(*this_value)
-                            .is_some_and(|fact| fact.ty.is_object());
-                        (Kind::Call, candidates, this_object)
+            let (kind, candidates, this_object): (Kind, Vec<(u32, bool)>, bool) = match &instruction
+                .op
+            {
+                Op::Call {
+                    callee, this_value, ..
+                } => {
+                    let candidates = match direct_callee(facts, *callee) {
+                        Some(known) => vec![known],
+                        None => match loaded.get(callee).and_then(|key| methods.get(*key)) {
+                            Some(functions) if functions.len() <= MAX_TARGETS => {
+                                functions.iter().map(|function| (*function, true)).collect()
+                            }
+                            _ => continue,
+                        },
+                    };
+                    let this_object = facts
+                        .fact(*this_value)
+                        .is_some_and(|fact| fact.ty.is_object());
+                    (Kind::Call, candidates, this_object)
+                }
+                // A load of a name the program defines getters under: each is guessed, and
+                // the guard on `getter-of` checks which (if any) the load would call. Only
+                // on a receiver that may be an object: `getter-of` answers nothing else.
+                Op::PropertyLoad { object, key } => {
+                    let Some(functions) = getters.get(key.as_str()) else {
+                        continue;
+                    };
+                    let object_fact = facts.fact(*object);
+                    if functions.len() > MAX_TARGETS
+                        || object_fact
+                            .is_some_and(|fact| !matches!(fact.ty, Type::Object(_) | Type::Unknown))
+                    {
+                        continue;
                     }
-                    // A load of a name the program defines getters under: each is guessed, and
-                    // the guard on `getter-of` checks which (if any) the load would call. Only
-                    // on a receiver that may be an object: `getter-of` answers nothing else.
-                    Op::PropertyLoad { object, key } => {
-                        let Some(functions) = getters.get(key.as_str()) else {
-                            continue;
-                        };
-                        let object_fact = facts.fact(*object);
-                        if functions.len() > MAX_TARGETS
-                            || object_fact.is_some_and(|fact| {
-                                !matches!(fact.ty, Type::Object(_) | Type::Unknown)
-                            })
-                        {
-                            continue;
-                        }
-                        // A getter is called with the receiver as `this`, and `getter-of` answers a
-                        // getter only for an object receiver.
-                        let candidates = functions.iter().map(|function| (*function, true));
-                        (Kind::Getter, candidates.collect(), true)
-                    }
-                    // `new` of a known constructor: its receiver is a fresh object.
-                    Op::Construct { callee, .. } => match direct_callee(facts, *callee) {
-                        Some(known) => (Kind::Construct, vec![known], true),
-                        None => continue,
-                    },
-                    _ => continue,
-                };
+                    // A getter is called with the receiver as `this`, and `getter-of` answers a
+                    // getter only for an object receiver.
+                    let candidates = functions.iter().map(|function| (*function, true));
+                    (Kind::Getter, candidates.collect(), true)
+                }
+                // `new` of a known constructor: its receiver is a fresh object.
+                Op::Construct { callee, .. } => match direct_callee(facts, *callee) {
+                    Some(known) => (Kind::Construct, vec![known], true),
+                    None => continue,
+                },
+                _ => continue,
+            };
             let mut targets = Vec::new();
             let mut size = 0;
             for (function, guessed) in candidates {

@@ -4970,7 +4970,12 @@ impl Lowering<'_> {
             let chain = self.builder.create_block();
             self.builder.ins().brif(same, hit, &[], chain, &[]);
             self.builder.switch_to_block(chain);
-            self.chain_load(cell, masked, site, join, miss);
+            // A receiver neither record describes may be one of the runtime channel's (D-486).
+            let poly = self.builder.create_block();
+            self.builder.set_cold_block(poly);
+            self.chain_load(cell, masked, site, join, poly);
+            self.builder.switch_to_block(poly);
+            self.poly_load(cell, masked, site, join, miss);
         } else if let Some((value, _)) = store {
             // A store that adds the property may move the receiver to its next shape inline
             // (D-480).

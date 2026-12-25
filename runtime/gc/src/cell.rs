@@ -921,6 +921,27 @@ impl Cell {
 /// Three words, four entries of six for the runtime (D-470), then the chain record generated code
 /// reads (D-476, [`IC_CHAIN_OFFSET`]).
 pub const IC_SITE_BYTES: usize = 256;
+/// How many times a `getter-of` site (D-486) may find no getter before generated code stops asking
+/// the runtime: the count lives in the first word of the site's record, which a getter site does
+/// not otherwise use, and at this count its miss path answers `undefined` without the call.
+pub const GETTER_GIVE_UP: u64 = 16;
+
+/// Where, in a site record, the runtime channel's entries start (D-470), which generated code also
+/// reads for a load whose receiver matches none of its own records (D-486): [`IC_WAYS`] entries of
+/// [`IC_ENTRY_BYTES`] each — the masked header, the kind (low 16 bits) and slot, the prototype word,
+/// the holder, the epoch, and a word generated code reads: for an `OWN` entry the slot's byte offset
+/// in the body, for a `CHAIN` entry the address of the holder's slot (zero: not in a body).
+pub const IC_ENTRIES_OFFSET: usize = 24;
+/// The bytes of one runtime-channel entry (D-470).
+pub const IC_ENTRY_BYTES: usize = 48;
+/// How many runtime-channel entries a site has (D-470).
+pub const IC_WAYS: usize = 4;
+/// Where, in an entry, the word generated code reads (D-486): see [`IC_ENTRIES_OFFSET`].
+pub const IC_ENTRY_PLACE_OFFSET: usize = 40;
+/// The kind of an entry for an own data property (D-470).
+pub const IC_KIND_OWN: u64 = 1;
+/// The kind of an entry for a data property up the prototype chain (D-470).
+pub const IC_KIND_CHAIN: u64 = 2;
 
 /// Where, in a site record, the chain record starts (D-476): five words generated code reads for a
 /// load found up the prototype chain — the receiver's masked header, its prototype word, the

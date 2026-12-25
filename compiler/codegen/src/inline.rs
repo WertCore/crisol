@@ -12,12 +12,12 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value as ClifValue, types};
 use crisol_gc::cell::{
     CACHE_MASK, CLOSURE_CAPTURES_AT, ELEMENTS_ARRAY_OFFSET, ELEMENTS_DATA_OFFSET,
-    ELEMENTS_LENGTH_OFFSET, INTERNAL_ZERO_OFFSET,
+    ELEMENTS_LENGTH_OFFSET, GETTER_GIVE_UP, INTERNAL_ZERO_OFFSET,
 };
 use crisol_ir::{FunctionId, ValueId};
 
-use super::{CodegenError, Lowering};
 use super::numeric::Repr;
+use super::{CodegenError, Lowering};
 
 /// The top seventeen bits of an object-tagged value.
 const OBJECT_TAG: u64 = 0x7FFC_8000_0000_0000;
@@ -216,7 +216,10 @@ impl Lowering<'_> {
 
         let cell = self.object_cell(object, miss);
         let header = self.builder.ins().load(types::I64, flags, cell, 0);
-        let masked = self.builder.ins().band_imm_u(header, CACHE_MASK.cast_signed());
+        let masked = self
+            .builder
+            .ins()
+            .band_imm_u(header, CACHE_MASK.cast_signed());
         self.chain_load(cell, masked, site, pair_block, miss);
 
         // The accessor pair: an object whose element 0 is the getter (`undefined` when there is
@@ -255,7 +258,24 @@ impl Lowering<'_> {
         let getter = self.builder.ins().load(types::I64, flags, data, 0);
         self.builder.ins().jump(join, &[BlockArg::Value(getter)]);
 
+        // A site whose runtime call keeps finding no getter stops making it: the count in the
+        // record's first word (`crisol_getter_of_ic`) reaching the limit answers `undefined`.
         self.builder.switch_to_block(miss);
+        let ask = self.builder.create_block();
+        self.builder.set_cold_block(ask);
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let misses = self.builder.ins().load(types::I64, flags, record, 0);
+        let given_up = self.builder.ins().icmp_imm_u(
+            IntCC::UnsignedGreaterThanOrEqual,
+            misses,
+            GETTER_GIVE_UP.cast_signed(),
+        );
+        let undefined = self.undefined();
+        self.builder
+            .ins()
+            .brif(given_up, join, &[BlockArg::Value(undefined)], ask, &[]);
+
+        self.builder.switch_to_block(ask);
         let (pointer, length) = self.key_operands(key)?;
         let record = self.builder.ins().symbol_value(self.pointer, site);
         let call = self.builder.ins().call(
