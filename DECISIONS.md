@@ -17418,6 +17418,129 @@ inliner with assertions on: none breaks it.
   throws `RangeError` and the program continues. Measured: the largest frames are `objects`' top
   level, 448 bytes after inlining, and the test's recursive function, 240 bytes.
 
+## D-486
+
+**M21, objects and allocation: getters inlined behind a guard that reads the getter through the
+load's chain record, constructors inlined at `new` (receiver made inline, body copied, the result
+rule applied in IR), polymorphic named loads answered in generated code from the runtime channel's
+entries, `=== null`/`undefined`/booleans as one compare, and a nursery's worth of pooled `Ext`
+records. `objects` uses 22% less CPU, `alloc` 16–22% less; no other program moved.**
+
+Status: Accepted. Branch `m21-objects`.
+
+*Profile first* (`bench/profile.py`, base `c357811`, the two programs split into sections and each
+timed against Node.js). `objects`: the `Vec` loop was the gap (0.64 s CPU against Node's 0.10):
+`crisol_property_load_ic` 27% inclusive, almost all of it the getter `v.len2` (runtime channel,
+`getter_hit`, `call_value`, `closure_code`), and `new Vec` through `construct_code`, the indirect
+call and `construct_result`. The class section spent 30% in `crisol_property_load_ic` on loads
+whose receivers have more shapes than the one generated-code word. `alloc`: the short-lived-object
+section was 91% `crisol_create_array_of`, half of it `malloc`/`free` of `Ext` records past the pool
+of 512 (a nursery frees ~4,000 arrays at once); the tree section paid 9% for `t.l === null` calls.
+
+*Design.*
+- **Getter inlining** (`crisol-opt` `inline.rs`, `Kind::Getter`). A load of a name the program
+  defines class or literal getters under (at most four eligible ones; not `length` or index-like
+  names) becomes `g = getter-of o."k"`, then one `inline-guard g @F` per candidate, the body copied
+  with `this = o`, and the load itself left as the slow path. `getter-of` (new IR op, codegen
+  `getter_of`) reads the site's chain record exactly as a `CHAIN` load does — receiver header,
+  prototype word, prototype epoch, holder header — then the accessor pair in the holder's slot and
+  its element 0, both read fresh; anything else calls `crisol_getter_of_ic`, which walks the chain
+  without running anything (no proxy trap, no getter, no allocation), answers the getter or
+  `undefined`, and fills the record (only for a `PROTO`-flagged holder without tombstones, one
+  runtime). `undefined` passes no guard, so a receiver that is not an object, an own property, a
+  data property, a proxy or a changed chain takes the load as written. The record's unused first
+  word counts calls that found no getter (primitive receivers included) and is reset by one that
+  found one; past 16 (`GETTER_GIVE_UP`) a miss answers `undefined` without the call, but asks again
+  once in every 1,024 (`GETTER_RETRY`), so a site is never given up for good. A getter is V8's accessor inlining behind a map check, with the epoch as the dependency.
+- **Constructor inlining** (`Kind::Construct`, `inline_construct`). `new C(args)` whose callee
+  D-479 proves or hints is `F` becomes the guard, then `this = construct-this C` (the existing
+  `construct_receiver_at` inline allocation; its slow path asks the runtime, which also refuses a
+  non-constructor), `is-exception` → the continuation, the body with `this` and `new.target = C`,
+  and each `return v` → `is-exception v` ? `v` : `construct-result this, v` (object test, select).
+  A constructor calling `super(…)` is never inlined (`callee_info` refuses `super-call` and
+  `super-constructor`), nor anything D-481 refuses. A derived constructor that never calls `super`
+  (`class A extends B { constructor() { return {}; } }`) is eligible and stays right: it reads its
+  `this` through its own derived-`this` slot (D-243), so `this` before `super` is still a
+  `ReferenceError`, a missing `super` too, a primitive returned a `TypeError`, and an object
+  returned is the result (acceptance case `inlined_derived_constructors_without_super`).
+- **Class bindings give a hint.** A class's inner binding cell holds the TDZ marker before the
+  class; `cell_facts` now lets stores of `empty`/`undefined` beside one function's closures leave
+  a *hint* (guarded), never a proof. That is what lets `new Vec` inside `Vec.add` be inlined.
+- **Polymorphic loads in generated code** (`fast.rs` `poly_load`). After the own word and the
+  chain record miss, a cold loop walks the site's four runtime entries: an `OWN` entry now carries
+  the slot's body offset, a `CHAIN` entry the address of the holder's slot (when in a body of a
+  flagged holder), in the word `ADD` entries use for the shape; a match on the masked header (plus
+  prototype word and epoch for `CHAIN`) loads it — the runtime's own `load_hit` tests. The record
+  layout is pinned by asserts on both sides (`IC_ENTRIES_OFFSET` and friends in `crisol-gc`).
+  **The entries are read under the site's sequence lock** (review): `Site::publish` fills them from
+  whichever thread missed, and the one-runtime flag generated code reads first can flip the moment
+  after (a worker's `Runtime::new`), so that flag alone let a reader mix two fills' header, kind and
+  place. Generated code now reads `seq` with an acquire load (`ldar`), takes the slow path if it is
+  odd, and on a match — before using the place — issues a full fence and reads `seq` again, which
+  must be unchanged; that is `Site::channel`'s read, and with `publish` holding `seq` odd across all
+  six words it guarantees the words used are one fill's. A consistent fill made by another runtime
+  never matches: no two live runtimes share a shape number (D-469), so its header is never this
+  receiver's. The writer is left ungated because the runtime channel itself is shared by threads;
+  gating only the place word would still leave expect and kind changing under a reader. No test
+  races two threads on one site deterministically; the argument is the seqlock's.
+- **`===` against an oddball** (codegen). With either side typed `undefined`, `null` or `bool`,
+  `crisol_strict_equal` answers by bits, so the compare is one `icmp`.
+- **`EXT_POOL_LIMIT` = `NURSERY_CELLS`** (512 before): at most 1 MiB of records and 0.5 MiB of kept
+  buffers, memory the dead arrays held a moment before. `alloc` peak RSS 30.1 → 30.6 MiB.
+- `CRISOL_DUMP_IR=1` makes `crisol build` print the optimised IR (debugging aid).
+
+*Measured* (macOS arm64, release with line tables, base `c357811` built the same way; user+sys CPU,
+median of 7 interleaved runs, load average 12–16; a second run of 11 for `numeric`/`regexp`):
+
+| program | base | D-486 | ratio |
+|---|---:|---:|---:|
+| alloc | 0.912 | 0.769 | 0.84 |
+| arrays | 1.153 | 1.133 | 0.98 |
+| calls | 0.882 | 0.870 | 0.99 |
+| collections | 1.628 | 1.552 | 0.95 |
+| json | 1.056 | 1.042 | 0.99 |
+| numeric | 0.635 | 0.606 | 0.95 |
+| objects | 0.955 | 0.746 | 0.78 |
+| regexp | 0.932 | 0.906 | 0.97 |
+| strings | 2.089 | 2.081 | 1.00 |
+
+An earlier, quieter run: `objects` 0.78, `alloc` 0.79. Sections (user CPU, base → D-486, Node):
+`Vec` loop 0.38 → 0.25 (0.10), classes 0.17 → 0.13 (0.06), `alloc` short-lived 0.35 → 0.23 (0.09),
+trees 0.37 → 0.33–0.37 (0.21). `bench/run.py --runs 3` in one sitting (wall, Node beside it):
+`objects` 1.037 → 0.785 s (0.20x → 0.31x Node), `alloc` 1.027 → 0.812 s (0.23x → 0.34x); Node's own
+times moved up to 35% between the two runs, so only the CPU table is a comparison. Hello world:
+2300 KiB, peak RSS 3.0 → 3.1 MiB (noise); `objects` binary +16 KiB.
+
+*Verified.* `cargo fmt --check`; `cargo clippy --workspace --all-targets [--all-features] -D
+warnings`; `cargo doc --workspace --no-deps` with `-D warnings`; `cargo test --workspace` (1,070
+outside `crisol`, plus `crisol`'s unit, `types` and `strings`); acceptance with
+`CRISOL_ACCEPTANCE_GC_STRESS=inline`: 741 of 741 (three new cases — getters, constructors,
+polymorphic loads — each plain, `CRISOL_GC_STRESS=1` and `=inline`, against Node's output);
+differential, 363 programs, 0 divergences. Filtered test262 (`CRISOL_TEST262_SCOPE=all`):
+`language/expressions/class`, `language/statements/class`, `language/expressions/new`,
+`built-ins/Object/defineProperty`, `language/expressions/object` — 10,788 of 10,788 pass.
+
+*Not done.*
+- **Scalar replacement.** Nothing in `objects` or `alloc` qualifies: every allocation in their
+  hot loops escapes (into a loop-carried variable, a chain, a tree), so V8's escape analysis would
+  not remove them either. Worth it once inlining exposes short-lived temporaries in user code.
+- **Final-shape `new`.** An inlined constructor's receiver still starts at the root shape and
+  takes two inline add transitions. Allocating at the final shape needs proof that nothing on the
+  chain has a setter or read-only property of those names (the add record's epoch) and that the
+  body cannot observe the receiver first — a record of its own. About 8% of the `Vec` loop.
+- **Closures inline.** A non-constructor closure fits a template, but its `name` is an interned
+  string a record would hold across collections without rooting it; left for a rooted name table.
+- **Arrays inline.** `[i, i + 1]` is still one call (the `Ext` is `malloc`'d memory generated code
+  cannot make); the young sweep's per-cell work is now the larger share of `alloc`.
+- The `Vec` loop is ~1,050 instructions per iteration; redundant loads of one property of one
+  object (`this.x` twice in `dot(this)`) and repeated shape checks on one receiver remain, which
+  need a load-elimination pass that knows a load hit a data property.
+- **Getter leftovers.** A getter kept outside its holder's body (an overflow slot) is found and
+  inlined but never recorded, so its site calls the runtime on every load. A polymorphic getter site
+  (several receiver shapes or holders) has one chain record, which each runtime call overwrites:
+  every shape but the last recorded calls the runtime. A polymorphic getter record, as the load
+  channel has, is the fix.
+
 ## D-485
 
 **Strings, M21: `String.prototype` methods called directly from generated code with `charCodeAt`

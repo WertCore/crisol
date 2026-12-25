@@ -361,7 +361,7 @@ pub(crate) struct Ext {
 
 /// Emptied out-of-line records of freed cells (D-480): a short-lived array is a cell, an [`Ext`]
 /// and its elements, and recycling the record saves one allocation and one free of each pair.
-/// Bounded, so it holds at most [`EXT_POOL_LIMIT`] records (64 KiB) however many die at once.
+/// Bounded, so it holds at most [`EXT_POOL_LIMIT`] records however many die at once.
 #[derive(Debug, Default)]
 #[expect(
     clippy::vec_box,
@@ -369,8 +369,11 @@ pub(crate) struct Ext {
 )]
 pub(crate) struct ExtPool(std::cell::RefCell<Vec<Box<Ext>>>);
 
-/// The most records an [`ExtPool`] keeps.
-const EXT_POOL_LIMIT: usize = 512;
+/// The most records an [`ExtPool`] keeps: a nursery's worth (D-486). A young collection frees
+/// every short-lived array of one nursery at once, and a pool of 512 sent all but 512 of them back
+/// to `malloc`, to be asked for again straight after (`alloc`'s array section spent 50% of its time
+/// in `malloc`/`free`). At most 1 MiB of records and 0.5 MiB of kept element buffers.
+const EXT_POOL_LIMIT: usize = crate::heap::NURSERY_CELLS;
 
 impl ExtPool {
     /// An empty record: a recycled one, or a new one.
@@ -923,6 +926,35 @@ impl Cell {
 /// Three words, four entries of six for the runtime (D-470), then the chain record generated code
 /// reads (D-476, [`IC_CHAIN_OFFSET`]).
 pub const IC_SITE_BYTES: usize = 256;
+/// How many times a `getter-of` site (D-486) may find no getter before generated code stops asking
+/// the runtime on every miss: the count lives in the first word of the site's record, which a
+/// getter site does not otherwise use; past it a miss answers `undefined` without the call, but for
+/// one in every [`GETTER_RETRY`].
+pub const GETTER_GIVE_UP: u64 = 16;
+/// Once a `getter-of` site has given up (D-486), how often it asks the runtime again: once in this
+/// many misses (a power of two). A call that finds a getter starts the count again.
+pub const GETTER_RETRY: u64 = 1024;
+const _: () = assert!(GETTER_RETRY.is_power_of_two() && GETTER_RETRY > GETTER_GIVE_UP);
+
+/// Where, in a site record, the runtime channel's entries start (D-470), which generated code also
+/// reads for a load whose receiver matches none of its own records (D-486): [`IC_WAYS`] entries of
+/// [`IC_ENTRY_BYTES`] each — the masked header, the kind (low 16 bits) and slot, the prototype word,
+/// the holder, the epoch, and a word generated code reads: for an `OWN` entry the slot's byte offset
+/// in the body, for a `CHAIN` entry the address of the holder's slot (zero: not in a body).
+pub const IC_ENTRIES_OFFSET: usize = 24;
+/// Where, in a site record, the runtime channel's sequence word is (D-470): odd while one writer
+/// fills an entry. Generated code reads the entries under it (D-486).
+pub const IC_SEQUENCE_OFFSET: usize = 8;
+/// The bytes of one runtime-channel entry (D-470).
+pub const IC_ENTRY_BYTES: usize = 48;
+/// How many runtime-channel entries a site has (D-470).
+pub const IC_WAYS: usize = 4;
+/// Where, in an entry, the word generated code reads (D-486): see [`IC_ENTRIES_OFFSET`].
+pub const IC_ENTRY_PLACE_OFFSET: usize = 40;
+/// The kind of an entry for an own data property (D-470).
+pub const IC_KIND_OWN: u64 = 1;
+/// The kind of an entry for a data property up the prototype chain (D-470).
+pub const IC_KIND_CHAIN: u64 = 2;
 
 /// Where, in a site record, the chain record starts (D-476): five words generated code reads for a
 /// load found up the prototype chain — the receiver's masked header, its prototype word, the

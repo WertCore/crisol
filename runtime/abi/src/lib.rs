@@ -140,7 +140,7 @@ pub use frames::{
     run_animation_frame, set_frame_source,
 };
 pub use ic::{
-    crisol_global_load_ic, crisol_namespace_load_ic, crisol_property_load_ic,
+    crisol_getter_of_ic, crisol_global_load_ic, crisol_namespace_load_ic, crisol_property_load_ic,
     crisol_property_store_ic, crisol_property_store_ic_strict,
 };
 pub use inline_alloc::{
@@ -229,6 +229,8 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_load_ic",
     "crisol_global_load_ic",
     "crisol_namespace_load_ic",
+    // An inlined getter's read of the getter (D-486).
+    "crisol_getter_of_ic",
     "crisol_intrinsic_ids",
     // Direct calls of Map and Set methods (D-484).
     "crisol_collection_ids",
