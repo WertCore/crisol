@@ -1079,6 +1079,35 @@ pub enum Op {
         /// Which capture.
         index: u32,
     },
+    /// The getter a load of `object.key` would call (D-486), when the load would find an accessor
+    /// on `object`'s prototype chain the way the load's inline cache describes one: the receiver's
+    /// header, prototype and the prototype epoch as when the site was filled, the holder's header
+    /// unchanged — then the getter is read from the holder's slot, fresh. Anything else, and any
+    /// receiver that is not an object, answers `undefined`: never a getter that the load would not
+    /// call. Runs no user code, never fails, never collects. An [`Op::InlineGuard`] on its result
+    /// decides whether a getter's body inlined after it may run.
+    GetterOf {
+        /// The receiver of the load.
+        object: ValueId,
+        /// The name loaded.
+        key: PropertyKey,
+    },
+    /// The receiver `new callee(…)` makes before its body runs (D-486): `OrdinaryCreateFromConstructor`
+    /// from `callee.prototype`, or the exception signal when `callee` is not a constructor — what
+    /// [`Op::Construct`] does first, for a constructor body inlined after it.
+    ConstructThis {
+        /// The constructor.
+        callee: ValueId,
+    },
+    /// The value of `new` whose constructor body returned `returned` (D-486): `returned` when it is
+    /// an object, else `this_value` — the rule [`Op::Construct`] applies after its call. Never
+    /// given the exception signal (the caller branches on it first); never fails, never collects.
+    ConstructResult {
+        /// The receiver [`Op::ConstructThis`] made.
+        this_value: ValueId,
+        /// What the body returned.
+        returned: ValueId,
+    },
     /// Allocates an object.
     CreateObject {
         /// Its initial shape.
@@ -1289,6 +1318,7 @@ impl Op {
                 | Self::ObjectExtend { .. }
                 | Self::ObjectRest { .. }
                 | Self::Construct { .. }
+                | Self::ConstructThis { .. }
                 | Self::CreateObject { .. }
                 | Self::CreateLiteral { .. }
                 | Self::CreateArray { .. }
@@ -1321,6 +1351,12 @@ impl Op {
                 callee, receiver, ..
             } => callee.iter().chain(receiver.iter()).copied().collect(),
             Self::ClosureCapture { closure, .. } => vec![*closure],
+            Self::GetterOf { object, .. } => vec![*object],
+            Self::ConstructThis { callee } => vec![*callee],
+            Self::ConstructResult {
+                this_value,
+                returned,
+            } => vec![*this_value, *returned],
             Self::Store { value, .. }
             | Self::Await { value }
             | Self::GlobalStore {
@@ -1477,6 +1513,12 @@ impl Op {
                 callee, receiver, ..
             } => callee.iter_mut().chain(receiver.iter_mut()).collect(),
             Self::ClosureCapture { closure, .. } => vec![closure],
+            Self::GetterOf { object, .. } => vec![object],
+            Self::ConstructThis { callee } => vec![callee],
+            Self::ConstructResult {
+                this_value,
+                returned,
+            } => vec![this_value, returned],
             Self::Store { value, .. }
             | Self::Await { value }
             | Self::GlobalStore {

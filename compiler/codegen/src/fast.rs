@@ -119,7 +119,11 @@ impl Lowering<'_> {
 
     /// The cell of `object` if it is an object of this thread's heap, branching to `miss`
     /// otherwise: the tag, then a chunk directory entry that exists.
-    fn object_cell(&mut self, object: ClifValue, miss: cranelift_codegen::ir::Block) -> ClifValue {
+    pub(super) fn object_cell(
+        &mut self,
+        object: ClifValue,
+        miss: cranelift_codegen::ir::Block,
+    ) -> ClifValue {
         let tagged = self.builder.create_block();
         let found = self.builder.create_block();
         let tag = self.builder.ins().ushr_imm_u(object, 47);

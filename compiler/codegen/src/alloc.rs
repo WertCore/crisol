@@ -420,7 +420,7 @@ const PAYLOAD_MASK: u64 = (1 << 47) - 1;
 /// Whether `op` gets an allocation site's record (D-480).
 pub(super) fn has_alloc_site(op: &crisol_ir::Op) -> bool {
     match op {
-        crisol_ir::Op::Construct { .. } => true,
+        crisol_ir::Op::Construct { .. } | crisol_ir::Op::ConstructThis { .. } => true,
         crisol_ir::Op::CreateLiteral { values, .. } => values.len() <= BODY_WORDS,
         crisol_ir::Op::CellCreate => true,
         _ => false,

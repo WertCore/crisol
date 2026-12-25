@@ -361,7 +361,7 @@ pub(crate) struct Ext {
 
 /// Emptied out-of-line records of freed cells (D-480): a short-lived array is a cell, an [`Ext`]
 /// and its elements, and recycling the record saves one allocation and one free of each pair.
-/// Bounded, so it holds at most [`EXT_POOL_LIMIT`] records (64 KiB) however many die at once.
+/// Bounded, so it holds at most [`EXT_POOL_LIMIT`] records however many die at once.
 #[derive(Debug, Default)]
 #[expect(
     clippy::vec_box,
@@ -369,8 +369,11 @@ pub(crate) struct Ext {
 )]
 pub(crate) struct ExtPool(std::cell::RefCell<Vec<Box<Ext>>>);
 
-/// The most records an [`ExtPool`] keeps.
-const EXT_POOL_LIMIT: usize = 512;
+/// The most records an [`ExtPool`] keeps: a nursery's worth (D-486). A young collection frees
+/// every short-lived array of one nursery at once, and a pool of 512 sent all but 512 of them back
+/// to `malloc`, to be asked for again straight after (`alloc`'s array section spent 50% of its time
+/// in `malloc`/`free`). At most 1 MiB of records and 0.5 MiB of kept element buffers.
+const EXT_POOL_LIMIT: usize = crate::heap::NURSERY_CELLS;
 
 impl ExtPool {
     /// An empty record: a recycled one, or a new one.

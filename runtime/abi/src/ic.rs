@@ -628,6 +628,81 @@ fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
     });
 }
 
+/// The getter a load of `object.key` would call, for an inlined getter (D-486): when `object` is
+/// an ordinary object without the property and the first object up its chain to have it holds an
+/// accessor there, the pair's getter — and the site's chain record filled so generated code reads
+/// it with no call next time, on the terms a `CHAIN` record holds a data property on (the
+/// receiver's header, its prototype word, the epoch, the holder's header and the slot's offset).
+/// Anything else answers `undefined`, which no inline guard accepts, so the load is made as
+/// written. Walks the chain the way [`fill_load`] does: no proxy trap, no getter, nothing user code
+/// could observe, and no allocation.
+///
+/// # Safety
+///
+/// As for [`crisol_property_load_ic`].
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_getter_of_ic(
+    object: u64,
+    key: *const u8,
+    length: u64,
+    site: *mut Site,
+) -> u64 {
+    let undefined = Value::UNDEFINED.to_bits();
+    let (Some(packed), Ok(width)) = (object_handle(object), usize::try_from(length)) else {
+        return undefined;
+    };
+    // The reflection hook answers some getters itself (see `getter_hit`).
+    if key.is_null() || site.is_null() || reflection::hook(reflection::ANSWER).is_some() {
+        return undefined;
+    }
+    // SAFETY: the caller promises `length` readable bytes at `key`, and the site's record.
+    let (bytes, site) = unsafe { (std::slice::from_raw_parts(key, width), &*site) };
+    let Some(handle) = Address::new(packed).map(GcRef::from_address) else {
+        return undefined;
+    };
+    with_runtime(|runtime| {
+        let heap = &runtime.heap;
+        let word = heap.cache_word(handle)?;
+        if word & EXOTIC != 0 || !matches!(own_data(runtime, handle, bytes)?, Own::Absent { .. }) {
+            return None;
+        }
+        let first = heap.prototype_of(handle)?;
+        let mut current = first;
+        for _ in 0..PROTOTYPE_CHAIN_LIMIT {
+            match own_data(runtime, current, bytes)? {
+                Own::Absent { .. } => current = heap.prototype_of(current)?,
+                Own::Slot(slot) => {
+                    let holder_word = heap.cache_word(current)?;
+                    if !heap.attributes_of(current, slot).accessor
+                        || holder_word & (DELETED | EXOTIC) != 0
+                        || holder_word & crisol_gc::cell::PROTO == 0
+                    {
+                        return None;
+                    }
+                    let pair = heap.get(current, slot)?.as_address()?.get();
+                    // SAFETY: an accessor's pair, a cell of this thread's heap.
+                    let getter = unsafe { raw::element(pair, 0) }?;
+                    if let Some(offset) = heap.inline_slot_offset(current, slot)
+                        && let Some(address) = crisol_gc::cell::cell_address_of(current)
+                    {
+                        site.set_chain(
+                            word,
+                            first.to_address().get(),
+                            PROTO_EPOCH.load(Ordering::Relaxed),
+                            address as u64,
+                            holder_word | u64::from(offset) << 48,
+                        );
+                    }
+                    return Some(getter.to_bits());
+                }
+            }
+        }
+        None
+    })
+    .unwrap_or(undefined)
+}
+
 /// `object.key = value` in sloppy code, through `site` (D-463).
 ///
 /// # Safety
