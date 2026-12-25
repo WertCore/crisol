@@ -415,3 +415,73 @@ impl Lowering<'_> {
         whole
     }
 }
+
+impl Lowering<'_> {
+    /// A short string literal through its word (D-485): while the process has one runtime, the
+    /// word holds the string last made for this text, and it is answered when its cell is still
+    /// live at the generation the value names — the same allocation, so the same immutable text.
+    /// Otherwise `crisol_create_string_at` makes (or finds) it and refills the word.
+    pub(crate) fn literal_site(&mut self, text: &str) -> Result<ClifValue, CodegenError> {
+        let (word, entry) = match &self.literals {
+            Some((words, entry)) => (words[text], *entry),
+            None => {
+                return Err(CodegenError::Backend {
+                    message: format!("the literal {text:?} has no word"),
+                });
+            }
+        };
+        let flags = MemFlagsData::trusted();
+        let (pointer, length) = self.text_operands(text)?;
+        let word = self.builder.ins().symbol_value(self.pointer, word);
+        let held = self.builder.create_block();
+        let found = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I64);
+        self.builder.set_cold_block(slow);
+
+        let sole = self
+            .builder
+            .ins()
+            .symbol_value(self.pointer, self.caches.helpers.sole);
+        let sole = self.builder.ins().uload8(types::I64, flags, sole, 0);
+        let cached = self.builder.ins().load(types::I64, flags, word, 0);
+        let filled = self.builder.ins().icmp_imm_u(IntCC::NotEqual, cached, 0);
+        let sole = self.builder.ins().icmp_imm_u(IntCC::NotEqual, sole, 0);
+        let usable = self.builder.ins().band(filled, sole);
+        self.builder.ins().brif(usable, held, &[], slow, &[]);
+
+        // Live at the value's generation: the header's live bit and generation, against the
+        // handle's 16 generation bits (above its 31 slot bits).
+        self.builder.switch_to_block(held);
+        let (chunk, cell) = self.chunk_and_cell(cached);
+        self.builder.ins().brif(chunk, found, &[], slow, &[]);
+        self.builder.switch_to_block(found);
+        let header = self.builder.ins().load(types::I64, flags, cell, 0);
+        #[expect(clippy::cast_possible_wrap, reason = "a bit mask")]
+        let liveness = self
+            .builder
+            .ins()
+            .band_imm_u(header, (crisol_gc::cell::LIVE | 0xFFFF << 48) as i64);
+        let generation = self.builder.ins().ushr_imm_u(cached, 31);
+        let generation = self.builder.ins().band_imm_u(generation, 0xFFFF);
+        let generation = self.builder.ins().ishl_imm_u(generation, 48);
+        #[expect(clippy::cast_possible_wrap, reason = "a bit mask")]
+        let expected = self
+            .builder
+            .ins()
+            .bor_imm_u(generation, crisol_gc::cell::LIVE as i64);
+        let live = self.builder.ins().icmp(IntCC::Equal, liveness, expected);
+        self.builder
+            .ins()
+            .brif(live, join, &[BlockArg::Value(cached)], slow, &[]);
+
+        self.builder.switch_to_block(slow);
+        let call = self.builder.ins().call(entry, &[pointer, length, word]);
+        let made = self.builder.inst_results(call)[0];
+        self.builder.ins().jump(join, &[BlockArg::Value(made)]);
+
+        self.builder.switch_to_block(join);
+        Ok(self.builder.block_params(join)[0])
+    }
+}

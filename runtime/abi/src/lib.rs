@@ -239,8 +239,9 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_set_add",
     "crisol_set_has",
     "crisol_set_delete",
-    // Direct calls of String.prototype methods, and fused string `+` chains (D-485).
+    // Direct calls of String.prototype methods, fused string `+` chains, literal sites (D-485).
     "crisol_concat_parts",
+    "crisol_create_string_at",
     "crisol_string_ids",
     "crisol_string_char_code_at",
     "crisol_string_char_at",
@@ -36065,6 +36066,31 @@ pub unsafe extern "C" fn crisol_create_string(text: *const u8, length: u64) -> u
         return literal_string(text);
     }
     new_string(text)
+}
+
+/// [`crisol_create_string`] for a short literal whose site keeps a word for it (D-485): the string,
+/// also written to `word` while the process has one runtime, so that generated code finds it there
+/// the next time — checking only that the cell is still the one the word names (its slot's
+/// generation, which a reused cell never repeats). The word is not a root: once the string is
+/// collected the check fails and this is called again.
+///
+/// # Safety
+///
+/// As for [`crisol_create_string`], and `word` points to the site's writable, aligned word.
+#[unsafe(no_mangle)]
+#[must_use]
+pub unsafe extern "C" fn crisol_create_string_at(
+    text: *const u8,
+    length: u64,
+    word: *mut u64,
+) -> u64 {
+    // SAFETY: the caller's promise.
+    let made = unsafe { crisol_create_string(text, length) };
+    if sole_runtime() && !word.is_null() {
+        // SAFETY: the caller's promise; only the sole runtime's thread writes or reads it.
+        unsafe { word.write(made) };
+    }
+    made
 }
 
 thread_local! {

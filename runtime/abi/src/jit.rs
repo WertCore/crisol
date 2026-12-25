@@ -216,6 +216,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         // Direct calls of String.prototype methods and fused `+` chains (D-485); only program
         // code makes them.
         crisol_concat_parts,
+        crisol_create_string_at,
         crisol_string_char_code_at,
         crisol_string_char_at,
         crisol_string_index_of,

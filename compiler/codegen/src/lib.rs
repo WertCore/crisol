@@ -260,6 +260,68 @@ const INTRINSICS: [&str; 8] = [
     "imul", "sqrt", "floor", "ceil", "trunc", "abs", "min", "max",
 ];
 
+/// The words of `function`'s short string literals (D-485), made once per text for the module,
+/// and `crisol_create_string_at`; `None` when it has none.
+#[expect(clippy::type_complexity, reason = "a map and a function reference")]
+fn literal_words<M: cranelift_module::Module>(
+    module: &mut M,
+    words: &mut HashMap<String, cranelift_module::DataId>,
+    function: &Function,
+    func: &mut cranelift_codegen::ir::Function,
+) -> Result<
+    Option<(
+        HashMap<String, cranelift_codegen::ir::GlobalValue>,
+        cranelift_codegen::ir::FuncRef,
+    )>,
+    CodegenError,
+> {
+    let backend = |error: cranelift_module::ModuleError| CodegenError::Backend {
+        message: error.to_string(),
+    };
+    let mut local = HashMap::new();
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        let Op::Const(Constant::String(text)) = &instruction.op else {
+            continue;
+        };
+        if text.len() > crisol_gc::cell::SHORT_TEXT_BYTES || local.contains_key(text.as_str()) {
+            continue;
+        }
+        let id = match words.get(text.as_str()) {
+            Some(id) => *id,
+            None => {
+                let mut description = cranelift_module::DataDescription::new();
+                description.set_align(8);
+                description.define_zeroinit(8);
+                let id = module
+                    .declare_data(
+                        &format!("crisol_lit_{}", words.len()),
+                        Linkage::Local,
+                        true,
+                        false,
+                    )
+                    .map_err(backend)?;
+                module.define_data(id, &description).map_err(backend)?;
+                words.insert(text.clone(), id);
+                id
+            }
+        };
+        local.insert(text.clone(), module.declare_data_in_func(id, func));
+    }
+    if local.is_empty() {
+        return Ok(None);
+    }
+    let pointer = module.target_config().pointer_type();
+    let mut signature = module.make_signature();
+    signature.params.push(AbiParam::new(pointer));
+    signature.params.push(AbiParam::new(types::I64));
+    signature.params.push(AbiParam::new(pointer));
+    signature.returns.push(AbiParam::new(types::I64));
+    let id = module
+        .declare_function(CREATE_STRING_AT_SYMBOL, Linkage::Import, &signature)
+        .map_err(backend)?;
+    Ok(Some((local, module.declare_func_in_func(id, func))))
+}
+
 /// Values `function` reads as a property named like an intrinsic, with the intrinsic's position.
 fn intrinsic_callees(function: &Function) -> HashMap<u32, usize> {
     function
@@ -278,6 +340,8 @@ fn intrinsic_callees(function: &Function) -> HashMap<u32, usize> {
 
 /// `crisol_concat_parts(parts, count) -> string`, in `crisol-abi`'s `SYMBOLS` (D-485).
 const CONCAT_PARTS_SYMBOL: &str = "crisol_concat_parts";
+/// `crisol_create_string_at(text, length, word) -> string`, in `crisol-abi`'s `SYMBOLS` (D-485).
+const CREATE_STRING_AT_SYMBOL: &str = "crisol_create_string_at";
 /// `crisol_string_ids`, in `crisol-abi`'s `SYMBOLS` (D-485).
 const STRING_IDS_SYMBOL: &str = "crisol_string_ids";
 /// The `String.prototype` methods a call makes directly (D-485), in the order of
@@ -1775,6 +1839,7 @@ pub fn runtime_symbols() -> Vec<&'static str> {
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
     symbols.push(CONCAT_PARTS_SYMBOL);
+    symbols.push(CREATE_STRING_AT_SYMBOL);
     symbols.push(STRING_IDS_SYMBOL);
     symbols.extend(STRING_METHODS.iter().map(|(_, _, symbol)| *symbol));
     symbols
@@ -1808,6 +1873,9 @@ pub struct Cranelift {
     caches: Caches<cranelift_module::FuncId, cranelift_module::DataId>,
     /// Inline-cache site records made so far, which names the next.
     sites: u64,
+    /// The word each short string literal's text keeps its last string in (D-485), shared by
+    /// every site of the same text.
+    literal_words: HashMap<String, cranelift_module::DataId>,
     /// The program's function table and the multi-realm flag, which calls read directly (D-463).
     direct: (cranelift_module::DataId, cranelift_module::DataId),
     /// Each compiled function against the `FunctionId` it answers to.
@@ -1927,6 +1995,7 @@ impl Cranelift {
         Ok(Self {
             caches,
             sites: 0,
+            literal_words: HashMap::new(),
             direct,
             triple: triple.to_owned(),
             rows: Vec::new(),
@@ -2280,6 +2349,12 @@ impl Cranelift {
                 })?;
             Some(self.module.declare_func_in_func(id, &mut context.func))
         };
+        let literals = literal_words(
+            &mut self.module,
+            &mut self.literal_words,
+            function,
+            &mut context.func,
+        )?;
         let direct = Some((
             self.module
                 .declare_data_in_func(self.direct.0, &mut context.func),
@@ -2552,6 +2627,7 @@ impl Cranelift {
             strings,
             concat,
             concat_parts,
+            literals,
             direct,
             pointer,
             uniform,
@@ -2671,6 +2747,12 @@ struct Lowering<'a> {
     concat: concat::ConcatPlan,
     /// `crisol_concat_parts`, when [`Lowering::concat`] has a chain.
     concat_parts: Option<cranelift_codegen::ir::FuncRef>,
+    /// Each short string literal's word (D-485) and `crisol_create_string_at`, when the function
+    /// has one.
+    literals: Option<(
+        HashMap<String, cranelift_codegen::ir::GlobalValue>,
+        cranelift_codegen::ir::FuncRef,
+    )>,
     /// The function table and the multi-realm flag, when calls read a closure's code directly,
     /// and the function index the table's first entry has: zero for the program's table,
     /// [`JIT_FUNCTION_BASE`] for the thread's table of run-time code (D-478).
@@ -3276,6 +3358,14 @@ impl Lowering<'_> {
                     reason = "iconst takes an i64 and the bit pattern is what matters"
                 )]
                 Some(self.builder.ins().iconst(types::I64, bits as i64))
+            }
+            Op::Const(Constant::String(text))
+                if self
+                    .literals
+                    .as_ref()
+                    .is_some_and(|(words, _)| words.contains_key(text.as_str())) =>
+            {
+                Some(self.literal_site(text)?)
             }
             Op::Const(Constant::String(text)) => {
                 // A call rather than a constant: a string is a heap cell, so it has to be
@@ -5685,6 +5775,7 @@ impl Jit {
             strings: None,
             concat: concat::ConcatPlan::default(),
             concat_parts: None,
+            literals: None,
             direct,
             pointer,
             uniform,
