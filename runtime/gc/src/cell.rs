@@ -901,7 +901,12 @@ impl Cell {
 
     /// Releases everything the cell owns and marks it free.
     pub(crate) fn empty(&mut self) {
-        self.drop_inline_text();
+        // A boxed text is freed; the body words are left as they are (D-485): a free cell's body
+        // is written before it is read again (`allocate`, `refill_inline`, generated code's
+        // allocation), as a rope's stale internals always were.
+        if self.has(TEXT) && self.body[0] & SHORT_TEXT == 0 {
+            drop(self.take_inline_text());
+        }
         if !self.ext.is_null() {
             // SAFETY: a `Box<Ext>` this cell owns, released exactly once and then forgotten.
             drop(unsafe { Box::from_raw(self.ext) });
@@ -1124,6 +1129,31 @@ pub mod raw {
         } else {
             text.encode_utf16().count()
         })
+    }
+
+    /// The text of a short string (D-477): a live cell with [`super::TEXT`] whose body holds its
+    /// bytes, at most [`super::SHORT_TEXT_BYTES`] of well-formed UTF-8. `None` for anything else —
+    /// a boxed or rope string, a lone-surrogate string, another cell (D-485).
+    ///
+    /// # Safety
+    ///
+    /// As for [`cache_word`]; the bytes are a copy, so nothing borrows the cell.
+    #[inline]
+    #[must_use]
+    pub unsafe fn short_text(packed: u64) -> Option<([u8; super::SHORT_TEXT_BYTES], usize)> {
+        // SAFETY: the caller's promise.
+        let cell = unsafe { cell(packed)? };
+        // SAFETY: a live cell, only read.
+        let cell = unsafe { &*cell };
+        if !cell.has(super::TEXT) || cell.body[0] & super::SHORT_TEXT == 0 {
+            return None;
+        }
+        let length = (cell.body[0] & 0xFFFF_FFFF) as usize;
+        let mut bytes = [0u8; super::SHORT_TEXT_BYTES];
+        for (at, word) in cell.body[1..].iter().enumerate() {
+            bytes[at * 8..at * 8 + 8].copy_from_slice(&word.to_ne_bytes());
+        }
+        (length <= super::SHORT_TEXT_BYTES).then_some((bytes, length))
     }
 
     /// Writes property slot `slot`, returning whether the object has it.

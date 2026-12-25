@@ -1,0 +1,64 @@
+"cca" 12 "104,101,108,44,104,NaN,104,104,NaN,NaN,NaN,NaN,NaN,108,111,104,101,NaN,NaN,104,101"
+"cca" 100 "97,98,100,102,97,NaN,97,97,NaN,NaN,NaN,NaN,NaN,99,101,97,98,118,110,97,98"
+"cca" 13 "99,97,233,55357,99,NaN,99,99,NaN,NaN,NaN,NaN,NaN,102,32,99,97,NaN,NaN,99,97"
+"cca" 5 "97,98,99,NaN,97,NaN,97,97,NaN,NaN,NaN,NaN,NaN,55296,100,97,98,NaN,NaN,97,98"
+"cca" 0 "NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN"
+"cca" 40 "120,120,120,120,120,NaN,120,120,NaN,NaN,NaN,NaN,NaN,120,120,120,120,NaN,120,120,120"
+"cca" 196 "115,116,114,45,115,NaN,115,115,NaN,NaN,NaN,NaN,NaN,97,116,115,116,53,48,115,116"
+"ccasum" -1655503688
+"ccaobj" 108 1
+"borrowed" 98 51 120 "TypeError" "TypeError"
+"moved" 82 112 53
+"onnumber" 50 46
+"charAt" "[\"h\",\"l\",\"\",\"e\",\"h\",\"\",\"h\",\",\"]"
+"indexOf" 4 8 0 12 -1 -1 -1 -1 -1 -1
+"slice" "[\"llo,\",\"orld\",\"lo, world\",\"hello, world\",\"\",\"ell\",\"hel\",9,10]"
+"substring" "[\"llo,\",\"llo,\",\"hello, world\",\"lo, world\",\"hello, world\",\"hel\"]"
+"startsWith" true true true false true false
+"includes" true false true false false
+"codePointAt" 104 44 undefined undefined 108
+"charAt" "[\"a\",\"d\",\"\",\"b\",\"a\",\"\",\"a\",\"f\"]"
+"indexOf" 14 14 0 100 23 -1 -1 -1 0 -1
+"slice" "[\"cdef\",\"stuv\",\"defghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv\",\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv\",\"\",\"bcd\",\"abc\",97,98]"
+"substring" "[\"cdef\",\"cdef\",\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv\",\"defghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv\",\"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv\",\"abc\"]"
+"startsWith" false false true false true false
+"includes" false true true false false
+"codePointAt" 97 102 undefined undefined 99
+"charAt" "[\"c\",\"é\",\"\",\"a\",\"c\",\"\",\"c\",\"\\ud83d\"]"
+"indexOf" -1 -1 0 13 -1 3 -1 -1 1 -1
+"slice" "[\"fé \\ud83d\",\"aïve\",\"é 😀 naïve\",\"café 😀 naïve\",\"\",\"afé\",\"caf\",10,11]"
+"substring" "[\"fé \\ud83d\",\"fé \\ud83d\",\"café 😀 naïve\",\"é 😀 naïve\",\"café 😀 naïve\",\"caf\"]"
+"startsWith" false false true false true false
+"includes" false false true false true
+"codePointAt" 99 128512 undefined undefined 102
+"charAt" "[\"a\",\"c\",\"\",\"b\",\"a\",\"\",\"a\",\"\"]"
+"indexOf" -1 -1 0 5 -1 -1 2 -1 0 -1
+"slice" "[\"\\ud800cd\",\"b\\ud800cd\",\"cd\",\"ab\\ud800cd\",\"\",\"b\\ud800c\",\"ab\\ud800\",2,3]"
+"substring" "[\"\\ud800cd\",\"\\ud800cd\",\"ab\\ud800cd\",\"cd\",\"ab\\ud800cd\",\"ab\\ud800\"]"
+"startsWith" false false true false true false
+"includes" false false true false false
+"codePointAt" 97 undefined undefined undefined 55296
+"charAt" "[\"s\",\"r\",\"\",\"t\",\"s\",\"\",\"s\",\"-\"]"
+"indexOf" -1 -1 0 196 -1 -1 -1 -1 2 11
+"slice" "[\"art-\",\"xy49\",\"rt-xy0xy1xy2xy3xy4xy5xy6xy7xy8xy9xy10xy11xy12xy13xy14xy15xy16xy17xy18xy19xy20xy21xy22xy23xy24xy25xy26xy27xy28xy29xy30xy31xy32xy33xy34xy35xy36xy37xy38xy39xy40xy41xy42xy43xy44xy45xy46xy47xy48xy49\",\"start-xy0xy1xy2xy3xy4xy5xy6xy7xy8xy9xy10xy11xy12xy13xy14xy15xy16xy17xy18xy19xy20xy21xy22xy23xy24xy25xy26xy27xy28xy29xy30xy31xy32xy33xy34xy35xy36xy37xy38xy39xy40xy41xy42xy43xy44xy45xy46xy47xy48xy49\",\"\",\"tar\",\"sta\",193,194]"
+"substring" "[\"art-\",\"art-\",\"start-xy0xy1xy2xy3xy4xy5xy6xy7xy8xy9xy10xy11xy12xy13xy14xy15xy16xy17xy18xy19xy20xy21xy22xy23xy24xy25xy26xy27xy28xy29xy30xy31xy32xy33xy34xy35xy36xy37xy38xy39xy40xy41xy42xy43xy44xy45xy46xy47xy48xy49\",\"rt-xy0xy1xy2xy3xy4xy5xy6xy7xy8xy9xy10xy11xy12xy13xy14xy15xy16xy17xy18xy19xy20xy21xy22xy23xy24xy25xy26xy27xy28xy29xy30xy31xy32xy33xy34xy35xy36xy37xy38xy39xy40xy41xy42xy43xy44xy45xy46xy47xy48xy49\",\"start-xy0xy1xy2xy3xy4xy5xy6xy7xy8xy9xy10xy11xy12xy13xy14xy15xy16xy17xy18xy19xy20xy21xy22xy23xy24xy25xy26xy27xy28xy29xy30xy31xy32xy33xy34xy35xy36xy37xy38xy39xy40xy41xy42xy43xy44xy45xy46xy47xy48xy49\",\"sta\"]"
+"startsWith" false false true false true true
+"includes" false false true false false
+"codePointAt" 115 45 undefined undefined 97
+"errors" "TypeError" "TypeError" "TypeError" "TypeError"
+"charAtpatched" "patched1b"
+"replaced" "97,98,-2,-3,101,102"
+"chains" "[\"k-3_253:-21\",\"t-3--10.5|false\",\"btruefalsenullundefined0NaN0.11e+21-1e-79007199254740992\",\"long--3-012345678901234567890123456789--21\",\"k-2_254:-14\",\"t-2--7|false\",\"btruefalsenullundefined0NaN0.11e+21-1e-79007199254740992\",\"long--2-012345678901234567890123456789--14\",\"k-1_255:-7\",\"t-1--3.5|false\",\"btruefalsenullundefined0NaN0.11e+21-1e-79007199254740992\",\"long--1-012345678901234567890123456789--7\",\"k0_0:0\",\"t0-0|true\",\"btruefalsenullundefined0NaN0.11e+21-1e-79007199254740992\",\"long-0-012345678901234567890123456789-0\",\"k1_1:7\",\"t1-3.5|false\",\"btruefalsenullundefined0NaN0.11e+21-1e-79007199254740992\",\"long-1-012345678901234567890123456789-7\",\"k2_2:14\",\"t2-7|false\",\"btruefalsenullundefined0NaN0.11e+21-1e-79007199254740992\",\"long-2-012345678901234567890123456789-14\",\"k3_3:21\",\"t3-10.5|false\",\"btruefalsenullundefined0NaN0.11e+21-1e-79007199254740992\",\"long-3-012345678901234567890123456789-21\"]"
+"accum" 6000 "x6x7x8x9" 57
+"pairs" 3 55357 3 128512 true
+"order" "a7c7" "aSc" "valueOf,next,valueOf,toString,tnext"
+"literals" 2000 "300,300,300,300"
+"fromCharCode" 400 127 129 9 "AB" 65535 "A" 0 "C" "D" ""
+"chars" "abcabcabc" true 100
+"getter" "from-getter"
+"arrayslice" "[\"b\",\"c\"]"
+"deleted" "TypeError"
+"own" "bc!"
+"proxied" 5
+"bound" true
+end

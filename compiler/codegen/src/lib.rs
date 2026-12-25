@@ -29,6 +29,7 @@ use std::collections::HashMap;
 
 mod alloc;
 mod collections;
+mod concat;
 mod fast;
 mod inline;
 
@@ -274,6 +275,24 @@ fn intrinsic_callees(function: &Function) -> HashMap<u32, usize> {
         })
         .collect()
 }
+
+/// `crisol_concat_parts(parts, count) -> string`, in `crisol-abi`'s `SYMBOLS` (D-485).
+const CONCAT_PARTS_SYMBOL: &str = "crisol_concat_parts";
+/// `crisol_string_ids`, in `crisol-abi`'s `SYMBOLS` (D-485).
+const STRING_IDS_SYMBOL: &str = "crisol_string_ids";
+/// The `String.prototype` methods a call makes directly (D-485), in the order of
+/// `crisol_abi::string_calls::DIRECT_METHODS`, which `crisol_string_ids` follows: the property
+/// name, how many arguments the entry takes, and the entry's symbol.
+const STRING_METHODS: [(&str, usize, &str); 8] = [
+    ("charCodeAt", 1, "crisol_string_char_code_at"),
+    ("charAt", 1, "crisol_string_char_at"),
+    ("indexOf", 2, "crisol_string_index_of"),
+    ("slice", 2, "crisol_string_slice"),
+    ("substring", 2, "crisol_string_substring"),
+    ("startsWith", 2, "crisol_string_starts_with"),
+    ("includes", 2, "crisol_string_includes"),
+    ("codePointAt", 1, "crisol_string_code_point_at"),
+];
 
 const NAMESPACE_GLOBALS: &[&str] = &["Math", "JSON", "Reflect", "Atomics", "Number", "Object"];
 const DELETE_SYMBOL: &str = "crisol_delete";
@@ -1755,6 +1774,9 @@ pub fn runtime_symbols() -> Vec<&'static str> {
         fast::WATCH_EPOCH_SYMBOL,
     ]);
     symbols.extend(UNARY_SYMBOLS.iter().map(|(_, symbol)| *symbol));
+    symbols.push(CONCAT_PARTS_SYMBOL);
+    symbols.push(STRING_IDS_SYMBOL);
+    symbols.extend(STRING_METHODS.iter().map(|(_, _, symbol)| *symbol));
     symbols
 }
 
@@ -2234,6 +2256,30 @@ impl Cranelift {
         )?;
         let collections =
             collections::collection_calls(&mut self.module, function, &mut context.func)?;
+        let strings = strings::string_calls(&mut self.module, function, &mut context.func)?;
+        // Chains of string `+` joined in one call (D-485), where the typer ran.
+        let concat = if facts.is_some() {
+            concat::plan(function)
+        } else {
+            concat::ConcatPlan::default()
+        };
+        let concat_parts = if concat.ends.is_empty() {
+            None
+        } else {
+            let mut signature = self.module.make_signature();
+            signature
+                .params
+                .push(AbiParam::new(frontend_config.pointer_type()));
+            signature.params.push(AbiParam::new(types::I64));
+            signature.returns.push(AbiParam::new(types::I64));
+            let id = self
+                .module
+                .declare_function(CONCAT_PARTS_SYMBOL, Linkage::Import, &signature)
+                .map_err(|error| CodegenError::Backend {
+                    message: error.to_string(),
+                })?;
+            Some(self.module.declare_func_in_func(id, &mut context.func))
+        };
         let direct = Some((
             self.module
                 .declare_data_in_func(self.direct.0, &mut context.func),
@@ -2503,6 +2549,9 @@ impl Cranelift {
             stack_limit,
             caches,
             collections,
+            strings,
+            concat,
+            concat_parts,
             direct,
             pointer,
             uniform,
@@ -2615,6 +2664,13 @@ struct Lowering<'a> {
     caches: CachesInFunc,
     /// The direct-call imports of `Map`/`Set` methods, when this function may make one (D-484).
     collections: Option<collections::CollectionCalls>,
+    /// The direct-call imports of `String.prototype` methods, when this function may make one
+    /// (D-485).
+    strings: Option<strings::StringCalls>,
+    /// The chains of string `+` joined in one call (D-485).
+    concat: concat::ConcatPlan,
+    /// `crisol_concat_parts`, when [`Lowering::concat`] has a chain.
+    concat_parts: Option<cranelift_codegen::ir::FuncRef>,
     /// The function table and the multi-realm flag, when calls read a closure's code directly,
     /// and the function index the table's first entry has: zero for the program's table,
     /// [`JIT_FUNCTION_BASE`] for the thread's table of run-time code (D-478).
@@ -3196,7 +3252,9 @@ impl Lowering<'_> {
             }
         }
 
-        let produced = if let Some(produced) = self.numeric(instruction) {
+        let produced = if let Some(produced) = self.concat_part(instruction) {
+            produced
+        } else if let Some(produced) = self.numeric(instruction) {
             produced
         } else {
             self.general(instruction)?
@@ -3642,6 +3700,9 @@ impl Lowering<'_> {
                     return Ok(Some(result));
                 }
                 if let Some(result) = self.collection_call(*callee, *this_value, args) {
+                    return Ok(Some(result));
+                }
+                if let Some(result) = self.string_call(*callee, *this_value, args) {
                     return Ok(Some(result));
                 }
                 if let Some(result) = self.direct_call(*callee, *this_value, args) {
@@ -5621,6 +5682,9 @@ impl Jit {
             caches,
             // Run-time code resolves imports by name in this process; it makes the uniform call.
             collections: None,
+            strings: None,
+            concat: concat::ConcatPlan::default(),
+            concat_parts: None,
             direct,
             pointer,
             uniform,
