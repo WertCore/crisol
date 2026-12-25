@@ -17858,3 +17858,15 @@ CLI: 14/14. Differential, 363 programs: 0 divergences. Filtered test262 (`built-
 - Concatenation results over 32 bytes still go through `+` one at a time (ropes); a builder for a
   long all-flat chain could make one boxed text.
 - String hashes are still not cached in the cell (Map keys and property keys hash the text).
+
+*Review follow-up (CI, `CRISOL_GC_STRESS`).* The differential's stress leg found 11 generated
+programs ending in `TypeError: is not a function` at `new Legacy(21).twice()`. An inlined `new`
+uses its constructor only for `construct-this` when the body reads neither captures nor
+`new.target`, so a constructor never used again is dead after that call and not in its stack map;
+`F.prototype` was then held only by a Rust local in `fastpath::construct_receiver` (and in
+`allocate_receiver_reading`) across the receiver's allocation, and a collection there freed it. The
+`Op::Construct` path had kept the callee live to its call, hiding it. Both now root the prototype
+(and the fallback) before allocating. Acceptance case `inlined_new_keeps_a_dead_constructors_prototype`
+fails without the fix under stress. It reproduced on arm64 too: the earlier local differential runs
+had not set `CRISOL_DIFF_GC_STRESS`; now run with it.
+

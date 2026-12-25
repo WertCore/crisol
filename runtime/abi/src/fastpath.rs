@@ -483,6 +483,11 @@ pub(super) fn construct_receiver(callee: u64) -> Option<u64> {
         let parent = GcRef::from_address(prototype.as_address()?);
         let shape = runtime.shapes.try_borrow().ok()?.root();
         let scope = runtime.heap.scope();
+        // **The prototype is rooted across the allocation** (D-486): the constructor holds it,
+        // but an inlined `new` need not keep the constructor live past this call — `new F()`
+        // whose `F` is never used again left `F.prototype` reachable only from this local, and a
+        // collection in the allocation freed it under the receiver's feet.
+        let _parent = scope.root(parent);
         let object = scope.alloc(shape, 0);
         runtime.heap.set_prototype(object.handle(), Some(parent));
         Some(object.to_value().to_bits())
