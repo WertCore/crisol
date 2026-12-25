@@ -67,6 +67,19 @@ const MAX_ROUNDS: usize = 32;
 /// Types every function of a program, specialising the ones whose callers are all known.
 #[must_use]
 pub fn optimize_program(functions: &[Function], options: Options) -> Program {
+    // Intrinsic calls in loops get a typed copy of what follows them, and short-circuit tests an
+    // edge already decides are skipped (D-487), so the typer sees the built-ins' answers and the
+    // comparisons that guard each edge.
+    let threaded: Vec<Function> = functions
+        .iter()
+        .map(|function| {
+            let mut function = function.clone();
+            crate::intrinsic::specialise_intrinsic_calls(&mut function);
+            crate::thread::thread_short_circuits(&mut function);
+            function
+        })
+        .collect();
+    let functions = threaded.as_slice();
     // Each function's parameter count, when it can have a specialised entry. `verify_module`
     // checks that a function's id is its index.
     let eligible: Vec<Option<usize>> = functions

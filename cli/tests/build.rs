@@ -23158,3 +23158,233 @@ return out.join(" ");"#,
         r#"6867160 RangeError RangeError 105379331"#,
     );
 }
+
+/// D-487: `%` on numbers takes the integer remainder when both are integers within 2^53 and the
+/// dividend is positive; `-0`, fractions, `NaN`, infinities, huge values, negative dividends and
+/// untyped operands (strings, `valueOf`, BigInts) answer what `fmod` and the general path do.
+#[test]
+fn numeric_remainder_takes_the_integer_path_only_where_it_is_exact() {
+    check_inline_stress(
+        "d487-remainder",
+        r#"const out = [];
+// Integer fast path and every case it must leave to fmod.
+const pairs = [[7, 3], [-7, 3], [7, -3], [-7, -3], [0, 5], [-0, 5], [6, 3], [-6, 3], [5.5, 2],
+  [5, 2.5], [5, 0], [5, -0], [NaN, 3], [3, NaN], [Infinity, 3], [3, Infinity], [-3, -Infinity],
+  [2 ** 53, 7], [2 ** 53 + 2, 7], [2 ** 60, 1000], [9007199254740991, 10], [1e300, 7],
+  [4294967295, 100000], [1, 2 ** 53], [12, 2 ** 54], [-(2 ** 31), -1]];
+for (const [a, b] of pairs) {
+  const r = a % b;
+  out.push(Object.is(r, -0) ? "-0" : String(r));
+}
+// Typed loops: a uint32 dividend, a counter, a float.
+let seed = 2463534242, s = 0;
+for (let i = 0; i < 2000; i++) {
+  seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+  s = (s + (seed >>> 0) % 100000 + i % 7 + (i * 0.5) % 3) | 0;
+}
+out.push(s);
+// Untyped operands: elements of mixed kinds, valueOf in order.
+const order = [];
+const v = { valueOf() { order.push("v"); return 17; } };
+const mixed = [10, -10, 2.25, "9", v, null, undefined, true, 10n];
+for (const x of mixed) {
+  try { const r = x % 4; out.push(typeof r === "bigint" ? r + "n" : Object.is(r, -0) ? "-0" : String(r)); }
+  catch (e) { out.push(e.constructor.name); }
+}
+out.push(order.join(""));
+for (const x of [-8, -0, 8]) { const r = x % 2; out.push(Object.is(r, -0) ? "-0" : String(r)); }
+return out.join(",");"#,
+        r#"1,-1,1,-1,0,-0,0,-0,1.5,0,NaN,NaN,NaN,NaN,NaN,3,-3,4,6,976,1,1,67295,1,12,-0,103266948,2,-2,2.25,1,1,0,NaN,1,TypeError,v,-0,-0,0"#,
+    );
+}
+
+/// D-487: a `Math` built-in called in a loop gets a typed copy of what follows it behind a guard;
+/// `-0`/`NaN`, `valueOf` arguments (in order, on the call), a built-in replaced mid-loop and
+/// restored, a non-function, another object holding the built-in or a lookalike, missing and extra
+/// arguments and a throwing `valueOf` all answer what the call does.
+#[test]
+fn math_calls_with_typed_copies_match_the_calls() {
+    check_inline_stress(
+        "d487-intrinsics",
+        r#"const out = [];
+// Typed copies after each built-in, in loops, against the call they stand for.
+let x = 1, f = 0, m = 0, a = 0;
+for (let i = 0; i < 3000; i++) {
+  x = (Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) + i) | 0;
+  x ^= x << 7;
+  f += Math.floor(i / 7) + Math.ceil(i / 3) - Math.trunc(-i / 5);
+  m = Math.max(m, Math.min(i * 3, 4000 - i));
+  a += Math.abs(1000 - i) + Math.sqrt(i);
+}
+out.push(x, f, m, Math.round(a));
+// -0 and NaN through the copies.
+const zs = [];
+for (let i = 0; i < 3; i++) {
+  zs.push(Object.is(Math.floor(-0), -0), Object.is(Math.ceil(-0.5), -0), Object.is(Math.trunc(-0.2), -0),
+    Object.is(Math.max(-0, 0), 0), Object.is(Math.min(-0, 0), -0), Number.isNaN(Math.max(NaN, 1)),
+    Object.is(Math.abs(-0), 0), Number.isNaN(Math.sqrt(-1)));
+}
+out.push(zs.every((z) => z));
+// Arguments that are not numbers: valueOf runs, in order, on the call.
+const order = [];
+const two = { valueOf() { order.push("two"); return 2; } };
+const three = { valueOf() { order.push("three"); return 3; } };
+let t = 0;
+for (let i = 0; i < 3; i++) t += Math.imul(two, three) + Math.max(two, three) + Math.floor("7.5");
+out.push(t, order.join(""));
+// A built-in replaced in the middle of a loop, then restored; replaced by a non-function.
+const saved = Math.imul;
+let u = 0;
+for (let i = 0; i < 10; i++) {
+  if (i === 4) Math.imul = (p, q) => p + q;
+  if (i === 7) Math.imul = saved;
+  u += Math.imul(i, 3);
+}
+out.push(u);
+const savedFloor = Math.floor;
+Math.floor = 5;
+try { for (let i = 0; i < 2; i++) Math.floor(1.5); } catch (e) { out.push(e.constructor.name); }
+Math.floor = savedFloor;
+// The built-in held by another object, and an object holding a non-built-in of that name.
+const holder = { floor: Math.ceil };
+const fake = { sqrt: (v) => "fake" + v };
+let w = 0, z = "";
+for (let i = 0; i < 4; i++) { w += holder.floor(i + 0.5); z += fake.sqrt(i); }
+out.push(w, z);
+// Missing and extra arguments.
+let e = 0;
+for (let i = 0; i < 3; i++) e += Math.imul(i) + Math.imul(i, 2, 99) + (Number.isNaN(Math.floor()) ? 1 : 0);
+out.push(e, Math.max(1, 2, 3), Math.min(4));
+// A throwing valueOf leaves the loop through the call.
+try {
+  for (let i = 0; i < 3; i++) Math.sqrt({ valueOf() { throw new RangeError("no"); } });
+} catch (err) { out.push(err.message); }
+return out.join(",");"#,
+        r#"2114666089,3040358,3000,2609017,true,48,twothreetwothreetwothreetwothreetwothreetwothree,114,TypeError,10,fake0fake1fake2fake3,9,3,4,no"#,
+    );
+}
+
+/// D-487: loop tests under `&&`, `||` and chains of them, short-circuit values read back, and
+/// operand side effects in order, after the edges a short-circuit decides skip its test.
+#[test]
+fn short_circuit_tests_threaded_keep_their_effects() {
+    check_inline_stress(
+        "d487-threading",
+        r#"const out = [];
+// Counters under && / || / ?? tests, chains of them, and the value of a short-circuit read back.
+let k = 0, zr = 0.5;
+while (k < 100 && zr * zr < 4.0) { zr = zr * 1.03 + 0.01; k++; }
+out.push(k, zr.toFixed(6));
+let n = 0, a = 0.5;
+while (n < 50 && (a < 9 || a > 20) && a !== 3) { a += 0.25; n++; }
+out.push(n, a);
+let c = 0;
+for (let i = 0; i < 40 || c < 3; i++) { c++; if (c > 60) break; }
+out.push(c);
+let q = 0;
+const vals = [0, "", null, undefined, NaN, "x", 1, {}, []];
+for (const v of vals) { const r = v && v; const s = v || "d"; const t = v ?? "n"; q += (r ? 1 : 0) + (s === "d" ? 10 : 0) + (t === "n" ? 100 : 0); }
+out.push(q);
+// Side effects in each operand happen exactly when they should.
+const log = [];
+const T = (s) => { log.push(s); return true; };
+const F = (s) => { log.push(s); return false; };
+for (let i = 0; i < 2; i++) { if (T("a") && F("b") && T("c")) log.push("x"); if (F("d") || T("e") || F("f")) log.push("y"); }
+out.push(log.join(""));
+return out.join(",");"#,
+        r#"35,2.011552,10,3,40,254,abdeyabdey"#,
+    );
+}
+
+/// D-487: `===` against `undefined`, `null`, a boolean or an object compares bits; every kind of
+/// value on the other side (`NaN`, `-0`, strings, BigInts, symbols), and TDZ checks.
+#[test]
+fn strict_equality_by_bits_where_one_side_decides() {
+    check_inline_stress(
+        "d487-equality",
+        r#"const out = [];
+const xs = [undefined, null, true, false, 0, -0, NaN, "", "a", {}, [], 1n, Symbol.iterator];
+const o = {};
+let count = 0;
+for (let r = 0; r < 3; r++) {
+  for (const x of xs) {
+    count += (x === undefined ? 1 : 0) + (x === null ? 2 : 0) + (x === true ? 4 : 0) + (x !== false ? 8 : 0) + (x === o ? 16 : 0) + (o === x ? 32 : 0);
+  }
+}
+out.push(count);
+let u;
+const seen = [];
+for (let i = 0; i < 3; i++) { seen.push(u === undefined, u === void 0, null === u, o === o, o !== {}); u = i; }
+out.push(seen.join(""));
+// TDZ checks read a let through a closure.
+function make() { const g = () => z; let z = 4; return g; }
+out.push(make()());
+try { (function () { const g = () => y; g(); let y = 1; })(); } catch (e) { out.push(e.constructor.name); }
+return out.join(",");"#,
+        r#"309,truetruefalsetruetruefalsefalsefalsetruetruefalsefalsefalsetruetrue,4,ReferenceError"#,
+    );
+}
+
+/// D-487: element reads and writes with int32 and float keys (negative, `-0`, fractions, past
+/// the end, holes reading through the chain, a setter on the chain), and `fill` over a fresh
+/// array, a range, negative bounds, holes and a frozen array.
+#[test]
+fn element_keys_held_unboxed_and_fill_match_the_general_path() {
+    check_inline_stress(
+        "d487-elements",
+        r#"const out = [];
+const a = [10, 20, 30, , 50];
+Object.prototype[3] = "proto";
+Array.prototype[5] = "aproto";
+let s = [];
+for (let i = -1; i < 7; i++) s.push(String(a[i]));
+for (let j = -0.5; j < 6; j += 1.5) s.push(String(a[j]));
+s.push(String(a[-0]), String(a[2 ** 32]), String(a[1e300]));
+out.push(s.join(" "));
+delete Object.prototype[3];
+delete Array.prototype[5];
+// Writes with int32 and float keys, holes, negative keys, a setter up the chain.
+const b = new Array(6).fill(0);
+for (let i = -2; i < 8; i++) b[i] = i * 2;
+for (let j = 0.5; j < 4; j += 1) b[j] = "f";
+out.push(Object.keys(b).join("/"), b.length);
+const log = [];
+Object.defineProperty(Array.prototype, "9", { set(v) { log.push(v); }, configurable: true });
+const c = [];
+for (let i = 0; i < 12; i++) c[i] = i;
+delete Array.prototype[9];
+out.push(c.length, c.join(""), log.join(""));
+// fill: a fresh array, a range, growth through a hole, negative bounds.
+const d = new Array(5).fill(7);
+const e = [1, 2, 3, 4, 5].fill(9, 1, -1);
+const f = [1, 2, 3].fill(8, -5, 10);
+const g = []; g.length = 3; g.fill("x", 1);
+out.push(d.join(""), e.join(""), f.join(""), g.join("-"), 0 in g, 1 in g);
+const frozen = Object.freeze([1, 2]);
+try { frozen.fill(0); } catch (err) { out.push(err.constructor.name); }
+return out.join(",");"#,
+        r#"undefined 10 20 30 proto 50 aproto undefined undefined 20 undefined 50 undefined 10 undefined undefined,0/1/2/3/4/5/6/7/-2/-1/0.5/1.5/2.5/3.5,8,12,0123456781011,9,77777,19995,888,-x-x,false,true,TypeError"#,
+    );
+}
+
+/// D-487: watched global and `Math` reads check only the watch epoch, which a second realm moves:
+/// reads in a loop before a `ShadowRealm` exists, the realm's own `g` and replaced `Math` members,
+/// and the program realm's reads after it, written and not.
+#[test]
+fn watched_reads_go_stale_when_a_second_realm_exists() {
+    check_inline_stress(
+        "d487-realm",
+        r#"var g = 1;
+const out = [];
+function read() { return g + Math.floor(2.5) + Math.imul(3, 4); }
+for (let i = 0; i < 3; i++) out.push(read());
+const r = new ShadowRealm();
+out.push(r.evaluate("var g = 100; Math.floor = () => 7; Math.imul = (a, b) => a - b; g + Math.floor(2.5) + Math.imul(3, 4)"));
+for (let i = 0; i < 3; i++) out.push(read());
+g = 5;
+out.push(read());
+out.push(r.evaluate("g + Math.floor(2.5) + Math.imul(3, 4)"));
+return out.join(",");"#,
+        "15,15,15,106,15,15,15,19,106",
+    );
+}

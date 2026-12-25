@@ -991,7 +991,7 @@ fn rename(function: &mut Function, from: ValueId, to: ValueId) {
 /// their old order. Codegen lowers blocks in index order and reads a value's definition from the
 /// block that made it, so every definition must come before its uses — true of the frontend's
 /// order, and of any order where a block follows its dominators.
-fn renumber(function: &mut Function) {
+pub(crate) fn renumber(function: &mut Function) {
     let count = function.blocks.len();
     let entry = function.entry.index() as usize;
     let mut seen = vec![false; count];

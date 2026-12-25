@@ -1197,8 +1197,43 @@ fn caches_in_func<M: cranelift_module::Module>(
             _ => None,
         })
         .collect();
+    let intrinsics = intrinsic_callees(function);
     for block in &function.blocks {
         for instruction in &block.instructions {
+            // A call of an intrinsic's name (D-487): one word, the bits of the last callee found
+            // to be the built-in, first a value no callee can be (the exception signal).
+            let guarded = match &instruction.op {
+                Op::Call { callee, .. } => intrinsics.contains_key(&callee.index()),
+                Op::IntrinsicGuard { .. } => true,
+                _ => false,
+            };
+            if guarded {
+                let mut description = cranelift_module::DataDescription::new();
+                description.set_align(8);
+                description.define(
+                    crisol_value::Value::EXCEPTION
+                        .to_bits()
+                        .to_le_bytes()
+                        .to_vec()
+                        .into_boxed_slice(),
+                );
+                let id = module
+                    .declare_data(&format!("crisol_ic_{made}"), Linkage::Local, true, false)
+                    .map_err(|error| CodegenError::Backend {
+                        message: error.to_string(),
+                    })?;
+                *made += 1;
+                module
+                    .define_data(id, &description)
+                    .map_err(|error| CodegenError::Backend {
+                        message: error.to_string(),
+                    })?;
+                sites.insert(
+                    std::ptr::from_ref(instruction) as usize,
+                    module.declare_data_in_func(id, func),
+                );
+                continue;
+            }
             let bytes = match &instruction.op {
                 // A member of a namespace global — `Math.imul` — reads through a watched slot
                 // (D-479); `length` and `prototype`-like keys take the ordinary cache.
@@ -1268,7 +1303,7 @@ fn caches_in_func<M: cranelift_module::Module>(
         },
         sites,
         namespace,
-        intrinsics: intrinsic_callees(function),
+        intrinsics,
         fusion: closure_fusion(function),
     })
 }
@@ -3105,6 +3140,33 @@ impl Lowering<'_> {
         self.types.get(&id.index()) == Some(&crisol_ir::Type::Bool)
     }
 
+    /// Whether the IR proved this value is one whose `===` is its bits (D-487): `undefined` (or
+    /// the TDZ's `empty`, which the IR types alike), `null`, a boolean or an object.
+    fn has_identity_bits(&self, id: crisol_ir::ValueId) -> bool {
+        matches!(
+            self.types.get(&id.index()),
+            Some(
+                crisol_ir::Type::Undefined
+                    | crisol_ir::Type::Null
+                    | crisol_ir::Type::Bool
+                    | crisol_ir::Type::Object(_)
+            )
+        )
+    }
+
+    /// How an element access can read its key without the boxed checks (D-487): the `i32` or
+    /// `f64` a value the typer proved a number was defined as, when there is one.
+    fn element_key(&self, id: crisol_ir::ValueId) -> Option<fast::ElementKey> {
+        if !self.is_number(id) {
+            return None;
+        }
+        match self.unboxed.get(&id.index()).copied() {
+            Some((numeric::Repr::Int32, value)) => Some(fast::ElementKey::Int32(value)),
+            Some((numeric::Repr::Float, value)) => Some(fast::ElementKey::Float(value)),
+            _ => None,
+        }
+    }
+
     fn value(&self, id: crisol_ir::ValueId) -> ClifValue {
         *self
             .values
@@ -3518,6 +3580,22 @@ impl Lowering<'_> {
                                 };
                                 self.builder.ins().fcmp(cc, left, right)
                             }
+                            // With one side `undefined`, `null`, a boolean or an object, `===` is
+                            // bit equality (D-487): each of those has one boxed form per value (the
+                            // TDZ's `empty` included), no number shares those bits, and the other
+                            // side equals it only by being that very value. `NaN` and the two zeroes
+                            // — what make bits wrong for numbers — cannot be on the side that decides.
+                            CompareOp::StrictEqual | CompareOp::StrictNotEqual
+                                if self.has_identity_bits(*left_id)
+                                    || self.has_identity_bits(*right_id) =>
+                            {
+                                let cc = if matches!(op, CompareOp::StrictEqual) {
+                                    cranelift_codegen::ir::condcodes::IntCC::Equal
+                                } else {
+                                    cranelift_codegen::ir::condcodes::IntCC::NotEqual
+                                };
+                                self.builder.ins().icmp(cc, left, right)
+                            }
                             // On values of unknown type this is a call, for D-53's reasons: `NaN` has
                             // identical bits to itself and is not equal to itself, and `+0` and `-0`
                             // have different bits and are. A bit comparison gets both wrong.
@@ -3638,7 +3716,12 @@ impl Lowering<'_> {
                 this_value,
                 args,
             } => {
-                if let Some(result) = self.intrinsic_call(*callee, *this_value, args) {
+                let site = self
+                    .caches
+                    .sites
+                    .get(&(std::ptr::from_ref(instruction) as usize))
+                    .copied();
+                if let Some(result) = self.intrinsic_call(*callee, *this_value, args, site) {
                     return Ok(Some(result));
                 }
                 if let Some(result) = self.collection_call(*callee, *this_value, args) {
@@ -4008,10 +4091,14 @@ impl Lowering<'_> {
                     .call(self.objects.make_generator, &[body, this_value, function]);
                 Some(self.builder.inst_results(call)[0])
             }
-            Op::ComputedLoad { object, key } => {
+            Op::ComputedLoad {
+                object,
+                key: key_id,
+            } => {
                 let object = self.value(*object);
-                let key = self.value(*key);
-                Some(self.element_load(object, key))
+                let key = self.value(*key_id);
+                let form = self.element_key(*key_id);
+                Some(self.element_load(object, key, form))
             }
             Op::ComputedStore {
                 object,
@@ -4024,10 +4111,11 @@ impl Lowering<'_> {
                 .contains_key(&(std::ptr::from_ref(instruction) as usize)) =>
             {
                 let object = self.value(*object);
+                let form = self.element_key(*key);
                 let key = self.value(*key);
                 let value = self.value(*value);
                 let site = self.caches.sites[&(std::ptr::from_ref(instruction) as usize)];
-                Some(self.element_store(object, key, value, *strict, site))
+                Some(self.element_store(object, key, value, *strict, site, form))
             }
             Op::ComputedStore {
                 object,
@@ -4174,6 +4262,21 @@ impl Lowering<'_> {
             } => Some(self.inline_guard(*callee, *function, *receiver, instruction.result)),
             Op::ClosureCapture { closure, index, .. } => {
                 Some(self.closure_capture(*closure, *index))
+            }
+            Op::IntrinsicGuard {
+                callee,
+                intrinsic,
+                args,
+            } => {
+                let site = self
+                    .caches
+                    .sites
+                    .get(&(std::ptr::from_ref(instruction) as usize))
+                    .copied();
+                Some(self.intrinsic_guard(*callee, *intrinsic, args, site, instruction.result))
+            }
+            Op::Intrinsic { intrinsic, args } => {
+                Some(self.intrinsic_value(*intrinsic, args, instruction.result))
             }
             Op::CellLoad { cell } => {
                 let cell = self.value(*cell);

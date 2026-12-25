@@ -58,6 +58,9 @@ pub(crate) fn abi_repr(fact: Fact) -> Repr {
     }
 }
 
+/// The bits every non-number value has set (D-53).
+const TAG_BASE: i64 = 0x7FFC_0000_0000_0000;
+
 /// 2^63: the first magnitude whose `ToInt32` the saturating conversion cannot answer.
 const TWO_TO_63: f64 = 9_223_372_036_854_775_808.0;
 
@@ -388,21 +391,27 @@ impl Lowering<'_> {
         )
     }
 
+    /// Whether a boxed value is a number: some bit of [`TAG_BASE`] is clear (D-53). Tested as
+    /// `!value & TAG_BASE != 0` (D-487): the mask is a logical immediate on AArch64, so this is
+    /// `mvn` and `tst`, where `value & TAG_BASE != TAG_BASE` compared with the mask in a register —
+    /// one constant shared by every check of a function, kept live across all of them, and in a
+    /// loop with any pressure spilled and reloaded at each.
+    pub(crate) fn holds_number(&mut self, boxed: ClifValue) -> ClifValue {
+        let inverted = self.builder.ins().bnot(boxed);
+        let clear = self.builder.ins().band_imm_s(inverted, TAG_BASE);
+        self.builder.ins().icmp_imm_s(IntCC::NotEqual, clear, 0)
+    }
+
     /// Whether every one of `ids` not proven a number holds a number now: one mask and compare
     /// each (D-53's `is_number`).
     fn all_numbers(&mut self, ids: &[ValueId]) -> ClifValue {
-        const TAG_BASE: i64 = 0x7FFC_0000_0000_0000;
         let mut all: Option<ClifValue> = None;
         for id in ids {
             if self.is_number(*id) {
                 continue;
             }
             let boxed = self.value(*id);
-            let masked = self.builder.ins().band_imm_s(boxed, TAG_BASE);
-            let number = self
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::NotEqual, masked, TAG_BASE);
+            let number = self.holds_number(boxed);
             all = Some(match all {
                 Some(previous) => self.builder.ins().band(previous, number),
                 None => number,
@@ -482,7 +491,11 @@ impl Lowering<'_> {
         if !bitwise
             && !matches!(
                 op,
-                BinaryOp::Add | BinaryOp::Subtract | BinaryOp::Multiply | BinaryOp::Divide
+                BinaryOp::Add
+                    | BinaryOp::Subtract
+                    | BinaryOp::Multiply
+                    | BinaryOp::Divide
+                    | BinaryOp::Remainder
             )
         {
             return None;
@@ -513,6 +526,11 @@ impl Lowering<'_> {
                         this.builder.ins().fcvt_from_sint(types::F64, value)
                     };
                     (this.box_f64_exact(float), Some(value))
+                } else if op == BinaryOp::Remainder {
+                    let value = this
+                        .float_remainder(left, right)
+                        .expect("the helper was found above");
+                    (this.box_f64(value), None)
                 } else {
                     let a = this.f64_of(left);
                     let b = this.f64_of(right);
@@ -679,8 +697,71 @@ impl Lowering<'_> {
                 };
                 self.define_f64(result, value)
             }
+            BinaryOp::Remainder => {
+                let value = self.float_remainder(left, right)?;
+                self.define_f64(result, value)
+            }
             _ => return None,
         })
+    }
+
+    /// `left % right` for two numbers, as an `f64` (D-487). When the dividend is a positive
+    /// integer and the divisor a non-zero integer, both at most 2^53 in magnitude, the integer
+    /// remainder is exact and is the language's (its sign is the dividend's, and a positive
+    /// dividend makes a zero result `+0`); one `sdiv` and a multiply-subtract instead of `fmod`.
+    /// Anything else — a fraction, `±0`, a negative dividend (whose zero result is `-0`), `NaN`,
+    /// an infinity — calls the runtime's `%`, which is `fmod`.
+    fn float_remainder(&mut self, left: ValueId, right: ValueId) -> Option<ClifValue> {
+        const TWO_TO_53: i64 = 1 << 53;
+        let helper = *self.helpers.get(&BinaryOp::Remainder)?;
+        let a = self.f64_of(left);
+        let b = self.f64_of(right);
+        let ai = self.builder.ins().fcvt_to_sint_sat(types::I64, a);
+        let bi = self.builder.ins().fcvt_to_sint_sat(types::I64, b);
+        // `ai - 1 < 2^53` unsigned: `1 <= ai <= 2^53`. A saturated or `NaN` conversion fails it.
+        let a_less = self.builder.ins().iadd_imm_s(ai, -1);
+        let a_small = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedLessThan, a_less, TWO_TO_53);
+        // `bi + 2^53 <= 2^54` unsigned: `-2^53 <= bi <= 2^53`; zero is refused below.
+        let b_shift = self.builder.ins().iadd_imm_s(bi, TWO_TO_53);
+        let b_small =
+            self.builder
+                .ins()
+                .icmp_imm_u(IntCC::UnsignedLessThanOrEqual, b_shift, 2 * TWO_TO_53);
+        let b_nonzero = self.builder.ins().icmp_imm_s(IntCC::NotEqual, bi, 0);
+        let a_back = self.builder.ins().fcvt_from_sint(types::F64, ai);
+        let b_back = self.builder.ins().fcvt_from_sint(types::F64, bi);
+        let a_exact = self.builder.ins().fcmp(FloatCC::Equal, a_back, a);
+        let b_exact = self.builder.ins().fcmp(FloatCC::Equal, b_back, b);
+        let ok = self.builder.ins().band(a_small, b_small);
+        let ok = self.builder.ins().band(ok, b_nonzero);
+        let ok = self.builder.ins().band(ok, a_exact);
+        let ok = self.builder.ins().band(ok, b_exact);
+        let fast = self.builder.create_block();
+        let slow = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::F64);
+        self.builder.set_cold_block(slow);
+        self.builder.ins().brif(ok, fast, &[], slow, &[]);
+
+        self.builder.switch_to_block(fast);
+        let remainder = self.builder.ins().srem(ai, bi);
+        let value = self.builder.ins().fcvt_from_sint(types::F64, remainder);
+        self.builder.ins().jump(join, &[BlockArg::Value(value)]);
+
+        self.builder.switch_to_block(slow);
+        // Both are numbers, so the runtime's `%` answers a number and never throws.
+        let boxed_a = self.box_f64(a);
+        let boxed_b = self.box_f64(b);
+        let call = self.builder.ins().call(helper, &[boxed_a, boxed_b]);
+        let boxed = self.builder.inst_results(call)[0];
+        let value = self.as_f64(boxed);
+        self.builder.ins().jump(join, &[BlockArg::Value(value)]);
+
+        self.builder.switch_to_block(join);
+        Some(self.builder.block_params(join)[0])
     }
 
     fn unary(
@@ -754,7 +835,6 @@ impl Lowering<'_> {
     /// `ToBoolean` of an unproven value: a boolean or a number answered inline, anything else by
     /// the runtime's `crisol_truthy` in a cold block.
     pub(crate) fn speculative_truth(&mut self, id: ValueId) -> ClifValue {
-        const TAG_BASE: i64 = 0x7FFC_0000_0000_0000;
         #[expect(clippy::cast_possible_wrap, reason = "bit patterns")]
         let boxed_true = crisol_value::Value::TRUE.to_bits() as i64;
         let value = self.value(id);
@@ -783,11 +863,7 @@ impl Lowering<'_> {
         self.builder.ins().jump(join, &[BlockArg::Value(truth)]);
 
         self.builder.switch_to_block(not_boolean);
-        let masked = self.builder.ins().band_imm_s(value, TAG_BASE);
-        let is_number = self
-            .builder
-            .ins()
-            .icmp_imm_s(IntCC::NotEqual, masked, TAG_BASE);
+        let is_number = self.holds_number(value);
         self.builder.ins().brif(is_number, number, &[], slow, &[]);
 
         self.builder.switch_to_block(number);
@@ -842,6 +918,7 @@ impl Lowering<'_> {
         callee_id: ValueId,
         this_id: ValueId,
         args: &[ValueId],
+        site: Option<cranelift_codegen::ir::GlobalValue>,
     ) -> Option<ClifValue> {
         let position = *self.caches.intrinsics.get(&callee_id.index())?;
         let name = crate::INTRINSICS[position];
@@ -863,28 +940,82 @@ impl Lowering<'_> {
         if !args[..reads].iter().all(|arg| wanted(self, *arg)) {
             return None;
         }
-        let flags = cranelift_codegen::ir::MemFlagsData::trusted();
         let callee = self.value(callee_id);
-        let tagged = self.builder.create_block();
-        let found = self.builder.create_block();
-        let inline = self.builder.create_block();
         let fast = self.builder.create_block();
         let slow = self.builder.create_block();
         let join = self.builder.create_block();
         self.builder.append_block_param(join, types::I64);
         self.builder.set_cold_block(slow);
+        self.intrinsic_check(callee, position, site, fast, slow);
 
+        self.builder.switch_to_block(fast);
+        let (boxed, _) = self.intrinsic_compute(crisol_ir::Intrinsic::ALL[position], args, None);
+        self.builder.ins().jump(join, &[BlockArg::Value(boxed)]);
+
+        self.builder.switch_to_block(slow);
+        let this_value = self.value(this_id);
+        let (argv, argc) = self.build_arguments(args);
+        let undefined = self.undefined();
+        let called = self.call_through(callee, this_value, undefined, argc, argv);
+        self.builder.ins().jump(join, &[BlockArg::Value(called)]);
+
+        self.builder.switch_to_block(join);
+        Some(self.builder.block_params(join)[0])
+    }
+
+    /// Branches to `pass` when `callee` is the built-in at `position` of [`crate::INTRINSICS`], to
+    /// `fail` otherwise (D-479). See [`Self::intrinsic_call`] for why the code is what is checked.
+    fn intrinsic_check(
+        &mut self,
+        callee: ClifValue,
+        position: usize,
+        site: Option<cranelift_codegen::ir::GlobalValue>,
+        pass: cranelift_codegen::ir::Block,
+        fail: cranelift_codegen::ir::Block,
+    ) {
+        let flags = cranelift_codegen::ir::MemFlagsData::trusted();
+        let tagged = self.builder.create_block();
+        let found = self.builder.create_block();
+        let inline = self.builder.create_block();
+
+        // The site's word (D-487): a callee with the very bits of one found to be the built-in is
+        // that function — a handle carries its cell's generation, so a cell freed and reused
+        // never has the same bits — and a function's code never changes. Bits name a cell of one
+        // heap, so only while the process has one runtime. Anything else is examined below.
+        let examine = self.builder.create_block();
+        if let Some(site) = site {
+            let sole_runtime = self.builder.create_block();
+            let sole_address = self
+                .builder
+                .ins()
+                .symbol_value(self.pointer, self.caches.helpers.sole);
+            let sole = self.builder.ins().load(types::I8, flags, sole_address, 0);
+            self.builder
+                .ins()
+                .brif(sole, sole_runtime, &[], examine, &[]);
+            self.builder.switch_to_block(sole_runtime);
+            let record = self.builder.ins().symbol_value(self.pointer, site);
+            let known = self.builder.ins().load(types::I64, flags, record, 0);
+            let same = self.builder.ins().icmp(IntCC::Equal, known, callee);
+            self.builder.ins().brif(same, pass, &[], examine, &[]);
+            // A site's first call, or a callee that is not the built-in.
+            self.builder.set_cold_block(examine);
+        } else {
+            self.builder.ins().jump(examine, &[]);
+        }
+
+        self.builder.switch_to_block(examine);
         let tag = self.builder.ins().ushr_imm_u(callee, 47);
         let is_object = self.builder.ins().icmp_imm_u(
             IntCC::Equal,
             tag,
             (0x7FFC_8000_0000_0000_u64 >> 47) as i64,
         );
-        self.builder.ins().brif(is_object, tagged, &[], slow, &[]);
+        self.builder.ins().brif(is_object, tagged, &[], fail, &[]);
 
         self.builder.switch_to_block(tagged);
         let (chunk, cell) = self.chunk_and_cell(callee);
-        self.builder.ins().brif(chunk, found, &[], slow, &[]);
+        self.builder.ins().brif(chunk, found, &[], fail, &[]);
 
         // Internals in the body (a count of one to five, not out of line), so internal 0 is the
         // body's last word, and no `CLOSURE` bit: a built-in, not a compiled closure (whose word
@@ -898,7 +1029,7 @@ impl Lowering<'_> {
             .builder
             .ins()
             .icmp_imm_u(IntCC::UnsignedLessThan, less, 5);
-        self.builder.ins().brif(in_body, inline, &[], slow, &[]);
+        self.builder.ins().brif(in_body, inline, &[], fail, &[]);
 
         self.builder.switch_to_block(inline);
         let word = self.builder.ins().load(
@@ -918,47 +1049,101 @@ impl Lowering<'_> {
             i32::try_from(8 * position).unwrap_or(i32::MAX),
         );
         let same = self.builder.ins().icmp(IntCC::Equal, word, expected);
-        self.builder.ins().brif(same, fast, &[], slow, &[]);
+        let found_builtin = self.builder.create_block();
+        self.builder.ins().brif(same, found_builtin, &[], fail, &[]);
 
-        self.builder.switch_to_block(fast);
-        let result = if name == "imul" {
-            let a = self.int32_of(args[0]);
-            let b = self.int32_of(args[1]);
+        // Remembered for the next call from this site. Written whatever the runtime count: the
+        // word is read only while there is one runtime, and a second one never goes away.
+        self.builder.switch_to_block(found_builtin);
+        if let Some(site) = site {
+            let record = self.builder.ins().symbol_value(self.pointer, site);
+            self.builder.ins().store(flags, callee, record, 0);
+        }
+        self.builder.ins().jump(pass, &[]);
+    }
+
+    /// The built-in `intrinsic` of `args`, which are numbers: its boxed answer, and the answer
+    /// kept unboxed for `result` — an `i32` for `imul`, an `f64` for the rest.
+    fn intrinsic_compute(
+        &mut self,
+        intrinsic: crisol_ir::Intrinsic,
+        args: &[ValueId],
+        result: Option<ValueId>,
+    ) -> (ClifValue, Repr) {
+        use crisol_ir::Intrinsic;
+        if intrinsic == Intrinsic::Imul {
+            let a = self.int32_conversion(args[0]);
+            let b = self.int32_conversion(args[1]);
             let product = self.builder.ins().imul(a, b);
-            let float = self.builder.ins().fcvt_from_sint(types::F64, product);
-            self.box_f64_exact(float)
-        } else {
-            let x = self.f64_of(args[0]);
-            let value = match name {
-                "sqrt" => self.builder.ins().sqrt(x),
-                "floor" => self.builder.ins().floor(x),
-                "ceil" => self.builder.ins().ceil(x),
-                "trunc" => self.builder.ins().trunc(x),
-                "abs" => self.builder.ins().fabs(x),
-                // IEEE 754-2019 minimum and maximum: a NaN operand gives NaN, and -0 is below +0,
-                // as `Math.min` and `Math.max` require.
-                "min" => {
-                    let y = self.f64_of(args[1]);
-                    self.builder.ins().fmin(x, y)
-                }
-                _ => {
-                    let y = self.f64_of(args[1]);
-                    self.builder.ins().fmax(x, y)
-                }
-            };
-            self.box_f64(value)
+            return (self.define_i32(result, product), Repr::Int32);
+        }
+        let x = self.f64_of(args[0]);
+        let value = match intrinsic {
+            Intrinsic::Sqrt => self.builder.ins().sqrt(x),
+            Intrinsic::Floor => self.builder.ins().floor(x),
+            Intrinsic::Ceil => self.builder.ins().ceil(x),
+            Intrinsic::Trunc => self.builder.ins().trunc(x),
+            Intrinsic::Abs => self.builder.ins().fabs(x),
+            // IEEE 754-2019 minimum and maximum: a NaN operand gives NaN, and -0 is below +0,
+            // as `Math.min` and `Math.max` require.
+            Intrinsic::Min => {
+                let y = self.f64_of(args[1]);
+                self.builder.ins().fmin(x, y)
+            }
+            _ => {
+                let y = self.f64_of(args[1]);
+                self.builder.ins().fmax(x, y)
+            }
         };
-        self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+        (self.define_f64(result, value), Repr::Float)
+    }
 
-        self.builder.switch_to_block(slow);
-        let this_value = self.value(this_id);
-        let (argv, argc) = self.build_arguments(args);
-        let undefined = self.undefined();
-        let called = self.call_through(callee, this_value, undefined, argc, argv);
-        self.builder.ins().jump(join, &[BlockArg::Value(called)]);
+    /// `IntrinsicGuard` (D-487): a condition, true when `callee` is the built-in `intrinsic` and
+    /// every argument it reads holds a number.
+    pub(crate) fn intrinsic_guard(
+        &mut self,
+        callee: ValueId,
+        intrinsic: crisol_ir::Intrinsic,
+        args: &[ValueId],
+        site: Option<cranelift_codegen::ir::GlobalValue>,
+        result: Option<ValueId>,
+    ) -> ClifValue {
+        let position = crisol_ir::Intrinsic::ALL
+            .iter()
+            .position(|known| *known == intrinsic)
+            .unwrap_or(0);
+        let callee = self.value(callee);
+        let numbers = self.builder.create_block();
+        let fail = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, types::I8);
+        self.intrinsic_check(callee, position, site, numbers, fail);
+
+        self.builder.switch_to_block(numbers);
+        let all = self.all_numbers(args);
+        self.builder.ins().jump(join, &[BlockArg::Value(all)]);
+
+        self.builder.switch_to_block(fail);
+        let no = self.builder.ins().iconst(types::I8, 0);
+        self.builder.ins().jump(join, &[BlockArg::Value(no)]);
 
         self.builder.switch_to_block(join);
-        Some(self.builder.block_params(join)[0])
+        let condition = self.builder.block_params(join)[0];
+        if let Some(id) = result {
+            self.unboxed
+                .insert(id.index(), (Repr::Condition, condition));
+        }
+        self.box_condition(condition)
+    }
+
+    /// `Intrinsic` (D-487): the built-in computed on arguments its guard found to be numbers.
+    pub(crate) fn intrinsic_value(
+        &mut self,
+        intrinsic: crisol_ir::Intrinsic,
+        args: &[ValueId],
+        result: Option<ValueId>,
+    ) -> ClifValue {
+        self.intrinsic_compute(intrinsic, args, result).0
     }
 }
 

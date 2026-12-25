@@ -222,3 +222,79 @@ fn a_grown_fact_reaches_every_use_d475() {
         );
     }
 }
+
+/// A loop whose test is `k < 100 && other` keeps `k` an int32 (D-487): the edge on which
+/// `k < 100` failed goes straight out of the loop instead of through the block that re-reads the
+/// `&&`'s temporary, so the body sees only edges where the comparison held.
+#[test]
+fn a_counter_tested_under_and_is_int32() {
+    let (function, facts) = typed(
+        "let zr = 0.5; let k = 17; \
+         while (k < 100 && zr * zr < 4.0) { zr = zr * 1.01; k++; }",
+    );
+    assert_eq!(
+        repr_of_slot_stored_with(&function, &facts, 17.0),
+        SlotRepr::Int32
+    );
+    // `||` and a chain of three threads the same way.
+    let (function, facts) = typed(
+        "let a = 0.5; let k = 19; \
+         while (k < 50 && (a < 9 || a > 20) && a !== 3) { a = a + 0.25; k++; }",
+    );
+    assert_eq!(
+        repr_of_slot_stored_with(&function, &facts, 19.0),
+        SlotRepr::Int32
+    );
+}
+
+/// Threading keeps what a short-circuit's value is when the program reads it, not only branches
+/// on it: the temporary is still stored on every path.
+#[test]
+fn a_short_circuit_value_read_as_a_value_is_not_threaded_away() {
+    let (function, _) = typed(
+        "let k = 0; let seen = 0; \
+         for (let i = 0; i < 10; i++) { const v = i < 5 && i; seen = seen + (v ? 1 : 0); k++; }",
+    );
+    crisol_ir::verify(&function).expect("well formed");
+}
+
+fn count_ops(function: &Function, matches: impl Fn(&Op) -> bool) -> usize {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches(&instruction.op))
+        .count()
+}
+
+/// A `Math` call in a loop gets a guard and a typed copy of what follows it (D-487): the inline
+/// `imul` is an int32, so the `+` and `|` after it have no exception checks left in the copy,
+/// while the call stays, unchanged, on the other side.
+#[test]
+fn a_math_call_in_a_loop_gets_a_typed_copy() {
+    let (function, facts) =
+        typed("let x = 1; for (let i = 0; i < 9; i++) { x = (Math.imul(x, 7) + i) | 0; }");
+    assert_eq!(
+        count_ops(&function, |op| matches!(op, Op::IntrinsicGuard { .. })),
+        1
+    );
+    let calls = count_ops(&function, |op| matches!(op, Op::Call { .. }));
+    assert_eq!(calls, 1);
+    let mut typed_imul = false;
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            if let (Op::Intrinsic { .. }, Some(result)) = (&instruction.op, instruction.result) {
+                typed_imul = facts.is_int32(result);
+            }
+        }
+    }
+    assert!(typed_imul);
+    // Outside a loop, and with arguments `min` does not take inline, nothing is copied.
+    let (function, _) = typed(
+        "let a = Math.floor(2.5); for (let i = 0; i < 3; i++) { a = a + Math.min(i, 1, 2); }",
+    );
+    assert_eq!(
+        count_ops(&function, |op| matches!(op, Op::IntrinsicGuard { .. })),
+        0
+    );
+}

@@ -817,7 +817,8 @@ fn store_and_fill(site: &Site, packed: u64, bytes: &[u8], value: Value) -> bool 
 
 /// The words of a global read's site record generated code reads (D-479): the global object's
 /// cell address (zero: empty), the watch epoch when it was filled (D-483), and the address of the
-/// property's slot. A hit is the one-runtime gate, the one-realm flag, the epoch, then one load.
+/// property's slot. A hit is the epoch, then one load: a second runtime or realm moves the epoch
+/// (D-487), so the epoch alone also says there is still one of each.
 pub const GLOBAL_SITE_WORDS: usize = 3;
 
 /// `crisol_global_load` through a site record (D-479): reads the global as the general path
@@ -838,6 +839,10 @@ pub unsafe extern "C" fn crisol_global_load_ic(
     length: u64,
     site: *const AtomicU64,
 ) -> u64 {
+    // The epoch is read before anything else (D-487): generated code checks only the epoch, and
+    // a second runtime or realm moves it after setting its flag, so a record filled under an
+    // epoch read here, before the flags are, is stale as soon as either exists.
+    let epoch = WATCH_EPOCH.load(Ordering::SeqCst);
     // SAFETY: the caller's promise.
     let value = unsafe { super::crisol_global_load(name, length) };
     if site.is_null() || !super::sole_runtime() || multi_realm() {
@@ -866,7 +871,7 @@ pub unsafe extern "C" fn crisol_global_load_ic(
         // SAFETY: the caller's promise: three words, written only by this one thread (one runtime).
         let words = unsafe { std::slice::from_raw_parts(site, GLOBAL_SITE_WORDS) };
         words[0].store(0, Ordering::Relaxed);
-        words[1].store(WATCH_EPOCH.load(Ordering::Relaxed), Ordering::Relaxed);
+        words[1].store(epoch, Ordering::Relaxed);
         words[2].store(address as u64, Ordering::Relaxed);
         words[0].store(cell as u64, Ordering::Relaxed);
     }
@@ -890,6 +895,8 @@ pub unsafe extern "C" fn crisol_namespace_load_ic(
     length: u64,
     site: *const AtomicU64,
 ) -> u64 {
+    // Read first, as in `crisol_global_load_ic` (D-487).
+    let epoch = WATCH_EPOCH.load(Ordering::SeqCst);
     // SAFETY: the caller's promise.
     let value = unsafe { crisol_property_load(object, key, length) };
     if site.is_null() || !super::sole_runtime() || multi_realm() {
@@ -923,7 +930,7 @@ pub unsafe extern "C" fn crisol_namespace_load_ic(
         // SAFETY: the caller's promise: three words, written only by this one thread (one runtime).
         let words = unsafe { std::slice::from_raw_parts(site, GLOBAL_SITE_WORDS) };
         words[0].store(0, Ordering::Relaxed);
-        words[1].store(WATCH_EPOCH.load(Ordering::Relaxed), Ordering::Relaxed);
+        words[1].store(epoch, Ordering::Relaxed);
         words[2].store(address as u64, Ordering::Relaxed);
         words[0].store(object, Ordering::Relaxed);
     }

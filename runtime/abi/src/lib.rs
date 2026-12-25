@@ -26774,6 +26774,11 @@ impl Runtime {
         // its thread runs any code (D-476).
         let made = RUNTIMES_MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         SOLE_RUNTIME.store(made == 0, std::sync::atomic::Ordering::SeqCst);
+        if made != 0 {
+            // Every watched-slot record goes stale (D-487): generated code checks only the
+            // epoch, and a record names a cell of the first runtime's heap.
+            crisol_gc::cell::WATCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         let heap = Heap::new();
         // The first runtime's heap hands generated code a run of free cells (D-480); the gate
         // generated code checks first is the one this store sets.
@@ -26981,7 +26986,10 @@ impl Runtime {
         })?;
         // A site's record names the program realm's `%Object.prototype%` (D-480).
         self.heap.release_inline_allocation();
-        MULTI_REALM.store(true, std::sync::atomic::Ordering::Relaxed);
+        MULTI_REALM.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Every watched-slot record goes stale (D-487): generated code checks only the epoch, and
+        // a record names the first realm's global object.
+        crisol_gc::cell::WATCH_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         RealmRecord::EMPTY.install();
         CURRENT_REALM.with(|current| current.set(realm));
         self.build_intrinsics();
@@ -34226,12 +34234,11 @@ extern "C" fn array_fill(
             && is_extensible(object)
             && fastpath::chain_free_of_indices_cached(object)
         {
+            // One visit for the whole run (D-487), as the loop of `set_element`s it replaces.
             with_runtime(|runtime| {
-                for index in start..end {
-                    runtime
-                        .heap
-                        .set_element(array, index, Value::from_bits(value));
-                }
+                runtime
+                    .heap
+                    .fill_elements(array, start, end, Value::from_bits(value));
             });
             return Ok(object);
         }

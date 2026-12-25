@@ -12,8 +12,8 @@ mod types;
 mod verify;
 
 pub use function::{
-    BinaryOp, Block, BlockId, CompareOp, Constant, Function, FunctionId, Instruction, Op,
-    RestParameter, Safepoint, SourceText, TableElement, Terminator, UnaryOp, ValueId,
+    BinaryOp, Block, BlockId, CompareOp, Constant, Function, FunctionId, Instruction, Intrinsic,
+    Op, RestParameter, Safepoint, SourceText, TableElement, Terminator, UnaryOp, ValueId,
     literal_key_table,
 };
 pub use types::Type;

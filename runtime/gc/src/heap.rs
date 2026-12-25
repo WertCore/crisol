@@ -1279,6 +1279,39 @@ impl Heap {
         .unwrap_or(false)
     }
 
+    /// Writes `value` into elements `start..end`, growing the array to `end` if it is shorter —
+    /// [`Heap::set_element`] for each index in turn, in one visit (D-487): one barrier, one
+    /// growth, and a slice fill instead of a call per element. `start <= end`; answers false, having
+    /// written nothing, if the cell has no element store.
+    pub fn fill_elements(&self, handle: GcRef, start: usize, end: usize, value: Value) -> bool {
+        with_cell_mut!(self, handle, |cell| {
+            let proto = cell.has(PROTO);
+            self.barrier(handle.slot(), cell, value);
+            let Some(elements) = Self::elements_mut(cell) else {
+                return false;
+            };
+            let grows = elements.get().is_some_and(|present| present.len() < end);
+            if grows && proto {
+                // See `replace_elements` (D-476).
+                bump_epoch();
+            }
+            elements
+                .with_vec(|elements| {
+                    if end > elements.len() {
+                        // `set_element` past the end leaves holes before the index it writes,
+                        // and every index from `start` on is written here.
+                        elements.resize(end, Value::EMPTY);
+                    }
+                    if start < end {
+                        elements[start..end].fill(value);
+                    }
+                    true
+                })
+                .unwrap_or(false)
+        })
+        .unwrap_or(false)
+    }
+
     /// Writes an element, growing the array if `index` is past the end.
     ///
     /// The skipped indices become *holes* — the `EMPTY` marker, which `in`, `hasOwnProperty`,

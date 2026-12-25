@@ -43,6 +43,17 @@ const EXT_OFFSET: i32 = 16;
 /// Every non-negative finite number's bits are below this; anything else is not an index.
 const FINITE_LIMIT: u64 = 0x7FF0_0000_0000_0000;
 
+/// An element key as the fast path reads it (D-487).
+#[derive(Clone, Copy)]
+pub(super) enum ElementKey {
+    /// A boxed value: anything.
+    Boxed(ClifValue),
+    /// An `f64` the typer proved the key is.
+    Float(ClifValue),
+    /// An `i32` the typer proved the key is.
+    Int32(ClifValue),
+}
+
 impl Lowering<'_> {
     /// The address of the cell an object value names, which the caller knows is a live object of
     /// this thread's heap (one it just allocated): the chunk directory's entry plus the index.
@@ -156,34 +167,36 @@ impl Lowering<'_> {
     /// The address of element `key` of the cell at `cell` when `key` is a number naming an index
     /// below the element count, branching to `miss` otherwise: a non-negative finite number whose
     /// conversion to an integer is exact, an external record with an element run, and the bound.
+    /// A key the typer proved a number skips the tag test, and one held as an `i32` the conversion
+    /// too: sign-extended, a negative one is past any count (D-487).
     fn element_address(
         &mut self,
         cell: ClifValue,
-        key: ClifValue,
+        key: ElementKey,
         miss: cranelift_codegen::ir::Block,
     ) -> ClifValue {
         let flags = MemFlagsData::trusted();
-        let numeric = self.builder.create_block();
-        let integral = self.builder.create_block();
+        let index = match key {
+            ElementKey::Int32(index) => self.builder.ins().sextend(types::I64, index),
+            ElementKey::Boxed(boxed) => {
+                let numeric = self.builder.create_block();
+                let is_number = self.builder.ins().icmp_imm_u(
+                    IntCC::UnsignedLessThan,
+                    boxed,
+                    FINITE_LIMIT as i64,
+                );
+                self.builder.ins().brif(is_number, numeric, &[], miss, &[]);
+                self.builder.switch_to_block(numeric);
+                let number = self
+                    .builder
+                    .ins()
+                    .bitcast(types::F64, MemFlagsData::new(), boxed);
+                self.exact_index(number, miss)
+            }
+            ElementKey::Float(number) => self.exact_index(number, miss),
+        };
         let stored = self.builder.create_block();
         let inside = self.builder.create_block();
-        let is_number =
-            self.builder
-                .ins()
-                .icmp_imm_u(IntCC::UnsignedLessThan, key, FINITE_LIMIT as i64);
-        self.builder.ins().brif(is_number, numeric, &[], miss, &[]);
-
-        self.builder.switch_to_block(numeric);
-        let number = self
-            .builder
-            .ins()
-            .bitcast(types::F64, MemFlagsData::new(), key);
-        let index = self.builder.ins().fcvt_to_uint_sat(types::I64, number);
-        let back = self.builder.ins().fcvt_from_uint(types::F64, index);
-        let exact = self.builder.ins().fcmp(FloatCC::Equal, back, number);
-        self.builder.ins().brif(exact, integral, &[], miss, &[]);
-
-        self.builder.switch_to_block(integral);
         let ext = self.builder.ins().load(types::I64, flags, cell, EXT_OFFSET);
         self.builder.ins().brif(ext, stored, &[], miss, &[]);
 
@@ -211,10 +224,27 @@ impl Lowering<'_> {
         self.builder.ins().iadd(data, offset)
     }
 
+    /// `number` as an index when its conversion to an unsigned integer is exact, branching to
+    /// `miss` otherwise (a fraction, a negative number, `-0` aside, `NaN`, an infinity).
+    fn exact_index(&mut self, number: ClifValue, miss: cranelift_codegen::ir::Block) -> ClifValue {
+        let integral = self.builder.create_block();
+        let index = self.builder.ins().fcvt_to_uint_sat(types::I64, number);
+        let back = self.builder.ins().fcvt_from_uint(types::F64, index);
+        let exact = self.builder.ins().fcmp(FloatCC::Equal, back, number);
+        self.builder.ins().brif(exact, integral, &[], miss, &[]);
+        self.builder.switch_to_block(integral);
+        index
+    }
+
     /// `object[key]` (D-476): a present element of an object's element run is read inline — the
     /// same answer `crisol_computed_load` gives, which reads the run first for any numeric index
     /// and falls back only on a hole or an absent index. Anything else calls it.
-    pub(super) fn element_load(&mut self, object: ClifValue, key: ClifValue) -> ClifValue {
+    pub(super) fn element_load(
+        &mut self,
+        object: ClifValue,
+        key: ClifValue,
+        form: Option<ElementKey>,
+    ) -> ClifValue {
         let miss = self.builder.create_block();
         let hit = self.builder.create_block();
         let join = self.builder.create_block();
@@ -222,7 +252,7 @@ impl Lowering<'_> {
         self.builder.set_cold_block(miss);
 
         let cell = self.object_cell(object, miss);
-        let address = self.element_address(cell, key, miss);
+        let address = self.element_address(cell, form.unwrap_or(ElementKey::Boxed(key)), miss);
         let value = self
             .builder
             .ins()
@@ -262,6 +292,7 @@ impl Lowering<'_> {
         value: ClifValue,
         strict: bool,
         site: GlobalValue,
+        form: Option<ElementKey>,
     ) -> ClifValue {
         let flags = MemFlagsData::trusted();
         let miss = self.builder.create_block();
@@ -280,7 +311,7 @@ impl Lowering<'_> {
         self.builder.ins().brif(same, known, &[], miss, &[]);
 
         self.builder.switch_to_block(known);
-        let address = self.element_address(cell, key, miss);
+        let address = self.element_address(cell, form.unwrap_or(ElementKey::Boxed(key)), miss);
         let current = self.builder.ins().load(types::I64, flags, address, 0);
         let hole = self.builder.ins().icmp_imm_u(
             IntCC::Equal,
@@ -424,11 +455,12 @@ impl Lowering<'_> {
     }
 
     /// A read through a watched-slot record (D-479): a global (`receiver` is `None`) or a member
-    /// of a namespace global. While the process has one runtime and one realm, the watch epoch
-    /// (D-483) is the one the record was filled under, and (for a member) the receiver is the object the
-    /// record names, the property is an own data property in the slot whose address the record
-    /// holds — one load, no call, so no safepoint. Anything else calls the runtime, which reads
-    /// it the general way and fills the record.
+    /// of a namespace global. While the watch epoch (D-483) is the one the record was filled under
+    /// — which also says the process still has one runtime and one realm, since a second of either
+    /// moves it (D-487) — and (for a member) the receiver is the object the record names, the
+    /// property is an own data property in the slot whose address the record holds — one load, no
+    /// call, so no safepoint. Anything else calls the runtime, which reads it the general way and
+    /// fills the record.
     pub(super) fn watched_load(
         &mut self,
         receiver: Option<ClifValue>,
@@ -436,8 +468,6 @@ impl Lowering<'_> {
         site: GlobalValue,
     ) -> Result<ClifValue, CodegenError> {
         let flags = MemFlagsData::trusted();
-        let one_realm = self.builder.create_block();
-        let filled = self.builder.create_block();
         let current = self.builder.create_block();
         let hit = self.builder.create_block();
         let miss = self.builder.create_block();
@@ -445,32 +475,16 @@ impl Lowering<'_> {
         self.builder.append_block_param(join, types::I64);
         self.builder.set_cold_block(miss);
 
-        let sole_address = self
-            .builder
-            .ins()
-            .symbol_value(self.pointer, self.caches.helpers.sole);
-        let sole = self.builder.ins().load(types::I8, flags, sole_address, 0);
-        self.builder.ins().brif(sole, one_realm, &[], miss, &[]);
-
-        self.builder.switch_to_block(one_realm);
-        let realms = self
-            .builder
-            .ins()
-            .symbol_value(self.pointer, self.caches.helpers.realms);
-        let realms = self.builder.ins().load(types::I8, flags, realms, 0);
-        self.builder.ins().brif(realms, miss, &[], filled, &[]);
-
-        self.builder.switch_to_block(filled);
         let record = self.builder.ins().symbol_value(self.pointer, site);
-        let first = self.builder.ins().load(types::I64, flags, record, 0);
         match receiver {
-            // The global object's cell: any non-zero word is a filled record.
+            // An empty record's epoch word is zero, which the epoch never is.
             None => {
-                self.builder.ins().brif(first, current, &[], miss, &[]);
+                self.builder.ins().jump(current, &[]);
             }
             // The receiver itself, by its bits, generation included: a cell reused for another
             // object never matches.
             Some(receiver) => {
+                let first = self.builder.ins().load(types::I64, flags, record, 0);
                 let same = self.builder.ins().icmp(IntCC::Equal, first, receiver);
                 self.builder.ins().brif(same, current, &[], miss, &[]);
             }
