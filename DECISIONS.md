@@ -17550,6 +17550,17 @@ end, holes reading the chain, a setter on the chain) and `fill` (ranges, negativ
 frozen array); and watched reads before and after a `ShadowRealm` that rebinds `g`,
 `Math.floor` and `Math.imul` in its own realm.
 
+*Gates.* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -D
+warnings`, `cargo doc --workspace --no-deps` with `-D warnings`, `cargo test --workspace
+--all-features` against the debug runtime archive (1826 tests, 744 acceptance cases plain and under
+`CRISOL_GC_STRESS=1`), the acceptance cases again under `CRISOL_ACCEPTANCE_GC_STRESS=inline`
+(744 of 744), and `CRISOL_DIFFERENTIAL=1 CRISOL_DIFF_GENERATED=300` (363 programs, 0 divergences)
+all pass. Filtered test262 (`CRISOL_TEST262_SCOPE=all`): `built-ins/Math`,
+`built-ins/Array/prototype/{forEach,map,filter,reduce*,some,every,find*,fill}`,
+`language/expressions/{addition,multiplication,division,modulus,bitwise-and,bitwise-or,
+bitwise-xor,bitwise-not,strict-equals,strict-does-not-equal,logical-and,logical-or,coalesce}` and
+`language/statements/for` — 2475 of 2475 pass.
+
 *Not done.*
 - **Array callbacks inline** (D-481's item 3). `map`/`filter` and the others still call the
   closure from the runtime; what costs now is building their results (`create_index_or_throw`
