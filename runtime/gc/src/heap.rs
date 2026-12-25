@@ -1290,8 +1290,10 @@ impl Heap {
             let Some(elements) = Self::elements_mut(cell) else {
                 return false;
             };
-            let grows = elements.get().is_some_and(|present| present.len() < end);
-            if grows && proto {
+            // `set_element` moves the epoch whenever its in-place write fails — no element run,
+            // or an index past the end — and it is called for every index of the range.
+            let in_place = elements.get().is_some_and(|present| end <= present.len());
+            if start < end && !in_place && proto {
                 // See `replace_elements` (D-476).
                 bump_epoch();
             }

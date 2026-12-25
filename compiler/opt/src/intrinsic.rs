@@ -48,7 +48,13 @@ pub(crate) fn specialise_intrinsic_calls(function: &mut Function) -> bool {
             .result
             .expect("a call found by its result");
         done.insert(result);
-        if let Some(added) = specialise(function, block, position, intrinsic, MAX_GROWTH - growth) {
+        if let Some(added) = specialise(
+            function,
+            block,
+            position,
+            intrinsic,
+            MAX_GROWTH.saturating_sub(growth),
+        ) {
             growth += added;
             changed = true;
         }
@@ -170,6 +176,10 @@ fn specialise(
     let entry = work.entry.index() as usize;
     let mut region: Vec<usize> = vec![start];
     let mut size = work.blocks[start].instructions.len() + 1;
+    // The call's own block counts against the region's cap like any other.
+    if size > MAX_REGION {
+        return None;
+    }
     let mut queue = vec![start];
     while let Some(at) = queue.pop() {
         for next in successors(&work, at) {
@@ -189,7 +199,8 @@ fn specialise(
             queue.push(next);
         }
     }
-    if size > budget {
+    // The guard is one more instruction: what this adds is `size + 1`, which must fit.
+    if size + 1 > budget {
         return None;
     }
 

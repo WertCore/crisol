@@ -298,3 +298,39 @@ fn a_math_call_in_a_loop_gets_a_typed_copy() {
         0
     );
 }
+
+/// The copies' budget (D-487) is spent to the instruction and never overdrawn: loops with many
+/// `Math` calls, each copy a different size, fill it to exactly its cap with calls still pending,
+/// and the next call must be refused rather than the remaining budget wrapping below zero. Every
+/// function stays well formed and grows by at most the cap.
+#[test]
+fn intrinsic_copies_stop_at_their_budget() {
+    for calls in 1..=40 {
+        for padding in 0..4 {
+            let mut body = String::new();
+            for call in 0..calls {
+                body.push_str(&format!("x = (Math.imul(x, {call}) + i) | 0; "));
+                for _ in 0..(call % (padding + 1)) {
+                    body.push_str("y = y + x; ");
+                }
+            }
+            let source = format!("let x = 1, y = 0; for (let i = 0; i < 9; i++) {{ {body} }}");
+            let lowered = crisol_frontend::lower_program("test", &source).expect("parses");
+            let before: usize = lowered.functions[0]
+                .blocks
+                .iter()
+                .map(|block| block.instructions.len() + 1)
+                .sum();
+            let (function, _) = typed(&source);
+            let after: usize = function
+                .blocks
+                .iter()
+                .map(|block| block.instructions.len() + 1)
+                .sum();
+            assert!(
+                after <= before + 1600 + 64,
+                "{calls} calls, padding {padding}: {after}"
+            );
+        }
+    }
+}

@@ -1052,10 +1052,20 @@ impl Lowering<'_> {
         let found_builtin = self.builder.create_block();
         self.builder.ins().brif(same, found_builtin, &[], fail, &[]);
 
-        // Remembered for the next call from this site. Written whatever the runtime count: the
-        // word is read only while there is one runtime, and a second one never goes away.
+        // Remembered for the next call from this site, only while the process has one runtime
+        // (as chain records are filled): the word then only ever holds bits of the first
+        // runtime's heap, and a second runtime clears the flag before its thread runs any code,
+        // so no other heap's bits are ever written and the reader's flag check is enough.
         self.builder.switch_to_block(found_builtin);
         if let Some(site) = site {
+            let remember = self.builder.create_block();
+            let sole_address = self
+                .builder
+                .ins()
+                .symbol_value(self.pointer, self.caches.helpers.sole);
+            let sole = self.builder.ins().load(types::I8, flags, sole_address, 0);
+            self.builder.ins().brif(sole, remember, &[], pass, &[]);
+            self.builder.switch_to_block(remember);
             let record = self.builder.ins().symbol_value(self.pointer, site);
             self.builder.ins().store(flags, callee, record, 0);
         }

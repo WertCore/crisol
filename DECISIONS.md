@@ -17420,7 +17420,8 @@ inliner with assertions on: none breaks it.
 
 ## D-487
 
-**M21, `numeric` and `arrays`: the CI regression was not one (bisected, nothing moved); then
+**M21, `numeric` and `arrays`: the CI slowdown does not reproduce on arm64 (bisected, nothing
+moved; Linux x86_64 not checked); then
 `Math` calls in loops get a typed copy of what follows them, `&&`/`||` loop tests stop hiding the
 counter's bound, `%` on integers is a division instead of `fmod`, and a handful of guards and
 runtime paths got shorter. `numeric` runs 34% fewer cycles (0.33x → 0.47x Node.js), `arrays` 25%
@@ -17435,11 +17436,11 @@ built in release under the lock in a scratch worktree and `numeric` run with `/u
 alternating ten times between `504596d` and `c357811` overlap completely (1.46–1.60 G against
 1.46–1.57 G). The top level's machine code is the same length at both (2477 instructions; the
 differences are register choices), it is far below D-481's warm-layout threshold, and the program
-inlines nothing. Node.js runs it in 0.21–0.23 s here as on the runner, so the CI figure is the
-macOS arm64 job: an 11% swing between two runs of a shared runner, not a change in the code. Not
-reproducible on Linux x86_64 here (no such machine); the only x86-visible codegen differences in
-the range are the `0x8F` layout mask (D-483) and one more symbol load in watched reads, which
-this entry removes anyway.
+inlines nothing. The CI figures are from the Linux x86_64 job (the macOS job of that run was
+cancelled). So: on arm64 the bisect shows no change in instructions or cycles; Linux x86_64 was
+not checked (no such machine here), and whether the 11% there is the code or the runner is open.
+The only codegen differences in the range that x86 would see are the `0x8F` layout mask (D-483)
+and one more symbol load in watched reads, which this entry removes anyway.
 
 *Where the time went* (`bench/profile.py` and each program split into its sections, run
 against Node.js). `numeric`: the integer hash loop (`Math.imul`) 47% of cycles at 47 cycles an
@@ -17460,7 +17461,8 @@ results, `memset_pattern16` 5.6% — a padded copy of every callback's arguments
    `slow` is the original call and the original code. What is copied is the call's block from the
    call on and every block reached from it with no other predecessor — the frontend's chain of
    `op; is-exception; branch` blocks up to the back edge or the next join — at most 160
-   instructions a call and 1600 a function; if anything outside the copy reads a value it
+   instructions a call, the call's own block included (a larger one is not copied), and 1600 a
+   function, guards counted (a copy that would not fit what is left is refused); if anything outside the copy reads a value it
    defines (that would need a join) the call is left alone. The typer then types the copy: in
    `numeric` the hash loop's `+`, `|`, `^` and `<<` are all int32, their checks fold, and the
    loop went from 122 instructions and 47 cycles an iteration to 66 and 25.
@@ -17480,7 +17482,11 @@ results, `memset_pattern16` 5.6% — a padded copy of every callback's arguments
 4. **Cheaper guards.** An intrinsic call site keeps a word (first the exception signal, which no
    callee is) with the bits of the last callee found to be the built-in: a handle carries its
    cell's generation, so equal bits are the same function, and a function's code never changes;
-   it is read only while the process has one runtime (bits name one heap's cell). Watched global
+   it is written only while the process has one runtime, as chain records are filled, and read
+   only after checking the same flag. A second runtime clears the flag before its thread runs
+   any code and the flag never comes back, so every word ever written holds bits of the first
+   runtime's heap: a reader that sees the flag set is on that runtime's thread, and one that sees
+   it clear never reads the word. Watched global
    and namespace reads (D-479) checked the one-runtime and one-realm flags before the epoch; a
    second runtime or realm now moves the watch epoch after setting its flag, and a fill reads the
    epoch before reading the flags, so the epoch alone says both. Number tag tests are
@@ -17497,7 +17503,9 @@ results, `memset_pattern16` 5.6% — a padded copy of every callback's arguments
 7. **Runtime.** A callback gets the caller's own argument slice (a callee reads only below `argc`,
    or slot zero, and never writes) instead of a padded copy — the `memset_pattern16` per callback,
    12% of a comparator `sort`. `Array.prototype.fill` on an ordinary array writes its run in one
-   heap visit (`Heap::fill_elements`), not a `set_element` per index (7% of `numeric`).
+   heap visit (`Heap::fill_elements`), not a `set_element` per index (7% of `numeric`); it moves
+   the prototype epoch in exactly the cases a `set_element` in the range would — no element run,
+   or a range past the end — so `chain_free_of_indices` caches see a prototype's elements change.
 
 *Measured* (instructions retired and cycles per run, two runs each, `c357811` against this
 branch's release build, back to back):
