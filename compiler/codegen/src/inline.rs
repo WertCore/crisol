@@ -10,11 +10,14 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{BlockArg, InstBuilder, MemFlagsData, Value as ClifValue, types};
-use crisol_gc::cell::{CLOSURE_CAPTURES_AT, INTERNAL_ZERO_OFFSET};
+use crisol_gc::cell::{
+    CACHE_MASK, CLOSURE_CAPTURES_AT, ELEMENTS_ARRAY_OFFSET, ELEMENTS_DATA_OFFSET,
+    ELEMENTS_LENGTH_OFFSET, GETTER_GIVE_UP, GETTER_RETRY, INTERNAL_ZERO_OFFSET,
+};
 use crisol_ir::{FunctionId, ValueId};
 
-use super::Lowering;
 use super::numeric::Repr;
+use super::{CodegenError, Lowering};
 
 /// The top seventeen bits of an object-tagged value.
 const OBJECT_TAG: u64 = 0x7FFC_8000_0000_0000;
@@ -186,5 +189,131 @@ impl Lowering<'_> {
 
         self.builder.switch_to_block(join);
         self.builder.block_params(join)[0]
+    }
+
+    /// `GetterOf` (D-486): the getter a load of `object.key` would call, read through the site's
+    /// chain record — the receiver's masked header, its prototype word and the prototype epoch as
+    /// when the runtime filled it, the holder's masked header unchanged — then the accessor pair
+    /// in the holder's slot and the pair's element 0, both read now. Anything else asks
+    /// `crisol_getter_of_ic`, which answers the getter or `undefined` and fills the record. No
+    /// user code runs either way, and nothing allocates.
+    pub(crate) fn getter_of(
+        &mut self,
+        object: ClifValue,
+        key: &crisol_value::PropertyKey,
+        site: cranelift_codegen::ir::GlobalValue,
+    ) -> Result<ClifValue, CodegenError> {
+        let flags = MemFlagsData::trusted();
+        let miss = self.builder.create_block();
+        let pair_block = self.builder.create_block();
+        let stored = self.builder.create_block();
+        let array = self.builder.create_block();
+        let present = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(pair_block, types::I64);
+        self.builder.append_block_param(join, types::I64);
+        self.builder.set_cold_block(miss);
+
+        let cell = self.object_cell(object, miss);
+        let header = self.builder.ins().load(types::I64, flags, cell, 0);
+        let masked = self
+            .builder
+            .ins()
+            .band_imm_u(header, CACHE_MASK.cast_signed());
+        self.chain_load(cell, masked, site, pair_block, miss);
+
+        // The accessor pair: an object whose element 0 is the getter (`undefined` when there is
+        // none, which no guard accepts).
+        self.builder.switch_to_block(pair_block);
+        let pair = self.builder.block_params(pair_block)[0];
+        let pair_cell = self.object_cell(pair, miss);
+        let ext = self.builder.ins().load(types::I64, flags, pair_cell, 16);
+        self.builder.ins().brif(ext, stored, &[], miss, &[]);
+
+        self.builder.switch_to_block(stored);
+        let is_array = self.builder.ins().load(
+            types::I8,
+            flags,
+            ext,
+            i32::try_from(ELEMENTS_ARRAY_OFFSET).unwrap_or(i32::MAX),
+        );
+        self.builder.ins().brif(is_array, array, &[], miss, &[]);
+
+        self.builder.switch_to_block(array);
+        let length = self.builder.ins().load(
+            types::I64,
+            flags,
+            ext,
+            i32::try_from(ELEMENTS_LENGTH_OFFSET).unwrap_or(i32::MAX),
+        );
+        self.builder.ins().brif(length, present, &[], miss, &[]);
+
+        self.builder.switch_to_block(present);
+        let data = self.builder.ins().load(
+            types::I64,
+            flags,
+            ext,
+            i32::try_from(ELEMENTS_DATA_OFFSET).unwrap_or(i32::MAX),
+        );
+        let getter = self.builder.ins().load(types::I64, flags, data, 0);
+        self.builder.ins().jump(join, &[BlockArg::Value(getter)]);
+
+        // A site whose runtime call keeps finding no getter stops making it: once the count in
+        // the record's first word (`crisol_getter_of_ic`) reaches the limit, a miss answers
+        // `undefined` and counts on, and asks the runtime again once in every `GETTER_RETRY` —
+        // which, finding a getter, starts the count again. Never a permanent give-up.
+        self.builder.switch_to_block(miss);
+        let ask = self.builder.create_block();
+        let skipping = self.builder.create_block();
+        self.builder.set_cold_block(ask);
+        self.builder.set_cold_block(skipping);
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let misses = self.builder.ins().load(types::I64, flags, record, 0);
+        let given_up = self.builder.ins().icmp_imm_u(
+            IntCC::UnsignedGreaterThanOrEqual,
+            misses,
+            GETTER_GIVE_UP.cast_signed(),
+        );
+        self.builder.ins().brif(given_up, skipping, &[], ask, &[]);
+
+        self.builder.switch_to_block(skipping);
+        let counted = self.builder.ins().iadd_imm_s(misses, 1);
+        self.builder.ins().store(flags, counted, record, 0);
+        let turn = self
+            .builder
+            .ins()
+            .band_imm_u(counted, (GETTER_RETRY - 1).cast_signed());
+        let undefined = self.undefined();
+        self.builder
+            .ins()
+            .brif(turn, join, &[BlockArg::Value(undefined)], ask, &[]);
+
+        self.builder.switch_to_block(ask);
+        let (pointer, length) = self.key_operands(key)?;
+        let record = self.builder.ins().symbol_value(self.pointer, site);
+        let call = self.builder.ins().call(
+            self.caches.helpers.getter_of,
+            &[object, pointer, length, record],
+        );
+        let found = self.builder.inst_results(call)[0];
+        self.builder.ins().jump(join, &[BlockArg::Value(found)]);
+
+        self.builder.switch_to_block(join);
+        Ok(self.builder.block_params(join)[0])
+    }
+
+    /// `ConstructResult` (D-486): `returned` when it is an object, else `this_value` — what
+    /// `crisol_construct_result` answers for a value that is not the exception signal.
+    pub(crate) fn construct_result(
+        &mut self,
+        this_value: ClifValue,
+        returned: ClifValue,
+    ) -> ClifValue {
+        let tag = self.builder.ins().ushr_imm_u(returned, 47);
+        let is_object = self
+            .builder
+            .ins()
+            .icmp_imm_u(IntCC::Equal, tag, (OBJECT_TAG >> 47) as i64);
+        self.builder.ins().select(is_object, returned, this_value)
     }
 }

@@ -17418,6 +17418,296 @@ inliner with assertions on: none breaks it.
   throws `RangeError` and the program continues. Measured: the largest frames are `objects`' top
   level, 448 bytes after inlining, and the test's recursive function, 240 bytes.
 
+## D-487
+
+**M21, `numeric` and `arrays`: the CI slowdown does not reproduce on arm64 (bisected, nothing
+moved; Linux x86_64 not checked); then
+`Math` calls in loops get a typed copy of what follows them, `&&`/`||` loop tests stop hiding the
+counter's bound, `%` on integers is a division instead of `fmod`, and a handful of guards and
+runtime paths got shorter. `numeric` runs 34% fewer cycles (0.33x → 0.47x Node.js), `arrays` 25%
+fewer (0.39x → 0.58x); every other program runs the same or fewer instructions and cycles.**
+
+Status: Accepted. Branch `m21-numeric`.
+
+*The regression.* CI's `numeric` went from 0.519 s at `504596d` to 0.576 s at `c357811`. Each of
+the four merges between them (#97 `36bb35b`, #98 `5df4be5`, #99 `06b360f`, #100 `c357811`) was
+built in release under the lock in a scratch worktree and `numeric` run with `/usr/bin/time -l`:
+5.636–5.646 G instructions retired at every one of them (+0.2% from first to last), and cycles
+alternating ten times between `504596d` and `c357811` overlap completely (1.46–1.60 G against
+1.46–1.57 G). The top level's machine code is the same length at both (2477 instructions; the
+differences are register choices), it is far below D-481's warm-layout threshold, and the program
+inlines nothing. The CI figures are from the Linux x86_64 job (the macOS job of that run was
+cancelled). So: on arm64 the bisect shows no change in instructions or cycles; Linux x86_64 was
+not checked (no such machine here), and whether the 11% there is the code or the runner is open.
+The only codegen differences in the range that x86 would see are the `0x8F` layout mask (D-483)
+and one more symbol load in watched reads, which this entry removes anyway.
+
+*Where the time went* (`bench/profile.py` and each program split into its sections, run
+against Node.js). `numeric`: the integer hash loop (`Math.imul`) 47% of cycles at 47 cycles an
+iteration, the sieve 38%, then the matrix and Mandelbrot. `arrays`: `sort` with a comparator 30%,
+`fmod` 14% (`rand() % 100000`, `x % 3 !== 0`), the `grid` loop, `map`/`filter` building their
+results, `memset_pattern16` 5.6% — a padded copy of every callback's arguments.
+
+*Design.*
+1. **Typed `Math` results** (`compiler/opt/src/intrinsic.rs`, new IR ops `IntrinsicGuard` and
+   `Intrinsic`). D-479 computed `Math.imul`/`sqrt`/`floor`/`ceil`/`trunc`/`abs`/`min`/`max`
+   inline, but its answer met the call's at a join, so what followed saw an unknown value: a tag
+   test, int→double→box→unbox→double→int around every `+` and `|`, and the exception checks.
+   Now a call of an intrinsic's name in a loop becomes `g = intrinsic-guard f Math.imul(a, b);
+   branch g -> fast, slow`: the guard is D-479's check on the callee's code plus a number test of
+   each argument it reads (so no `valueOf` can be skipped), `fast` computes it (an int32 for
+   `imul`; for the rest a number whose range the typer derives — `floor` of an integer range is
+   that range, `abs` folds it, `min`/`max` take the bounds) and runs a **copy** of what follows,
+   `slow` is the original call and the original code. What is copied is the call's block from the
+   call on and every block reached from it with no other predecessor — the frontend's chain of
+   `op; is-exception; branch` blocks up to the back edge or the next join — at most 160
+   instructions a call, the call's own block included (a larger one is not copied), and 1600 a
+   function, guards counted (a copy that would not fit what is left is refused); if anything outside the copy reads a value it
+   defines (that would need a join) the call is left alone. The typer then types the copy: in
+   `numeric` the hash loop's `+`, `|`, `^` and `<<` are all int32, their checks fold, and the
+   loop went from 122 instructions and 47 cycles an iteration to 66 and 25.
+2. **Short-circuit threading** (`compiler/opt/src/thread.rs`). `while (k < 100 && zr*zr < 4)`
+   lowers to a temporary slot that a join block reloads and branches on; the edge on which
+   `k < 100` failed reached the body's typer state through that join, so `k` lost its bound, `k++`
+   widened past int32 and `k` was a double. An edge into such a test whose own branch, or a
+   constant it stored, already decides it now goes straight to the chosen successor — after the
+   copies the test makes into a chain's next temporary, which a block of its own still performs.
+   A branch is `ToBoolean` of a value with no effects, and every store stays, so nothing
+   observable changes. Mandelbrot's `k` is an int32.
+3. **`%` on numbers** (`numeric.rs`, typed and speculative paths). When both convert exactly to
+   integers, the dividend is in `[1, 2^53]` and the divisor non-zero in `[-2^53, 2^53]`, the
+   remainder is `srem` (its sign is the dividend's and a positive dividend's zero is `+0`, as the
+   language's); `±0`, negatives, fractions, `NaN`, infinities and larger magnitudes call the
+   runtime (`fmod`). Untyped operands now take the speculative number path too.
+4. **Cheaper guards.** An intrinsic call site keeps a word (first the exception signal, which no
+   callee is) with the bits of the last callee found to be the built-in: a handle carries its
+   cell's generation, so equal bits are the same function, and a function's code never changes;
+   it is written only while the process has one runtime, as chain records are filled, and read
+   only after checking the same flag. A second runtime clears the flag before its thread runs
+   any code and the flag never comes back, so every word ever written holds bits of the first
+   runtime's heap: a reader that sees the flag set is on that runtime's thread, and one that sees
+   it clear never reads the word. Watched global
+   and namespace reads (D-479) checked the one-runtime and one-realm flags before the epoch; a
+   second runtime or realm now moves the watch epoch after setting its flag, and a fill reads the
+   epoch before reading the flags, so the epoch alone says both. Number tag tests are
+   `!value & TAG_BASE != 0` — `mvn` and `tst` with a logical immediate — instead of comparing with
+   the mask in a register that every check of a function shared, kept live, and in a loop under
+   pressure spilled and reloaded each time.
+5. **Element keys held unboxed.** `a[i]` with `i` an `i32` (sign-extended: a negative one is past
+   any count) or an `f64` the typer proved a number skips the tag test, and the `i32` the
+   conversion as well.
+6. **`===` by bits** when one side is typed `undefined`, `null`, a boolean or an object: each has
+   one boxed form per value, no number shares those bits, and `NaN`/`-0` (what make bits wrong)
+   cannot be on the deciding side. Every TDZ check (`x === empty`) was a call; `rand` in
+   `arrays` made four per call.
+7. **Runtime.** A callback gets the caller's own argument slice (a callee reads only below `argc`,
+   or slot zero, and never writes) instead of a padded copy — the `memset_pattern16` per callback,
+   12% of a comparator `sort`. `Array.prototype.fill` on an ordinary array writes its run in one
+   heap visit (`Heap::fill_elements`), not a `set_element` per index (7% of `numeric`); it moves
+   the prototype epoch in exactly the cases a `set_element` in the range would — no element run,
+   or a range past the end — so `chain_free_of_indices` caches see a prototype's elements change.
+
+*Measured* (instructions retired and cycles per run, two runs each, `c357811` against this
+branch's release build, back to back):
+
+| program | instr before | instr after | cycles before | cycles after |
+|---|---:|---:|---:|---:|
+| alloc | 13.00G | 12.24G | 2.05–2.08G | 1.94–1.95G |
+| arrays | 12.10G | 10.37G | 2.61–2.62G | 1.95G |
+| calls | 10.06G | 9.80G | 2.10–2.12G | 2.00–2.04G |
+| collections | 20.49G | 19.76G | 3.64–3.67G | 3.56–3.64G |
+| json | 13.55G | 13.55G | 2.39–2.46G | 2.42–2.43G |
+| numeric | 5.65G | 3.65G | 1.46–1.51G | 0.98G |
+| objects | 14.44G | 13.71G | 2.19–2.23G | 2.05–2.08G |
+| regexp | 11.41G | 11.34G | 2.06–2.12G | 2.04–2.11G |
+| strings | 29.03G | 28.17G | 4.66–5.00G | 4.60–4.95G |
+
+`bench/run.py --runs 3`, median wall seconds and ratio to Node.js v22.15.0 in the same run (the
+machine's load fell from 22 to 9 between the two runs, so compare ratios, not seconds):
+
+| program | before | vs node | after | vs node |
+|---|---:|---:|---:|---:|
+| alloc | 2.187 | 0.20x | 1.122 | 0.25x |
+| arrays | 2.607 | 0.39x | 1.046 | 0.58x |
+| calls | 1.693 | 0.30x | 1.080 | 0.27x |
+| collections | 2.836 | 0.52x | 1.887 | 0.55x |
+| json | 2.146 | 0.57x | 1.343 | 0.62x |
+| numeric | 0.901 | 0.33x | 0.518 | 0.47x |
+| objects | 1.383 | 0.23x | 1.113 | 0.25x |
+| regexp | 1.382 | 0.34x | 1.075 | 0.38x |
+| strings | 2.639 | 0.12x | 2.319 | 0.12x |
+
+`calls`' ratio is the load's: it runs 2.6% fewer instructions and 4% fewer cycles. Per section
+(cycles, before → after): `numeric`'s hash loop 710M → 379M, sieve 556M → 496M, matrix 164M →
+126M, Mandelbrot 42M → 38M; `arrays`' push loop 573M → 315M, `map`/`filter`/`reduce` 492M → 330M,
+`sort` 771M → 688M, `some`/`every`/`findIndex` 100M → 73M, `grid` 336M → 269M. Hello world: 2354616
+→ 2354712 bytes, peak RSS 3.03 → 3.06 MiB (`/usr/bin/time -l`, one run each). Peak RSS of `arrays`
+11.4 MiB and `numeric` 7.5 MiB, the same before and after.
+
+*Tests.* `compiler/opt/tests/infer.rs`: a counter under `&&`, `||` and a chain of three is an
+int32; a short-circuit's value read as a value stays well formed; a `Math` call in a loop gets
+one guard, an int32 `Intrinsic` and keeps its call, and none outside a loop or for `min` of three.
+Acceptance (`cli/tests/build.rs`, each plain, under `CRISOL_GC_STRESS=1` and `=inline`, expected
+output from Node.js except the realm case): `%` over every edge (±0, negative dividends and
+divisors, fractions, `NaN`, infinities, 2^53 and past, `1e300`, `-(2^31) % -1`, strings,
+`valueOf`, `null`, BigInts); typed `Math` copies (`-0`/`NaN`, `valueOf` arguments in order, a
+built-in replaced mid-loop and restored, a non-function, the built-in held by another object, a
+lookalike, missing and extra arguments, a throwing `valueOf`); threaded loop tests and operand
+side effects; `===` against every kind of value; element keys (negative, `-0`, fractions, past the
+end, holes reading the chain, a setter on the chain) and `fill` (ranges, negative bounds, holes, a
+frozen array); and watched reads before and after a `ShadowRealm` that rebinds `g`,
+`Math.floor` and `Math.imul` in its own realm.
+
+*Gates.* `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --all-features -D
+warnings`, `cargo doc --workspace --no-deps` with `-D warnings`, `cargo test --workspace
+--all-features` against the debug runtime archive (1826 tests, 744 acceptance cases plain and under
+`CRISOL_GC_STRESS=1`), the acceptance cases again under `CRISOL_ACCEPTANCE_GC_STRESS=inline`
+(744 of 744), and `CRISOL_DIFFERENTIAL=1 CRISOL_DIFF_GENERATED=300` (363 programs, 0 divergences)
+all pass. Filtered test262 (`CRISOL_TEST262_SCOPE=all`): `built-ins/Math`,
+`built-ins/Array/prototype/{forEach,map,filter,reduce*,some,every,find*,fill}`,
+`language/expressions/{addition,multiplication,division,modulus,bitwise-and,bitwise-or,
+bitwise-xor,bitwise-not,strict-equals,strict-does-not-equal,logical-and,logical-or,coalesce}` and
+`language/statements/for` — 2475 of 2475 pass.
+
+*Not done.*
+- **Array callbacks inline** (D-481's item 3). `map`/`filter` and the others still call the
+  closure from the runtime; what costs now is building their results (`create_index_or_throw`
+  per element) and `sort`'s merge, whose comparisons are inherently unpredictable branches.
+  Inlining the loop needs `ArraySpeciesCreate` proven default as well as the method unmodified.
+- **Loop counters bounded by `a.length`.** `for (i = 0; i < a.length; i++)` keeps `i` a double:
+  `length` is unknown to the typer, and even an array's (up to 2^32 − 1) does not bound `i` to
+  int32. V8 speculates a Smi with an overflow deopt; ahead of time that is loop versioning or an
+  int52 representation. The `grid` loop is still 7x Node.js's time.
+- **Loop-invariant guards.** The `Math` global, the `imul` member and the intrinsic guard are
+  re-checked every iteration (now about 15 instructions); the element run's address and length
+  in `grid`/the sieve likewise. Hoisting needs to know that nothing in the loop's fast path can
+  move them.
+- The copy is per call, so `n` intrinsic calls in one iteration copy up to `2^n` times within the
+  budget; and it starts only at calls inside loops.
+
+## D-486
+
+**M21, objects and allocation: getters inlined behind a guard that reads the getter through the
+load's chain record, constructors inlined at `new` (receiver made inline, body copied, the result
+rule applied in IR), polymorphic named loads answered in generated code from the runtime channel's
+entries, `=== null`/`undefined`/booleans as one compare, and a nursery's worth of pooled `Ext`
+records. `objects` uses 22% less CPU, `alloc` 16–22% less; no other program moved.**
+
+Status: Accepted. Branch `m21-objects`.
+
+*Profile first* (`bench/profile.py`, base `c357811`, the two programs split into sections and each
+timed against Node.js). `objects`: the `Vec` loop was the gap (0.64 s CPU against Node's 0.10):
+`crisol_property_load_ic` 27% inclusive, almost all of it the getter `v.len2` (runtime channel,
+`getter_hit`, `call_value`, `closure_code`), and `new Vec` through `construct_code`, the indirect
+call and `construct_result`. The class section spent 30% in `crisol_property_load_ic` on loads
+whose receivers have more shapes than the one generated-code word. `alloc`: the short-lived-object
+section was 91% `crisol_create_array_of`, half of it `malloc`/`free` of `Ext` records past the pool
+of 512 (a nursery frees ~4,000 arrays at once); the tree section paid 9% for `t.l === null` calls.
+
+*Design.*
+- **Getter inlining** (`crisol-opt` `inline.rs`, `Kind::Getter`). A load of a name the program
+  defines class or literal getters under (at most four eligible ones; not `length` or index-like
+  names) becomes `g = getter-of o."k"`, then one `inline-guard g @F` per candidate, the body copied
+  with `this = o`, and the load itself left as the slow path. `getter-of` (new IR op, codegen
+  `getter_of`) reads the site's chain record exactly as a `CHAIN` load does — receiver header,
+  prototype word, prototype epoch, holder header — then the accessor pair in the holder's slot and
+  its element 0, both read fresh; anything else calls `crisol_getter_of_ic`, which walks the chain
+  without running anything (no proxy trap, no getter, no allocation), answers the getter or
+  `undefined`, and fills the record (only for a `PROTO`-flagged holder without tombstones, one
+  runtime). `undefined` passes no guard, so a receiver that is not an object, an own property, a
+  data property, a proxy or a changed chain takes the load as written. The record's unused first
+  word counts calls that found no getter (primitive receivers included) and is reset by one that
+  found one; past 16 (`GETTER_GIVE_UP`) a miss answers `undefined` without the call, but asks again
+  once in every 1,024 (`GETTER_RETRY`), so a site is never given up for good. A getter is V8's accessor inlining behind a map check, with the epoch as the dependency.
+- **Constructor inlining** (`Kind::Construct`, `inline_construct`). `new C(args)` whose callee
+  D-479 proves or hints is `F` becomes the guard, then `this = construct-this C` (the existing
+  `construct_receiver_at` inline allocation; its slow path asks the runtime, which also refuses a
+  non-constructor), `is-exception` → the continuation, the body with `this` and `new.target = C`,
+  and each `return v` → `is-exception v` ? `v` : `construct-result this, v` (object test, select).
+  A constructor calling `super(…)` is never inlined (`callee_info` refuses `super-call` and
+  `super-constructor`), nor anything D-481 refuses. A derived constructor that never calls `super`
+  (`class A extends B { constructor() { return {}; } }`) is eligible and stays right: it reads its
+  `this` through its own derived-`this` slot (D-243), so `this` before `super` is still a
+  `ReferenceError`, a missing `super` too, a primitive returned a `TypeError`, and an object
+  returned is the result (acceptance case `inlined_derived_constructors_without_super`).
+- **Class bindings give a hint.** A class's inner binding cell holds the TDZ marker before the
+  class; `cell_facts` now lets stores of `empty`/`undefined` beside one function's closures leave
+  a *hint* (guarded), never a proof. That is what lets `new Vec` inside `Vec.add` be inlined.
+- **Polymorphic loads in generated code** (`fast.rs` `poly_load`). After the own word and the
+  chain record miss, a cold loop walks the site's four runtime entries: an `OWN` entry now carries
+  the slot's body offset, a `CHAIN` entry the address of the holder's slot (when in a body of a
+  flagged holder), in the word `ADD` entries use for the shape; a match on the masked header (plus
+  prototype word and epoch for `CHAIN`) loads it — the runtime's own `load_hit` tests. The record
+  layout is pinned by asserts on both sides (`IC_ENTRIES_OFFSET` and friends in `crisol-gc`).
+  **The entries are read under the site's sequence lock** (review): `Site::publish` fills them from
+  whichever thread missed, and the one-runtime flag generated code reads first can flip the moment
+  after (a worker's `Runtime::new`), so that flag alone let a reader mix two fills' header, kind and
+  place. Generated code now reads `seq` with an acquire load (`ldar`), takes the slow path if it is
+  odd, and on a match — before using the place — issues a full fence and reads `seq` again, which
+  must be unchanged; that is `Site::channel`'s read, and with `publish` holding `seq` odd across all
+  six words it guarantees the words used are one fill's. A consistent fill made by another runtime
+  never matches: no two live runtimes share a shape number (D-469), so its header is never this
+  receiver's. The writer is left ungated because the runtime channel itself is shared by threads;
+  gating only the place word would still leave expect and kind changing under a reader. No test
+  races two threads on one site deterministically; the argument is the seqlock's.
+- **`===` against an oddball** (codegen). With either side typed `undefined`, `null` or `bool`,
+  `crisol_strict_equal` answers by bits, so the compare is one `icmp`.
+- **`EXT_POOL_LIMIT` = `NURSERY_CELLS`** (512 before): at most 1 MiB of records and 0.5 MiB of kept
+  buffers, memory the dead arrays held a moment before. `alloc` peak RSS 30.1 → 30.6 MiB.
+- `CRISOL_DUMP_IR=1` makes `crisol build` print the optimised IR (debugging aid).
+
+*Measured* (macOS arm64, release with line tables, base `c357811` built the same way; user+sys CPU,
+median of 7 interleaved runs, load average 12–16; a second run of 11 for `numeric`/`regexp`):
+
+| program | base | D-486 | ratio |
+|---|---:|---:|---:|
+| alloc | 0.912 | 0.769 | 0.84 |
+| arrays | 1.153 | 1.133 | 0.98 |
+| calls | 0.882 | 0.870 | 0.99 |
+| collections | 1.628 | 1.552 | 0.95 |
+| json | 1.056 | 1.042 | 0.99 |
+| numeric | 0.635 | 0.606 | 0.95 |
+| objects | 0.955 | 0.746 | 0.78 |
+| regexp | 0.932 | 0.906 | 0.97 |
+| strings | 2.089 | 2.081 | 1.00 |
+
+An earlier, quieter run: `objects` 0.78, `alloc` 0.79. Sections (user CPU, base → D-486, Node):
+`Vec` loop 0.38 → 0.25 (0.10), classes 0.17 → 0.13 (0.06), `alloc` short-lived 0.35 → 0.23 (0.09),
+trees 0.37 → 0.33–0.37 (0.21). `bench/run.py --runs 3` in one sitting (wall, Node beside it):
+`objects` 1.037 → 0.785 s (0.20x → 0.31x Node), `alloc` 1.027 → 0.812 s (0.23x → 0.34x); Node's own
+times moved up to 35% between the two runs, so only the CPU table is a comparison. Hello world:
+2300 KiB, peak RSS 3.0 → 3.1 MiB (noise); `objects` binary +16 KiB.
+
+*Verified.* `cargo fmt --check`; `cargo clippy --workspace --all-targets [--all-features] -D
+warnings`; `cargo doc --workspace --no-deps` with `-D warnings`; `cargo test --workspace` (1,070
+outside `crisol`, plus `crisol`'s unit, `types` and `strings`); acceptance with
+`CRISOL_ACCEPTANCE_GC_STRESS=inline`: 741 of 741 (three new cases — getters, constructors,
+polymorphic loads — each plain, `CRISOL_GC_STRESS=1` and `=inline`, against Node's output);
+differential, 363 programs, 0 divergences. Filtered test262 (`CRISOL_TEST262_SCOPE=all`):
+`language/expressions/class`, `language/statements/class`, `language/expressions/new`,
+`built-ins/Object/defineProperty`, `language/expressions/object` — 10,788 of 10,788 pass.
+
+*Not done.*
+- **Scalar replacement.** Nothing in `objects` or `alloc` qualifies: every allocation in their
+  hot loops escapes (into a loop-carried variable, a chain, a tree), so V8's escape analysis would
+  not remove them either. Worth it once inlining exposes short-lived temporaries in user code.
+- **Final-shape `new`.** An inlined constructor's receiver still starts at the root shape and
+  takes two inline add transitions. Allocating at the final shape needs proof that nothing on the
+  chain has a setter or read-only property of those names (the add record's epoch) and that the
+  body cannot observe the receiver first — a record of its own. About 8% of the `Vec` loop.
+- **Closures inline.** A non-constructor closure fits a template, but its `name` is an interned
+  string a record would hold across collections without rooting it; left for a rooted name table.
+- **Arrays inline.** `[i, i + 1]` is still one call (the `Ext` is `malloc`'d memory generated code
+  cannot make); the young sweep's per-cell work is now the larger share of `alloc`.
+- The `Vec` loop is ~1,050 instructions per iteration; redundant loads of one property of one
+  object (`this.x` twice in `dot(this)`) and repeated shape checks on one receiver remain, which
+  need a load-elimination pass that knows a load hit a data property.
+- **Getter leftovers.** A getter kept outside its holder's body (an overflow slot) is found and
+  inlined but never recorded, so its site calls the runtime on every load. A polymorphic getter site
+  (several receiver shapes or holders) has one chain record, which each runtime call overwrites:
+  every shape but the last recorded calls the runtime. A polymorphic getter record, as the load
+  channel has, is the fix.
+
 ## D-485
 
 **Strings, M21: `String.prototype` methods called directly from generated code with `charCodeAt`

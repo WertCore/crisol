@@ -23158,3 +23158,500 @@ return out.join(" ");"#,
         r#"6867160 RangeError RangeError 105379331"#,
     );
 }
+
+/// D-487: `%` on numbers takes the integer remainder when both are integers within 2^53 and the
+/// dividend is positive; `-0`, fractions, `NaN`, infinities, huge values, negative dividends and
+/// untyped operands (strings, `valueOf`, BigInts) answer what `fmod` and the general path do.
+#[test]
+fn numeric_remainder_takes_the_integer_path_only_where_it_is_exact() {
+    check_inline_stress(
+        "d487-remainder",
+        r#"const out = [];
+// Integer fast path and every case it must leave to fmod.
+const pairs = [[7, 3], [-7, 3], [7, -3], [-7, -3], [0, 5], [-0, 5], [6, 3], [-6, 3], [5.5, 2],
+  [5, 2.5], [5, 0], [5, -0], [NaN, 3], [3, NaN], [Infinity, 3], [3, Infinity], [-3, -Infinity],
+  [2 ** 53, 7], [2 ** 53 + 2, 7], [2 ** 60, 1000], [9007199254740991, 10], [1e300, 7],
+  [4294967295, 100000], [1, 2 ** 53], [12, 2 ** 54], [-(2 ** 31), -1]];
+for (const [a, b] of pairs) {
+  const r = a % b;
+  out.push(Object.is(r, -0) ? "-0" : String(r));
+}
+// Typed loops: a uint32 dividend, a counter, a float.
+let seed = 2463534242, s = 0;
+for (let i = 0; i < 2000; i++) {
+  seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+  s = (s + (seed >>> 0) % 100000 + i % 7 + (i * 0.5) % 3) | 0;
+}
+out.push(s);
+// Untyped operands: elements of mixed kinds, valueOf in order.
+const order = [];
+const v = { valueOf() { order.push("v"); return 17; } };
+const mixed = [10, -10, 2.25, "9", v, null, undefined, true, 10n];
+for (const x of mixed) {
+  try { const r = x % 4; out.push(typeof r === "bigint" ? r + "n" : Object.is(r, -0) ? "-0" : String(r)); }
+  catch (e) { out.push(e.constructor.name); }
+}
+out.push(order.join(""));
+for (const x of [-8, -0, 8]) { const r = x % 2; out.push(Object.is(r, -0) ? "-0" : String(r)); }
+return out.join(",");"#,
+        r#"1,-1,1,-1,0,-0,0,-0,1.5,0,NaN,NaN,NaN,NaN,NaN,3,-3,4,6,976,1,1,67295,1,12,-0,103266948,2,-2,2.25,1,1,0,NaN,1,TypeError,v,-0,-0,0"#,
+    );
+}
+
+/// D-487: a `Math` built-in called in a loop gets a typed copy of what follows it behind a guard;
+/// `-0`/`NaN`, `valueOf` arguments (in order, on the call), a built-in replaced mid-loop and
+/// restored, a non-function, another object holding the built-in or a lookalike, missing and extra
+/// arguments and a throwing `valueOf` all answer what the call does.
+#[test]
+fn math_calls_with_typed_copies_match_the_calls() {
+    check_inline_stress(
+        "d487-intrinsics",
+        r#"const out = [];
+// Typed copies after each built-in, in loops, against the call they stand for.
+let x = 1, f = 0, m = 0, a = 0;
+for (let i = 0; i < 3000; i++) {
+  x = (Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) + i) | 0;
+  x ^= x << 7;
+  f += Math.floor(i / 7) + Math.ceil(i / 3) - Math.trunc(-i / 5);
+  m = Math.max(m, Math.min(i * 3, 4000 - i));
+  a += Math.abs(1000 - i) + Math.sqrt(i);
+}
+out.push(x, f, m, Math.round(a));
+// -0 and NaN through the copies.
+const zs = [];
+for (let i = 0; i < 3; i++) {
+  zs.push(Object.is(Math.floor(-0), -0), Object.is(Math.ceil(-0.5), -0), Object.is(Math.trunc(-0.2), -0),
+    Object.is(Math.max(-0, 0), 0), Object.is(Math.min(-0, 0), -0), Number.isNaN(Math.max(NaN, 1)),
+    Object.is(Math.abs(-0), 0), Number.isNaN(Math.sqrt(-1)));
+}
+out.push(zs.every((z) => z));
+// Arguments that are not numbers: valueOf runs, in order, on the call.
+const order = [];
+const two = { valueOf() { order.push("two"); return 2; } };
+const three = { valueOf() { order.push("three"); return 3; } };
+let t = 0;
+for (let i = 0; i < 3; i++) t += Math.imul(two, three) + Math.max(two, three) + Math.floor("7.5");
+out.push(t, order.join(""));
+// A built-in replaced in the middle of a loop, then restored; replaced by a non-function.
+const saved = Math.imul;
+let u = 0;
+for (let i = 0; i < 10; i++) {
+  if (i === 4) Math.imul = (p, q) => p + q;
+  if (i === 7) Math.imul = saved;
+  u += Math.imul(i, 3);
+}
+out.push(u);
+const savedFloor = Math.floor;
+Math.floor = 5;
+try { for (let i = 0; i < 2; i++) Math.floor(1.5); } catch (e) { out.push(e.constructor.name); }
+Math.floor = savedFloor;
+// The built-in held by another object, and an object holding a non-built-in of that name.
+const holder = { floor: Math.ceil };
+const fake = { sqrt: (v) => "fake" + v };
+let w = 0, z = "";
+for (let i = 0; i < 4; i++) { w += holder.floor(i + 0.5); z += fake.sqrt(i); }
+out.push(w, z);
+// Missing and extra arguments.
+let e = 0;
+for (let i = 0; i < 3; i++) e += Math.imul(i) + Math.imul(i, 2, 99) + (Number.isNaN(Math.floor()) ? 1 : 0);
+out.push(e, Math.max(1, 2, 3), Math.min(4));
+// A throwing valueOf leaves the loop through the call.
+try {
+  for (let i = 0; i < 3; i++) Math.sqrt({ valueOf() { throw new RangeError("no"); } });
+} catch (err) { out.push(err.message); }
+return out.join(",");"#,
+        r#"2114666089,3040358,3000,2609017,true,48,twothreetwothreetwothreetwothreetwothreetwothree,114,TypeError,10,fake0fake1fake2fake3,9,3,4,no"#,
+    );
+}
+
+/// D-487: loop tests under `&&`, `||` and chains of them, short-circuit values read back, and
+/// operand side effects in order, after the edges a short-circuit decides skip its test.
+#[test]
+fn short_circuit_tests_threaded_keep_their_effects() {
+    check_inline_stress(
+        "d487-threading",
+        r#"const out = [];
+// Counters under && / || / ?? tests, chains of them, and the value of a short-circuit read back.
+let k = 0, zr = 0.5;
+while (k < 100 && zr * zr < 4.0) { zr = zr * 1.03 + 0.01; k++; }
+out.push(k, zr.toFixed(6));
+let n = 0, a = 0.5;
+while (n < 50 && (a < 9 || a > 20) && a !== 3) { a += 0.25; n++; }
+out.push(n, a);
+let c = 0;
+for (let i = 0; i < 40 || c < 3; i++) { c++; if (c > 60) break; }
+out.push(c);
+let q = 0;
+const vals = [0, "", null, undefined, NaN, "x", 1, {}, []];
+for (const v of vals) { const r = v && v; const s = v || "d"; const t = v ?? "n"; q += (r ? 1 : 0) + (s === "d" ? 10 : 0) + (t === "n" ? 100 : 0); }
+out.push(q);
+// Side effects in each operand happen exactly when they should.
+const log = [];
+const T = (s) => { log.push(s); return true; };
+const F = (s) => { log.push(s); return false; };
+for (let i = 0; i < 2; i++) { if (T("a") && F("b") && T("c")) log.push("x"); if (F("d") || T("e") || F("f")) log.push("y"); }
+out.push(log.join(""));
+return out.join(",");"#,
+        r#"35,2.011552,10,3,40,254,abdeyabdey"#,
+    );
+}
+
+/// D-487: `===` against `undefined`, `null`, a boolean or an object compares bits; every kind of
+/// value on the other side (`NaN`, `-0`, strings, BigInts, symbols), and TDZ checks.
+#[test]
+fn strict_equality_by_bits_where_one_side_decides() {
+    check_inline_stress(
+        "d487-equality",
+        r#"const out = [];
+const xs = [undefined, null, true, false, 0, -0, NaN, "", "a", {}, [], 1n, Symbol.iterator];
+const o = {};
+let count = 0;
+for (let r = 0; r < 3; r++) {
+  for (const x of xs) {
+    count += (x === undefined ? 1 : 0) + (x === null ? 2 : 0) + (x === true ? 4 : 0) + (x !== false ? 8 : 0) + (x === o ? 16 : 0) + (o === x ? 32 : 0);
+  }
+}
+out.push(count);
+let u;
+const seen = [];
+for (let i = 0; i < 3; i++) { seen.push(u === undefined, u === void 0, null === u, o === o, o !== {}); u = i; }
+out.push(seen.join(""));
+// TDZ checks read a let through a closure.
+function make() { const g = () => z; let z = 4; return g; }
+out.push(make()());
+try { (function () { const g = () => y; g(); let y = 1; })(); } catch (e) { out.push(e.constructor.name); }
+return out.join(",");"#,
+        r#"309,truetruefalsetruetruefalsefalsefalsetruetruefalsefalsefalsetruetrue,4,ReferenceError"#,
+    );
+}
+
+/// D-487: element reads and writes with int32 and float keys (negative, `-0`, fractions, past
+/// the end, holes reading through the chain, a setter on the chain), and `fill` over a fresh
+/// array, a range, negative bounds, holes and a frozen array.
+#[test]
+fn element_keys_held_unboxed_and_fill_match_the_general_path() {
+    check_inline_stress(
+        "d487-elements",
+        r#"const out = [];
+const a = [10, 20, 30, , 50];
+Object.prototype[3] = "proto";
+Array.prototype[5] = "aproto";
+let s = [];
+for (let i = -1; i < 7; i++) s.push(String(a[i]));
+for (let j = -0.5; j < 6; j += 1.5) s.push(String(a[j]));
+s.push(String(a[-0]), String(a[2 ** 32]), String(a[1e300]));
+out.push(s.join(" "));
+delete Object.prototype[3];
+delete Array.prototype[5];
+// Writes with int32 and float keys, holes, negative keys, a setter up the chain.
+const b = new Array(6).fill(0);
+for (let i = -2; i < 8; i++) b[i] = i * 2;
+for (let j = 0.5; j < 4; j += 1) b[j] = "f";
+out.push(Object.keys(b).join("/"), b.length);
+const log = [];
+Object.defineProperty(Array.prototype, "9", { set(v) { log.push(v); }, configurable: true });
+const c = [];
+for (let i = 0; i < 12; i++) c[i] = i;
+delete Array.prototype[9];
+out.push(c.length, c.join(""), log.join(""));
+// fill: a fresh array, a range, growth through a hole, negative bounds.
+const d = new Array(5).fill(7);
+const e = [1, 2, 3, 4, 5].fill(9, 1, -1);
+const f = [1, 2, 3].fill(8, -5, 10);
+const g = []; g.length = 3; g.fill("x", 1);
+out.push(d.join(""), e.join(""), f.join(""), g.join("-"), 0 in g, 1 in g);
+const frozen = Object.freeze([1, 2]);
+try { frozen.fill(0); } catch (err) { out.push(err.constructor.name); }
+return out.join(",");"#,
+        r#"undefined 10 20 30 proto 50 aproto undefined undefined 20 undefined 50 undefined 10 undefined undefined,0/1/2/3/4/5/6/7/-2/-1/0.5/1.5/2.5/3.5,8,12,0123456781011,9,77777,19995,888,-x-x,false,true,TypeError"#,
+    );
+}
+
+/// D-487: watched global and `Math` reads check only the watch epoch, which a second realm moves:
+/// reads in a loop before a `ShadowRealm` exists, the realm's own `g` and replaced `Math` members,
+/// and the program realm's reads after it, written and not.
+#[test]
+fn watched_reads_go_stale_when_a_second_realm_exists() {
+    check_inline_stress(
+        "d487-realm",
+        r#"var g = 1;
+const out = [];
+function read() { return g + Math.floor(2.5) + Math.imul(3, 4); }
+for (let i = 0; i < 3; i++) out.push(read());
+const r = new ShadowRealm();
+out.push(r.evaluate("var g = 100; Math.floor = () => 7; Math.imul = (a, b) => a - b; g + Math.floor(2.5) + Math.imul(3, 4)"));
+for (let i = 0; i < 3; i++) out.push(read());
+g = 5;
+out.push(read());
+out.push(r.evaluate("g + Math.floor(2.5) + Math.imul(3, 4)"));
+return out.join(",");"#,
+        "15,15,15,106,15,15,15,19,106",
+    );
+}
+
+/// D-486: getters inlined behind `getter-of` answer what the load answers: a getter replaced, shadowed by an own property, deleted, or made a data property; polymorphic receivers, subclasses through `super`, a proxy, a primitive, a throwing getter, recursion, `arguments`, `valueOf` order, `-0` and `NaN`.
+#[test]
+fn inlined_getters_match_the_load() {
+    check_inline_stress(
+        "inline-getters",
+        r#"const out = [];
+class V { constructor(x, y) { this.x = x; this.y = y; } dot(o) { return this.x * o.x + this.y * o.y; } get len2() { return this.dot(this); } get self() { return this; } }
+class W { constructor(n) { this.n = n; } get len2() { return -this.n; } }
+class U extends V { get len2() { return 1000 + super.len2; } }
+let s = 0;
+const vs = [new V(1, 2), new W(3), new V(3, 4), { len2: 7 }, new U(1, 1)];
+for (let r = 0; r < 4; r++) {
+  for (let i = 0; i < vs.length; i++) s += vs[i].len2;
+  if (r === 1) Object.defineProperty(V.prototype, "len2", { get() { return 100; }, configurable: true });
+  if (r === 2) vs[0].len2 = 5;
+}
+out.push(s);
+const a = new V(2, 2);
+out.push(a.self === a);
+// Own data shadowing a prototype getter, then deleted again.
+const b = new W(4);
+let t = "";
+for (let i = 0; i < 6; i++) {
+  t += b.len2 + ",";
+  if (i === 1) Object.defineProperty(b, "len2", { value: 9, configurable: true });
+  if (i === 3) delete b.len2;
+}
+out.push(t);
+// A getter that throws, and one on a proxy and on a primitive.
+class T { get boom() { if (this.k > 1) throw new RangeError("k" + this.k); return this.k; } constructor(k) { this.k = k; } }
+for (let i = 0; i < 4; i++) { try { out.push(new T(i).boom); } catch (e) { out.push(e.name + e.message); } }
+const px = new Proxy(new W(6), {});
+out.push(px.len2);
+const px2 = new Proxy(new W(6), { get(target, key, recv) { return key === "len2" ? "trap" : target[key]; } });
+out.push(px2.len2);
+class S { get twice() { return typeof this; } }
+Object.defineProperty(String.prototype, "twice", Object.getOwnPropertyDescriptor(S.prototype, "twice"));
+out.push("ab".twice, new S().twice);
+// The prototype swapped under a getter site.
+class P1 { get who() { return "p1"; } }
+class P2 { get who() { return "p2"; } }
+const o = new P1();
+let w = "";
+for (let i = 0; i < 4; i++) { w += o.who; if (i === 1) Object.setPrototypeOf(o, P2.prototype); }
+out.push(w);
+// A setter added on the prototype; the getter replaced by a data property.
+class Q { get q() { return 1; } }
+const qq = new Q();
+let qs = 0;
+for (let i = 0; i < 5; i++) {
+  qs += qq.q;
+  if (i === 2) Object.defineProperty(Q.prototype, "q", { value: 10, writable: true, configurable: true });
+}
+out.push(qs);
+// A getter removed: the load answers undefined.
+class R { get r() { return 3; } }
+const rr = new R();
+let rs = "";
+for (let i = 0; i < 3; i++) { rs += rr.r + ";"; if (i === 0) delete R.prototype.r; }
+out.push(rs);
+// Recursive getter through a chain, and a getter using arguments.
+class N { constructor(next) { this.next = next; } get depth() { return this.next ? 1 + this.next.depth : 0; } get count() { return arguments.length; } }
+let chain = null;
+for (let i = 0; i < 30; i++) chain = new N(chain);
+out.push(chain.depth, chain.count);
+// Getter on a null-prototype-chain object and on undefined / null receivers.
+const bare = Object.create(null);
+out.push(bare.len2);
+try { const u = undefined; u.len2; } catch (e) { out.push(e instanceof TypeError); }
+// Getter order with valueOf.
+const log = [];
+class G { get v() { log.push("get"); return { valueOf() { log.push("valueOf"); return 2; } }; } }
+const g = new G();
+let gs = 0;
+for (let i = 0; i < 2; i++) gs += g.v * 3;
+out.push(gs, log.join(","));
+// A sloppy getter reading this, on an object literal's prototype.
+const proto = { get name() { return this.first + " " + this.last; } };
+const pers = Object.create(proto); pers.first = "a"; pers.last = "b";
+out.push(pers.name);
+// -0 and NaN through a getter.
+class Z { get m() { return -0; } get nan() { return 0 / 0; } }
+const z = new Z();
+out.push(Object.is(z.m, -0), Number.isNaN(z.nan));
+return out.join("|");
+"#,
+        r#"4680|true|-4,-4,9,9,-4,-4,|0|1|RangeErrork2|RangeErrork3|-6|trap|string|object|p1p1p2p2|23|3;undefined;undefined;|29|0||true|12|get,valueOf,get,valueOf|a b|true|true"#,
+    );
+}
+
+/// D-486: constructors inlined at `new` keep `new`'s rules: an object returned replaces the receiver and a primitive does not, `prototype` replaced (by a primitive, by a fresh object later given a setter), `new.target`, throws, fields and private fields, a rebound class binding, non-constructors, the TDZ, proxies, bound functions, default and rest parameters, subclasses, `arguments`.
+#[test]
+fn inlined_constructors_match_new() {
+    check_inline_stress(
+        "inline-constructors",
+        r#"const out = [];
+class A { constructor(x) { this.x = x; } }
+class B { constructor(x) { if (x > 2) return { replaced: x }; if (x === 1) return 5; this.x = x; } }
+function F(x) { this.x = x; }
+function G(x) { if (x) return function () { return "fn"; }; this.g = 1; }
+let s = "";
+for (let i = 0; i < 5; i++) { const b = new B(i); s += (b.replaced !== undefined ? "r" + b.replaced : "x" + b.x) + (b instanceof B) + ","; }
+out.push(s);
+let fs = 0;
+for (let i = 0; i < 5; i++) { fs += new F(i).x; if (i === 2) F.prototype = 7; }
+out.push(fs, Object.getPrototypeOf(new F(1)) === Object.prototype);
+F.prototype = { hello() { return "hi"; } };
+out.push(new F(2).hello());
+let gs = "";
+for (let i = 0; i < 3; i++) { const g = new G(i === 2); gs += typeof g + (typeof g === "function" ? g() : g.g) + ","; }
+out.push(gs);
+// new.target is the constructor.
+class NT { constructor() { this.same = new.target === NT; } }
+out.push(new NT().same);
+function PN() { this.t = new.target === PN; }
+out.push(new PN().t);
+// A throwing constructor.
+class Th { constructor(x) { this.a = 1; if (x) throw new Error("bad" + x); this.b = 2; } }
+for (let i = 0; i < 3; i++) { try { const t = new Th(i > 0 ? i : 0); out.push(t.a + t.b); } catch (e) { out.push(e.message); } }
+// Fields and private fields.
+class Fd { a = 1; #p = 2; static n = 0; constructor(z) { this.z = z + this.#p; Fd.n++; } get p() { return this.#p; } }
+let fd = 0;
+for (let i = 0; i < 4; i++) { const f = new Fd(i); fd += f.a + f.z + f.p; }
+out.push(fd, Fd.n);
+// A binding reassigned to another class.
+let C = class C1 { constructor() { this.k = 1; } };
+let cs = 0;
+for (let i = 0; i < 4; i++) { cs += new C().k; if (i === 1) C = class C2 { constructor() { this.k = 10; } }; }
+out.push(cs);
+// A method (no [[Construct]]) given to new.
+const m = { meth() { return 1; } };
+let Mc = m.meth;
+try { new Mc(); } catch (e) { out.push(e instanceof TypeError); }
+const arrow = () => 1;
+try { new arrow(); } catch (e) { out.push(e instanceof TypeError); }
+// TDZ: a class used before its definition runs.
+function mk() { return new Late(1); }
+try { mk(); } catch (e) { out.push(e instanceof ReferenceError); }
+class Late { constructor(v) { this.v = v; } }
+out.push(mk().v);
+// Prototype replaced with a fresh object, then given a setter.
+function H(v) { this.v = v; }
+let hs = "";
+for (let i = 0; i < 4; i++) {
+  if (i === 1) H.prototype = {};
+  if (i === 2) Object.defineProperty(H.prototype, "v", { set(x) { this._v = x * 2; }, get() { return this._v; }, configurable: true });
+  hs += new H(i).v + ",";
+}
+out.push(hs);
+// Proxy and bound constructors.
+const PA = new Proxy(A, {});
+out.push(new PA(3).x);
+const BA = A.bind(null, 4);
+out.push(new BA().x);
+// Constructor with argument count mismatch and default.
+class D { constructor(a, b = 5, ...r) { this.s = a + b + r.length; } }
+out.push(new D(1).s, new D(1, 2, 3, 4).s);
+class E2 { constructor(a, b) { this.s = String(a) + String(b); } }
+out.push(new E2(1).s, new E2(1, 2, 3).s);
+// Many allocations in a loop, kept in an array (GC stress).
+const keep = [];
+for (let i = 0; i < 2000; i++) { const a = new A({ i }); if (i % 100 === 0) keep.push(a); }
+let ks = 0; for (const k of keep) ks += k.x.i;
+out.push(ks);
+// Subclass of an inlinable base.
+class Sub extends A { constructor(x) { super(x * 2); this.y = 1; } }
+out.push(new Sub(3).x + new Sub(3).y);
+// Constructor reading arguments.
+function Ar() { this.n = arguments.length; }
+out.push(new Ar(1, 2).n);
+return out.join("|");
+"#,
+        r#"x0true,xundefinedtrue,x2true,r3false,r4false,|10|true|hi|object1,object1,functionfn,|true|true|3|bad1|bad2|26|4|22|true|true|true|1|0,1,4,6,|3|4|6|5|1undefined|12|19000|7|2"#,
+    );
+}
+
+/// D-486: loads read through the runtime channel's entries in generated code stay right when a property is rewritten, deleted, made an accessor or frozen, when a prototype method is replaced or deleted, a prototype swapped, prototype data replaced by an accessor, and for primitive strings.
+#[test]
+fn polymorphic_loads_match_the_general_path() {
+    check_inline_stress(
+        "polymorphic-loads",
+        r#"const out = [];
+// Own properties at a site seeing five shapes, values rewritten between reads.
+const objs = [{ a: 1 }, { b: 0, a: 2 }, { c: 0, b: 0, a: 3 }, { d: 0, c: 0, b: 0, a: 4 }, { e: 0, d: 0, c: 0, b: 0, a: 5 }];
+let s = 0;
+for (let r = 0; r < 50; r++) {
+  for (let i = 0; i < objs.length; i++) s += objs[i].a;
+  if (r === 10) objs[1].a = 20;
+  if (r === 20) delete objs[2].a;
+  if (r === 30) Object.defineProperty(objs[3], "a", { get() { return 40; } });
+  if (r === 40) Object.freeze(objs[4]);
+}
+out.push(s);
+// Methods found up different chains at one site, a prototype method replaced, a prototype swapped.
+class A { m() { return 1; } }
+class B { m() { return 2; } }
+class C extends A {}
+class D extends B {}
+class E { m() { return 5; } }
+const xs = [new A(), new B(), new C(), new D(), new E()];
+let t = 0;
+for (let r = 0; r < 40; r++) {
+  for (let i = 0; i < xs.length; i++) { const f = xs[i].m; t += f ? f.call(xs[i]) : 100; }
+  if (r === 10) A.prototype.m = function () { return 10; };
+  if (r === 20) Object.setPrototypeOf(C.prototype, B.prototype);
+  if (r === 25) delete B.prototype.m;
+  if (r === 30) B.prototype.m = function () { return 7; };
+}
+out.push(t);
+// Data on the prototype replaced by an accessor while a site holds it.
+const P = { v: 1 };
+const kids = [Object.create(P), Object.create(Object.create(P)), { v: 3 }, Object.create({ v: 4 })];
+let u = "";
+for (let r = 0; r < 6; r++) {
+  for (const k of kids) u += k.v;
+  u += ";";
+  if (r === 2) Object.defineProperty(P, "v", { get() { return "g"; } });
+  if (r === 4) kids[0].v = "own";
+}
+out.push(u);
+// Primitive strings and objects at one site.
+String.prototype.tag = "S";
+const mixed = ["x", { tag: "O" }, new String("y"), Object.create({ tag: "P" })];
+let w = "";
+for (let r = 0; r < 4; r++) for (const m of mixed) w += m.tag;
+out.push(w);
+return out.join("|");
+"#,
+        r#"NaN|2415|1134;1134;1134;gg34;gg34;gg34;|SOSPSOSPSOSPSOSP"#,
+    );
+}
+
+/// D-486: a derived constructor that never calls `super` is inlined at `new` like any other and
+/// keeps its rules — an object it returns is the result, `this` before `super` and a missing
+/// `super` are `ReferenceError`s, a primitive returned is a `TypeError` — and a getter site that
+/// sees primitives, own data properties and a getter keeps answering each correctly after it
+/// stops asking the runtime on every miss.
+#[test]
+fn inlined_derived_constructors_without_super() {
+    check_inline_stress(
+        "inline-derived-constructors",
+        r#"const out = [];
+class B { constructor() { this.b = 1; } }
+class R extends B { constructor(k) { return { k }; } }
+class T extends B { constructor() { this.x = 1; } }
+class N extends B { constructor() { } }
+class P extends B { constructor(v) { if (v) return { v }; } }
+class Q extends B { constructor() { return 5; } }
+let s = 0;
+for (let i = 0; i < 20; i++) s += new R(i).k;
+out.push(s, new R(3) instanceof R, new R(3) instanceof B);
+for (const C of [T, N, Q]) {
+  for (let i = 0; i < 3; i++) { try { new C(); out.push("made"); } catch (e) { out.push(e.constructor.name); } }
+}
+for (let i = 0; i < 3; i++) { try { out.push(new P(i).v); } catch (e) { out.push(e.constructor.name); } }
+// Getters on a primitive and on objects at one site, many times.
+class G { get name() { return "g"; } }
+const xs = ["str", new G(), 7, { name: "own" }];
+let names = "";
+for (let i = 0; i < 3000; i++) { const x = xs[i % 4]; const n = x.name; if (i < 8 || i > 2990) names += String(n) + ","; }
+out.push(names);
+return out.join("|");
+"#,
+        r#"190|false|false|ReferenceError|ReferenceError|ReferenceError|ReferenceError|ReferenceError|ReferenceError|TypeError|TypeError|TypeError|ReferenceError|1|2|undefined,g,undefined,own,undefined,g,undefined,own,own,undefined,g,undefined,own,undefined,g,undefined,own,"#,
+    );
+}

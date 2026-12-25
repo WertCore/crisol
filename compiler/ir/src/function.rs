@@ -527,6 +527,73 @@ impl UnaryOp {
     }
 }
 
+/// A `Math` built-in computed inline (D-479, D-487), by its property name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Intrinsic {
+    /// `Math.imul(a, b)`: `ToInt32(a) * ToInt32(b)` modulo 2^32, an int32.
+    Imul,
+    /// `Math.sqrt(x)`.
+    Sqrt,
+    /// `Math.floor(x)`.
+    Floor,
+    /// `Math.ceil(x)`.
+    Ceil,
+    /// `Math.trunc(x)`.
+    Trunc,
+    /// `Math.abs(x)`.
+    Abs,
+    /// `Math.min(a, b)`, of exactly two arguments.
+    Min,
+    /// `Math.max(a, b)`, of exactly two arguments.
+    Max,
+}
+
+impl Intrinsic {
+    /// Every one, in the order of the runtime's `crisol_intrinsic_ids` table.
+    pub const ALL: [Self; 8] = [
+        Self::Imul,
+        Self::Sqrt,
+        Self::Floor,
+        Self::Ceil,
+        Self::Trunc,
+        Self::Abs,
+        Self::Min,
+        Self::Max,
+    ];
+
+    /// The property name it is read by.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Imul => "imul",
+            Self::Sqrt => "sqrt",
+            Self::Floor => "floor",
+            Self::Ceil => "ceil",
+            Self::Trunc => "trunc",
+            Self::Abs => "abs",
+            Self::Min => "min",
+            Self::Max => "max",
+        }
+    }
+
+    /// The one named `name`.
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|intrinsic| intrinsic.name() == name)
+    }
+
+    /// How many arguments it reads.
+    #[must_use]
+    pub const fn reads(self) -> usize {
+        match self {
+            Self::Imul | Self::Min | Self::Max => 2,
+            _ => 1,
+        }
+    }
+}
+
 /// How two values are compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompareOp {
@@ -1068,6 +1135,26 @@ pub enum Op {
         /// the one kind of receiver `OrdinaryCallBindThis` binds unchanged.
         receiver: Option<ValueId>,
     },
+    /// Whether a call of `callee` with `args` may be computed as [`Op::Intrinsic`] (D-487): `callee`
+    /// is the built-in `intrinsic` (its code, so in any realm and whatever object held it), and
+    /// every argument it reads is a number, so no `valueOf` runs. Answers a boolean; reads, never
+    /// fails, never collects. The branch on it leads to the inline computation or to the call.
+    IntrinsicGuard {
+        /// The value the call reaches.
+        callee: ValueId,
+        /// The built-in it must be.
+        intrinsic: Intrinsic,
+        /// The arguments it reads, which must be numbers.
+        args: Vec<ValueId>,
+    },
+    /// The built-in `intrinsic` applied to `args` (D-487), which an [`Op::IntrinsicGuard`] found to
+    /// be numbers: the call's answer, computed inline. Never fails, never collects.
+    Intrinsic {
+        /// Which built-in.
+        intrinsic: Intrinsic,
+        /// The arguments it reads.
+        args: Vec<ValueId>,
+    },
     /// Captured value `index` of `closure`, a closure of `function` (D-481) — what that function's
     /// prologue binds its capture slot `index` to, for a body inlined behind an
     /// [`Op::InlineGuard`] on that closure. A read; never fails, never collects.
@@ -1078,6 +1165,35 @@ pub enum Op {
         function: FunctionId,
         /// Which capture.
         index: u32,
+    },
+    /// The getter a load of `object.key` would call (D-486), when the load would find an accessor
+    /// on `object`'s prototype chain the way the load's inline cache describes one: the receiver's
+    /// header, prototype and the prototype epoch as when the site was filled, the holder's header
+    /// unchanged — then the getter is read from the holder's slot, fresh. Anything else, and any
+    /// receiver that is not an object, answers `undefined`: never a getter that the load would not
+    /// call. Runs no user code, never fails, never collects. An [`Op::InlineGuard`] on its result
+    /// decides whether a getter's body inlined after it may run.
+    GetterOf {
+        /// The receiver of the load.
+        object: ValueId,
+        /// The name loaded.
+        key: PropertyKey,
+    },
+    /// The receiver `new callee(…)` makes before its body runs (D-486): `OrdinaryCreateFromConstructor`
+    /// from `callee.prototype`, or the exception signal when `callee` is not a constructor — what
+    /// [`Op::Construct`] does first, for a constructor body inlined after it.
+    ConstructThis {
+        /// The constructor.
+        callee: ValueId,
+    },
+    /// The value of `new` whose constructor body returned `returned` (D-486): `returned` when it is
+    /// an object, else `this_value` — the rule [`Op::Construct`] applies after its call. Never
+    /// given the exception signal (the caller branches on it first); never fails, never collects.
+    ConstructResult {
+        /// The receiver [`Op::ConstructThis`] made.
+        this_value: ValueId,
+        /// What the body returned.
+        returned: ValueId,
     },
     /// Allocates an object.
     CreateObject {
@@ -1289,6 +1405,7 @@ impl Op {
                 | Self::ObjectExtend { .. }
                 | Self::ObjectRest { .. }
                 | Self::Construct { .. }
+                | Self::ConstructThis { .. }
                 | Self::CreateObject { .. }
                 | Self::CreateLiteral { .. }
                 | Self::CreateArray { .. }
@@ -1320,7 +1437,17 @@ impl Op {
             Self::InlineGuard {
                 callee, receiver, ..
             } => callee.iter().chain(receiver.iter()).copied().collect(),
+            Self::IntrinsicGuard { callee, args, .. } => std::iter::once(*callee)
+                .chain(args.iter().copied())
+                .collect(),
+            Self::Intrinsic { args, .. } => args.clone(),
             Self::ClosureCapture { closure, .. } => vec![*closure],
+            Self::GetterOf { object, .. } => vec![*object],
+            Self::ConstructThis { callee } => vec![*callee],
+            Self::ConstructResult {
+                this_value,
+                returned,
+            } => vec![*this_value, *returned],
             Self::Store { value, .. }
             | Self::Await { value }
             | Self::GlobalStore {
@@ -1476,7 +1603,17 @@ impl Op {
             Self::InlineGuard {
                 callee, receiver, ..
             } => callee.iter_mut().chain(receiver.iter_mut()).collect(),
+            Self::IntrinsicGuard { callee, args, .. } => {
+                std::iter::once(callee).chain(args.iter_mut()).collect()
+            }
+            Self::Intrinsic { args, .. } => args.iter_mut().collect(),
             Self::ClosureCapture { closure, .. } => vec![closure],
+            Self::GetterOf { object, .. } => vec![object],
+            Self::ConstructThis { callee } => vec![callee],
+            Self::ConstructResult {
+                this_value,
+                returned,
+            } => vec![this_value, returned],
             Self::Store { value, .. }
             | Self::Await { value }
             | Self::GlobalStore {

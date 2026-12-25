@@ -293,6 +293,30 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             }
             Ok(())
         }
+        Op::IntrinsicGuard {
+            callee,
+            intrinsic,
+            args,
+        } => {
+            write!(f, "intrinsic-guard {callee} Math.{}(", intrinsic.name())?;
+            for (position, arg) in args.iter().enumerate() {
+                if position > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{arg}")?;
+            }
+            write!(f, ")")
+        }
+        Op::Intrinsic { intrinsic, args } => {
+            write!(f, "Math.{}(", intrinsic.name())?;
+            for (position, arg) in args.iter().enumerate() {
+                if position > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{arg}")?;
+            }
+            write!(f, ")")
+        }
         Op::ClosureCapture {
             closure,
             function,
@@ -302,6 +326,12 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             "closure.capture {closure} @{} #{index}",
             function.index()
         ),
+        Op::GetterOf { object, key } => write!(f, "getter-of {object}.{key:?}"),
+        Op::ConstructThis { callee } => write!(f, "construct-this {callee}"),
+        Op::ConstructResult {
+            this_value,
+            returned,
+        } => write!(f, "construct-result {this_value}, {returned}"),
         Op::CaughtValue => write!(f, "caught"),
         Op::GlobalLoad { name } => write!(f, "global {name:?}"),
         Op::GlobalLoadOptional { name } => write!(f, "global? {name:?}"),

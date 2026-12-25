@@ -64,6 +64,7 @@ pub fn inline_program(functions: &[Function], options: Options) -> Vec<Function>
         .map(|function| callee_info(function, options, &bodies))
         .collect();
     let methods = method_candidates(functions, &eligible);
+    let getters = getter_candidates(functions, &eligible);
     let mut current = functions.to_vec();
     // Per function: the call results that came from inlined bodies, with the chain of functions
     // they were inlined through, so recursion is never unrolled.
@@ -95,7 +96,7 @@ pub fn inline_program(functions: &[Function], options: Options) -> Vec<Function>
                 caller,
                 &facts,
                 &eligible,
-                &methods,
+                (&methods, &getters),
                 &chains[index],
                 &mut growth[index],
             );
@@ -172,13 +173,28 @@ struct Callee {
     sloppy_this_read: bool,
 }
 
-/// One call to inline.
+/// One call to inline: a call, a load that may call a getter, or a `new` (D-486).
 #[derive(Clone, Debug)]
 struct Site {
     /// The call's result, which names it.
     result: ValueId,
+    /// What kind of operation it is.
+    kind: Kind,
     /// The functions it may reach, each with what its guard checks, tried in order.
     targets: Vec<Target>,
+}
+
+/// The operation a [`Site`] inlines a body into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    /// `callee(…)`.
+    Call,
+    /// `object.key`, where `key` names getters the program defines (D-486): the getter is read
+    /// with `getter-of`, the guard tried on it, the load left on the slow path.
+    Getter,
+    /// `new callee(…)` (D-486): the receiver made with `construct-this`, the body run with it as
+    /// `this` and `callee` as `new.target`, its result decided by `construct-result`.
+    Construct,
 }
 
 /// One function a call site may reach.
@@ -192,6 +208,9 @@ struct Target {
     /// `this`, which only an object binds unchanged.
     receiver: bool,
 }
+
+/// Per property name, the functions the program installs under it (as methods, or as getters).
+type Candidates = HashMap<String, Vec<u32>>;
 
 /// The most functions one call site is inlined for (TurboFan's polymorphic limit).
 const MAX_TARGETS: usize = 4;
@@ -329,7 +348,7 @@ fn sites(
     caller: &Function,
     facts: &crate::Facts,
     eligible: &[Option<Callee>],
-    methods: &HashMap<String, Vec<u32>>,
+    (methods, getters): (&Candidates, &Candidates),
     chains: &HashMap<ValueId, Vec<u32>>,
     growth: &mut usize,
 ) -> Vec<Site> {
@@ -347,31 +366,59 @@ fn sites(
     let mut found: Vec<(bool, Site, usize)> = Vec::new();
     for (index, block) in caller.blocks.iter().enumerate() {
         for instruction in &block.instructions {
-            let Op::Call {
-                callee, this_value, ..
-            } = &instruction.op
-            else {
-                continue;
-            };
             let Some(result) = instruction.result else {
                 continue;
             };
-            // Only a call the typer reached.
+            // Only an operation the typer reached.
             if facts.fact(result).is_none() {
                 continue;
             }
-            let candidates: Vec<(u32, bool)> = match direct_callee(facts, *callee) {
-                Some(known) => vec![known],
-                None => match loaded.get(callee).and_then(|key| methods.get(*key)) {
-                    Some(functions) if functions.len() <= MAX_TARGETS => {
-                        functions.iter().map(|function| (*function, true)).collect()
+            let (kind, candidates, this_object): (Kind, Vec<(u32, bool)>, bool) = match &instruction
+                .op
+            {
+                Op::Call {
+                    callee, this_value, ..
+                } => {
+                    let candidates = match direct_callee(facts, *callee) {
+                        Some(known) => vec![known],
+                        None => match loaded.get(callee).and_then(|key| methods.get(*key)) {
+                            Some(functions) if functions.len() <= MAX_TARGETS => {
+                                functions.iter().map(|function| (*function, true)).collect()
+                            }
+                            _ => continue,
+                        },
+                    };
+                    let this_object = facts
+                        .fact(*this_value)
+                        .is_some_and(|fact| fact.ty.is_object());
+                    (Kind::Call, candidates, this_object)
+                }
+                // A load of a name the program defines getters under: each is guessed, and
+                // the guard on `getter-of` checks which (if any) the load would call. Only
+                // on a receiver that may be an object: `getter-of` answers nothing else.
+                Op::PropertyLoad { object, key } => {
+                    let Some(functions) = getters.get(key.as_str()) else {
+                        continue;
+                    };
+                    let object_fact = facts.fact(*object);
+                    if functions.len() > MAX_TARGETS
+                        || object_fact
+                            .is_some_and(|fact| !matches!(fact.ty, Type::Object(_) | Type::Unknown))
+                    {
+                        continue;
                     }
-                    _ => continue,
+                    // A getter is called with the receiver as `this`, and `getter-of` answers a
+                    // getter only for an object receiver.
+                    let candidates = functions.iter().map(|function| (*function, true));
+                    (Kind::Getter, candidates.collect(), true)
+                }
+                // `new` of a known constructor: its receiver is a fresh object.
+                Op::Construct { callee, .. } => match direct_callee(facts, *callee) {
+                    Some(known) => (Kind::Construct, vec![known], true),
+                    None => continue,
                 },
+                _ => continue,
             };
-            let this_object = facts
-                .fact(*this_value)
-                .is_some_and(|fact| fact.ty.is_object());
             let mut targets = Vec::new();
             let mut size = 0;
             for (function, guessed) in candidates {
@@ -395,7 +442,15 @@ fn sites(
             if targets.is_empty() {
                 continue;
             }
-            found.push((looping[index], Site { result, targets }, size));
+            found.push((
+                looping[index],
+                Site {
+                    result,
+                    kind,
+                    targets,
+                },
+                size,
+            ));
         }
     }
     // Calls inside loops first: they are where the time goes.
@@ -462,6 +517,50 @@ fn method_candidates(
         !list.is_empty()
     });
     methods
+}
+
+/// Every function the program installs as a getter under each name (D-486): the closures a
+/// `get name() {…}` in a class or an object literal defines. A candidate list for guarded inlining
+/// of loads of that name, as [`method_candidates`] is for calls. `length` and index-like names are
+/// left out: the runtime never describes those loads by a chain record.
+fn getter_candidates(
+    functions: &[Function],
+    eligible: &[Option<Callee>],
+) -> HashMap<String, Vec<u32>> {
+    let mut getters: HashMap<String, Vec<u32>> = HashMap::new();
+    for function in functions {
+        let mut closures: HashMap<ValueId, u32> = HashMap::new();
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if let (Op::Closure { function: id, .. }, Some(result)) =
+                    (&instruction.op, instruction.result)
+                {
+                    closures.insert(result, id.index());
+                }
+            }
+        }
+        for block in &function.blocks {
+            for instruction in &block.instructions {
+                if let Op::DefineAccessor { key, getter, .. } = &instruction.op
+                    && let Some(id) = closures.get(getter)
+                {
+                    let name = key.as_str();
+                    if name == "length" || name.starts_with(|c: char| c.is_ascii_digit()) {
+                        continue;
+                    }
+                    let list = getters.entry(name.to_owned()).or_default();
+                    if !list.contains(id) {
+                        list.push(*id);
+                    }
+                }
+            }
+        }
+    }
+    getters.retain(|_, list| {
+        list.retain(|id| eligible.get(*id as usize).is_some_and(Option::is_some));
+        !list.is_empty()
+    });
+    getters
 }
 
 /// Which blocks are on a cycle: in a strongly connected component with an edge inside it.
@@ -594,13 +693,29 @@ fn inline_site(caller: &mut Function, site: &Site, functions: &[Function]) -> Op
             .map(|i| (b, i))
     })?;
     let call = caller.blocks[block].instructions[position].clone();
-    let Op::Call {
-        callee: callee_value,
-        this_value,
-        args,
-    } = call.op.clone()
-    else {
-        return None;
+    // The value whose function the guard checks, the body's `this`, its arguments, and (for a
+    // getter) the `getter-of` read made in front of the guards.
+    let mut getter_read = None;
+    let (callee_value, this_value, args) = match (site.kind, call.op.clone()) {
+        (
+            Kind::Call,
+            Op::Call {
+                callee,
+                this_value,
+                args,
+            },
+        ) => (callee, this_value, args),
+        (Kind::Getter, Op::PropertyLoad { object, key }) => {
+            let getter = caller.value();
+            getter_read = Some(instruction(
+                Some(getter),
+                Type::Unknown,
+                Op::GetterOf { object, key },
+            ));
+            (getter, object, Vec::new())
+        }
+        (Kind::Construct, Op::Construct { callee, args }) => (callee, callee, args),
+        _ => return None,
     };
     if site
         .targets
@@ -615,6 +730,7 @@ fn inline_site(caller: &mut Function, site: &Site, functions: &[Function]) -> Op
     // Split the block: what follows the call moves to the continuation.
     let post = caller.blocks[block].instructions.split_off(position + 1);
     caller.blocks[block].instructions.pop();
+    caller.blocks[block].instructions.extend(getter_read);
     let terminator = std::mem::replace(
         &mut caller.blocks[block].terminator,
         Terminator::Return(None),
@@ -649,15 +765,22 @@ fn inline_site(caller: &mut Function, site: &Site, functions: &[Function]) -> Op
     let mut entries = Vec::new();
     for target in &site.targets {
         let callee = &functions[target.function as usize];
-        let (entry, calls) = inline_body(
-            caller,
-            callee,
-            callee_value,
-            this_value,
-            &args,
-            cont,
-            &mut next_slot,
-        );
+        let (entry, calls) = if site.kind == Kind::Construct {
+            inline_construct(caller, callee, callee_value, &args, cont, &mut next_slot)
+        } else {
+            inline_body(
+                caller,
+                callee,
+                callee_value,
+                Bound {
+                    this_value,
+                    new_target: None,
+                },
+                &args,
+                cont,
+                &mut next_slot,
+            )
+        };
         entries.push(entry);
         bodies.push((target.function, calls));
     }
@@ -705,11 +828,15 @@ fn inline_body(
     caller: &mut Function,
     callee: &Function,
     callee_value: ValueId,
-    this_value: ValueId,
+    bound: Bound,
     args: &[ValueId],
     cont: BlockId,
     next_slot: &mut u32,
 ) -> (BlockId, Vec<ValueId>) {
+    let Bound {
+        this_value,
+        new_target,
+    } = bound;
     // The inlined body's entry: bind what the callee's prologue would.
     let mut entry: Vec<Instruction> = Vec::new();
     let undefined = caller.value();
@@ -782,7 +909,7 @@ fn inline_body(
     if let Some(slot) = callee.new_target_slot {
         bind(
             slot,
-            undefined,
+            new_target.unwrap_or(undefined),
             &mut entry,
             &mut substitute,
             &mut slots,
@@ -894,7 +1021,8 @@ fn inline_body(
                 Op::Load { slot } | Op::Store { slot, .. } => {
                     *slot = slots.get(slot).copied().unwrap_or(*slot);
                 }
-                Op::Call { .. } => {
+                // Every site a later round may inline, so it knows the chain it came through.
+                Op::Call { .. } | Op::PropertyLoad { .. } | Op::Construct { .. } => {
                     if let Some(result) = copy.result {
                         calls.push(result);
                     }
@@ -962,6 +1090,115 @@ fn inline_body(
     (inline_entry, calls)
 }
 
+/// What an inlined body's prologue binds besides its parameters and captures.
+#[derive(Clone, Copy, Debug)]
+struct Bound {
+    /// `this`.
+    this_value: ValueId,
+    /// `new.target`; `undefined` when `None`, as for a call.
+    new_target: Option<ValueId>,
+}
+
+/// `new callee(args…)` inlined (D-486): the receiver made as `Op::Construct` makes it, the body run
+/// with it as `this` and the constructor as `new.target`, and the value of `new` decided as
+/// `Op::Construct` decides it — the exception signal as it is, an object the body returned, or
+/// else the receiver:
+///
+/// ```text
+///         this = construct-this callee            ; the exception signal if not a constructor
+///         branch is-exception this -> cont(this), body
+/// body:   … the constructor's blocks, each `return v` jumping to done(v) …
+/// done(v):  branch is-exception v -> cont(v), result
+/// result:   r = construct-result this, v ; jump cont(r)
+/// ```
+fn inline_construct(
+    caller: &mut Function,
+    callee: &Function,
+    callee_value: ValueId,
+    args: &[ValueId],
+    cont: BlockId,
+    next_slot: &mut u32,
+) -> (BlockId, Vec<ValueId>) {
+    let this_value = caller.value();
+    let returned = caller.value();
+    let result = caller.value();
+    let thrown = caller.value();
+    let finish = new_block(
+        caller,
+        vec![instruction(
+            Some(result),
+            Type::Object(None),
+            Op::ConstructResult {
+                this_value,
+                returned,
+            },
+        )],
+        Terminator::Jump {
+            target: cont,
+            args: vec![result],
+        },
+    );
+    let done = caller.block(Block {
+        params: vec![(returned, Type::Unknown)],
+        instructions: vec![instruction(
+            Some(thrown),
+            Type::Bool,
+            Op::Unary {
+                op: UnaryOp::IsException,
+                operand: returned,
+            },
+        )],
+        terminator: Terminator::Branch {
+            condition: thrown,
+            then_block: cont,
+            then_args: vec![returned],
+            else_block: finish,
+            else_args: Vec::new(),
+        },
+    });
+    let (body, calls) = inline_body(
+        caller,
+        callee,
+        callee_value,
+        Bound {
+            this_value,
+            new_target: Some(callee_value),
+        },
+        args,
+        done,
+        next_slot,
+    );
+    let refused = caller.value();
+    let entry = new_block(
+        caller,
+        vec![
+            instruction(
+                Some(this_value),
+                Type::Object(None),
+                Op::ConstructThis {
+                    callee: callee_value,
+                },
+            ),
+            instruction(
+                Some(refused),
+                Type::Bool,
+                Op::Unary {
+                    op: UnaryOp::IsException,
+                    operand: this_value,
+                },
+            ),
+        ],
+        Terminator::Branch {
+            condition: refused,
+            then_block: cont,
+            then_args: vec![this_value],
+            else_block: body,
+            else_args: Vec::new(),
+        },
+    );
+    (entry, calls)
+}
+
 /// Replaces every use of `from` with `to`.
 fn rename(function: &mut Function, from: ValueId, to: ValueId) {
     for block in &mut function.blocks {
@@ -991,7 +1228,7 @@ fn rename(function: &mut Function, from: ValueId, to: ValueId) {
 /// their old order. Codegen lowers blocks in index order and reads a value's definition from the
 /// block that made it, so every definition must come before its uses — true of the frontend's
 /// order, and of any order where a block follows its dominators.
-fn renumber(function: &mut Function) {
+pub(crate) fn renumber(function: &mut Function) {
     let count = function.blocks.len();
     let entry = function.entry.index() as usize;
     let mut seen = vec![false; count];

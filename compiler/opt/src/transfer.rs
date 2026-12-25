@@ -48,7 +48,12 @@ pub(crate) fn result(
         Op::Const(Constant::Number(number)) => Fact::constant(*number),
         Op::Const(constant) => Fact::of(constant.type_of()),
         Op::Load { slot: index } => slot(*index),
-        Op::Compare { .. } => Fact::BOOL,
+        Op::Compare { .. } | Op::IntrinsicGuard { .. } => Fact::BOOL,
+        Op::Intrinsic { intrinsic, args } => {
+            let first = args.first().map_or(Fact::UNKNOWN, |arg| operand(*arg));
+            let second = args.get(1).map_or(Fact::UNKNOWN, |arg| operand(*arg));
+            intrinsic_result(*intrinsic, first, second)
+        }
         Op::Binary { op, left, right } => binary(*op, operand(*left), operand(*right), stated),
         Op::Unary { op, operand: value } => unary(*op, operand(*value), stated),
         _ => Fact::of(stated),
@@ -107,6 +112,39 @@ fn binary(op: BinaryOp, left: Fact, right: Fact, stated: Type) -> Fact {
     }
 }
 
+/// What a `Math` built-in answers for number arguments with these facts (D-487). An integer range
+/// excludes `-0` and `NaN`, so on one `floor`, `ceil` and `trunc` are the identity, `abs`
+/// folds the range over zero, and `min`/`max` take the bounds' minimum or maximum.
+fn intrinsic_result(intrinsic: crisol_ir::Intrinsic, first: Fact, second: Fact) -> Fact {
+    use crisol_ir::Intrinsic;
+    let first_range = first.range.filter(|_| first.is_number());
+    let second_range = second.range.filter(|_| second.is_number());
+    match intrinsic {
+        Intrinsic::Imul => Fact::INT32,
+        Intrinsic::Floor | Intrinsic::Ceil | Intrinsic::Trunc => {
+            first_range.map_or(Fact::NUMBER, |(lo, hi)| Fact::int(lo, hi))
+        }
+        Intrinsic::Abs => first_range.map_or(Fact::NUMBER, |(lo, hi)| {
+            if lo >= 0 {
+                Fact::int(lo, hi)
+            } else if hi <= 0 {
+                Fact::int(-hi, -lo)
+            } else {
+                Fact::int(0, hi.max(-lo))
+            }
+        }),
+        Intrinsic::Min => match (first_range, second_range) {
+            (Some((a, b)), Some((c, d))) => Fact::int(a.min(c), b.min(d)),
+            _ => Fact::NUMBER,
+        },
+        Intrinsic::Max => match (first_range, second_range) {
+            (Some((a, b)), Some((c, d))) => Fact::int(a.max(c), b.max(d)),
+            _ => Fact::NUMBER,
+        },
+        Intrinsic::Sqrt => Fact::NUMBER,
+    }
+}
+
 /// A shift count known to one value, as the operator uses it (its low five bits).
 fn shift_constant(count: Fact) -> Option<i64> {
     match count.range {
@@ -155,8 +193,9 @@ fn unary(op: UnaryOp, operand: Fact, stated: Type) -> Fact {
 /// always safe.
 pub(crate) fn cannot_throw(op: &Op, operand: &dyn Fn(crisol_ir::ValueId) -> Fact) -> bool {
     match op {
-        // A slot never holds the signal: the frontend branches on it before any store.
-        Op::Const(_) | Op::Load { .. } => true,
+        // A slot never holds the signal: the frontend branches on it before any store. A guarded
+        // built-in on numbers cannot fail (D-487).
+        Op::Const(_) | Op::Load { .. } | Op::Intrinsic { .. } | Op::IntrinsicGuard { .. } => true,
         Op::Compare {
             op: CompareOp::StrictEqual | CompareOp::StrictNotEqual,
             ..
