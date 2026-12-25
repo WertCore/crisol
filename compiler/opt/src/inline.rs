@@ -209,6 +209,9 @@ struct Target {
     receiver: bool,
 }
 
+/// Per property name, the functions the program installs under it (as methods, or as getters).
+type Candidates = HashMap<String, Vec<u32>>;
+
 /// The most functions one call site is inlined for (TurboFan's polymorphic limit).
 const MAX_TARGETS: usize = 4;
 
@@ -345,7 +348,7 @@ fn sites(
     caller: &Function,
     facts: &crate::Facts,
     eligible: &[Option<Callee>],
-    (methods, getters): (&HashMap<String, Vec<u32>>, &HashMap<String, Vec<u32>>),
+    (methods, getters): (&Candidates, &Candidates),
     chains: &HashMap<ValueId, Vec<u32>>,
     growth: &mut usize,
 ) -> Vec<Site> {

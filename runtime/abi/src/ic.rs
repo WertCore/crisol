@@ -659,8 +659,8 @@ fn fill_load(site: &Site, packed: u64, bytes: &[u8]) {
 /// it with no call next time, on the terms a `CHAIN` record holds a data property on (the
 /// receiver's header, its prototype word, the epoch, the holder's header and the slot's offset).
 /// Anything else answers `undefined`, which no inline guard accepts, so the load is made as
-/// written. Walks the chain the way [`fill_load`] does: no proxy trap, no getter, nothing user code
-/// could observe, and no allocation.
+/// written. Walks the chain the way a load site's fill does: no proxy trap, no getter, nothing
+/// user code could observe, and no allocation.
 ///
 /// # Safety
 ///
