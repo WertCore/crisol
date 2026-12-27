@@ -293,6 +293,30 @@ fn write_op(f: &mut fmt::Formatter<'_>, op: &Op) -> fmt::Result {
             }
             Ok(())
         }
+        Op::IntrinsicGuard {
+            callee,
+            intrinsic,
+            args,
+        } => {
+            write!(f, "intrinsic-guard {callee} Math.{}(", intrinsic.name())?;
+            for (position, arg) in args.iter().enumerate() {
+                if position > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{arg}")?;
+            }
+            write!(f, ")")
+        }
+        Op::Intrinsic { intrinsic, args } => {
+            write!(f, "Math.{}(", intrinsic.name())?;
+            for (position, arg) in args.iter().enumerate() {
+                if position > 0 {
+                    write!(f, ", ")?;
+                }
+                write!(f, "{arg}")?;
+            }
+            write!(f, ")")
+        }
         Op::ClosureCapture {
             closure,
             function,

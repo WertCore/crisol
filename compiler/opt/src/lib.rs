@@ -23,7 +23,9 @@
 
 mod fact;
 mod inline;
+mod intrinsic;
 mod program;
+mod thread;
 mod transfer;
 
 use std::collections::HashMap;
@@ -105,6 +107,8 @@ type State = Vec<SlotState>;
 /// Types `function`, rewrites what that proves, and answers the facts codegen needs.
 #[must_use]
 pub fn optimize(function: &mut Function) -> Facts {
+    intrinsic::specialise_intrinsic_calls(function);
+    thread::thread_short_circuits(function);
     let facts = infer(function, &Context::default());
     rewrite(function, &facts);
     facts

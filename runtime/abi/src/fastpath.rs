@@ -389,17 +389,12 @@ impl Callee {
         let Some(code) = self.code else {
             return Value::UNDEFINED.to_bits();
         };
-        // The convention requires at least one readable slot even for no arguments. A callback's
-        // few arguments go on the stack: a `Vec` here was an allocation per call (D-476).
-        let mut inline = [Value::UNDEFINED.to_bits(); 6];
-        let spilled;
-        let slots: &[u64] = if args.len() <= inline.len() {
-            inline[..args.len()].copy_from_slice(args);
-            &inline
-        } else {
-            spilled = args.to_vec();
-            &spilled
-        };
+        // The convention requires at least one readable slot even for no arguments, and nothing
+        // more: a callee reads only below `argc` (or slot zero, discarded) and never writes. So
+        // the caller's own slice is the vector (D-487) — copying it into a padded array first
+        // was a `memset_pattern16` per callback, 12% of a comparator `sort`.
+        const NONE: [u64; 1] = [Value::UNDEFINED.to_bits()];
+        let slots: &[u64] = if args.is_empty() { &NONE } else { args };
         code(
             self.value,
             this_value,
