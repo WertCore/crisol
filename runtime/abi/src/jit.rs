@@ -110,6 +110,7 @@ fn runtime_symbols() -> Vec<(&'static str, *const u8)> {
         crisol_property_load_ic,
         crisol_global_load_ic,
         crisol_namespace_load_ic,
+        crisol_getter_of_ic,
         crisol_property_store_ic,
         crisol_property_store_ic_strict,
         crisol_closure_capture,

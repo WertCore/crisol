@@ -140,7 +140,7 @@ pub use frames::{
     run_animation_frame, set_frame_source,
 };
 pub use ic::{
-    crisol_global_load_ic, crisol_namespace_load_ic, crisol_property_load_ic,
+    crisol_getter_of_ic, crisol_global_load_ic, crisol_namespace_load_ic, crisol_property_load_ic,
     crisol_property_store_ic, crisol_property_store_ic_strict,
 };
 pub use inline_alloc::{
@@ -229,6 +229,8 @@ pub const SYMBOLS: &[&str] = &[
     "crisol_property_load_ic",
     "crisol_global_load_ic",
     "crisol_namespace_load_ic",
+    // An inlined getter's read of the getter (D-486).
+    "crisol_getter_of_ic",
     "crisol_intrinsic_ids",
     // Direct calls of Map and Set methods (D-484).
     "crisol_collection_ids",
@@ -31186,6 +31188,16 @@ fn allocate_receiver_reading(constructor: u64, callee: u64, run_getter: bool) ->
     with_runtime(|runtime| {
         let shape = runtime.shapes.borrow().root();
         let scope = runtime.heap.scope();
+        // Rooted across the allocation: the caller need not keep `callee`, which holds them,
+        // live past this call (an inlined `new`, D-486).
+        for held in [prototype, fallback.map(GcRef::to_value)]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(address) = held.as_address() {
+                let _ = scope.root(GcRef::from_address(address));
+            }
+        }
         let object = scope.alloc(shape, 0);
         // Only an object is a prototype: a string or a symbol is a heap cell too, and linking one
         // made `newTarget.prototype = ""` a chain through a string.
